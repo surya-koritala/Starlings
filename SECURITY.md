@@ -2,13 +2,59 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability, please report it responsibly:
+If you discover a security vulnerability, please report it privately:
 
-1. **Do NOT** open a public issue
-2. Email: surya.koritala@gmail.com (or use GitHub's private vulnerability reporting)
-3. Include: description, steps to reproduce, potential impact
+1. **Do NOT** open a public issue, discussion or pull request.
+2. Use GitHub private vulnerability reporting:
+   <https://github.com/surya-koritala/Starlings/security/advisories/new>.
+3. Include: a description, steps to reproduce, the affected version or commit,
+   and the impact you expect.
 
-We will respond within 48 hours and work with you on a fix.
+## Response targets
+
+> **Owner decision (proposed).** These targets were proposed on 2026-12-06 and
+> take effect when the owner approves them (#369).
+
+| Severity (CVSS v4) | First response | Triage decision | Fix released |
+| --- | --- | --- | --- |
+| Critical (9.0-10.0) | 2 days | 5 days | 14 days |
+| High (7.0-8.9) | 2 days | 7 days | 30 days |
+| Medium (4.0-6.9) | 5 days | 14 days | 90 days |
+| Low (0.1-3.9) | 5 days | 30 days | next scheduled release |
+
+Days are calendar days from the report. The triage decision says whether the
+report is accepted, its severity, and the affected versions. If a fix target
+cannot be met, the reporter is told why and given a new date.
+
+## Supported versions
+
+Security fixes go to the supported versions below. The support window (18
+months on the 1.0 line, security fixes for 24 months, both from the v1.0.0
+release date) and the other promises behind this table are in
+[docs/SUPPORT_POLICY.md](docs/SUPPORT_POLICY.md); the two tables must match.
+
+| Version | Security fixes | Other fixes |
+| --- | --- | --- |
+| `main` | Yes | Yes |
+| Latest 0.x release | Yes | Yes |
+| Older 0.x releases | No | No |
+| 1.x (after 1.0.0) | 24 months from the v1.0.0 release date | 18 months from the v1.0.0 release date |
+
+## Coordinated disclosure
+
+- Embargo: we ask reporters to keep a report private until a fix is released or
+  **90 days** after the report, whichever comes first. We may agree a shorter
+  embargo for a vulnerability under active exploitation, or a longer one when a
+  fix needs a coordinated release with others.
+- Advisories: every accepted vulnerability in a released version gets a GitHub
+  Security Advisory (GHSA) published with the fix, crediting the reporter
+  unless they ask otherwise. We request a CVE through that advisory for every
+  accepted vulnerability of medium severity or higher.
+- Safe harbour: we will not pursue or support legal action against anyone who
+  researches and reports in good faith under this policy: who avoids privacy
+  violations, data destruction and service disruption, tests only against
+  systems they own or are allowed to test, and gives us the time above to fix
+  the problem. If in doubt, ask through the private reporting channel first.
 
 ## Security Considerations
 
