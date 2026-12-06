@@ -31,7 +31,7 @@ UBUNTU = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/eb
 DLAMI = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id"
 RUST = "1.97.1"
 # On-demand USD/hour, us-east-1, for the status line only (not a bill).
-PRICE = {"c7i.8xlarge": 1.428, "c7i.2xlarge": 0.357, "c7i.xlarge": 0.179, "t3.large": 0.083, "g6.xlarge": 0.805}
+PRICE = {"t3.medium": 0.042, "c7i.xlarge": 0.179, "c7i.8xlarge": 1.428, "c7i.2xlarge": 0.357, "c7i.xlarge": 0.179, "t3.large": 0.083, "g6.xlarge": 0.805}
 
 # Pinned provider models (recorded in docs/PROVIDER_MATRIX.md once the host has served them).
 OLLAMA_MODEL = "qwen2.5:7b"
@@ -46,8 +46,11 @@ HOSTS = {
     "capacity": {"type": "c7i.2xlarge", "disk": 300, "label": "starlings-capacity"},
     "model": {"type": "c7i.2xlarge", "disk": 100, "label": "starlings-model"},
     "external-data": {"type": "t3.large", "disk": 60, "label": "starlings-external-data"},
-    "destructive-storage": {"type": "c7i.xlarge", "disk": 60, "label": "starlings-destructive-storage",
-                            "data_disk": 50},
+    # Controller of the storage faults; it survives them and drives the separate victim below.
+    "destructive-storage": {"type": "t3.medium", "disk": 40, "label": "starlings-destructive-storage",
+                            "profile": "starlings-ci-storage-controller"},
+    "storage-victim": {"type": "c7i.xlarge", "disk": 40, "data_disk": 20, "profile": "starlings-ci-storage-victim",
+                       "ami": "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id"},
     "providers": {"type": "g6.xlarge", "disk": 150, "gpu": True, "public_web": True},
     # Remote build/test box for branches (not a runner): SSH from the operator's address only.
     "build": {"type": "c7i.8xlarge", "disk": 400, "ssh": True},
@@ -241,8 +244,52 @@ def provider_secrets():
     return s
 
 
+STORAGE = Path(__file__).resolve().parent / "storage"
+BUCKET = "starlings-ci-qualification-908494155939"
+
+
+def ensure_profile(name, policy_file):
+    """Role + instance profile for EC2, with one inline policy; idempotent."""
+    policy = (STORAGE / policy_file).read_text().replace("@BUCKET@", BUCKET)
+    if run(["aws", "iam", "get-role", "--role-name", name, "--profile", PROFILE], check=False) == "":
+        aws("iam", "create-role", "--role-name", name, "--assume-role-policy-document",
+            f"file://{STORAGE / 'ec2-trust.json'}", "--tags", json.dumps(tags(name)[:2]))
+    aws("iam", "put-role-policy", "--role-name", name, "--policy-name", "starlings-ci", "--policy-document", policy)
+    if run(["aws", "iam", "get-instance-profile", "--instance-profile-name", name, "--profile", PROFILE],
+           check=False) == "":
+        aws("iam", "create-instance-profile", "--instance-profile-name", name)
+        aws("iam", "add-role-to-instance-profile", "--instance-profile-name", name, "--role-name", name)
+        import time
+        time.sleep(15)  # a new instance profile is not usable by RunInstances at once
+
+
+def victim_group():
+    """SSH to the victim only from hosts in the starlings-ci group (the controller)."""
+    vpc = aws("ec2", "describe-vpcs", "--filters", "Name=isDefault,Values=true", query="Vpcs[0].VpcId")
+    name = f"{PROJECT}-storage-victim"
+    sg = aws("ec2", "describe-security-groups", "--filters", f"Name=group-name,Values={name}",
+             f"Name=vpc-id,Values={vpc}", query="SecurityGroups[0].GroupId")
+    if not sg:
+        sg = aws("ec2", "create-security-group", "--group-name", name, "--vpc-id", vpc,
+                 "--description", "Starlings CI storage victim - SSH from the controller group only", query="GroupId")
+        aws("ec2", "authorize-security-group-ingress", "--group-id", sg, "--protocol", "tcp", "--port", "22",
+            "--source-group", security_group())
+        aws("ec2", "create-tags", "--resources", sg, "--tags", json.dumps(tags("storage-victim-group")))
+    return sg
+
+
+def storage_key():
+    """Controller-to-victim SSH key, kept 0600 on the operator machine."""
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    key = STATE / "storage-ssh"
+    if not key.exists():
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "starlings-ci-storage-controller", "-f", str(key)])
+    return key.read_text(), (STATE / "storage-ssh.pub").read_text().strip()
+
+
 def launch(role, user_data, sgs, spec):
-    ami = aws("ssm", "get-parameter", "--name", DLAMI if spec.get("gpu") else UBUNTU, query="Parameter.Value")
+    ami = aws("ssm", "get-parameter", "--name", spec.get("ami") or (DLAMI if spec.get("gpu") else UBUNTU),
+              query="Parameter.Value")
     disks = [{"DeviceName": "/dev/sda1", "Ebs": {"VolumeSize": spec["disk"], "VolumeType": "gp3",
                                                   "DeleteOnTermination": True}}]
     if spec.get("data_disk"):
@@ -261,6 +308,7 @@ def launch(role, user_data, sgs, spec):
                   "--security-group-ids", *sgs, "--user-data", f"file://{ud}",
                   "--block-device-mappings", json.dumps(disks),
                   "--metadata-options", "HttpTokens=required,HttpEndpoint=enabled",
+                  *(["--iam-instance-profile", f"Name={spec['profile']}"] if spec.get("profile") else []),
                   "--tag-specifications", json.dumps([{"ResourceType": t, "Tags": tags(role)}
                                                       for t in ("instance", "volume")]),
                   query="Instances[0].InstanceId")
@@ -292,6 +340,16 @@ def cmd_up(a):
         print(f"providers: {spec['type']} {iid} at https://{host}/ (paths are secret); "
               "OLLAMA_BASE_URL, VLLM_BASE_URL, VLLM_API_KEY set on provider-qualification")
         return
+    if role == "storage-victim":
+        ensure_profile(spec["profile"], "victim-policy.json")
+        _, pub = storage_key()
+        ud = (STORAGE / "victim-cloud-init.sh").read_text().replace("@CONTROLLER_SSH_PUBKEY@", pub)
+        iid = launch(role, ud, [security_group(), victim_group()], spec)
+        vol = aws("ec2", "describe-volumes", "--filters", f"Name=attachment.instance-id,Values={iid}",
+                  "Name=attachment.device,Values=/dev/sdf", query="Volumes[0].VolumeId")
+        aws("ec2", "create-tags", "--resources", vol, "--tags", json.dumps([{"Key": "StarlingsStorage", "Value": "data"}]))
+        print(f"storage-victim: {spec['type']} {iid}, data volume {vol} tagged StarlingsStorage=data")
+        return
     if role == "build":
         iid = launch(role, build_setup(), sgs + [ssh_group()], spec)
         ip = aws("ec2", "describe-instances", "--instance-ids", iid,
@@ -301,6 +359,29 @@ def cmd_up(a):
     token = gh("api", "-X", "POST", f"repos/{REPO}/actions/runners/registration-token", "--jq", ".token")
     version = gh("api", "repos/actions/runner/releases/latest", "--jq", ".tag_name").lstrip("v")
     extra = model_setup() if role == "model" else ""
+    if role == "destructive-storage":
+        ensure_profile(spec["profile"], "controller-policy.json")
+        victim = instances("storage-victim", states=("running",))
+        if not victim:
+            raise Fail("launch the victim first: ci_hosts.py up storage-victim")
+        v = victim[0]
+        vol = aws("ec2", "describe-volumes", "--filters", f"Name=attachment.instance-id,Values={v['InstanceId']}",
+                  "Name=tag:StarlingsStorage,Values=data", query="Volumes[0].VolumeId")
+        priv, _ = storage_key()
+        extra = (STORAGE / "controller-extra.sh").read_text() + f"""
+install -d -m 700 -o runner -g runner /home/runner/.ssh
+cat > /home/runner/.ssh/storage-victim <<'KEY'
+{priv.strip()}
+KEY
+chown runner:runner /home/runner/.ssh/storage-victim && chmod 600 /home/runner/.ssh/storage-victim
+cat > /home/runner/storage-victim.env <<'ENV'
+STARLINGS_STORAGE_VICTIM_INSTANCE_ID={v['InstanceId']}
+STARLINGS_STORAGE_VICTIM_ADDRESS={v['PrivateIpAddress']}
+STARLINGS_STORAGE_DATA_VOLUME_ID={vol}
+STARLINGS_STORAGE_SSH_KEY=/home/runner/.ssh/storage-victim
+ENV
+chown runner:runner /home/runner/storage-victim.env
+"""
     iid = launch(role, runner_setup(role, spec["label"], token, version, extra), sgs, spec)
     print(f"{role}: {spec['type']} {iid}; runner starlings-{role}-1 ({spec['label']}) registers when setup ends")
 

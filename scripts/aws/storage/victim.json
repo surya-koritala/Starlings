@@ -4,7 +4,7 @@
   "disk": 40,
   "data_disk": 20,
   "data_device": "/dev/sdf",
-  "ami_ssm_parameter": "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
+  "ami_ssm_parameter": "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
   "instance_profile": "starlings-ci-storage-victim",
   "security_group": "starlings-ci-storage-victim",
   "ssh_ingress_from_security_group": "starlings-ci",
