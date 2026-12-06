@@ -21,12 +21,13 @@ use kernel::AgentKernelImpl;
 use serde_json::json;
 use starlings_sdk::{
     KernelClient, SdkError, ServerRequest, ServerRequestAnswer, ServerRequestBody, StopReason,
-    ThreadClient, ThreadStartOptions, TurnEvent, TurnItem, TurnMode, TurnOptions, TurnOutcome,
-    TurnState, TurnStream, WireErrorCode,
+    ThreadClient, ThreadStartOptions, TurnEvent, TurnImage, TurnItem, TurnMode, TurnOptions,
+    TurnOutcome, TurnState, TurnStream, WireErrorCode,
 };
 
 struct Server {
     kernel: Arc<AgentKernelImpl>,
+    recorder: Arc<common::Recorder>,
     address: SocketAddr,
     workspace: PathBuf,
     _dir: tempfile::TempDir,
@@ -46,7 +47,7 @@ impl Server {
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let kernel = kernel_at(&dir.path().join("data"));
-        register(&kernel, script);
+        let recorder = register(&kernel, script);
         let mut config = HubConfig {
             default_provider: common::PROVIDER.into(),
             ..HubConfig::default()
@@ -60,6 +61,7 @@ impl Server {
         let task = tokio::spawn(server.serve());
         Self {
             kernel,
+            recorder,
             address,
             workspace,
             _dir: dir,
@@ -299,6 +301,150 @@ async fn a_second_turn_is_refused_while_one_is_in_progress() {
     assert_eq!(wire_code(&error), Some(WireErrorCode::Conflict), "{error}");
     let (outcome, _, _) = drive(&mut thread, turn, |_| None).await;
     assert_eq!(outcome.content, "ok");
+}
+
+// ─── Images ──────────────────────────────────────────────────────────────────
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\npixels";
+
+/// A turn's image goes from the SDK over the wire onto the user message: the
+/// model sees it, and the saved conversation holds its digest, not its bytes.
+#[tokio::test]
+async fn a_turns_image_reaches_the_model_and_the_saved_conversation() {
+    let server = Server::new(|_| Reply::Text("a red square".into())).await;
+    server.kernel.connector.set_capability_overrides(
+        &common::PROVIDER.to_string(),
+        kernel::connector::CapabilityOverrides {
+            vision: Some(true),
+            ..Default::default()
+        },
+    );
+    let mut thread = server.thread().await;
+    let image = TurnImage::from_bytes("image/png", PNG);
+    let turn = thread
+        .start_turn(
+            "What is this?",
+            TurnOptions::headless().with_attachments(vec![image.clone()]),
+        )
+        .await
+        .unwrap();
+    let (outcome, _, _) = drive(&mut thread, turn, |_| None).await;
+    assert_eq!(outcome.content, "a red square");
+    assert_eq!(
+        *server.recorder.images.lock().unwrap(),
+        vec![format!("data:image/png;base64,{}", image.data)]
+    );
+
+    let agent: kernel::AgentId = thread.thread_id().parse().unwrap();
+    let conversation = server.kernel.agent_conversation_id(agent).await.unwrap();
+    let saved = server
+        .kernel
+        .context_manager
+        .load_conversation(&conversation)
+        .unwrap();
+    let question = saved
+        .iter()
+        .find(|message| message.role == "user" && message.content == "What is this?")
+        .expect("the user message is saved");
+    assert_eq!(question.attachments.len(), 1);
+    let part = &question.attachments[0];
+    assert_eq!(part.media_type, "image/png");
+    assert!(part.data.is_none());
+    assert!(server.kernel.attachments().owns(agent, &part.data_ref));
+}
+
+/// A bad image is refused before the turn starts; an image for a model
+/// without vision fails the turn with a typed error. The model is never
+/// called.
+#[tokio::test]
+async fn images_a_thread_cannot_take_are_refused_before_the_model() {
+    let server = Server::new(|_| Reply::Text("never".into())).await;
+    let mut thread = server.thread().await;
+    let png = TurnImage::from_bytes("image/png", PNG);
+    let refusals = [
+        (
+            vec![TurnImage::from_bytes("image/jpeg", PNG)],
+            "not image/jpeg",
+        ),
+        (
+            vec![TurnImage::from_bytes("text/html", b"<p>")],
+            "is not one of",
+        ),
+        (
+            vec![TurnImage {
+                media_type: "image/png".into(),
+                data: "%%%".into(),
+            }],
+            "base64",
+        ),
+        (
+            vec![TurnImage::from_bytes(
+                "image/png",
+                &[PNG, &vec![0; kernel::vision::MAX_IMAGE_BYTES]].concat(),
+            )],
+            "MiB",
+        ),
+        (vec![png.clone(); 5], "at most 4"),
+    ];
+    for (attachments, why) in refusals {
+        let error = server
+            .connect()
+            .await
+            .start_turn(
+                thread.thread_id().to_string(),
+                "look",
+                TurnOptions::headless().with_attachments(attachments),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            wire_code(&error),
+            Some(WireErrorCode::InvalidArgument),
+            "{error}"
+        );
+        assert!(error.to_string().contains(why), "{why}: {error}");
+    }
+    let error = server
+        .connect()
+        .await
+        .start_turn(
+            thread.thread_id().to_string(),
+            "look",
+            TurnOptions::headless()
+                .with_mode(TurnMode::Orchestrate)
+                .with_attachments(vec![png.clone()]),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("direct turns"), "{error}");
+
+    // The scripted model reports no vision.
+    let turn = thread
+        .start_turn("look", TurnOptions::headless().with_attachments(vec![png]))
+        .await
+        .unwrap();
+    let (outcome, items, _) = drive(&mut thread, turn, |_| None).await;
+    assert_eq!(outcome.stop_reason, StopReason::Failed);
+    let (code, message, retryable) = items
+        .iter()
+        .find_map(|item| match item {
+            TurnItem::Error {
+                code,
+                message,
+                retryable,
+            } => Some((code.as_str(), message.as_str(), *retryable)),
+            _ => None,
+        })
+        .expect("an error item");
+    assert_eq!((code, retryable), ("invalid_argument", false), "{message}");
+    assert!(message.contains("does not accept images"), "{message}");
+    assert!(server.recorder.prompts.lock().unwrap().is_empty());
 }
 
 // ─── Items ───────────────────────────────────────────────────────────────────
@@ -956,6 +1102,7 @@ async fn a_tenant_credential_cannot_answer_a_turn_the_operator_started() {
                 thread: world.agent,
                 turn_id: "operator-turn".into(),
                 input: "format".into(),
+                attachments: Vec::new(),
                 mode: TurnMode::Direct,
                 client: starlings_sdk::ClientCapabilities::interactive(),
                 dry_run: false,

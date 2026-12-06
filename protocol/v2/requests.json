@@ -770,6 +770,7 @@
     "op": "thread_list"
   },
   {
+    "attachments": [],
     "client": {},
     "dry_run": true,
     "input": "fixture",

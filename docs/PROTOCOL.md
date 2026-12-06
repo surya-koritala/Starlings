@@ -433,7 +433,7 @@ The same rule now covers every thread and turn operation; see
 
 | Operation | Reply | Notes |
 |---|---|---|
-| `turn_start {thread_id, turn_id, input, mode?, client?}` | stream of `turn_item` | Streams on this connection until `turn_completed`. A thread runs one turn at a time; a second `turn_start` is refused. |
+| `turn_start {thread_id, turn_id, input, attachments?, mode?, client?, dry_run?}` | stream of `turn_item` | Streams on this connection until `turn_completed`. A thread runs one turn at a time; a second `turn_start` is refused. |
 | `turn_attach {thread_id, turn_id, after_sequence?}` | stream of `turn_item` | Re-attach after a lost connection; items after `after_sequence` are sent again from the turn's bounded log. |
 | `turn_steer {thread_id, turn_id, text}` | `turn_control {accepted}` | Queues a user message for a running direct turn. An orchestrated turn takes feedback at its plan approval instead. |
 | `turn_interrupt {thread_id, turn_id}` | `turn_control {accepted}` | Stops a running or waiting turn. Pending requests are cancelled; a pending tool call does not run. |
@@ -448,6 +448,26 @@ because the first is occupied by the stream. A silent stream carries
 budgets, receipts, memory, the syscall gate and telemetry apply unchanged),
 `orchestrate` (the orchestrator plans) or `auto` (the orchestrator's triage
 decides). An orchestrated turn with empty input resumes the thread's run.
+
+`attachments` (feature `turn_image_attachments`) is a list of images on the
+input of a direct turn, each `{media_type, data}` with `data` the bytes in
+standard padded base64. An absent or empty list is a text-only turn, exactly
+as before; a server without the feature ignores the field, so a client
+checks the feature before sending images. The server refuses the whole
+`turn_start` with `invalid_argument`, before the turn starts and before any
+provider is called, when there are more than 4 images, when a media type is
+not `image/png`, `image/jpeg`, `image/webp` or `image/gif`, when the base64
+is malformed, when an image is empty or over 5 MiB, when its bytes do not
+start with that type's signature, or when the turn is orchestrated. Accepted
+images are stored by digest in the agent's attachment store and the user
+message keeps `sha256:` references, so the saved conversation holds no image
+bytes. When no target of the thread's provider chain can take images (see
+[PROVIDERS.md](PROVIDERS.md)), the turn fails with an `error` item of code
+`invalid_argument`, not retryable, and no model request is made. The SDK
+sends them with `TurnOptions::with_attachments` and `TurnImage::from_bytes`;
+the tests are `a_turns_image_reaches_the_model_and_the_saved_conversation`
+and `images_a_thread_cannot_take_are_refused_before_the_model` in
+`crates/harness-server/tests/wire.rs`.
 
 `client` declares what the client can answer: `{user_questions,
 tool_approvals, plan_approvals}`, all `false` by default. The default is the

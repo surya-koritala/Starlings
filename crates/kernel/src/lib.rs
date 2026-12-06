@@ -774,6 +774,15 @@ fn quota_scope_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
 }
 
+fn check_request_id(request_id: &str) -> Result<(), KernelError> {
+    if request_id.is_empty() || request_id.len() > 128 {
+        return Err(KernelError::Policy(
+            "request id must contain 1..=128 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
 struct BuiltinFilesystemProvider;
 
 #[async_trait::async_trait]
@@ -6296,7 +6305,7 @@ impl AgentKernelImpl {
         agent_id: AgentId,
         message: &str,
     ) -> Result<AgentOutput, KernelError> {
-        self.send_message_inner(agent_id, message, None, None, None, None)
+        self.send_message_inner(agent_id, message, None, None, None, None, Vec::new())
             .await
     }
 
@@ -6322,11 +6331,7 @@ impl AgentKernelImpl {
         events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
         request_fence: Option<ActiveRequestFence>,
     ) -> Result<AgentOutput, KernelError> {
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(KernelError::Policy(
-                "request id must contain 1..=128 bytes".into(),
-            ));
-        }
+        check_request_id(request_id)?;
         self.send_message_inner(
             agent_id,
             message,
@@ -6334,6 +6339,41 @@ impl AgentKernelImpl {
             Some(events),
             request_fence,
             None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`send_message_stream`](Self::send_message_stream) with `images` on
+    /// the user message. Each must be a blob this agent stored in
+    /// [`attachments`](Self::attachments); the connector refuses the turn
+    /// with [`ConnectorError::UnsupportedContent`] when no target of the
+    /// agent's provider chain takes images.
+    pub async fn send_message_stream_with_images(
+        &self,
+        agent_id: AgentId,
+        message: &str,
+        images: Vec<crate::connector::ImagePart>,
+        request_id: &str,
+        events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
+    ) -> Result<AgentOutput, KernelError> {
+        check_request_id(request_id)?;
+        if images
+            .iter()
+            .any(|image| !self.attachments.owns(agent_id, &image.data_ref))
+        {
+            return Err(KernelError::Policy(
+                "an image is not an attachment of this agent".into(),
+            ));
+        }
+        self.send_message_inner(
+            agent_id,
+            message,
+            Some(request_id.to_string()),
+            Some(events),
+            None,
+            None,
+            images,
         )
         .await
     }
@@ -6355,11 +6395,7 @@ impl AgentKernelImpl {
         shape: crate::execution::TurnShape,
         events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
     ) -> Result<AgentOutput, KernelError> {
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(KernelError::Policy(
-                "request id must contain 1..=128 bytes".into(),
-            ));
-        }
+        check_request_id(request_id)?;
         if shape.structured.is_some() {
             if shape.tools.as_ref().is_none_or(|tools| !tools.is_empty()) {
                 return Err(KernelError::Policy(
@@ -6379,6 +6415,7 @@ impl AgentKernelImpl {
             Some(events),
             None,
             Some(shape),
+            Vec::new(),
         )
         .await
     }
@@ -6830,6 +6867,7 @@ impl AgentKernelImpl {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_message_inner(
         &self,
         agent_id: AgentId,
@@ -6838,6 +6876,7 @@ impl AgentKernelImpl {
         events: Option<tokio::sync::mpsc::Sender<crate::execution::StreamEvent>>,
         request_fence: Option<ActiveRequestFence>,
         shape: Option<crate::execution::TurnShape>,
+        images: Vec<crate::connector::ImagePart>,
     ) -> Result<AgentOutput, KernelError> {
         // Serialize executor creation against pause/stop/kill and reject work
         // unless the agent is currently runnable.
@@ -6969,7 +7008,7 @@ impl AgentKernelImpl {
         executor.set_supervised(self.is_supervised(agent_id));
         executor.set_dry_run(self.dry_run(agent_id));
         executor.set_turn_shape(shape);
-        let run_result = executor.run_resumable(message).await;
+        let run_result = executor.run_resumable_with_images(message, images).await;
         executor.set_turn_shape(None);
         executor.clear_event_channel();
         executor.set_turn_observer(None);

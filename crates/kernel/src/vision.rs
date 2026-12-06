@@ -93,6 +93,89 @@ pub fn prompt_tokens(messages: &[StandardMessage]) -> u32 {
         .saturating_mul(IMAGE_PROMPT_TOKENS)
 }
 
+/// The declared media type whose signature `bytes` start with.
+fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// An image a user sent with a turn, checked at the trust boundary: a
+/// declared media type, 1 byte to [`MAX_IMAGE_BYTES`], and bytes that carry
+/// that type's signature.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageInput {
+    media_type: String,
+    bytes: Vec<u8>,
+}
+
+impl ImageInput {
+    /// Check raw bytes.
+    pub fn new(media_type: &str, bytes: Vec<u8>) -> Result<Self, String> {
+        if !IMAGE_MEDIA_TYPES.contains(&media_type) {
+            return Err(format!(
+                "image media type '{}' is not one of {}",
+                crate::browser::outline::bounded_label(media_type, 60),
+                IMAGE_MEDIA_TYPES.join(", ")
+            ));
+        }
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "image is empty or larger than {} MiB",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+        if sniff(&bytes) != Some(media_type) {
+            return Err(format!("image bytes are not {media_type}"));
+        }
+        Ok(Self {
+            media_type: media_type.to_string(),
+            bytes,
+        })
+    }
+
+    /// Check standard (padded) base64 bytes.
+    pub fn decode(media_type: &str, data: &str) -> Result<Self, String> {
+        use base64::Engine as _;
+        if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err(format!(
+                "image is larger than {} MiB",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| "image data is not valid base64".to_string())?;
+        Self::new(media_type, bytes)
+    }
+
+    pub fn media_type(&self) -> &str {
+        &self.media_type
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::fmt::Debug for ImageInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImageInput")
+            .field("media_type", &self.media_type)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
 /// Owner and digest of a stored image.
 type BlobKey = (crate::AgentId, String);
 /// Media type and bytes of a stored image.
@@ -438,6 +521,37 @@ mod tests {
         assert!(later[1]
             .content
             .contains("the model does not accept images"));
+    }
+
+    #[test]
+    fn input_images_are_checked_at_the_boundary() {
+        // 13 bytes, so the encoding is padded.
+        let png = b"\x89PNG\r\n\x1a\nbody!".to_vec();
+        let encoded = base64_encode(&png);
+        let image = ImageInput::decode("image/png", &encoded).unwrap();
+        assert_eq!((image.media_type(), image.bytes()), ("image/png", &png[..]));
+        assert!(!format!("{image:?}").contains("body"));
+        for (media_type, bytes) in [
+            ("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0][..]),
+            ("image/gif", b"GIF89a.."),
+            ("image/webp", b"RIFF\0\0\0\0WEBPVP8 "),
+        ] {
+            ImageInput::new(media_type, bytes.to_vec()).unwrap();
+        }
+        let refused = [
+            ImageInput::decode("image/jpeg", &encoded).unwrap_err(),
+            ImageInput::decode("image/svg+xml", &encoded).unwrap_err(),
+            ImageInput::decode("image/png", "not base64!").unwrap_err(),
+            ImageInput::decode("image/png", &encoded.replace('=', "")).unwrap_err(),
+            ImageInput::new("image/png", Vec::new()).unwrap_err(),
+            ImageInput::new("image/png", [&png[..], &vec![0; MAX_IMAGE_BYTES]].concat())
+                .unwrap_err(),
+            ImageInput::decode("image/png", &"A".repeat(MAX_IMAGE_BYTES * 2)).unwrap_err(),
+        ];
+        assert!(refused[0].contains("not image/jpeg"), "{refused:?}");
+        assert!(refused[1].contains("is not one of"), "{refused:?}");
+        assert!(refused[2..4].iter().all(|error| error.contains("base64")));
+        assert!(refused[4..].iter().all(|error| error.contains("MiB")));
     }
 
     #[test]

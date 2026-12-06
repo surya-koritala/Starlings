@@ -1078,6 +1078,9 @@ pub enum Syscall {
         thread_id: String,
         turn_id: String,
         input: String,
+        /// Images on the input (direct turns only). Absent is none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<crate::conversation::TurnImage>,
         #[serde(default)]
         mode: crate::conversation::TurnMode,
         #[serde(default)]
@@ -2124,7 +2127,7 @@ impl std::fmt::Debug for Syscall {
             Self::LoadPackage { .. } => &["manifest_toml"],
             Self::PublishPackage { .. } => &["archive_hex"],
             Self::FencedAgentMutation { .. } => &["mutation"],
-            Self::TurnStart { .. } => &["input"],
+            Self::TurnStart { .. } => &["input", "attachments"],
             Self::TurnSteer { .. } => &["text"],
             Self::ServerRequestAnswer { .. } => &["answer"],
             Self::ThreadDryRunTool { .. } => &["arguments"],
@@ -6894,6 +6897,7 @@ where
                 thread_id,
                 turn_id,
                 input,
+                attachments,
                 mode,
                 client,
                 dry_run,
@@ -6902,6 +6906,8 @@ where
                 conversation_id("turn id", &turn_id).map_err(conversation_error)?;
                 conversation_text("input", &input, MAX_CONVERSATION_TEXT_BYTES)
                     .map_err(conversation_error)?;
+                let attachments =
+                    crate::conversation::turn_images(&attachments).map_err(conversation_error)?;
                 enforce_unfenced_agent_mutation(kernel, &thread.to_string())
                     .map_err(|message| SyscallReply::Error { message })?;
                 (
@@ -6911,6 +6917,7 @@ where
                         thread,
                         turn_id,
                         input,
+                        attachments,
                         mode,
                         client,
                         dry_run,
@@ -9085,6 +9092,33 @@ mod tests {
             WireErrorCode::classify("cgroup token quota exceeded"),
             (WireErrorCode::QuotaExceeded, true)
         );
+    }
+
+    #[test]
+    fn turn_start_images_are_optional_on_the_wire_and_redacted_in_debug() {
+        let text_only = r#"{"op":"turn_start","thread_id":"t","turn_id":"u","input":"hi","mode":"direct","client":{"user_questions":false,"tool_approvals":false,"plan_approvals":false},"dry_run":false}"#;
+        let call: Syscall = serde_json::from_str(text_only).unwrap();
+        assert!(matches!(&call, Syscall::TurnStart { attachments, .. } if attachments.is_empty()));
+        assert_eq!(serde_json::to_string(&call).unwrap(), text_only);
+
+        let image = crate::conversation::TurnImage::from_bytes("image/png", b"\x89PNG\r\n\x1a\n");
+        let with_image = Syscall::TurnStart {
+            thread_id: "t".into(),
+            turn_id: "u".into(),
+            input: "hi".into(),
+            attachments: vec![image.clone()],
+            mode: crate::conversation::TurnMode::Direct,
+            client: crate::conversation::ClientCapabilities::default(),
+            dry_run: false,
+        };
+        let wire = serde_json::to_value(&with_image).unwrap();
+        assert_eq!(
+            wire["attachments"],
+            serde_json::json!([{"media_type": "image/png", "data": image.data}])
+        );
+        let parsed: Syscall = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+        assert!(!format!("{with_image:?}").contains(&image.data));
     }
 
     #[test]
@@ -11863,6 +11897,7 @@ memory = ["remember this"]
                 thread_id: id.clone(),
                 turn_id: "turn".into(),
                 input: "x".into(),
+                attachments: Vec::new(),
                 mode: crate::conversation::TurnMode::Direct,
                 client: crate::conversation::ClientCapabilities::default(),
                 dry_run: false,
