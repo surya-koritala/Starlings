@@ -1433,23 +1433,63 @@ impl ResourceProvider for BrowserResourceProvider {
             .collect()
     }
 
+    fn available(&self) -> bool {
+        self.manager.availability().is_ok()
+    }
+
     async fn execute(
         &self,
         operation: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ResourceError> {
-        let agent = params
-            .get("agent")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|agent| uuid::Uuid::parse_str(agent).ok())
-            .ok_or_else(|| {
-                ResourceError::OperationFailed("browser request has no agent identity".into())
-            })?;
         self.manager
-            .execute(agent, operation, params)
+            .execute(request_agent(params)?, operation, params)
             .await
             .map_err(ResourceError::OperationFailed)
     }
+
+    /// The operation runs to its end in its own task, so a cancelled launch
+    /// is never dropped half-way and its Chromium orphaned. A cancelled call
+    /// then closes the agent's session: the process exits and the profile is
+    /// removed before this returns (or, past the broker's drain, after).
+    async fn execute_controlled(
+        &self,
+        operation: &str,
+        params: &serde_json::Value,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<serde_json::Value, ResourceError> {
+        let agent = request_agent(params)?;
+        let manager = Arc::clone(&self.manager);
+        let (operation, params) = (operation.to_string(), params.clone());
+        let mut task =
+            tokio::spawn(async move { manager.execute(agent, &operation, &params).await });
+        tokio::select! {
+            result = &mut task => result
+                .map_err(|_| ResourceError::OperationFailed("browser operation failed".into()))?
+                .map_err(ResourceError::OperationFailed),
+            _ = cancellation.cancelled() => {
+                let manager = Arc::clone(&self.manager);
+                let _ = tokio::spawn(async move {
+                    let _ = task.await;
+                    manager.close_agent(agent).await;
+                })
+                .await;
+                Err(ResourceError::OperationFailed(
+                    "browser operation cancelled; the session was closed".into(),
+                ))
+            }
+        }
+    }
+}
+
+fn request_agent(params: &serde_json::Value) -> Result<AgentId, ResourceError> {
+    params
+        .get("agent")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|agent| uuid::Uuid::parse_str(agent).ok())
+        .ok_or_else(|| {
+            ResourceError::OperationFailed("browser request has no agent identity".into())
+        })
 }
 
 #[cfg(test)]

@@ -144,6 +144,23 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   `authority_mode = "online_quorum"` are refused by standalone nodes. Fence
   installation also binds identity, tenant and the authorizing principal.
 
+- Images on user turns (#360): `turn_start` takes an optional `attachments`
+  list of `{media_type, data}` (base64), advertised as the
+  `turn_image_attachments` wire feature; an absent field is the unchanged
+  text-only turn. The wire refuses more than 4 images, an undeclared media
+  type, malformed base64, an empty or over-5 MiB image, bytes without the
+  type's signature, and images on an orchestrated turn, with
+  `invalid_argument` before the turn starts. Accepted images are stored by
+  digest and the saved user message keeps `sha256:` references. SDK
+  `TurnOptions::with_attachments` and `TurnImage::from_bytes`. A user's image
+  for a target that cannot take it (no `vision`, an adapter without image
+  parts such as Azure OpenAI or Gemini, or an undeclared media type) is now
+  refused with the typed `ConnectorError::UnsupportedContent` and no request;
+  failover skips such a target, and the turn fails with `invalid_argument`.
+  A tool's screenshot still becomes a text note for a text-only model. The
+  prompt estimate charges 5,000 tokens per image a request can carry.
+  Per-adapter fixtures assert the image part of OpenAI, OpenAI-compatible,
+  vLLM, Hugging Face chat-router and Anthropic requests.
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name

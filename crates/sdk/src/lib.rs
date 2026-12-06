@@ -70,7 +70,7 @@ pub use kernel::context::{ContextPressureStats, DeletionReceipt};
 pub use kernel::conversation::{
     describe_wait, describe_wait_now, ApprovalOrigin, ClientCapabilities, ServerRequest,
     ServerRequestAnswer, ServerRequestBody, StopReason, ThreadFile, ThreadInfo, ThreadSkill,
-    TimeoutPolicy, TurnItem, TurnMode, TurnState, TurnStatus, TurnUsage,
+    TimeoutPolicy, TurnImage, TurnItem, TurnMode, TurnState, TurnStatus, TurnUsage,
 };
 /// Installs the process-default rustls crypto provider (`ring`); call it
 /// first in a binary's `main`.

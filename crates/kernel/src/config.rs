@@ -1796,11 +1796,18 @@ fn default_mac_enforcing() -> bool {
 /// Baseline enforcing policy. Capabilities remain the first authorization
 /// stage; this MAC policy adds a second, profile-labelled allow-list with a
 /// default-deny fallthrough. Destructive deletion is deliberately limited to
-/// elevated/full-access, and unknown profiles match no rule.
+/// elevated/full-access, and unknown profiles match no rule. Computer use is
+/// denied first, before `full-access`'s catch-all: an operator enables it
+/// with rules placed ahead of these (`computer_use::mac_allow_rules`).
 fn default_mac_rules() -> Vec<crate::mac::PolicyRule> {
     use crate::mac::PolicyRule;
 
-    let mut rules = Vec::new();
+    let mut rules = vec![PolicyRule {
+        subject: "*".into(),
+        action: crate::tools::SecurityAction::ComputerUse.as_str().into(),
+        object: "*".into(),
+        decision: "deny".into(),
+    }];
     for action in ["read", "ipc"] {
         rules.push(PolicyRule {
             subject: "profile:read-only".into(),

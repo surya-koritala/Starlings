@@ -18,6 +18,7 @@ pub mod cluster_identity;
 mod cluster_operation_receipts;
 pub mod cluster_principal;
 pub mod cluster_runtime;
+pub mod computer_use;
 pub mod config;
 pub mod connector;
 pub mod context;
@@ -543,6 +544,12 @@ pub enum ConnectorError {
     /// model discovery). Permanent: retrying or failing over cannot help.
     #[error("Provider operation unsupported: {0:?}")]
     Unsupported(ProviderErrorContext),
+
+    /// The request holds content the target cannot take (an image the user
+    /// sent, for a model or adapter without vision). Refused before any
+    /// provider I/O; retrying the same request cannot succeed.
+    #[error("Unsupported content: {0}")]
+    UnsupportedContent(String),
 }
 
 impl ConnectorError {
@@ -646,7 +653,8 @@ impl ConnectorError {
             | Self::ConnectionFailed(_)
             | Self::ProtocolError(_)
             | Self::StreamError(_)
-            | Self::PartialStream(_) => None,
+            | Self::PartialStream(_)
+            | Self::UnsupportedContent(_) => None,
         }
     }
 }
@@ -776,6 +784,15 @@ fn agent_cgroup_limits(profile: &str, budgets: &crate::config::BudgetConfig) -> 
 /// JSON Pointer escaping rule and is stable across processes and platforms.
 fn quota_scope_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
+}
+
+fn check_request_id(request_id: &str) -> Result<(), KernelError> {
+    if request_id.is_empty() || request_id.len() > 128 {
+        return Err(KernelError::Policy(
+            "request id must contain 1..=128 bytes".into(),
+        ));
+    }
+    Ok(())
 }
 
 struct BuiltinFilesystemProvider;
@@ -1221,6 +1238,7 @@ pub struct AgentKernelImpl {
     pub tool_registry: Arc<ToolRegistry>,
     browser: Arc<crate::browser::BrowserManager>,
     desktop: Arc<crate::desktop::DesktopManager>,
+    computer_use: Arc<crate::computer_use::ComputerUseManager>,
     mcp: Arc<crate::mcp::McpManager>,
     attachments: Arc<crate::vision::AttachmentStore>,
     pub tool_vfs: crate::vfs::ToolVfs,
@@ -1492,6 +1510,19 @@ pub struct PeripheralCallState {
 pub struct PeripheralRevocation {
     pub pending_grant_revoked: bool,
     pub active_uses_cancelled: usize,
+}
+
+/// A peripheral call an agent made that needs, holds or is using a local
+/// operator grant, as the trusted local operator surface lists it. The call's
+/// arguments stay in the kernel; `state.resource_identity` names its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeripheralRequest {
+    /// Handle for [`AgentKernelImpl::approve_peripheral_request`] and
+    /// [`AgentKernelImpl::revoke_peripheral_request`].
+    pub id: u64,
+    /// Name of the agent that made the call.
+    pub agent_name: String,
+    pub state: PeripheralCallState,
 }
 
 impl AgentKernelImpl {
@@ -1968,6 +1999,29 @@ impl AgentKernelImpl {
                 }
             }));
         }
+        // Computer use: one isolated display per agent. It answers
+        // "computer use unavailable" until an entry point installs a driver
+        // (`install_computer_use_driver`) and enables it.
+        let computer_use = crate::computer_use::ComputerUseManager::new(
+            sandbox_manager.clone(),
+            observability.clone(),
+            attachments.clone(),
+        );
+        resource_broker
+            .register_provider(Box::new(
+                crate::computer_use::ComputerUseResourceProvider::new(computer_use.clone()),
+            ))
+            .expect("built-in computer-use provider registration must be unique");
+        {
+            // Offer the computer-use tools exactly while they can work.
+            let registry = Arc::downgrade(&tool_registry);
+            let manager = Arc::downgrade(&computer_use);
+            computer_use.set_change_listener(Box::new(move || {
+                if let (Some(registry), Some(manager)) = (registry.upgrade(), manager.upgrade()) {
+                    registry.set_offer_computer_use_tools(manager.availability().is_ok());
+                }
+            }));
+        }
         // MCP client: servers start only when an entry point calls
         // `connect_mcp_servers`; until then no MCP tool is registered.
         let mcp = crate::mcp::McpManager::new(
@@ -2009,6 +2063,7 @@ impl AgentKernelImpl {
             tool_registry,
             browser,
             desktop,
+            computer_use,
             mcp,
             attachments,
             tool_vfs: crate::vfs::ToolVfs::default(),
@@ -2429,6 +2484,24 @@ impl AgentKernelImpl {
         &self.attachments
     }
 
+    /// The kernel's computer-use subsystem.
+    pub fn computer_use(&self) -> &Arc<crate::computer_use::ComputerUseManager> {
+        &self.computer_use
+    }
+
+    /// Install the computer-use display driver (normally a
+    /// `computer_use::HelperDisplayDriver`). The computer-use tools are
+    /// offered to models once a driver is installed and computer use is
+    /// enabled.
+    pub fn install_computer_use_driver(&self, driver: Arc<dyn crate::computer_use::DisplayDriver>) {
+        self.computer_use.install_driver(driver);
+    }
+
+    /// Switch computer use on or off (off by default).
+    pub fn set_computer_use_enabled(&self, enabled: bool) {
+        self.computer_use.set_enabled(enabled);
+    }
+
     /// Install the low-level desktop driver (normally a
     /// `desktop::helper::HelperLauncher` for the `starlings-desktop-helper`
     /// binary). Desktop tools are offered to models once a driver is
@@ -2568,6 +2641,14 @@ impl AgentKernelImpl {
                 "tool '{tool_name}' does not require approval"
             )));
         }
+        // The conversation answer path ends here; a peripheral or
+        // computer-use grant comes only from the trusted local operator
+        // surface.
+        if prepared.request.resource_type.is_operator_granted() {
+            return Err(KernelError::Policy(format!(
+                "tool '{tool_name}' is a peripheral or computer-use operation: only the local operator can grant it"
+            )));
+        }
         if !approval.satisfies(prepared.authorization.security.approval_policy) {
             return Err(KernelError::Policy(format!(
                 "{approval:?} approval is insufficient for tool '{tool_name}'"
@@ -2674,9 +2755,9 @@ impl AgentKernelImpl {
             .tool_registry
             .prepare_execution(agent_id, tool_name, arguments)
             .map_err(KernelError::Policy)?;
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         let required = prepared.authorization.security.approval_policy;
@@ -2725,9 +2806,9 @@ impl AgentKernelImpl {
         tool_name: &str,
         prepared: &crate::tools::PreparedToolExecution,
     ) -> Result<PeripheralCallState, KernelError> {
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         let required = prepared.authorization.security.approval_policy;
@@ -2788,9 +2869,9 @@ impl AgentKernelImpl {
             .tool_registry
             .prepare_execution(agent_id, tool_name, arguments)
             .map_err(KernelError::Policy)?;
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         if prepared.authorization.security.approval_policy == crate::tools::ApprovalPolicy::None {
@@ -2828,6 +2909,85 @@ impl AgentKernelImpl {
             pending_grant_revoked,
             active_uses_cancelled,
         })
+    }
+
+    /// Peripheral calls waiting for, holding or using a local operator grant,
+    /// oldest first. A call that was granted and has finished, and a call
+    /// whose agent or tool is gone, is no longer listed. For the trusted
+    /// local operator surface only: never reachable from the wire, SDK,
+    /// packages or MCP.
+    pub fn peripheral_requests(&self) -> Vec<PeripheralRequest> {
+        let mut listed = Vec::new();
+        for request in self.syscall_gate.peripheral_requests() {
+            let state = match self.peripheral_call_state(
+                request.agent,
+                &request.tool,
+                &request.arguments,
+            ) {
+                Ok(state) => state,
+                Err(_) => {
+                    self.syscall_gate
+                        .settle_peripheral_request(request.id, None);
+                    continue;
+                }
+            };
+            if request.granted && !state.grant_pending && state.active_uses == 0 {
+                self.syscall_gate
+                    .settle_peripheral_request(request.id, None);
+                continue;
+            }
+            listed.push(PeripheralRequest {
+                id: request.id,
+                agent_name: self
+                    .agent_manager
+                    .get_agent_config(request.agent)
+                    .map(|config| config.name)
+                    .unwrap_or_default(),
+                state,
+            });
+        }
+        listed
+    }
+
+    fn peripheral_request(
+        &self,
+        id: u64,
+    ) -> Result<crate::syscall_gate::PeripheralRequestRecord, KernelError> {
+        self.syscall_gate
+            .peripheral_requests()
+            .into_iter()
+            .find(|request| request.id == id)
+            .ok_or_else(|| KernelError::Policy(format!("no peripheral request {id}")))
+    }
+
+    /// Grant the exact call of a listed peripheral request (see
+    /// [`approve_peripheral_call`](Self::approve_peripheral_call)).
+    pub fn approve_peripheral_request(
+        &self,
+        id: u64,
+        approval: crate::tools::ApprovalPolicy,
+    ) -> Result<PeripheralCallState, KernelError> {
+        let request = self.peripheral_request(id)?;
+        let state = self.approve_peripheral_call(
+            request.agent,
+            &request.tool,
+            &request.arguments,
+            approval,
+        )?;
+        self.syscall_gate.settle_peripheral_request(id, Some(true));
+        Ok(state)
+    }
+
+    /// Revoke a listed peripheral request: its unconsumed grant, and every
+    /// active use of the same exact call (see
+    /// [`revoke_peripheral_call`](Self::revoke_peripheral_call)). A request
+    /// that was never granted is refused and dropped from the list.
+    pub fn revoke_peripheral_request(&self, id: u64) -> Result<PeripheralRevocation, KernelError> {
+        let request = self.peripheral_request(id)?;
+        let revoked =
+            self.revoke_peripheral_call(request.agent, &request.tool, &request.arguments)?;
+        self.syscall_gate.settle_peripheral_request(id, None);
+        Ok(revoked)
     }
 
     /// Resolve the (Agent, Tool, Mount) namespaces for a group, creating them lazily.
@@ -4381,6 +4541,8 @@ impl AgentKernelImpl {
         // So does its desktop session: an in-flight desktop call fails, the
         // seat is released, and its stored images are removed.
         self.desktop.close_agent(agent_id);
+        // And its isolated computer-use display, with what it started.
+        self.computer_use.close_agent(agent_id).await;
         self.attachments.remove_agent(agent_id);
         if let Some(sandbox_id) = self.sandbox_manager.get_sandbox_for_agent(agent_id) {
             if let Err(error) = self.sandbox_manager.destroy_sandbox(sandbox_id) {
@@ -6267,7 +6429,7 @@ impl AgentKernelImpl {
         agent_id: AgentId,
         message: &str,
     ) -> Result<AgentOutput, KernelError> {
-        self.send_message_inner(agent_id, message, None, None, None, None)
+        self.send_message_inner(agent_id, message, None, None, None, None, Vec::new())
             .await
     }
 
@@ -6293,11 +6455,7 @@ impl AgentKernelImpl {
         events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
         request_fence: Option<ActiveRequestFence>,
     ) -> Result<AgentOutput, KernelError> {
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(KernelError::Policy(
-                "request id must contain 1..=128 bytes".into(),
-            ));
-        }
+        check_request_id(request_id)?;
         self.send_message_inner(
             agent_id,
             message,
@@ -6305,6 +6463,41 @@ impl AgentKernelImpl {
             Some(events),
             request_fence,
             None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`send_message_stream`](Self::send_message_stream) with `images` on
+    /// the user message. Each must be a blob this agent stored in
+    /// [`attachments`](Self::attachments); the connector refuses the turn
+    /// with [`ConnectorError::UnsupportedContent`] when no target of the
+    /// agent's provider chain takes images.
+    pub async fn send_message_stream_with_images(
+        &self,
+        agent_id: AgentId,
+        message: &str,
+        images: Vec<crate::connector::ImagePart>,
+        request_id: &str,
+        events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
+    ) -> Result<AgentOutput, KernelError> {
+        check_request_id(request_id)?;
+        if images
+            .iter()
+            .any(|image| !self.attachments.owns(agent_id, &image.data_ref))
+        {
+            return Err(KernelError::Policy(
+                "an image is not an attachment of this agent".into(),
+            ));
+        }
+        self.send_message_inner(
+            agent_id,
+            message,
+            Some(request_id.to_string()),
+            Some(events),
+            None,
+            None,
+            images,
         )
         .await
     }
@@ -6326,11 +6519,7 @@ impl AgentKernelImpl {
         shape: crate::execution::TurnShape,
         events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
     ) -> Result<AgentOutput, KernelError> {
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(KernelError::Policy(
-                "request id must contain 1..=128 bytes".into(),
-            ));
-        }
+        check_request_id(request_id)?;
         if shape.structured.is_some() {
             if shape.tools.as_ref().is_none_or(|tools| !tools.is_empty()) {
                 return Err(KernelError::Policy(
@@ -6350,6 +6539,7 @@ impl AgentKernelImpl {
             Some(events),
             None,
             Some(shape),
+            Vec::new(),
         )
         .await
     }
@@ -6801,6 +6991,7 @@ impl AgentKernelImpl {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_message_inner(
         &self,
         agent_id: AgentId,
@@ -6809,6 +7000,7 @@ impl AgentKernelImpl {
         events: Option<tokio::sync::mpsc::Sender<crate::execution::StreamEvent>>,
         request_fence: Option<ActiveRequestFence>,
         shape: Option<crate::execution::TurnShape>,
+        images: Vec<crate::connector::ImagePart>,
     ) -> Result<AgentOutput, KernelError> {
         // Serialize executor creation against pause/stop/kill and reject work
         // unless the agent is currently runnable.
@@ -6940,7 +7132,7 @@ impl AgentKernelImpl {
         executor.set_supervised(self.is_supervised(agent_id));
         executor.set_dry_run(self.dry_run(agent_id));
         executor.set_turn_shape(shape);
-        let run_result = executor.run_resumable(message).await;
+        let run_result = executor.run_resumable_with_images(message, images).await;
         executor.set_turn_shape(None);
         executor.clear_event_channel();
         executor.set_turn_observer(None);
@@ -7082,6 +7274,8 @@ impl AgentKernelImpl {
         self.browser.shutdown().await;
         // Kill the desktop helper: nothing acts on the desktop after this.
         self.desktop.shutdown().await;
+        // Close every isolated computer-use display.
+        self.computer_use.shutdown().await;
         // Stop every MCP server and remove its tools.
         self.mcp.shutdown().await;
 

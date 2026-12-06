@@ -52,6 +52,7 @@ pub fn is_transient(err: &ConnectorError) -> bool {
         | ConnectorError::InvalidRequest(_)
         | ConnectorError::ToolIncompatiblePrimary(_)
         | ConnectorError::ContentFiltered(_)
+        | ConnectorError::UnsupportedContent(_)
         | ConnectorError::Cancelled(_)
         | ConnectorError::Unsupported(_) => false,
     }
@@ -1649,7 +1650,9 @@ pub trait LlmProviderAdapter: Send + Sync {
     /// Whether this adapter translates [`StandardMessage::attachments`] into
     /// its provider's image content. The connector sends images only to
     /// adapters that do, and only for models whose capabilities report
-    /// `vision`; everywhere else an attachment becomes a text note.
+    /// `vision`; everywhere else an image the user sent is refused with
+    /// [`ConnectorError::UnsupportedContent`] before any request, and a
+    /// tool's image becomes a text note.
     fn sends_image_attachments(&self) -> bool {
         false
     }
@@ -2515,7 +2518,9 @@ impl AgentConnectorImpl {
                 .any(|message| !message.attachments.is_empty())
             {
                 // Images go only to a model that reports vision through an
-                // adapter that can carry them; otherwise each becomes a note.
+                // adapter that can carry them. The user's images are refused
+                // here, before any I/O, so failover moves on to a target
+                // that can take them; a tool's image becomes a note.
                 let vision = adapter.sends_image_attachments()
                     && match session.model_info() {
                         Some(mut info) => {
@@ -2528,7 +2533,13 @@ impl AgentConnectorImpl {
                     &mut messages,
                     vision,
                     self.attachment_store.get().map(Arc::as_ref),
-                );
+                )
+                .map_err(|reason| {
+                    ConnectorError::UnsupportedContent(format!(
+                        "{}/{model_id}: {reason}",
+                        adapter.id()
+                    ))
+                })?;
             }
             let tools: &[ToolDefinition] = match request.tier {
                 Some(ToolCallTier::Native) => &offered,

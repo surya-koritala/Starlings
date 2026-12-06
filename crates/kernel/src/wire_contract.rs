@@ -63,6 +63,7 @@ pub const WIRE_FEATURES: &[&str] = &[
     "server_requests",
     "tool_approvals",
     "orchestrator_turns",
+    "turn_image_attachments",
 ];
 
 /// A complete top-level protocol contract returned by `describe_protocol`.
@@ -1046,6 +1047,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::required("thread_id", S),
             Field::required("turn_id", S),
             Field::required("input", S),
+            Field::optional("attachments", A),
             Field::optional("mode", S),
             Field::optional("client", O),
             Field::optional("dry_run", B),

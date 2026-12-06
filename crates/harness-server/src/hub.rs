@@ -145,7 +145,8 @@ type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<AgentOutput, KernelErro
 
 /// What to run next in a direct turn.
 enum Segment {
-    Message(String),
+    /// The turn's input and the references of its stored images.
+    Message(String, Vec<kernel::connector::ImagePart>),
     Answer {
         question_id: String,
         text: String,
@@ -657,6 +658,7 @@ impl ConversationHub {
         let NewTurn {
             turn_id,
             input,
+            attachments,
             mode,
             client,
             dry_run,
@@ -675,6 +677,20 @@ impl ConversationHub {
         if mode == TurnMode::Direct && input.trim().is_empty() {
             return Err(ConversationError::invalid("the input is empty"));
         }
+        if mode != TurnMode::Direct && !attachments.is_empty() {
+            return Err(ConversationError::invalid(
+                "images apply to direct turns; the orchestrator plans from text",
+            ));
+        }
+        let images = attachments
+            .iter()
+            .map(|image| {
+                kernel
+                    .attachments()
+                    .put(thread, image.media_type(), image.bytes())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ConversationError::unavailable)?;
         let state = self.thread_state(thread);
         let turn = {
             let mut current = state
@@ -739,7 +755,11 @@ impl ConversationHub {
                 turn: Arc::clone(&turn),
             };
             match mode {
-                TurnMode::Direct => driver.run_direct(Some(input)).await,
+                TurnMode::Direct => {
+                    driver
+                        .run_direct(Some(Segment::Message(input, images)))
+                        .await
+                }
                 TurnMode::Orchestrate | TurnMode::Auto => driver.run_orchestrated(input).await,
             }
             let (kernel, state, turn) = restore;
@@ -1105,6 +1125,7 @@ impl ConversationHost for ConversationHub {
                 thread,
                 turn_id,
                 input,
+                attachments,
                 mode,
                 client,
                 dry_run,
@@ -1112,6 +1133,7 @@ impl ConversationHost for ConversationHub {
                 let request = NewTurn {
                     turn_id,
                     input,
+                    attachments,
                     mode,
                     client,
                     dry_run,
@@ -1300,9 +1322,9 @@ impl TurnDriver {
         let agent = self.thread;
         let turn_id = self.turn.id.clone();
         let run: TurnFuture<'_> = match segment {
-            Segment::Message(message) => Box::pin(async move {
+            Segment::Message(message, images) => Box::pin(async move {
                 kernel
-                    .send_message_stream(agent, &message, &turn_id, sender)
+                    .send_message_stream_with_images(agent, &message, images, &turn_id, sender)
                     .await
             }),
             Segment::Answer { question_id, text } => Box::pin(async move {
@@ -1392,7 +1414,7 @@ impl TurnDriver {
 
     /// Run a direct turn. `None` continues a turn whose agent is already
     /// paused on a question or approval (after a restart).
-    async fn run_direct(&self, input: Option<String>) {
+    async fn run_direct(&self, input: Option<Segment>) {
         let config = &self.hub.inner.config;
         self.kernel.set_agent_interaction(
             self.thread,
@@ -1414,7 +1436,7 @@ impl TurnDriver {
             .map(|receipts| receipts.len())
             .unwrap_or(0);
         let mut announced = HashSet::new();
-        let mut next = input.map(Segment::Message);
+        let mut next = input;
         loop {
             let interrupted;
             let output = match next.take() {
@@ -2016,6 +2038,7 @@ fn describe_action(preview: &serde_json::Value) -> Option<String> {
 struct NewTurn {
     turn_id: String,
     input: String,
+    attachments: Vec<kernel::vision::ImageInput>,
     mode: TurnMode,
     client: kernel::conversation::ClientCapabilities,
     dry_run: bool,

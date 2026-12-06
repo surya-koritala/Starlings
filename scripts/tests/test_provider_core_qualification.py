@@ -50,7 +50,7 @@ class ProviderCoreQualificationTests(unittest.TestCase):
             report["environment"]["provider_paths"],
             [
                 "kernel-gate-broker-sandbox",
-                "feature-gated-trusted-browser-helper",
+                "kernel-browser-provider-chromium",
             ],
         )
         self.assertEqual(

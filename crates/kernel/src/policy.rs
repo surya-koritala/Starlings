@@ -424,6 +424,7 @@ fn canonical_resource_label(resource_type: &crate::resources::ResourceType) -> &
         ResourceType::Ipc => "ipc",
         ResourceType::Memory => "memory",
         ResourceType::Mcp => "mcp",
+        ResourceType::ComputerUse => "computer_use",
     }
 }
 
@@ -445,6 +446,7 @@ fn representative_resource(binding: &crate::tools::ToolBinding) -> String {
         ResourceType::Ipc => "__starlings_policy_probe_agent__".to_string(),
         ResourceType::Memory => "__starlings_policy_probe_key__".to_string(),
         ResourceType::Mcp => "mcp:__starlings_policy_probe__".to_string(),
+        ResourceType::ComputerUse => crate::computer_use::DISPLAY_TARGET.to_string(),
     }
 }
 

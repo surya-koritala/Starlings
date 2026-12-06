@@ -1148,8 +1148,8 @@ impl AgentExecutor {
         self.attachment_store = Some(store);
     }
 
-    /// The conversation message for one executed tool call. A desktop
-    /// screenshot result names an image the kernel stored for this agent;
+    /// The conversation message for one executed tool call. A desktop or
+    /// computer-use screenshot result names an image the kernel stored for this agent;
     /// that image is attached by reference. Nothing else can attach an
     /// image: the reference must be one this agent owns in the store.
     fn tool_result_message(
@@ -1160,7 +1160,9 @@ impl AgentExecutor {
     ) -> StandardMessage {
         let mut message = StandardMessage::tool_result(&tool_call.id, result);
         let Some(store) = self.attachment_store.as_ref().filter(|_| {
-            executed && crate::tools::DESKTOP_TOOL_NAMES.contains(&tool_call.name.as_str())
+            executed
+                && (crate::tools::DESKTOP_TOOL_NAMES.contains(&tool_call.name.as_str())
+                    || crate::tools::COMPUTER_USE_TOOL_NAMES.contains(&tool_call.name.as_str()))
         }) else {
             return message;
         };
@@ -1316,8 +1318,10 @@ impl AgentExecutor {
         // framing all become provider input on the next round. The structural
         // floor prevents an incomplete provider hook from under-reserving a
         // known prompt; a more accurate provider estimate can only raise it.
+        // Images are references here; their tokens are a fixed charge.
         let structural_floor = Self::conservative_serialized_tokens(messages)
-            .saturating_add((messages.len() as u32).saturating_mul(4));
+            .saturating_add((messages.len() as u32).saturating_mul(4))
+            .saturating_add(crate::vision::prompt_tokens(messages));
         self.session
             .estimate_prompt_tokens(messages)
             .map_or(structural_floor, |estimate| estimate.max(structural_floor))
@@ -2023,7 +2027,7 @@ impl AgentExecutor {
     /// message, and auto-summarize if over the overflow threshold. Shared by
     /// `run`/`run_resumable`; not called on the resume path (the checkpoint
     /// already carries the prepared `messages`).
-    async fn prepare_turn(&mut self, user_message: &str) {
+    async fn prepare_turn(&mut self, user_message: &str, images: Vec<crate::connector::ImagePart>) {
         self.turn_id = uuid::Uuid::new_v4().to_string();
         self.turn_messages_before = Some(self.messages.len());
         self.turn_user_digest = Some(crate::resources::opaque_identity(user_message.as_bytes()));
@@ -2061,7 +2065,9 @@ impl AgentExecutor {
             self.messages.push(StandardMessage::system(block));
         }
 
-        self.messages.push(StandardMessage::user(user_message));
+        let mut message = StandardMessage::user(user_message);
+        message.attachments = images;
+        self.messages.push(message);
 
         // Message-count-only auto-summarization used to replace old content
         // with a count placeholder, silently losing semantics. Pressure is now
@@ -2084,12 +2090,24 @@ impl AgentExecutor {
     /// [`GenerationCheckpoint`] for the honest note on token-level vs
     /// turn-boundary granularity across local and hosted backends.
     pub async fn run_resumable(&mut self, user_message: &str) -> Result<TurnResult, KernelError> {
+        self.run_resumable_with_images(user_message, Vec::new())
+            .await
+    }
+
+    /// [`run_resumable`](Self::run_resumable) with `images` on the user
+    /// message. They are references the caller has already stored in the
+    /// agent's attachment store.
+    pub async fn run_resumable_with_images(
+        &mut self,
+        user_message: &str,
+        images: Vec<crate::connector::ImagePart>,
+    ) -> Result<TurnResult, KernelError> {
         // A conversation without a user message yet is starting a session.
         if !self.messages.iter().any(|message| message.role == "user") {
             self.run_turn_hooks(crate::hooks::HookEvent::SessionStart, serde_json::json!({}))
                 .await;
         }
-        self.prepare_turn(user_message).await;
+        self.prepare_turn(user_message, images).await;
         let result = self
             .drive_loop(user_message.to_string(), 0, 0, UsageTelemetry::default())
             .await;
@@ -3715,6 +3733,21 @@ impl AgentExecutor {
                     crate::syscall_gate::GateDenial::ApprovalRequired { policy, .. },
                 ) = &error
                 {
+                    // A peripheral or computer-use call is granted by the
+                    // operator at this machine, never by a conversation
+                    // client.
+                    if self
+                        .tool_registry
+                        .needs_local_operator_grant(&tool_call.name)
+                    {
+                        return Ok(ToolOutcome::denied(
+                            format!(
+                                "Tool '{}' was not executed: it needs a grant from the operator at the machine running the agent (the `/peripheral` command of the interactive `starlings` CLI). Tell the user, and call it again with the same arguments once they have granted it.",
+                                tool_call.name
+                            ),
+                            error.to_string(),
+                        ));
+                    }
                     // Ask only once per call: a decided call that is still
                     // refused (for example the grant did not match) is
                     // reported like any other denial.
@@ -4700,6 +4733,26 @@ mod tests {
         assert!(
             executor.estimate_prompt_tokens(&messages) >= serialized_bytes,
             "the structural floor must never assume fewer than one token per serialized byte"
+        );
+
+        // An image is a short reference in the message but a fixed charge
+        // in the estimate, so accounting does not count only its digest.
+        let text_only = executor.estimate_prompt_tokens(&messages);
+        let mut with_image = messages.clone();
+        with_image[0]
+            .attachments
+            .push(crate::connector::ImagePart::reference(
+                "image/png",
+                format!("sha256:{}", "c".repeat(64)),
+            ));
+        let serialized_reference = u32::try_from(
+            serde_json::to_vec(&with_image).unwrap().len()
+                - serde_json::to_vec(&messages).unwrap().len(),
+        )
+        .unwrap();
+        assert_eq!(
+            executor.estimate_prompt_tokens(&with_image) - text_only,
+            serialized_reference + crate::vision::IMAGE_PROMPT_TOKENS
         );
     }
 

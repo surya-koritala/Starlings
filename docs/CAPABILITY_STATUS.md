@@ -38,3 +38,4 @@ in the registry says what is not yet proven.
 | `secondary-modules` | Secondary modules and integrations | unit-tested | v0.9 |
 | `release-governance` | Independent security review and v1 release governance | scaffolded | v1.0 |
 | `tool-vfs` | Agent-owned governed VFS handles | integrated | v1.0 |
+| `computer-use` | Isolated computer-use display provider | integrated | v1.0 |

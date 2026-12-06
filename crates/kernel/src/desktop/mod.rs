@@ -454,6 +454,36 @@ pub enum RawInput {
     Keys(Vec<String>),
 }
 
+/// A mouse button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Input for a whole display, in display pixels: the computer-use layer
+/// (`crate::computer_use`). A helper accepts it only in an isolated session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayInput {
+    /// Move the pointer.
+    Move { x: u32, y: u32 },
+    /// Move the pointer and click.
+    Click {
+        x: u32,
+        y: u32,
+        button: PointerButton,
+    },
+    /// Type text into whatever has keyboard focus.
+    Text(String),
+    /// Press one normalised key chord (see [`normalize_keys`]).
+    Keys(Vec<String>),
+}
+
+const NO_DISPLAY_OPERATIONS: &str = "this desktop driver has no display-level operations";
+
 /// Low-level desktop driver. Implementations speak to the operating system's
 /// accessibility bus and input synthesis; the kernel never does. The trait
 /// is platform-neutral: Linux AT-SPI, macOS `AXUIElement` and Windows UI
@@ -493,6 +523,19 @@ pub trait DesktopDriver: Send + Sync {
     /// The kill switch: stop everything now. A helper-backed driver kills
     /// the helper process.
     async fn stop(&self);
+    /// Width and height of the whole display. The display-level methods
+    /// serve computer use; a helper refuses them outside an isolated session.
+    async fn display_size(&self) -> Result<(u32, u32), String> {
+        Err(NO_DISPLAY_OPERATIONS.into())
+    }
+    /// PNG of the whole display.
+    async fn display_capture(&self) -> Result<Vec<u8>, String> {
+        Err(NO_DISPLAY_OPERATIONS.into())
+    }
+    /// Synthesise input at display coordinates.
+    async fn display_input(&self, _input: &DisplayInput) -> Result<(), String> {
+        Err(NO_DISPLAY_OPERATIONS.into())
+    }
 }
 
 struct Element {
@@ -679,7 +722,7 @@ fn hit_test(snapshot: &WindowSnapshot, x: i32, y: i32) -> Option<&str> {
     best.map(|(reference, _, _)| reference)
 }
 
-fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
         return None;
     }
@@ -2273,6 +2316,10 @@ impl ResourceProvider for DesktopResourceProvider {
             .iter()
             .map(|(operation, _)| (*operation).to_string())
             .collect()
+    }
+
+    fn available(&self) -> bool {
+        self.manager.availability().is_ok()
     }
 
     async fn execute(

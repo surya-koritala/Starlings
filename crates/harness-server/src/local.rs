@@ -217,6 +217,7 @@ impl ConversationHub {
                 thread,
                 turn_id: turn_id.clone(),
                 input: input.into(),
+                attachments: Vec::new(),
                 mode,
                 client,
                 dry_run,

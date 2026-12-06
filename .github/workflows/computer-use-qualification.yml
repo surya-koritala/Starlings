@@ -1,0 +1,63 @@
+name: Computer-use qualification
+
+# Live Linux evidence for the computer-use provider (#334): the real
+# starlings-desktop-helper in an isolated Xvfb session drives one
+# capture/click/type cycle, the agent is killed mid-operation, and the test
+# proves no session process or file is left. The record it writes never
+# allows a production claim; the independent review is #127.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 5 * * 2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: computer-use-qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-linux:
+    name: Isolated display through the real helper (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          save-if: false
+      - name: Install the isolated session's programs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb dbus at-spi2-core libatk-adaptor
+      - name: Build the desktop helper
+        run: cargo build -p starlings-resources --features desktop --locked --bin starlings-desktop-helper
+      - name: Run the live computer-use test
+        env:
+          STARLINGS_REQUIRE_DESKTOP: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p target/qualification
+          cargo test -p integration-tests --features desktop --locked \
+            computer_use_live::isolated_display_capture_click_type_then_kill_leaves_nothing \
+            -- --exact --nocapture 2>&1 | tee target/qualification/computer-use.log
+      - name: Write target/qualification/computer-use.json
+        if: always()
+        run: |
+          python3 scripts/computer_use_qualification.py \
+            --commit "$GITHUB_SHA" \
+            --log target/qualification/computer-use.log \
+            --output target/qualification/computer-use.json
+          test "$(jq -r .production_claim_allowed target/qualification/computer-use.json)" = "false"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: computer-use-${{ github.sha }}
+          path: target/qualification
+          retention-days: 30

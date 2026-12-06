@@ -1214,6 +1214,60 @@ pub enum ConversationResponse {
     Skill(ThreadSkill),
 }
 
+/// An image sent with a turn's input.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnImage {
+    /// One of [`crate::vision::IMAGE_MEDIA_TYPES`].
+    pub media_type: String,
+    /// The image bytes, standard base64 with padding.
+    pub data: String,
+}
+
+impl TurnImage {
+    /// Encode `bytes` for the wire.
+    pub fn from_bytes(media_type: impl Into<String>, bytes: &[u8]) -> Self {
+        use base64::Engine as _;
+        Self {
+            media_type: media_type.into(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        }
+    }
+}
+
+impl std::fmt::Debug for TurnImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TurnImage")
+            .field("media_type", &self.media_type)
+            .field("data", &format_args!("<{} base64 bytes>", self.data.len()))
+            .finish()
+    }
+}
+
+/// Check the images of a turn's input before anything else happens: at most
+/// [`crate::vision::MAX_IMAGES_PER_REQUEST`], each one a declared media type
+/// within [`crate::vision::MAX_IMAGE_BYTES`] whose bytes carry that type's
+/// signature. One bad image refuses them all.
+pub fn turn_images(
+    images: &[TurnImage],
+) -> Result<Vec<crate::vision::ImageInput>, ConversationError> {
+    let most = crate::vision::MAX_IMAGES_PER_REQUEST;
+    if images.len() > most {
+        return Err(ConversationError::invalid(format!(
+            "a turn takes at most {most} images"
+        )));
+    }
+    images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            crate::vision::ImageInput::decode(&image.media_type, &image.data).map_err(|reason| {
+                ConversationError::invalid(format!("attachment {index}: {reason}"))
+            })
+        })
+        .collect()
+}
+
 /// A request to open a turn stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnOpen {
@@ -1225,6 +1279,9 @@ pub enum TurnOpen {
         turn_id: String,
         /// User input.
         input: String,
+        /// Images on the user input, already checked by [`turn_images`].
+        /// Direct turns only.
+        attachments: Vec<crate::vision::ImageInput>,
         /// How to drive it.
         mode: TurnMode,
         /// What the client can answer.

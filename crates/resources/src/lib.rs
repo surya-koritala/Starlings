@@ -1,22 +1,10 @@
-//! Built-in resource providers for the Starlings.
+//! Backends for the kernel's device-class resource providers.
 //!
-//! Lean by default: filesystem, network, application, and peripheral
-//! compatibility types advertise no operations because they lack kernel-owned
-//! sandbox or operator-grant authority. The HTML-scraping `browser` helper, the
-//! trusted-process `playwright` helper and the `cdp` Chromium driver for the
-//! kernel's browser subsystem are gated behind cargo features so a vanilla
-//! build doesn't pull ~50 MB of optional code.
-
-pub mod application;
-pub mod filesystem;
-pub mod network;
-pub mod peripheral;
-
-#[cfg(feature = "web")]
-pub mod browser;
-
-#[cfg(feature = "browser")]
-pub mod playwright;
+//! The kernel owns every provider and all policy; this crate holds the parts
+//! that talk to the operating system and are too heavy for a default build,
+//! each behind a cargo feature: the `cdp` Chromium driver for the kernel's
+//! browser subsystem (`browser`) and the desktop accessibility helper
+//! (`desktop`). The `starlings` CLI links it with either feature.
 
 /// Chromium driver for the kernel's browser subsystem (`browser_*` tools).
 #[cfg(feature = "browser")]
