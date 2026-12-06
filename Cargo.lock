@@ -6838,6 +6838,7 @@ dependencies = [
  "starlings-kernel",
  "starlings-sdk",
  "starlings-tui",
+ "tauri-app",
  "tempfile",
  "tokio",
  "tokio-util",
