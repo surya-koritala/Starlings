@@ -1,7 +1,10 @@
 # Release-candidate SLO qualification
 
 Every release candidate gets a report; only complete target evidence gets an
-eligible report. The evaluator recalculates all nine SLOs from raw counts and
+eligible report. The published target for each SLO, and the window it is
+measured over, is in [SUPPORT_POLICY.md](SUPPORT_POLICY.md#service-level-objectives);
+`scripts/verify_support_policy.py` fails CI if those values and the evaluator's
+`TARGET_CONTRACT` differ. The evaluator recalculates all nine SLOs from raw counts and
 measurements. It does not trust an input `passed` field, and it never turns a
 fixture, smoke run, dirty checkout, short window, low-volume sample, mixed
 commit, or mixed environment into production evidence.

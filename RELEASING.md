@@ -155,6 +155,29 @@ assets now; desktop installers join a release only through the evidence check
 above. Restricted `vX.Y.Z-rc.N` tags use the separately scoped Linux CLI
 prerelease gate above. See [desktop distribution](docs/DESKTOP_DISTRIBUTION.md).
 
+## After 1.0
+
+From `1.0.0` on, the rules in [docs/SUPPORT_POLICY.md](docs/SUPPORT_POLICY.md)
+replace the pre-1.0 rules in this file wherever they differ (the values are
+owner decisions still marked as proposed there):
+
+- **Versioning.** A wire-breaking, CLI-breaking or config-breaking change needs
+  a major version. A minor release may add and deprecate, never remove.
+- **Support.** The support window of the 1.0 line is 18 months of bug and
+  security fixes and 24 months of security fixes, from the v1.0.0 release date;
+  the supported versions table in `SECURITY.md` and `docs/SUPPORT_POLICY.md` is
+  updated in the release pull request.
+- **Protocol window.** Every 1.x server serves at least two protocol versions
+  (`MIN_PROTOCOL_VERSION` <= `PROTOCOL_VERSION` - 1), not only "the immediately
+  previous window unless retirement is explicit" as before 1.0.
+- **Upgrades.** An upgrade accepts databases from every release of the 3
+  previous minor lines and every 1.x release; each is listed in
+  `docs/SUPPORT_POLICY.md` with a fixture in `tests/fixtures/storage/`, and
+  `scripts/verify_support_policy.py` fails when one is missing.
+- **Deprecation notice.** A syscall variant, CLI flag or config key is removed
+  only after a deprecation notice of 2 minor releases and 6 months, announced
+  under `### Deprecated` in `CHANGELOG.md`.
+
 ## Repository merge policy
 
 `main` must require pull requests, at least one approving review, conversation
