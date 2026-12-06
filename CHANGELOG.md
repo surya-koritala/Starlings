@@ -16,7 +16,9 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   rejecting a `session/request_permission`, and checks the JSON-RPC wire; the
   CI job `acp-client` runs it. The agent's messages passed the SDK's schema
   unchanged. Sub-agents of an orchestrated ACP prompt are now sent as tool
-  calls of kind `think` that end with their status and summary.
+  calls of kind `think` that end with their status and summary, and a tool
+  approval that carries a session-rule offer adds an "Allow for this
+  session" option (`allow_always`) answered as `approve_session`.
 - The desktop chat view runs conversation turns (`start_turn`: direct, auto
   or plan first), shows tool calls, sub-agents, reports and the receipt id,
   answers tool approvals (allow once, allow for this session, deny), plan
