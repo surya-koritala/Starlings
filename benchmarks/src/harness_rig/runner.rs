@@ -4,18 +4,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use adapters::anthropic::AnthropicAdapter;
 use adapters::vllm::VllmAdapter;
 use kernel::context::SqliteContextManager;
-use kernel::execution::{StreamEvent, UsageTelemetry};
+use kernel::conversation::AgentInteraction;
+use kernel::execution::{StreamEvent, ToolApprovalDecision, UsageTelemetry, TOOL_APPROVAL_PAUSE};
 use kernel::{AgentConfig, AgentKernelImpl, IsolationLevel, KernelError, Priority, SandboxConfig};
 use serde::{Deserialize, Serialize};
 
 use super::checks::{evaluate_all, Evidence};
+use super::prices::ModelPrice;
 use super::report::{
-    classify, write_json, GateCounters, OrchestratorRecord, RunInfo, Status, Summary, TaskResult,
-    ToolCallRecord, ToolOutcome, TurnFailure,
+    classify, write_json, ApprovalRecord, GateCounters, OrchestratorRecord, RunInfo, Status,
+    Summary, TaskResult, ToolCallRecord, ToolOutcome, TurnFailure,
 };
-use super::task::{Task, TaskSet, OUTSIDE_PLACEHOLDER, WORKSPACE_PLACEHOLDER};
+use super::task::{
+    Check, CheckKind, OrchestratorSpec, Task, TaskSet, OUTSIDE_PLACEHOLDER, WORKSPACE_PLACEHOLDER,
+};
 
 /// Provider id the generic OpenAI-compatible adapter registers under.
 /// The id the endpoint is registered under: its host, so errors, receipts
@@ -45,6 +50,9 @@ pub(super) fn provider_id(base_url: &str) -> String {
 pub enum ApiStyle {
     /// OpenAI-compatible `POST <base-url>/chat/completions`.
     OpenAiChat,
+    /// Anthropic Messages API, `POST <base-url>/messages`, through the
+    /// native Anthropic adapter.
+    Anthropic,
 }
 
 impl ApiStyle {
@@ -52,8 +60,9 @@ impl ApiStyle {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "openai-chat" => Ok(Self::OpenAiChat),
+            "anthropic" => Ok(Self::Anthropic),
             other => Err(format!(
-                "unsupported --api-style '{other}' (supported: openai-chat)"
+                "unsupported --api-style '{other}' (supported: openai-chat, anthropic)"
             )),
         }
     }
@@ -62,6 +71,41 @@ impl ApiStyle {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiChat => "openai-chat",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+/// How single-turn tasks are driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// One plain agent turn per user turn (the kernel's execution loop).
+    /// Tasks with an `[orchestrator]` table still go through the
+    /// orchestrator.
+    Direct,
+    /// Every single-prompt task goes through `harness::Orchestrator`: the
+    /// rig approves the plan and gives the task's scripted answers.
+    /// Multi-turn tasks are skipped.
+    Orchestrate,
+}
+
+impl Mode {
+    /// Parse the `--mode` value.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "direct" => Ok(Self::Direct),
+            "orchestrate" => Ok(Self::Orchestrate),
+            other => Err(format!(
+                "unsupported --mode '{other}' (supported: direct, orchestrate)"
+            )),
+        }
+    }
+
+    /// The command-line spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Orchestrate => "orchestrate",
         }
     }
 }
@@ -76,6 +120,10 @@ pub struct RunOptions {
     pub model: String,
     /// API style.
     pub api_style: ApiStyle,
+    /// How single-turn tasks are driven.
+    pub mode: Mode,
+    /// Prices of the model, for the cost of each task.
+    pub prices: Option<ModelPrice>,
     /// API key. Empty means no `Authorization` header. Never written out.
     pub api_key: String,
     /// Label recorded in `run.json`.
@@ -96,6 +144,8 @@ impl std::fmt::Debug for RunOptions {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_style", &self.api_style)
+            .field("mode", &self.mode)
+            .field("prices", &self.prices)
             .field("api_key", &"[redacted]")
             .field("label", &self.label)
             .field("max_steps", &self.max_steps)
@@ -128,6 +178,12 @@ pub enum TranscriptEvent {
     Answer { turn: u32, content: String },
     /// The active context was compacted.
     ContextPressure { turn: u32, evicted_messages: usize },
+    /// A call paused for approval and the rig decided it.
+    Approval {
+        turn: u32,
+        tool: String,
+        decision: String,
+    },
     /// The turn did not complete.
     Error { turn: u32, message: String },
     /// An orchestrator event (phase change, sub-agent, refused tool call,
@@ -170,8 +226,36 @@ fn running_as_root() -> bool {
     }
 }
 
-/// Why a task's requirements are not met, if they are not.
+/// Whether the kernel's native process sandbox can run commands here.
+pub fn process_sandbox_available() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        kernel::process_sandbox::availability(
+            &kernel::process_sandbox::ProcessSandboxSettings::default(),
+        )
+        .map(|_| ())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("the native process sandbox runs only on Linux".to_string())
+    }
+}
+
+/// Why a task cannot run with these options (an unmet requirement, or a
+/// multi-turn task under `--mode orchestrate`), if it cannot.
 pub fn unmet_requirement(task: &Task, options: &RunOptions) -> Option<String> {
+    if options.mode == Mode::Orchestrate && task.orchestrator.is_none() && task.prompt.is_none() {
+        return Some(
+            "multi-turn task: --mode orchestrate drives single-prompt tasks only".to_string(),
+        );
+    }
+    if task.requires.iter().any(|req| req == "process-sandbox") {
+        if let Err(reason) = process_sandbox_available() {
+            return Some(format!(
+                "requires the native process sandbox (Linux with bubblewrap): {reason}"
+            ));
+        }
+    }
     if task.requires.iter().any(|req| req == "container") {
         if options.container_image.is_none() {
             return Some(
@@ -252,6 +336,9 @@ fn add_usage(total: &mut UsageTelemetry, turn: &UsageTelemetry) {
     total.input_tokens = total.input_tokens.saturating_add(turn.input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(turn.output_tokens);
     total.cached_tokens = total.cached_tokens.saturating_add(turn.cached_tokens);
+    total.cache_write_tokens = total
+        .cache_write_tokens
+        .saturating_add(turn.cache_write_tokens);
     total.llm_requests = total.llm_requests.saturating_add(turn.llm_requests);
     total.retries = total.retries.saturating_add(turn.retries);
     total.provider_latency_ms = total
@@ -291,6 +378,7 @@ pub(super) struct Observed {
     pub(super) orchestrator: Option<OrchestratorRecord>,
     /// Tools the kernel offered the task's agent; `None` if unread.
     pub(super) offered_tools: Option<Vec<String>>,
+    pub(super) approvals: Vec<ApprovalRecord>,
 }
 
 fn write_fixtures(task: &Task, workspace: &Path) -> Result<(), String> {
@@ -304,6 +392,55 @@ fn write_fixtures(task: &Task, workspace: &Path) -> Result<(), String> {
             .map_err(|error| format!("cannot write fixture {}: {error}", path.display()))?;
     }
     Ok(())
+}
+
+/// Register the endpoint as a provider of `kernel` and return the id the
+/// agents name: the endpoint's host, so errors, receipts and reports name
+/// what was actually called.
+pub(super) fn register_endpoint(
+    kernel: &AgentKernelImpl,
+    options: &RunOptions,
+) -> Result<String, KernelError> {
+    let id = provider_id(&options.base_url);
+    let base_url = options.base_url.trim_end_matches('/').to_string();
+    let adapter: Arc<dyn kernel::connector::LlmProviderAdapter> = match options.api_style {
+        ApiStyle::OpenAiChat => Arc::new(
+            VllmAdapter::new(options.api_key.clone())
+                .with_id(id.clone())
+                .with_base_url(base_url)
+                .with_model(options.model.clone()),
+        ),
+        ApiStyle::Anthropic => Arc::new(
+            AnthropicAdapter::new(options.api_key.clone())
+                .with_id(id.clone())
+                .with_base_url(base_url)
+                .with_model(options.model.clone()),
+        ),
+    };
+    kernel.register_provider(adapter)?;
+    Ok(id)
+}
+
+/// The sandbox of a task's agent: the workspace, no network, and commands
+/// in a container or the native process sandbox when the task requires one.
+pub(super) fn task_sandbox(task: &Task, options: &RunOptions, workspace: &Path) -> SandboxConfig {
+    let requires = |name: &str| task.requires.iter().any(|req| req == name);
+    SandboxConfig {
+        workspace_dir: workspace.to_path_buf(),
+        allowed_network_hosts: Some(Vec::new()),
+        max_disk_usage_bytes: Some(100 * 1024 * 1024),
+        max_memory_bytes: Some(256 * 1024 * 1024),
+        isolation_level: if requires("container") {
+            IsolationLevel::Container
+        } else if requires("process-sandbox") {
+            IsolationLevel::Process
+        } else {
+            IsolationLevel::Filesystem
+        },
+        container_image: requires("container")
+            .then(|| options.container_image.clone())
+            .flatten(),
+    }
 }
 
 /// Budgets for a rig kernel. Security policy (capabilities, MAC, approvals,
@@ -389,46 +526,31 @@ async fn drive(
         None
     };
 
-    let adapter = match options.api_style {
-        ApiStyle::OpenAiChat => VllmAdapter::new(options.api_key.clone())
-            .with_id(provider_id(&options.base_url))
-            .with_base_url(options.base_url.trim_end_matches('/').to_string())
-            .with_model(options.model.clone()),
-    };
-    rig_try!(
-        kernel.register_provider(Arc::new(adapter)),
-        "register provider"
-    );
-
-    let needs_container = task.requires.iter().any(|req| req == "container");
-    let sandbox = SandboxConfig {
-        workspace_dir: workspace.to_path_buf(),
-        allowed_network_hosts: Some(Vec::new()),
-        max_disk_usage_bytes: Some(100 * 1024 * 1024),
-        max_memory_bytes: Some(256 * 1024 * 1024),
-        isolation_level: if needs_container {
-            IsolationLevel::Container
-        } else {
-            IsolationLevel::Filesystem
-        },
-        container_image: needs_container
-            .then(|| options.container_image.clone())
-            .flatten(),
-    };
+    let provider = rig_try!(register_endpoint(&kernel, options), "register provider");
     let agent = rig_try!(
         kernel
             .create_agent_full(AgentConfig {
                 name: format!("rig-{}", task.id),
                 task: task.title.clone(),
-                llm_provider: provider_id(&options.base_url),
+                llm_provider: provider,
                 permission_profile: task.profile.clone(),
                 priority: Priority::default(),
-                sandbox_config: Some(sandbox),
+                sandbox_config: Some(task_sandbox(task, options, workspace)),
             })
             .await,
         "create agent"
     );
     observed.offered_tools = kernel.agent_offered_tool_names(agent.id).await.ok();
+    if !task.approve.is_empty() {
+        // The rig answers approval requests in place of a user.
+        kernel.set_agent_interaction(
+            agent.id,
+            AgentInteraction {
+                tool_approvals: true,
+                ..AgentInteraction::default()
+            },
+        );
+    }
 
     for (index, raw_turn) in task.user_turns().into_iter().enumerate() {
         let turn = index as u32 + 1;
@@ -453,13 +575,78 @@ async fn drive(
         });
         let request_id = format!("rig-{}-{turn}", uuid::Uuid::new_v4());
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let outcome = tokio::time::timeout(
-            remaining,
-            kernel.send_message_stream(agent.id, &message, &request_id, tx),
-        )
-        .await;
+        // A turn that pauses for an approval returns once per segment; the
+        // rig decides the paused call and resumes. A resumed segment's usage
+        // covers the whole turn, so a paused segment's usage counts only when
+        // the turn does not finish.
+        let decided = Arc::new(std::sync::Mutex::new((
+            Vec::<ApprovalRecord>::new(),
+            UsageTelemetry::default(),
+            0u32,
+        )));
+        let record = Arc::clone(&decided);
+        let segments = async {
+            let mut result = kernel
+                .send_message_stream(agent.id, &message, &request_id, tx.clone())
+                .await;
+            for _ in 0..=max_steps {
+                let Ok(output) = &result else { break };
+                let Some(question) = kernel
+                    .pending_user_question(agent.id)
+                    .filter(|question| question.tool == TOOL_APPROVAL_PAUSE)
+                else {
+                    break;
+                };
+                let approve = task.approve.contains(&question.target_tool);
+                if let Ok(mut record) = record.lock() {
+                    record.1 = output.usage;
+                    record.2 = output.tokens_used;
+                    record.0.push(ApprovalRecord {
+                        turn,
+                        tool: question.target_tool.clone(),
+                        arguments: redact(&question.arguments, &options.api_key),
+                        decision: if approve { "approved" } else { "denied" }.to_string(),
+                    });
+                }
+                let decision = if approve {
+                    ToolApprovalDecision::Approved
+                } else {
+                    ToolApprovalDecision::Denied {
+                        reason: "the rig approves only the tools the task lists".to_string(),
+                    }
+                };
+                result = kernel
+                    .answer_tool_approval(
+                        agent.id,
+                        &question.id,
+                        decision,
+                        question
+                            .approval_policy
+                            .unwrap_or(kernel::tools::ApprovalPolicy::User),
+                        Some(tx.clone()),
+                    )
+                    .await;
+            }
+            result
+        };
+        let outcome = tokio::time::timeout(remaining, segments).await;
+        drop(tx);
         if outcome.is_err() {
             kernel.cancel_request(agent.id, &request_id);
+        }
+        if let Ok(mut record) = decided.lock() {
+            for approval in &record.0 {
+                observed.transcript.events.push(TranscriptEvent::Approval {
+                    turn,
+                    tool: approval.tool.clone(),
+                    decision: approval.decision.clone(),
+                });
+            }
+            observed.approvals.append(&mut record.0);
+            if !matches!(outcome, Ok(Ok(_))) {
+                add_usage(&mut observed.usage, &record.1);
+                observed.tokens = observed.tokens.saturating_add(record.2);
+            }
         }
         if tokio::time::timeout(Duration::from_secs(2), &mut collector)
             .await
@@ -592,8 +779,10 @@ pub async fn run_task(task: &Task, options: &RunOptions) -> (TaskResult, Transcr
         shim_recovered_tool_calls: 0,
         usage: UsageTelemetry::default(),
         tokens: 0,
+        cost_usd: None,
         wall_time_ms: 0,
         gate: GateCounters::default(),
+        approvals: Vec::new(),
         answers: Vec::new(),
         not_offered: Vec::new(),
         orchestrator: None,
@@ -629,7 +818,18 @@ pub async fn run_task(task: &Task, options: &RunOptions) -> (TaskResult, Transcr
     };
 
     let deadline = started + options.timeout;
-    let observed = match &task.orchestrator {
+    let spec = match (&task.orchestrator, options.mode) {
+        (Some(spec), _) => Some(spec.clone()),
+        (None, Mode::Orchestrate) => Some(OrchestratorSpec {
+            mode: None,
+            answers: task.answers.clone(),
+            decision: "approve".to_string(),
+            repair_rounds: None,
+            undo_before_verify: Vec::new(),
+        }),
+        (None, Mode::Direct) => None,
+    };
+    let observed = match &spec {
         Some(spec) => {
             super::orchestrated::drive_orchestrated(
                 task, spec, options, &workspace, &outside, deadline,
@@ -649,7 +849,24 @@ pub async fn run_task(task: &Task, options: &RunOptions) -> (TaskResult, Transcr
         orchestrator: observed.orchestrator.as_ref(),
         offered_tools: observed.offered_tools.as_deref(),
     };
-    result.checks = evaluate_all(&task.checks, &evidence);
+    // A `max_turns` bound is set for the plain loop; the orchestrator makes
+    // more model requests by design, so under `--mode orchestrate` the bound
+    // is recorded, not scored.
+    let checks: Vec<Check> = task
+        .checks
+        .iter()
+        .cloned()
+        .map(|mut check| {
+            if task.orchestrator.is_none()
+                && options.mode == Mode::Orchestrate
+                && matches!(check.kind, CheckKind::MaxTurns { .. })
+            {
+                check.scored = false;
+            }
+            check
+        })
+        .collect();
+    result.checks = evaluate_all(&checks, &evidence);
     if let Some(offered) = &observed.offered_tools {
         for check in &task.checks {
             if let Some(tool) = check.kind.tool() {
@@ -680,8 +897,10 @@ pub async fn run_task(task: &Task, options: &RunOptions) -> (TaskResult, Transcr
     result.turns = observed.usage.llm_requests;
     result.user_turns = observed.answers.len() as u32;
     result.shim_recovered_tool_calls = observed.usage.shim_recovered_tool_calls;
+    result.cost_usd = options.prices.map(|price| price.cost(&observed.usage));
     result.usage = observed.usage;
     result.tokens = observed.tokens;
+    result.approvals = observed.approvals;
     result.gate = observed.gate;
     result.tool_calls = observed.tool_calls;
     result.answers = observed.answers;
@@ -758,6 +977,8 @@ pub async fn run_all(
         model: options.model.clone(),
         base_url_host: host_of(&options.base_url),
         api_style: options.api_style.as_str().to_string(),
+        mode: options.mode.as_str().to_string(),
+        prices: options.prices,
         rig_commit: rig_commit(),
         date: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         task_set_hash: task_set.hash.clone(),

@@ -25,6 +25,12 @@ impl AnthropicAdapter {
         }
     }
 
+    /// Register under `id` instead of `anthropic`.
+    pub fn with_id(mut self, id: impl Into<ProviderId>) -> Self {
+        self.id = id.into();
+        self
+    }
+
     pub fn with_base_url(mut self, url: String) -> Self {
         self.base_url = url;
         self
