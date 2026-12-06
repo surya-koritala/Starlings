@@ -48,6 +48,9 @@ pub use conversation::{
 };
 pub use kernel::auth::{ApiKeyDescriptor, IssuedApiKey, Role, Tenant, User};
 pub use kernel::cloning::CloneResult;
+pub use kernel::cluster_audit::{
+    AuthorityAuditEvent, AuthorityAuditPage, ClusterAuditEvent, ClusterAuditPage,
+};
 pub use kernel::cluster_consensus::{
     AuthorityCommand, AuthorityResponse, ClusterRaftNode, RaftReconfiguration,
     RaftReconfigurationChange,
@@ -66,7 +69,9 @@ pub use kernel::cluster_principal::{
     sign_authority_principal, AuthorityCommandClass, AuthorityPrincipal, AuthorityPrincipalKind,
     AuthorityPrincipalProof, PrincipalProofError,
 };
-pub use kernel::cluster_runtime::{raft_reconfiguration_command, ClusterReconfigurationStatus};
+pub use kernel::cluster_runtime::{
+    raft_reconfiguration_command, ClusterRaftObservation, ClusterReconfigurationStatus,
+};
 /// Environment lookups that still honour the pre-rename `AGENTOS_*` /
 /// `AGENT_SERVER_*` names, with a one-time deprecation warning.
 pub use kernel::config::legacy_env;
@@ -162,6 +167,7 @@ pub struct ReservedAgentIdentity {
 }
 
 pub mod cluster;
+pub mod cluster_audit;
 pub mod conversation;
 pub mod parity;
 pub mod patterns;
@@ -902,6 +908,7 @@ impl KernelClient {
             agent_id,
             proof,
             mutation: Box::new(mutation),
+            operation_id: None,
         })
         .await
     }
@@ -1275,6 +1282,7 @@ impl KernelClient {
                 agent_id,
                 message: message.into(),
             }),
+            operation_id: None,
         };
         self.send_message_stream_call(request_id, call, on_event)
             .await
@@ -2479,6 +2487,50 @@ impl KernelClient {
         match self.call(Syscall::GetClusterMembership).await? {
             SyscallReply::ClusterMembership { membership } => Ok(membership),
             other => Err(unexpected("ClusterMembership", &other)),
+        }
+    }
+
+    /// This node's local Raft role, term, leader and log position.
+    pub async fn cluster_raft_metrics(&mut self) -> Result<ClusterRaftObservation, SdkError> {
+        match self.call(Syscall::GetClusterRaftMetrics).await? {
+            SyscallReply::ClusterRaftMetrics { metrics } => Ok(metrics),
+            other => Err(unexpected("ClusterRaftMetrics", &other)),
+        }
+    }
+
+    /// One page of this node's signed audit outbox after `after_sequence`.
+    pub async fn cluster_audit_events(
+        &mut self,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<ClusterAuditPage, SdkError> {
+        match self
+            .call(Syscall::ListClusterAuditEvents {
+                after_sequence,
+                limit,
+            })
+            .await?
+        {
+            SyscallReply::ClusterAuditEvents { page } => Ok(page),
+            other => Err(unexpected("ClusterAuditEvents", &other)),
+        }
+    }
+
+    /// One page of the quorum authority event stream after `after_sequence`.
+    pub async fn cluster_authority_audit_events(
+        &mut self,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<AuthorityAuditPage, SdkError> {
+        match self
+            .call(Syscall::ListClusterAuthorityAuditEvents {
+                after_sequence,
+                limit,
+            })
+            .await?
+        {
+            SyscallReply::ClusterAuthorityAuditEvents { page } => Ok(page),
+            other => Err(unexpected("ClusterAuthorityAuditEvents", &other)),
         }
     }
 

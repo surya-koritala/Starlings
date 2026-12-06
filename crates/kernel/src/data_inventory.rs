@@ -546,6 +546,15 @@ pub const SQLITE_DATA_INVENTORY: &[StaticDataInventoryEntry] = &[
         "retain at-most-once admission tombstones; reconcile pending outcomes explicitly"
     ),
     sqlite_entry!(
+        "cluster_audit_events",
+        "system",
+        "event tenant column for agent fences; tenant callers see other tenants redacted",
+        "signed node events: ids, actors, structured detail and reason digests, never reason text",
+        "newest 65,536 events; pruning is reported to collectors as a retention floor",
+        "owner-only database permissions; each event Ed25519-signed and hash-chained",
+        "retain as audit evidence; collectors keep their own copies"
+    ),
+    sqlite_entry!(
         "cluster_join_challenges",
         "system",
         "none",

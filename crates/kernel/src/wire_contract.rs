@@ -815,6 +815,24 @@ const REQUEST_VARIANTS: &[Variant] = &[
         fields: &[],
     },
     Variant {
+        tag: "get_cluster_raft_metrics",
+        fields: &[],
+    },
+    Variant {
+        tag: "list_cluster_audit_events",
+        fields: &[
+            Field::optional("after_sequence", I),
+            Field::optional("limit", I),
+        ],
+    },
+    Variant {
+        tag: "list_cluster_authority_audit_events",
+        fields: &[
+            Field::optional("after_sequence", I),
+            Field::optional("limit", I),
+        ],
+    },
+    Variant {
         tag: "list_cluster_membership_audit",
         fields: &[Field::optional("limit", I)],
     },
@@ -920,6 +938,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::required("agent_id", S),
             Field::required("proof", O),
             Field::required("mutation", O),
+            Field::optional("operation_id", S),
         ],
     },
     Variant {
@@ -1236,6 +1255,9 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                         | "propose_cluster_voter_change"
                         | "propose_cluster_trust_change"
                         | "get_cluster_reconfiguration_status"
+                        | "get_cluster_raft_metrics"
+                        | "list_cluster_audit_events"
+                        | "list_cluster_authority_audit_events"
                         | "list_cluster_membership_audit"
                         | "list_cluster_certificate_rollout_audit"
                         | "claim_cluster_agent_ownership"
@@ -1731,6 +1753,18 @@ const REPLY_VARIANTS: &[Variant] = &[
     Variant {
         tag: "cluster_reconfiguration_status",
         fields: &[Field::required("reconfiguration", O)],
+    },
+    Variant {
+        tag: "cluster_raft_metrics",
+        fields: &[Field::required("metrics", O)],
+    },
+    Variant {
+        tag: "cluster_audit_events",
+        fields: &[Field::required("page", O)],
+    },
+    Variant {
+        tag: "cluster_authority_audit_events",
+        fields: &[Field::required("page", O)],
     },
     Variant {
         tag: "cluster_membership_audit",
@@ -2412,7 +2446,7 @@ mod tests {
             }
         }
         assert_eq!(conformance_request_fixtures(1).unwrap().len(), 100);
-        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 159);
+        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 162);
         assert!(conformance_request_fixtures(0).is_err());
         assert!(conformance_request_fixtures(PROTOCOL_VERSION + 1).is_err());
     }

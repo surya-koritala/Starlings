@@ -801,6 +801,117 @@ pub fn read_replicated_authority_view(
     }))
 }
 
+/// Quorum-ordered authority audit events after `after_sequence` (#433),
+/// derived from the retained receipts that commit atomically with each
+/// mutation. `tenant` redacts other tenants' events for a tenant caller.
+pub fn read_authority_audit_events(
+    context: &SqliteContextManager,
+    after_sequence: u64,
+    limit: usize,
+    tenant: Option<&str>,
+) -> io::Result<Option<crate::cluster_audit::AuthorityAuditPage>> {
+    let connection = context
+        .conn
+        .lock()
+        .map_err(|error| io::Error::other(format!("lock replicated authority state: {error}")))?;
+    let state = load_persistent_state(&connection)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    drop(connection);
+    let Some(control) = state.authority.control_plane else {
+        return Ok(None);
+    };
+    let principal_tenant = |principal_id: &str| {
+        control
+            .genesis
+            .operator_principals
+            .iter()
+            .chain(control.principal_audit.iter().map(|audit| &audit.principal))
+            .find(|principal| principal.principal_id == principal_id)
+            .and_then(|principal| principal.tenant_id.clone())
+    };
+    let mut receipts = state.authority.receipts.values().collect::<Vec<_>>();
+    receipts.sort_by_key(|receipt| {
+        successful_response_metadata(&receipt.response).map(|(_, sequence, _, _)| sequence)
+    });
+    let mut previous = crate::cluster_audit::GENESIS_SHA256.to_string();
+    let mut events = Vec::new();
+    for receipt in receipts {
+        let Some((operation_id, sequence, log_id, _)) =
+            successful_response_metadata(&receipt.response)
+        else {
+            continue;
+        };
+        let inner = crate::cluster_principal::unsigned_authority_command(&receipt.command)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let principal_id = match &receipt.command {
+            AuthorityCommand::Authorized {
+                principal_proof, ..
+            } => Some(principal_proof.principal_id.clone()),
+            _ => None,
+        };
+        let agent = crate::cluster_principal::ownership_agent(inner);
+        let subject = agent.map(str::to_string).or_else(|| match inner {
+            AuthorityCommand::RegisterMember { registration, .. }
+            | AuthorityCommand::PrepareMemberCertificateRollout { registration, .. } => {
+                Some(registration.node_id.clone())
+            }
+            AuthorityCommand::AbortMemberCertificateRollout { node_id, .. }
+            | AuthorityCommand::FinalizeMemberCertificateRollout { node_id, .. }
+            | AuthorityCommand::SetMemberState { node_id, .. } => Some(node_id.clone()),
+            AuthorityCommand::EnrollPrincipal { principal, .. } => {
+                Some(principal.principal_id.clone())
+            }
+            AuthorityCommand::RevokePrincipal { principal_id, .. } => Some(principal_id.clone()),
+            _ => None,
+        });
+        let tenant_id = principal_id
+            .as_deref()
+            .and_then(principal_tenant)
+            .or_else(|| {
+                agent.and_then(|agent| control.ownership_tenant_scopes.get(agent).cloned())
+            });
+        let command = serde_json::to_value(inner)
+            .ok()
+            .and_then(|value| value.as_object()?.keys().next().cloned())
+            .unwrap_or_default();
+        let mut event = crate::cluster_audit::AuthorityAuditEvent {
+            event_id: format!("{}/authority/{sequence}", control.cluster_id),
+            cluster_id: control.cluster_id.clone(),
+            sequence,
+            authority_term: log_id.leader_id.term,
+            leader_node_id: log_id.leader_id.node_id,
+            log_index: log_id.index,
+            operation_id: operation_id.to_string(),
+            command,
+            principal_id,
+            tenant_id,
+            subject,
+            committed_at: receipt.applied_at,
+            command_sha256: crate::cluster_principal::authority_command_semantic_sha256(inner)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            previous_sha256: previous.clone(),
+            event_sha256: String::new(),
+            redacted: false,
+        };
+        event.event_sha256 = crate::cluster_audit::authority_event_sha256(&previous, &event);
+        previous.clone_from(&event.event_sha256);
+        if sequence <= after_sequence
+            || events.len() >= limit.clamp(1, crate::cluster_audit::MAX_EVENT_PAGE)
+        {
+            continue;
+        }
+        if tenant.is_some() && event.tenant_id.as_deref() != tenant {
+            crate::cluster_audit::redact_authority(&mut event);
+        }
+        events.push(event);
+    }
+    Ok(Some(crate::cluster_audit::AuthorityAuditPage {
+        cluster_id: control.cluster_id,
+        head_sequence: state.authority.sequence,
+        events,
+    }))
+}
+
 fn read_io(message: impl Into<String>) -> AnyError {
     AnyError::error(message.into())
 }

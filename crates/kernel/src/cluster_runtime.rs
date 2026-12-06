@@ -562,6 +562,9 @@ pub struct ClusterRaftTransportLimits {
     pub inbound_request_timeout: Duration,
     pub max_frame_bytes: usize,
     pub max_in_flight_connections: usize,
+    /// Bind outbound peer connections to this local address, so a host
+    /// firewall (or the chaos harness) can tell peers apart by source.
+    pub outbound_source_ip: Option<std::net::IpAddr>,
 }
 
 impl Default for ClusterRaftTransportLimits {
@@ -571,6 +574,7 @@ impl Default for ClusterRaftTransportLimits {
             inbound_request_timeout: DEFAULT_INBOUND_TIMEOUT,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_in_flight_connections: DEFAULT_MAX_IN_FLIGHT,
+            outbound_source_ip: None,
         }
     }
 }
@@ -1165,6 +1169,16 @@ impl ClusterRaftRuntimeConfig {
                 inbound_request_timeout: Duration::from_millis(config.inbound_request_timeout_ms),
                 max_frame_bytes: config.max_frame_bytes,
                 max_in_flight_connections: config.max_in_flight_connections,
+                outbound_source_ip: config
+                    .bind_outbound_to_listen_ip
+                    .then(|| {
+                        config
+                            .listen_addr
+                            .parse::<SocketAddr>()
+                            .map(|addr| addr.ip())
+                    })
+                    .transpose()
+                    .map_err(invalid_input)?,
             },
         };
         runtime.validate()?;
@@ -1872,6 +1886,7 @@ struct ClusterNetworkFactory {
     client_config: Arc<rustls::ClientConfig>,
     handshake_timeout: Duration,
     max_frame_bytes: usize,
+    source_ip: Option<std::net::IpAddr>,
 }
 
 struct ClusterNetwork {
@@ -1882,6 +1897,7 @@ struct ClusterNetwork {
     client_config: Arc<rustls::ClientConfig>,
     handshake_timeout: Duration,
     max_frame_bytes: usize,
+    source_ip: Option<std::net::IpAddr>,
     invalid_target: Option<String>,
 }
 
@@ -1916,6 +1932,7 @@ impl RaftNetworkFactory<ClusterRaftTypeConfig> for ClusterNetworkFactory {
             client_config: self.client_config.clone(),
             handshake_timeout: self.handshake_timeout,
             max_frame_bytes: self.max_frame_bytes,
+            source_ip: self.source_ip,
             invalid_target,
         }
     }
@@ -1961,7 +1978,7 @@ impl ClusterNetwork {
     async fn call_inner(&self, body: RpcRequest) -> Result<RpcResponse, RpcCallError> {
         let tcp = tokio::time::timeout(
             self.handshake_timeout,
-            TcpStream::connect(self.target_node.endpoint.as_str()),
+            connect_from(self.source_ip, self.target_node.endpoint.as_str()),
         )
         .await
         .map_err(|_| RpcCallError::Unreachable("TCP connect timed out".into()))?
@@ -2014,6 +2031,37 @@ impl ClusterNetwork {
         }
         Ok(response.body)
     }
+}
+
+async fn connect_from(
+    source_ip: Option<std::net::IpAddr>,
+    endpoint: &str,
+) -> io::Result<TcpStream> {
+    let Some(source_ip) = source_ip else {
+        return TcpStream::connect(endpoint).await;
+    };
+    let mut last_error = None;
+    for target in tokio::net::lookup_host(endpoint).await? {
+        if target.is_ipv4() != source_ip.is_ipv4() {
+            continue;
+        }
+        let socket = if target.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        socket.bind(SocketAddr::new(source_ip, 0))?;
+        match socket.connect(target).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no peer address matches the outbound source address family",
+        )
+    }))
 }
 
 enum RpcCallError {
@@ -2258,6 +2306,41 @@ impl ClusterAuthorityHandle {
         read_replicated_authority_view(&self.context)
     }
 
+    pub fn raft_observation(&self) -> ClusterRaftObservation {
+        let metrics = self.raft.metrics().borrow().clone();
+        ClusterRaftObservation {
+            node_id: metrics.id,
+            state: format!("{:?}", metrics.state),
+            current_term: metrics.current_term,
+            current_leader: metrics.current_leader,
+            last_log_index: metrics.last_log_index,
+            last_applied_index: metrics.last_applied.map(|log_id| log_id.index),
+            voter_ids: metrics.membership_config.membership().voter_ids().collect(),
+        }
+    }
+
+    /// Quorum-ordered authority audit events after a linearizable barrier.
+    pub async fn authority_audit_events(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+        tenant: Option<&str>,
+    ) -> io::Result<crate::cluster_audit::AuthorityAuditPage> {
+        self.linearizable_view().await?;
+        crate::cluster_consensus::read_authority_audit_events(
+            &self.context,
+            after_sequence,
+            limit,
+            tenant,
+        )?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "replicated authority is not initialized",
+            )
+        })
+    }
+
     /// Live reconfiguration target and settlement after a quorum barrier.
     pub async fn reconfiguration_status(&self) -> io::Result<ClusterReconfigurationStatus> {
         self.linearizable_view().await?;
@@ -2467,6 +2550,19 @@ pub struct ClusterReconfigurationStatus {
     pub members: BTreeMap<ClusterRaftNodeId, ClusterRaftNode>,
     /// Latest quorum-authorized live change, if any.
     pub last_authorized: Option<RaftReconfiguration>,
+}
+
+/// Local Raft state without a quorum round trip, like `/proc`: what this node
+/// believes now. Chaos invariants compare it across nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterRaftObservation {
+    pub node_id: ClusterRaftNodeId,
+    pub state: String,
+    pub current_term: u64,
+    pub current_leader: Option<ClusterRaftNodeId>,
+    pub last_log_index: Option<u64>,
+    pub last_applied_index: Option<u64>,
+    pub voter_ids: BTreeSet<ClusterRaftNodeId>,
 }
 
 const LIVE_RECONFIGURATION_POLL: Duration = Duration::from_millis(100);
@@ -2721,6 +2817,7 @@ impl ClusterRaftRuntime {
             client_config: config.tls.client_config.clone(),
             handshake_timeout: config.transport.handshake_timeout,
             max_frame_bytes: config.transport.max_frame_bytes,
+            source_ip: config.transport.outbound_source_ip,
         };
         let authority_network = network.clone();
         let authority_forward_timeout = config.transport.inbound_request_timeout;
@@ -6132,12 +6229,20 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             let deadline = Instant::now() + Duration::from_secs(15);
+            // Every node converges and follows a leader that is a voter (a
+            // leader removed from voting is replaced by election).
             while !self.runtimes.iter().flatten().all(|runtime| {
-                runtime.plan() == self.runtimes[source].as_ref().unwrap().plan()
+                let plan = runtime.plan();
+                plan == self.runtimes[source].as_ref().unwrap().plan()
                     && matches!(
-                        inspect_plan(&runtime.metrics().borrow(), &runtime.plan()),
+                        inspect_plan(&runtime.metrics().borrow(), &plan),
                         Ok(DurableMembershipProgress::Settled)
                     )
+                    && runtime
+                        .metrics()
+                        .borrow()
+                        .current_leader
+                        .is_some_and(|leader| plan.voter_ids.contains(&leader))
             }) {
                 assert!(
                     Instant::now() < deadline,
@@ -6233,6 +6338,75 @@ mod tests {
             rejection(cluster.propose(1, to_two, 0).await),
             AuthorityRejection::GenerationMismatch
         );
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn authority_audit_events_are_quorum_ordered_and_identical_on_every_replica() {
+        let mut cluster = live_cluster("authority-audit-test").await;
+        let response = cluster
+            .propose(
+                1,
+                RaftReconfigurationChange::Voters {
+                    target_voter_ids: BTreeSet::from([1, 2]),
+                },
+                0,
+            )
+            .await;
+        cluster.settle(1, response).await;
+        let mut pages = Vec::new();
+        for runtime in cluster.runtimes.iter().flatten() {
+            pages.push(
+                runtime
+                    .authority_handle()
+                    .authority_audit_events(0, 100, None)
+                    .await
+                    .expect("authority events"),
+            );
+        }
+        assert!(pages.windows(2).all(|pair| pair[0] == pair[1]));
+        let page = &pages[0];
+        assert_eq!(page.head_sequence, page.events.len() as u64);
+        let mut previous = crate::cluster_audit::GENESIS_SHA256.to_string();
+        for (index, event) in page.events.iter().enumerate() {
+            assert_eq!(event.sequence, index as u64 + 1);
+            assert_eq!(event.previous_sha256, previous);
+            assert_eq!(
+                crate::cluster_audit::authority_event_sha256(&previous, event),
+                event.event_sha256
+            );
+            assert!(event.authority_term >= 1 && event.log_index >= 1);
+            previous.clone_from(&event.event_sha256);
+        }
+        let change = page.events.last().unwrap();
+        assert_eq!(change.command, "ReconfigureRaft");
+        assert_eq!(
+            change.principal_id.as_deref(),
+            Some(
+                crate::cluster_principal::fixture_operator()
+                    .principal_id
+                    .as_str()
+            )
+        );
+        let tail = cluster.runtimes[2]
+            .as_ref()
+            .unwrap()
+            .authority_handle()
+            .authority_audit_events(change.sequence - 1, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(tail.events, vec![change.clone()]);
+        let tenant = cluster.runtimes[0]
+            .as_ref()
+            .unwrap()
+            .authority_handle()
+            .authority_audit_events(0, 100, Some("00000000-0000-0000-0000-00000000aaaa"))
+            .await
+            .unwrap();
+        for (redacted, full) in tenant.events.iter().zip(&page.events) {
+            assert!(redacted.redacted && redacted.principal_id.is_none());
+            assert_eq!(redacted.event_sha256, full.event_sha256);
+        }
         cluster.shutdown().await;
     }
 
@@ -7006,6 +7180,7 @@ mod tests {
             client_config: peers[0].tls.client_config.clone(),
             handshake_timeout: Duration::from_secs(3),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            source_ip: None,
         };
         let mut network = factory
             .new_client(2, members.get(&2).expect("node 2"))
@@ -7057,6 +7232,7 @@ mod tests {
             client_config: peers[0].tls.client_config.clone(),
             handshake_timeout: Duration::from_secs(3),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            source_ip: None,
         };
         let mut network = factory
             .new_client(2, members.get(&2).expect("node 2"))
@@ -7110,6 +7286,7 @@ mod tests {
             client_config: peers[0].tls.client_config.clone(),
             handshake_timeout: Duration::from_secs(3),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            source_ip: None,
         };
         let mut network = factory
             .new_client(2, tampered_members.get(&2).expect("node 2"))

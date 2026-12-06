@@ -488,6 +488,11 @@ pub const DURABLE_DATA_CATALOG: &[DurableDataClassification] = &[
         deletion: "retain completed and unresolved operation tombstones",
     },
     DurableDataClassification {
+        table: "cluster_audit_events",
+        owner: "system",
+        deletion: "retain the newest 65,536 signed events; pruning is reported to collectors",
+    },
+    DurableDataClassification {
         table: "cluster_membership_authority",
         owner: "system",
         deletion: "retain",
@@ -2134,6 +2139,19 @@ impl SqliteContextManager {
                 reply_json TEXT CHECK (reply_json IS NULL OR length(CAST(reply_json AS BLOB)) <= 131072),
                 admitted_at TEXT NOT NULL,
                 CHECK ((phase = 'pending' AND reply_json IS NULL) OR (phase = 'complete' AND reply_json IS NOT NULL))
+            );
+            CREATE TABLE IF NOT EXISTS cluster_audit_events (
+                sequence INTEGER PRIMARY KEY CHECK (sequence >= 1),
+                incarnation TEXT NOT NULL CHECK (length(incarnation) = 36),
+                kind TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                tenant_id TEXT,
+                actor TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                previous_sha256 TEXT NOT NULL CHECK (length(previous_sha256) = 64),
+                event_sha256 TEXT NOT NULL UNIQUE CHECK (length(event_sha256) = 64),
+                signature_hex TEXT NOT NULL CHECK (length(signature_hex) = 128)
             );
             CREATE TABLE IF NOT EXISTS cluster_node_control_audit (
                 generation INTEGER PRIMARY KEY,
@@ -11548,7 +11566,7 @@ mod tests {
                 crate::schema::CURRENT_SCHEMA_VERSION,
                 "fresh stores record every released schema transition"
             );
-            assert_eq!(cluster_table_count, 16);
+            assert_eq!(cluster_table_count, 17);
         }
 
         let reopened = SqliteContextManager::new(&database.path).unwrap();

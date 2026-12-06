@@ -629,6 +629,19 @@
     "op": "get_cluster_reconfiguration_status"
   },
   {
+    "op": "get_cluster_raft_metrics"
+  },
+  {
+    "after_sequence": 1,
+    "limit": 1,
+    "op": "list_cluster_audit_events"
+  },
+  {
+    "after_sequence": 1,
+    "limit": 1,
+    "op": "list_cluster_authority_audit_events"
+  },
+  {
     "limit": 1,
     "op": "list_cluster_membership_audit"
   },
@@ -723,6 +736,7 @@
       "op": "pause_agent"
     },
     "op": "fenced_agent_mutation",
+    "operation_id": "fixture",
     "proof": {
       "authority_generation": 1,
       "authority_term": 1,

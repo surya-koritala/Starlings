@@ -37,6 +37,7 @@ enum ReplyKind {
     Member,
     Certificate,
     Fence,
+    FencedMutation,
 }
 
 fn mutation(call: &Syscall) -> Option<(Option<&str>, ReplyKind)> {
@@ -61,8 +62,17 @@ fn mutation(call: &Syscall) -> Option<(Option<&str>, ReplyKind)> {
         | Syscall::RetireAgentMutationFence { operation_id, .. } => {
             Some((operation_id.as_deref(), ReplyKind::Fence))
         }
+        Syscall::FencedAgentMutation { operation_id, .. } => {
+            Some((operation_id.as_deref(), ReplyKind::FencedMutation))
+        }
         _ => None,
     }
+}
+
+/// Whether a call with a caller-stable operation id is journaled here.
+#[cfg(test)]
+pub(crate) fn journaled(call: &Syscall) -> bool {
+    mutation(call).is_some_and(|(id, _)| id.is_some())
 }
 
 fn valid_reply(kind: ReplyKind, reply: &SyscallReply) -> bool {
@@ -83,6 +93,7 @@ fn valid_reply(kind: ReplyKind, reply: &SyscallReply) -> bool {
                 SyscallReply::ClusterCertificateRolloutUpdated { .. }
             )
             | (ReplyKind::Fence, SyscallReply::AgentMutationFence { .. })
+            | (ReplyKind::FencedMutation, _)
     )
 }
 

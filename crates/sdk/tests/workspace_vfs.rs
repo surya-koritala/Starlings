@@ -731,6 +731,7 @@ async fn workspace_drain_and_exact_destination_fences_remain_authoritative() {
         agent_id: agent.clone(),
         proof: proof.clone(),
         mutation: Box::new(mutation),
+        operation_id: None,
     };
     let file = match client
         .call(wrap(Syscall::VfsOpenWorkspace {

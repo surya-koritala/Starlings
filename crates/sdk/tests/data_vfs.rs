@@ -626,6 +626,7 @@ async fn data_mutations_keep_exact_destination_fences_and_node_drain() {
         agent_id: actor.clone(),
         proof: proof.clone(),
         mutation: Box::new(mutation),
+        operation_id: None,
     };
     let handle = match client
         .call(wrap(Syscall::VfsOpenData {

@@ -531,6 +531,7 @@ async fn mount_mutations_obey_exact_destination_fences_and_drain_allows_unmount(
         agent_id: agent.clone(),
         proof: proof.clone(),
         mutation: Box::new(mutation),
+        operation_id: None,
     };
     let updated = match client
         .call(wrap(Syscall::VfsMount {
