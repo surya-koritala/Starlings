@@ -321,6 +321,7 @@ fn provider_matrix_names_every_resource_provider_status_and_platform_contract() 
         "crates/kernel/src/lib.rs",
         "crates/kernel/src/browser/mod.rs",
         "crates/kernel/src/desktop/mod.rs",
+        "crates/kernel/src/computer_use.rs",
     ];
     let mut implementations = BTreeMap::<String, BTreeSet<String>>::new();
     for relative in provider_sources {
