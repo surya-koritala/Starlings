@@ -36,6 +36,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb dbus at-spi2-core libatk-adaptor
+          # The isolated session starts Xvfb and dbus-daemon; the session bus
+          # activates the AT-SPI bus and registry the helper drives input with.
+          command -v Xvfb dbus-daemon
+          test -x /usr/libexec/at-spi-bus-launcher
+          test -x /usr/libexec/at-spi2-registryd
+          test -f /usr/share/dbus-1/services/org.a11y.Bus.service
       - name: Build the desktop helper
         run: cargo build -p starlings-resources --features desktop --locked --bin starlings-desktop-helper
       - name: Run the live computer-use test
