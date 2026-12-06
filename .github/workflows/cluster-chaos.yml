@@ -1,0 +1,60 @@
+name: Cluster chaos qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Replay a failing STARLINGS_CHAOS_SEED (empty for random)
+        required: false
+      iterations:
+        description: Long-profile iterations per scenario
+        required: false
+        default: '5'
+  pull_request:
+    branches: [main, 'codex/**']
+    paths:
+      - '.github/workflows/cluster-chaos.yml'
+      - 'tests/src/cluster_chaos.rs'
+      - 'scripts/chaos/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cluster-chaos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chaos:
+    name: Long-profile chaos with clock faults
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        with:
+          save-if: false
+      - name: Install libfaketime
+        run: sudo apt-get update && sudo apt-get install -y faketime
+      - name: Run every scenario in the long profile
+        shell: bash
+        env:
+          STARLINGS_CHAOS_PROFILE: long
+          STARLINGS_CHAOS_ITERATIONS: ${{ github.event.inputs.iterations || '5' }}
+          STARLINGS_CHAOS_SEED: ${{ github.event.inputs.seed }}
+        run: |
+          mkdir -p target/qualification/chaos
+          git rev-parse HEAD > target/qualification/chaos/source-commit.txt
+          [ -n "$STARLINGS_CHAOS_SEED" ] || unset STARLINGS_CHAOS_SEED
+          cargo build -p starlings-cli --bin starlings-server --locked
+          cargo test -p integration-tests cluster_chaos --locked -- --nocapture --test-threads=1 \
+            2>&1 | tee target/qualification/chaos/chaos.log
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: cluster-chaos-${{ github.sha }}
+          path: target/qualification/chaos
+          retention-days: 30

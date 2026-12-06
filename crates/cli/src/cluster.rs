@@ -32,6 +32,7 @@ pub const USAGE: &str = "Usage: starlingsctl [SERVER OPTIONS] cluster COMMAND [O
   fence-install AGENT_ID <proof-json> --reason R
   fence-retire AGENT_ID <proof-json> --reason R
   fence-show AGENT_ID
+  identity
   reconfiguration-status
   reconfigure-voters --voters ID[,ID...] --expected-generation N --reason R
   reconfigure-trust --catalog PATH --expected-generation N --reason R
@@ -110,6 +111,7 @@ enum Action {
         retire: bool,
         reason: String,
     },
+    Identity,
     ReconfigurationStatus,
     Reconfigure {
         change: RaftReconfigurationChange,
@@ -428,6 +430,10 @@ pub fn parse(values: impl IntoIterator<Item = String>) -> Result<Command, String
                 retire: name == "fence-retire",
                 reason: arguments.required("--reason")?,
             }
+        }
+        "identity" => {
+            arguments.positional(0)?;
+            Action::Identity
         }
         "reconfiguration-status" => {
             arguments.positional(0)?;
@@ -755,6 +761,14 @@ pub async fn run(
             };
             json_value(&fence)?
         }
+        Action::Identity => json_value(
+            &client
+                .node_info()
+                .await?
+                .control
+                .ok_or_else(|| SdkError::Kernel("node has no durable identity".into()))?
+                .identity,
+        )?,
         Action::ReconfigurationStatus => {
             json_value(&client.cluster_reconfiguration_status().await?)?
         }
