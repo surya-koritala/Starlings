@@ -247,9 +247,9 @@ from before a rotation with that file.
 | `schema_version` | `1` |
 | `receipt_id`, `request_id` | Receipt id; the caller's request id for streamed turns, otherwise generated |
 | `tenant_id` | Owning tenant |
-| `principal` | **Always `null` today**: the kernel does not know the delegating principal |
-| `agent` | `id`, `name`, `permission_profile`, `capabilities`, `parent_agent_id` (clone parent) |
-| `parent_receipt_id` | The clone parent's in-flight or latest receipt |
+| `principal` | Who the run was made for, as `tenant/user`: the authenticated caller of the conversation turn or the `send_message` syscall (wire, SDK, TUI) that started it; sub-agents and verifiers inherit their spawner's. `null` for the trusted system caller (the in-process CLI, ACP, an unauthenticated local connection) |
+| `agent` | `id`, `name`, `permission_profile`, `capabilities`, `parent_agent_id` (the clone parent, or the agent that spawned this sub-agent or verifier) |
+| `parent_receipt_id` | That parent's in-flight run, or its latest receipt when none is in flight (for an orchestrated run: the main agent's latest turn when the sub-agent or verifier ran) |
 | `provider_id`, `model_id`, `tool_call_tier` | Provider, model and tool-call tier used |
 | `started_at`, `ended_at` | RFC 3339 times |
 | `tool_calls[]` | In order: `name`, `call_id`, `arguments_digest`, `result_digest`, `decision`, `reason`, `duration_ms`, `required_capabilities`, `approval_used`, `executed` (`false` for a dry-run call that was evaluated but not run; absent in older receipts means `true`), and `approval_source` when the approval was not asked of a person for this call (`plan:v<version>:<digest>:<step>` for a call an approved plan listed; absent otherwise) |
@@ -288,6 +288,13 @@ public key file, and no server:
 ```bash
 starlingsctl receipt verify receipt.json --public-key receipt-key.json
 ```
+
+A parent run lists its children: `AgentKernelImpl::list_child_receipts`
+returns the receipts whose signed `parent_receipt_id` names it, and
+`AgentKernelImpl::receipt_summary` renders a verified receipt followed by its
+children's, indented, three levels deep. The interactive `starlings` REPL
+(`/receipt [ID]`) and `starlings acp` (`/receipt [RECEIPT_ID]`) print that
+summary for the conversation's latest turn or one of its receipts.
 
 It prints a summary and exits non-zero if the receipt was altered, was signed
 by another key, or is not in canonical form. Without `--public-key` the

@@ -4171,7 +4171,10 @@ async fn dispatch_scoped_inner_with_fence(
             }
         }
         Syscall::SendMessage { agent_id, message } => match uuid::Uuid::parse_str(&agent_id) {
-            Ok(id) => match kernel.send_message(id, &message).await {
+            Ok(id) => match {
+                kernel.set_agent_principal(id, principal.map(Principal::label));
+                kernel.send_message(id, &message).await
+            } {
                 Ok(out) => SyscallReply::Message {
                     content: out.content,
                     tool_calls: out.tool_calls_made,
@@ -7316,6 +7319,7 @@ where
     // A bounded channel makes the socket writer the backpressure boundary:
     // provider/executor production cannot outrun a slow client without bound.
     let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(STREAM_EVENT_BUFFER_CAPACITY);
+    kernel.set_agent_principal(parsed_agent, principal.map(Principal::label));
     let run = kernel.send_message_stream_with_fence(
         parsed_agent,
         &message,

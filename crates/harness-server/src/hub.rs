@@ -719,6 +719,11 @@ impl ConversationHub {
             state
                 .turn_dry_run
                 .store(set_now, std::sync::atomic::Ordering::SeqCst);
+            // The receipts of this turn's runs name who asked for them.
+            kernel.set_agent_principal(
+                thread,
+                caller.principal.as_ref().map(|principal| principal.label()),
+            );
             turn
         };
         let frames = turn.subscribe(None);

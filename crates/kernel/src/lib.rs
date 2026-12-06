@@ -1333,6 +1333,12 @@ pub struct AgentKernelImpl {
     pending_user_questions: DashMap<AgentId, PendingUserQuestion>,
     /// Agents with a supervising orchestrator attached (see `supervisor.rs`).
     supervised_agents: dashmap::DashSet<AgentId>,
+    /// The agent that spawned each sub-agent and verifier (see
+    /// `supervisor.rs`); their receipts link to the spawner's run.
+    spawn_parents: DashMap<AgentId, AgentId>,
+    /// The authenticated caller each agent's runs are made for, as
+    /// `tenant/user` (see `receipt.rs`).
+    agent_principals: DashMap<AgentId, String>,
     /// Private workspaces of sub-agents spawned with `private_workspace`.
     workspace_forks: dashmap::DashMap<AgentId, crate::overlay::WorkspaceFork>,
     /// What the surface attached to each agent can answer (see
@@ -2048,6 +2054,8 @@ impl AgentKernelImpl {
             user_interactive: std::sync::atomic::AtomicBool::new(false),
             pending_user_questions: DashMap::new(),
             supervised_agents: dashmap::DashSet::new(),
+            spawn_parents: DashMap::new(),
+            agent_principals: DashMap::new(),
             workspace_forks: dashmap::DashMap::new(),
             agent_interaction: DashMap::new(),
             conversation_host: std::sync::OnceLock::new(),
@@ -4291,6 +4299,8 @@ impl AgentKernelImpl {
     ) -> Result<(), KernelError> {
         let mut failures = Vec::new();
         self.tool_vfs.revoke_agent(agent_id);
+        self.spawn_parents.remove(&agent_id);
+        self.agent_principals.remove(&agent_id);
         // A thread's session approval rules end with it.
         let rules = self.syscall_gate.clear_approval_rules(agent_id);
         if !rules.is_empty() {

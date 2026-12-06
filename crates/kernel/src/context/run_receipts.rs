@@ -49,7 +49,28 @@ pub(super) fn init_schema(conn: &Connection) -> Result<(), ContextError> {
              last_active_at TEXT NOT NULL
          );",
     )
+    .map_err(|error| ContextError::StorageError(error.to_string()))?;
+    // Index of the signed `parent_receipt_id`, so a parent run can list its
+    // children. Rows stored before the column existed have none.
+    crate::schema::add_column_if_missing(conn, "run_receipts", "parent_receipt_id", "TEXT")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_run_receipts_parent ON run_receipts(parent_receipt_id);",
+    )
     .map_err(|error| ContextError::StorageError(error.to_string()))
+}
+
+fn list_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReceiptListEntry> {
+    Ok(ReceiptListEntry {
+        receipt_id: row.get(0)?,
+        agent_id: row.get(1)?,
+        request_id: row.get(2)?,
+        sequence: row.get::<_, i64>(3)?.max(0) as u64,
+        started_at: row.get(4)?,
+        ended_at: row.get(5)?,
+        stop_reason: row.get(6)?,
+        key_id: row.get(7)?,
+        receipt_hash: row.get(8)?,
+    })
 }
 
 fn envelope(text: Option<String>) -> Option<Vec<u8>> {
@@ -182,8 +203,8 @@ impl SqliteContextManager {
         conn.execute(
             "INSERT INTO run_receipts
                  (receipt_id, agent_id, tenant_id, request_id, sequence, started_at,
-                  ended_at, stop_reason, key_id, receipt_hash, envelope_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  ended_at, stop_reason, key_id, receipt_hash, envelope_json, parent_receipt_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 signed.receipt.receipt_id,
                 agent.to_string(),
@@ -196,10 +217,31 @@ impl SqliteContextManager {
                 key_id,
                 signed.receipt_hash,
                 envelope,
+                signed.receipt.parent_receipt_id,
             ],
         )
         .map_err(failed)?;
         Ok(())
+    }
+
+    /// Receipts whose signed parent is `parent`, oldest first.
+    pub(crate) fn child_run_receipts(
+        &self,
+        parent: &str,
+    ) -> Result<Vec<ReceiptListEntry>, ContextError> {
+        let conn = self.locked_conn();
+        let mut statement = conn
+            .prepare(
+                "SELECT receipt_id, agent_id, request_id, sequence, started_at, ended_at,
+                        stop_reason, key_id, receipt_hash
+                 FROM run_receipts WHERE parent_receipt_id = ?1
+                 ORDER BY started_at, receipt_id LIMIT ?2",
+            )
+            .map_err(failed)?;
+        let rows = statement
+            .query_map(params![parent, MAX_LISTED_RECEIPTS], list_entry)
+            .map_err(failed)?;
+        rows.map(|row| row.map_err(failed)).collect()
     }
 
     pub(crate) fn run_receipt_for_request(
@@ -295,19 +337,7 @@ impl SqliteContextManager {
             )
             .map_err(failed)?;
         let rows = statement
-            .query_map(params![agent.to_string(), since, until, limit], |row| {
-                Ok(ReceiptListEntry {
-                    receipt_id: row.get(0)?,
-                    agent_id: row.get(1)?,
-                    request_id: row.get(2)?,
-                    sequence: row.get::<_, i64>(3)?.max(0) as u64,
-                    started_at: row.get(4)?,
-                    ended_at: row.get(5)?,
-                    stop_reason: row.get(6)?,
-                    key_id: row.get(7)?,
-                    receipt_hash: row.get(8)?,
-                })
-            })
+            .query_map(params![agent.to_string(), since, until, limit], list_entry)
             .map_err(failed)?;
         rows.map(|row| row.map_err(failed)).collect()
     }

@@ -450,6 +450,32 @@ fn compaction_line(
     }
 }
 
+/// `/receipt [RECEIPT_ID]` (REPL and ACP): the verified, readable receipt
+/// of the thread's latest run, or of one of its runs by id, followed by the
+/// runs of the sub-agents and verifiers it spawned.
+pub fn receipt_report(
+    kernel: &kernel::AgentKernelImpl,
+    thread: AgentId,
+    receipt: Option<&str>,
+) -> String {
+    let receipt = match receipt {
+        Some(id) => match kernel.receipt_agent(id) {
+            Ok(Some(owner)) if owner == thread => Ok(id.to_string()),
+            Ok(_) => return format!("Receipt {id} is not a run of this conversation.\n"),
+            Err(error) => Err(error),
+        },
+        None => match kernel.latest_receipt_id(thread) {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => return "This conversation has no receipts yet.\n".to_string(),
+            Err(error) => Err(error),
+        },
+    };
+    match receipt.and_then(|id| kernel.receipt_summary(&id)) {
+        Ok(summary) => summary,
+        Err(error) => format!("Receipt unavailable: {error}\n"),
+    }
+}
+
 /// Parse the REPL's `/compact [focus]`: `None` when `line` is not that
 /// command, otherwise the optional focus text.
 pub fn parse_compact(line: &str) -> Option<Option<String>> {

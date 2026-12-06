@@ -2292,3 +2292,34 @@ async fn skills_are_listed_and_switched_by_who_may_switch_them() {
         .iter()
         .any(|record| record.name == "release-notes"));
 }
+
+/// #480: a turn started by an authenticated tenant user is signed for that
+/// user: the receipt's principal is `tenant/user`. The operator's own turns
+/// name none.
+#[tokio::test]
+async fn a_turn_by_an_authenticated_user_names_them_in_its_receipt() {
+    let world = tenancy(writing_script).await;
+    let kernel = &world.server.kernel;
+    let verify = |receipt_id: &str| {
+        kernel::receipt::verify_receipt(
+            &kernel.export_receipt(receipt_id).unwrap(),
+            &[kernel.receipt_public_key().unwrap()],
+        )
+        .unwrap()
+        .receipt
+    };
+    let mut thread = world.owner_thread().await;
+    let outcome = write_the_note(&mut thread, TurnOptions::default()).await;
+    let receipt = verify(&outcome.receipt_id.expect("a direct turn writes a receipt"));
+    let tenant = receipt.tenant_id.clone().expect("a tenant agent");
+    assert_eq!(
+        receipt.principal,
+        Some(format!("{tenant}/{}", world.owner)),
+        "{receipt:?}"
+    );
+
+    let mut operator = world.server.thread().await;
+    let outcome = write_the_note(&mut operator, TurnOptions::default()).await;
+    let receipt = verify(&outcome.receipt_id.expect("a direct turn writes a receipt"));
+    assert_eq!(receipt.principal, None);
+}

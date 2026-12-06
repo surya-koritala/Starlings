@@ -200,6 +200,17 @@ async fn handle_slash(
             }
             true
         }
+        "/receipt" => {
+            print!(
+                "\x1b[90m{}\x1b[0m",
+                starlings_cli::session::receipt_report(
+                    kernel,
+                    thread,
+                    cmd.split_whitespace().nth(1)
+                )
+            );
+            true
+        }
         "/compact" => {
             if let Some(focus) = starlings_cli::session::parse_compact(cmd) {
                 let text = starlings_cli::session::run_compact(hub, thread, focus).await;
@@ -213,6 +224,10 @@ async fn handle_slash(
             println!("  /id          Show the conversation ID (resume with --conversation)");
             println!("  /history     List saved conversations");
             println!("  /usage       Show token usage and cost");
+            println!("  /receipt [ID]");
+            println!(
+                "               Show the signed receipt of the latest turn (or ID), with its sub-agents'"
+            );
             println!("  /compact [FOCUS]");
             println!(
                 "               Summarise older messages now (the exact text stays in the spill)"

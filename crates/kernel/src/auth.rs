@@ -435,6 +435,13 @@ pub struct Principal {
     pub credential: Option<CredentialIdentity>,
 }
 
+impl Principal {
+    /// `<tenant>/<user>`: how audit records and receipts name the principal.
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.tenant_id, self.user_id)
+    }
+}
+
 /// Authentication / tenancy system. Holds identity in memory; the kernel
 /// persists + rehydrates it through the single SQLite handle.
 #[derive(Default)]

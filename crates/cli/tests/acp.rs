@@ -569,10 +569,28 @@ async fn slash_commands_list_rewind_undo_and_dry_run_without_reaching_the_model(
             "undo",
             "dry-run",
             "skills",
+            "receipt",
             "skill"
         ]
     );
     assert!(note.exists());
+
+    // The latest turn's receipt, verified, in readable form.
+    let (_, seen) = client
+        .call("session/prompt", prompt(&session, "/receipt"))
+        .await;
+    let receipt = text_of(&seen, "agent_message_chunk");
+    assert!(receipt.starts_with("receipt   "), "{receipt}");
+    assert!(receipt.contains("allowed       write_file"), "{receipt}");
+    assert!(
+        receipt.contains("files     1 changed\n  notes.txt"),
+        "{receipt}"
+    );
+    assert!(receipt.contains("signature valid"), "{receipt}");
+    let (_, seen) = client
+        .call("session/prompt", prompt(&session, "/receipt not-a-receipt"))
+        .await;
+    assert!(text_of(&seen, "agent_message_chunk").contains("not a run of this conversation"));
 
     let (_, seen) = client
         .call("session/prompt", prompt(&session, "/checkpoints"))

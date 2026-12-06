@@ -83,6 +83,11 @@ pub const COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("skills", "List the skills that apply to this session", None),
     (
+        "receipt",
+        "Show the verified receipt of the latest turn, with its sub-agents' and verifiers'",
+        Some("[RECEIPT_ID]"),
+    ),
+    (
         "skill",
         "Enable or disable a skill",
         Some("enable|disable NAME [SCOPE]"),
@@ -748,6 +753,9 @@ impl Shared {
                 } else {
                     "Dry run off.\n".into()
                 }
+            }
+            "receipt" if rest.len() <= 1 => {
+                crate::session::receipt_report(&self.kernel, thread, rest.first().copied())
             }
             "skills" if rest.is_empty() => match self.hub.thread_skills(thread).await {
                 Ok(skills) => render_skills(&skills),
