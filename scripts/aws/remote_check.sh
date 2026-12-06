@@ -3,7 +3,7 @@
 # Default command: cargo fmt --check, clippy -D warnings, workspace tests (the CI set).
 set -euo pipefail
 W=$(cd "$1" && pwd); NAME=$(basename "$W"); shift || true
-CMD=${*:-"cargo fmt --all -- --check && cargo clippy --workspace --exclude tauri-app --all-targets -- -D warnings && cargo test --workspace --exclude tauri-app --locked --no-fail-fast"}
+CMD=${*:-"cargo fmt --all -- --check && RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --exclude tauri-app --no-deps --locked && cargo clippy --workspace --exclude tauri-app --all-targets -- -D warnings && cargo test --workspace --exclude tauri-app --locked --no-fail-fast"}
 export AWS_PROFILE=${STARLINGS_AWS_PROFILE:-glyd} AWS_DEFAULT_REGION=${STARLINGS_AWS_REGION:-us-east-1}
 IP=$(aws ec2 describe-instances --filters Name=tag:Project,Values=starlings-ci Name=tag:Role,Values=build \
   Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
