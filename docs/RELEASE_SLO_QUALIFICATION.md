@@ -73,6 +73,66 @@ denominators. Every alert firing must be listed with its bounded name, severity,
 UTC firing time, and UTC resolution time. An unresolved alert blocks
 eligibility.
 
+## Produce the observation
+
+[`scripts/slo_observation.py`](../scripts/slo_observation.py) writes
+`slo-observation.json` from the target deployment's Prometheus (telemetry
+contract v2, see [OBSERVABILITY.md](OBSERVABILITY.md#release-sli-sources-contract-v2))
+and Alertmanager. Run it on a host that can reach both, after the window has
+closed:
+
+```bash
+python3 scripts/slo_observation.py \
+  --prometheus http://127.0.0.1:9091 --alertmanager http://127.0.0.1:9093 \
+  --window-start 2026-06-01T00:00:00Z --window-end 2026-07-01T00:00:00Z \
+  --release-candidate v0.4.0-rc.1 --commit "$RC_COMMIT" \
+  --environment-id target-linux-rootless-1 \
+  --hardware 8cpu-32g-nvme --provider ollama --model llama3.2 \
+  --config /srv/starlings-slo/frozen/config.toml \
+  --workload-manifest /srv/starlings-slo/frozen/slo-workload.toml \
+  --live-provider-evidence /evidence/provider-ollama.json \
+  --game-day /evidence/game-day.json \
+  --restore-drill /srv/starlings-slo/evidence/restore-drill.json \
+  --pin-log /srv/starlings-slo/evidence/pin-log.jsonl \
+  --output /evidence/slo-observation.json
+```
+
+- Every count is a Prometheus `increase()` over its window, so process
+  restarts (counter resets) are handled. The 30-day SLIs use the whole window;
+  the 24-hour SLIs use the 24 hours ending at `--day-end` (default: the window
+  end), which must lie inside the window.
+- Syscall latency is the p95 of `starlings_request_class_duration_seconds`
+  for `class="control"` and `class="agent"`, excluding `rejected` requests.
+  LLM `policy_quota_rejected` is the increase of
+  `starlings_quota_denied_total{dimension="requests"}`; tool
+  `policy_quota_rejected` is the tool subsystem's `rejected` outcome.
+- `alert_firings` is rebuilt from Prometheus' `ALERTS{alertstate="firing"}`
+  history for the whole window (one-minute resolution) and cross-checked
+  against Alertmanager's active alerts. A firing still active at the window
+  end is written with `resolved_at: null`, printed as `UNRESOLVED ALERT`, and
+  the producer exits 2; the evaluator then reports `unresolved_alerts`. The
+  checked-in rules' `page` and `ticket` severities are reported as `critical`
+  and `warning`; any other severity fails the export.
+- `configuration_sha256` and `dataset_sha256` are the SHA-256 of the exact
+  frozen config and workload-manifest files, so anyone holding the files can
+  recompute them.
+- `llm_success.live_provider_evidence_sha256` is the digest of the given
+  `provider-<id>.json`, which must report `"status": "passed"`;
+  `tenant_isolation.game_day_evidence_sha256` is the digest of the exact
+  `game-day.json` bytes. Without `--game-day` or `--restore-drill` the
+  corresponding SLI is written as not completed.
+- `--pin-log` checks that the deployment reported the RC commit, and only it,
+  at least every two hours across the window; a different commit fails the
+  export because a code change restarts the window.
+- A missing source fails loudly: the deployment must export contract v2 for
+  the whole window, and a family with no samples or a latency class without
+  requests is an error, never a zero.
+
+`python3 scripts/slo_observation.py --validate` builds a schema-complete,
+zero-filled observation and runs it through this evaluator's own schema check;
+`scripts/tests/test_slo_observation.py` locks a generated observation to
+`_validate_observation` and proves that an unknown key is rejected.
+
 ## Run and interpret
 
 Dispatch `Release candidate SLO qualification` from the exact existing

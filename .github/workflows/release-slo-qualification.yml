@@ -48,7 +48,9 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Validate checked-in SLO contract
-        run: python3 scripts/release_slo_qualification.py --validate
+        run: |
+          python3 scripts/release_slo_qualification.py --validate
+          python3 scripts/slo_observation.py --validate
       - name: Bind the release-candidate tag to this exact commit
         run: |
           [[ "$STARLINGS_RELEASE_CANDIDATE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
