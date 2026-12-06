@@ -299,7 +299,7 @@ pub enum TurnItem {
         step_id: String,
         /// Role.
         role: String,
-        /// `completed`, `failed`, … as the orchestrator reports it.
+        /// `done`, `failed`, `blocked`, `timeout` or `budget_exhausted`.
         status: String,
         /// Its summary.
         summary: String,

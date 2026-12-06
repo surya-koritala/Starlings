@@ -11,9 +11,9 @@
 //! exact, single-use approval any other surface gives.
 //!
 //! All ACP wire types live in [`schema`](crate::acp::schema), which names the specification
-//! version it targets. The agent has been exercised only against the
-//! in-process client in `crates/cli/tests/acp.rs`; it has not been validated
-//! against a real ACP client.
+//! version it targets. The agent is exercised by the in-process client in
+//! `crates/cli/tests/acp.rs` and by acpx, a published ACP client
+//! (`scripts/acp_client_check.py`).
 
 pub mod schema;
 
@@ -39,7 +39,7 @@ use schema::{
     PermissionOption, PermissionOptionKind, PermissionOutcome, PermissionToolCall, PlanEntry,
     PromptCapabilities, PromptParams, PromptResult, RequestPermissionParams,
     RequestPermissionResult, RpcError, SessionNotification, SessionUpdate, ToolCallContent,
-    ToolCallStatus, ToolKind, OPTION_ALLOW, OPTION_REJECT, PROTOCOL_VERSION,
+    ToolCallStatus, ToolKind, OPTION_ALLOW, OPTION_ALLOW_SESSION, OPTION_REJECT, PROTOCOL_VERSION,
 };
 
 /// Longest line accepted from the client.
@@ -411,6 +411,15 @@ impl Shared {
         request: ServerRequest,
         report: Option<Report>,
     ) {
+        // A rule the thread's own call may be approved with for the session.
+        let session_rule = match &request.body {
+            ServerRequestBody::ToolApproval {
+                origin: None,
+                session_rule,
+                ..
+            } => session_rule.clone(),
+            _ => None,
+        };
         let (tool_call, is_plan) = match &request.body {
             ServerRequestBody::ToolApproval {
                 call_id,
@@ -468,25 +477,31 @@ impl Shared {
                 return;
             }
         };
+        let mut options = vec![PermissionOption {
+            option_id: OPTION_ALLOW,
+            name: if is_plan {
+                "Approve the plan"
+            } else {
+                "Allow once"
+            },
+            kind: PermissionOptionKind::AllowOnce,
+        }];
+        if session_rule.is_some() {
+            options.push(PermissionOption {
+                option_id: OPTION_ALLOW_SESSION,
+                name: "Allow for this session",
+                kind: PermissionOptionKind::AllowAlways,
+            });
+        }
+        options.push(PermissionOption {
+            option_id: OPTION_REJECT,
+            name: if is_plan { "Reject the plan" } else { "Reject" },
+            kind: PermissionOptionKind::RejectOnce,
+        });
         let permission = RequestPermissionParams {
             session_id,
             tool_call,
-            options: vec![
-                PermissionOption {
-                    option_id: OPTION_ALLOW,
-                    name: if is_plan {
-                        "Approve the plan"
-                    } else {
-                        "Allow once"
-                    },
-                    kind: PermissionOptionKind::AllowOnce,
-                },
-                PermissionOption {
-                    option_id: OPTION_REJECT,
-                    name: if is_plan { "Reject the plan" } else { "Reject" },
-                    kind: PermissionOptionKind::RejectOnce,
-                },
-            ],
+            options,
         };
         let outcome = match serde_json::to_value(permission) {
             Ok(value) => self
@@ -497,13 +512,18 @@ impl Shared {
                 .map(|result| result.outcome),
             Err(_) => None,
         };
-        let allowed = matches!(
-            &outcome,
-            Some(PermissionOutcome::Selected { option_id }) if option_id == OPTION_ALLOW
-        );
-        let answer = match (is_plan, allowed) {
-            (_, true) => ServerRequestAnswer::Approve,
-            (false, false) => ServerRequestAnswer::Deny {
+        let chosen = match &outcome {
+            Some(PermissionOutcome::Selected { option_id }) => option_id.as_str(),
+            _ => "",
+        };
+        let session = session_rule.filter(|_| chosen == OPTION_ALLOW_SESSION);
+        let answer = match (is_plan, chosen == OPTION_ALLOW, session) {
+            (_, true, _) => ServerRequestAnswer::Approve,
+            (false, false, Some(offer)) => ServerRequestAnswer::ApproveSession {
+                rule: crate::session::session_rule_request(&offer, ""),
+                approved_by: String::new(),
+            },
+            (false, false, None) => ServerRequestAnswer::Deny {
                 reason: Some(
                     match outcome {
                         Some(PermissionOutcome::Selected { .. }) => "the user rejected the call",
@@ -515,8 +535,8 @@ impl Shared {
             },
             // A cancelled prompt leaves the plan waiting; its turn is being
             // interrupted and the run stays saved.
-            (true, false) if outcome == Some(PermissionOutcome::Cancelled) => return,
-            (true, false) => ServerRequestAnswer::Reject,
+            (true, false, _) if outcome == Some(PermissionOutcome::Cancelled) => return,
+            (true, false, _) => ServerRequestAnswer::Reject,
         };
         // A request that was resolved meanwhile (timeout, interrupt) refuses
         // the answer; there is nothing more to do then.
@@ -565,6 +585,8 @@ impl Shared {
             session.turn = Some(turn.turn_id().to_string());
         }
         let mut streamed = false;
+        // Sub-agent tool call id by plan step, while the sub-agent runs.
+        let mut subagents: HashMap<String, String> = HashMap::new();
         let mut report: Option<Report> = None;
         let mut failure: Option<String> = None;
         while let Some(event) = turn.next().await {
@@ -661,6 +683,52 @@ impl Shared {
                     report = serde_json::from_value(value).ok();
                     if !entries.is_empty() {
                         self.update(&session_id, SessionUpdate::Plan { entries });
+                    }
+                }
+                // A sub-agent is shown as a tool call of kind `think` that
+                // lasts as long as it runs.
+                TurnItem::SubagentStarted {
+                    step_id,
+                    role,
+                    agent_id,
+                    read_only,
+                } => {
+                    let tool_call_id = format!("subagent-{agent_id}");
+                    subagents.insert(step_id.clone(), tool_call_id.clone());
+                    self.update(
+                        &session_id,
+                        SessionUpdate::ToolCall {
+                            tool_call_id,
+                            title: format!("{role} sub-agent on step {step_id}"),
+                            kind: ToolKind::Think,
+                            status: ToolCallStatus::InProgress,
+                            raw_input: Some(json!({
+                                "step": step_id, "role": role, "read_only": read_only,
+                            })),
+                        },
+                    );
+                }
+                TurnItem::SubagentFinished {
+                    step_id,
+                    status,
+                    summary,
+                    ..
+                } => {
+                    if let Some(tool_call_id) = subagents.remove(&step_id) {
+                        self.update(
+                            &session_id,
+                            SessionUpdate::ToolCallUpdate {
+                                tool_call_id,
+                                status: if status == "done" {
+                                    ToolCallStatus::Completed
+                                } else {
+                                    ToolCallStatus::Failed
+                                },
+                                content: vec![ToolCallContent::Content {
+                                    content: ContentBlock::text(format!("{status}: {summary}")),
+                                }],
+                            },
+                        );
                     }
                 }
                 TurnItem::Error { message, .. } => failure = Some(message),

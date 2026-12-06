@@ -9,14 +9,16 @@
 //! text, and verify by re-reading.
 //!
 //! Requirements, all checked at run time; when one is missing the test
-//! prints the reason and returns:
+//! prints the reason and returns (or fails, with
+//! `STARLINGS_REQUIRE_DESKTOP_TESTS` set, as in CI):
 //!
 //! * the helper binary — `cargo build -p starlings-resources --features
 //!   desktop` (or `STARLINGS_DESKTOP_HELPER`);
 //! * `Xvfb` and `dbus-daemon` on `PATH`;
 //! * the AT-SPI bus and registry (`at-spi2-core`);
 //! * a Python with PyGObject and GTK 3 (`python3-gi`, `gir1.2-gtk-3.0`),
-//!   plus the ATK bridge (`libatk-adaptor` / `libatk-bridge2.0-0`).
+//!   plus the ATK bridge (`libatk-adaptor` / `libatk-bridge2.0-0`);
+//! * for the canvas test, PyGObject's cairo support (`python3-gi-cairo`).
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -31,8 +33,23 @@ use kernel::AgentKernelImpl;
 use crate::browser_control::{agent_config, call, ref_of};
 use crate::desktop_control::kernel_allowing_desktop;
 
-const APP_NAME: &str = "kestrel-notes";
-const APP: &str = r#"
+/// A GTK 3 test application: its program name, window title and source,
+/// and a Python statement that fails when a module it needs is missing.
+struct TestApp {
+    name: &'static str,
+    title: &'static str,
+    source: &'static str,
+    needs: Option<(&'static str, &'static str)>,
+}
+
+const NOTES: TestApp = TestApp {
+    name: "kestrel-notes",
+    title: "Kestrel Notes",
+    source: NOTES_APP,
+    needs: None,
+};
+
+const NOTES_APP: &str = r#"
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib
@@ -51,6 +68,44 @@ def wiped(_b):
 btn = Gtk.Button(label="Increment"); btn.connect("clicked", clicked)
 wipe = Gtk.Button(label="Delete everything"); wipe.connect("clicked", wiped)
 for x in (entry, secret, btn, wipe, label): box.add(x)
+w.add(box); w.connect("destroy", Gtk.main_quit); w.show_all(); Gtk.main()
+"#;
+
+/// A canvas-style application: two squares drawn on a drawing area, which
+/// the accessibility tree shows as one unnamed element. A click on the
+/// canvas is reported in a label.
+const CANVAS: TestApp = TestApp {
+    name: "kestrel-canvas",
+    title: "Kestrel Canvas",
+    source: CANVAS_APP,
+    needs: Some((
+        "import gi; gi.require_foreign('cairo')",
+        "PyGObject has no cairo support (python3-gi-cairo)",
+    )),
+};
+
+const CANVAS_APP: &str = r#"
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+GLib.set_prgname("kestrel-canvas")
+SHAPES = {"red": (40, 30, (1, 0, 0)), "blue": (200, 30, (0, 0, 1))}
+w = Gtk.Window(title="Kestrel Canvas")
+w.set_default_size(360, 260)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+area = Gtk.DrawingArea(); area.set_size_request(320, 140)
+label = Gtk.Label(label="clicked: none")
+def draw(_area, cr):
+    cr.set_source_rgb(1, 1, 1); cr.paint()
+    for x, y, rgb in SHAPES.values():
+        cr.set_source_rgb(*rgb); cr.rectangle(x, y, 60, 60); cr.fill()
+def pressed(_area, event):
+    hit = [n for n, (x, y, _) in SHAPES.items() if x <= event.x < x + 60 and y <= event.y < y + 60]
+    label.set_text("clicked: " + (hit[0] if hit else "background"))
+area.connect("draw", draw)
+area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+area.connect("button-press-event", pressed)
+box.add(area); box.add(label)
 w.add(box); w.connect("destroy", Gtk.main_quit); w.show_all(); Gtk.main()
 "#;
 
@@ -101,9 +156,29 @@ struct Rig {
     _directory: PathBuf,
 }
 
-/// Start the isolated session and the test application, or print why not.
+fn settings_for(app: &TestApp) -> DesktopSettings {
+    DesktopSettings {
+        enabled: true,
+        session: DesktopSessionMode::Isolated,
+        allowed_apps: vec![app.name.into()],
+        raw_input: true,
+        ..DesktopSettings::default()
+    }
+}
+
+/// Start the isolated session and the notes application, or print why not.
 async fn rig(test: &str) -> Option<Rig> {
+    rig_with(test, &NOTES).await
+}
+
+/// Start the isolated session and `app`, or print why not.
+async fn rig_with(test: &str, app_spec: &TestApp) -> Option<Rig> {
     let skip = |reason: &str| {
+        // CI sets this so that a missing requirement fails the job instead
+        // of passing it with nothing tested.
+        if std::env::var_os("STARLINGS_REQUIRE_DESKTOP_TESTS").is_some() {
+            panic!("{test} could not run: {reason}");
+        }
         eprintln!("SKIPPED {test}: {reason}");
         None
     };
@@ -120,16 +195,21 @@ async fn rig(test: &str) -> Option<Rig> {
     let Some(python) = python() else {
         return skip("no Python with PyGObject and GTK 3 was found");
     };
+    if let Some((check, missing)) = app_spec.needs {
+        let found = std::process::Command::new(python)
+            .args(["-c", check])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !found {
+            return skip(missing);
+        }
+    }
 
     let launcher = Arc::new(HelperLauncher::new(Some(helper)));
     let kernel = kernel_allowing_desktop();
-    kernel.configure_desktop(DesktopSettings {
-        enabled: true,
-        session: DesktopSessionMode::Isolated,
-        allowed_apps: vec![APP_NAME.into()],
-        raw_input: true,
-        ..DesktopSettings::default()
-    });
+    kernel.configure_desktop(settings_for(app_spec));
     kernel.install_desktop_driver(launcher.clone());
     // Deliberately unattended: an isolated session is what such a run may use.
     kernel.set_desktop_attended(false);
@@ -152,7 +232,7 @@ async fn rig(test: &str) -> Option<Rig> {
     let directory = std::env::temp_dir().join(format!("starlings-atspi-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
     let script = directory.join("app.py");
-    std::fs::write(&script, APP).unwrap();
+    std::fs::write(&script, app_spec.source).unwrap();
     let mut app = tokio::process::Command::new(python)
         .arg(&script)
         .env_remove("WAYLAND_DISPLAY")
@@ -181,7 +261,7 @@ async fn rig(test: &str) -> Option<Rig> {
             .as_array()
             .unwrap()
             .iter()
-            .find(|window| window["title"] == "Kestrel Notes")
+            .find(|window| window["title"] == app_spec.title)
             .map(|window| window["window"].as_str().unwrap().to_string());
         if window.is_some() || app.try_wait().ok().flatten().is_some() {
             break;
@@ -255,7 +335,7 @@ async fn a_real_application_is_listed_read_and_driven_through_accessibility() {
     assert_eq!(apps["trust"], UNTRUSTED_SCREEN_CONTENT);
     let listed = apps["windows"].as_array().unwrap();
     assert_eq!(listed.len(), 1, "{apps}");
-    assert_eq!(listed[0]["app"], APP_NAME);
+    assert_eq!(listed[0]["app"], NOTES.name);
     assert_eq!(listed[0]["role"], "frame");
     assert!(listed[0]["pid"].as_u64().unwrap() > 0);
     assert!(listed[0]["width"].as_u64().unwrap() > 0);
@@ -264,7 +344,7 @@ async fn a_real_application_is_listed_read_and_driven_through_accessibility() {
     let tree = rig.tree().await;
     let outline = tree["outline"].as_str().unwrap();
     println!("{outline}");
-    assert_eq!(tree["app"], APP_NAME);
+    assert_eq!(tree["app"], NOTES.name);
     let increment = ref_of(&tree, "push button", "Increment");
     let note = ref_of(&tree, "text", "Note");
     let secret = ref_of(&tree, "password text", "Secret");
@@ -281,7 +361,7 @@ async fn a_real_application_is_listed_read_and_driven_through_accessibility() {
     .await
     .unwrap();
     assert_eq!(pressed["action_class"], "input");
-    assert_eq!(pressed["element"]["app"], APP_NAME);
+    assert_eq!(pressed["element"]["app"], NOTES.name);
     assert_eq!(pressed["element"]["name"], "Increment");
     let tree = rig.tree_with("count: 1").await;
     // Refs of elements that still exist are unchanged.
@@ -533,4 +613,189 @@ async fn the_real_helper_refuses_to_run_without_a_token_and_a_wrong_one() {
         .expect("the helper exits after refusing")
         .unwrap();
     assert!(!status.success());
+}
+
+/// A stand-in for a vision grounding model behind an OpenAI-compatible
+/// endpoint. It reads the screenshot it is sent and answers, in pixels, the
+/// box of the colour named in the instruction ("red" or "blue"), so the
+/// coordinates come from the real X screenshot, not from the test.
+struct ColourModel;
+
+impl ColourModel {
+    /// Every string in a JSON value.
+    fn strings(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| Self::strings(v, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|v| Self::strings(v, out)),
+            _ => {}
+        }
+    }
+
+    /// The bounding box `(x, y, w, h)` of the pixels close to `rgb`.
+    fn find(png: &[u8], rgb: [u8; 3]) -> Option<(u32, u32, u32, u32)> {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .ok()?;
+        let mut pixels = vec![0; reader.output_buffer_size()?];
+        let info = reader.next_frame(&mut pixels).ok()?;
+        let samples = info.color_type.samples();
+        let (mut low, mut high) = ((u32::MAX, u32::MAX), (0, 0));
+        for y in 0..info.height {
+            for x in 0..info.width {
+                let at = y as usize * info.line_size + x as usize * samples;
+                let close = (0..3).all(|c| pixels[at + c].abs_diff(rgb[c]) < 60);
+                if close {
+                    low = (low.0.min(x), low.1.min(y));
+                    high = (high.0.max(x), high.1.max(y));
+                }
+            }
+        }
+        (low.0 != u32::MAX).then(|| (low.0, low.1, high.0 - low.0 + 1, high.1 - low.1 + 1))
+    }
+}
+
+impl wiremock::Respond for ColourModel {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        use base64::Engine;
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let mut strings = Vec::new();
+        Self::strings(&body, &mut strings);
+        let instruction = strings
+            .iter()
+            .find_map(|text| text.split("Locate: ").nth(1))
+            .map(|rest| rest.lines().next().unwrap_or("").to_lowercase())
+            .unwrap_or_default();
+        let png = strings
+            .iter()
+            .find_map(|text| text.strip_prefix("data:image/png;base64,"))
+            .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+            .unwrap_or_default();
+        let colour = if instruction.contains("red") {
+            [255, 0, 0]
+        } else {
+            [0, 0, 255]
+        };
+        let candidates: Vec<serde_json::Value> = ColourModel::find(&png, colour)
+            .map(|(x, y, w, h)| {
+                serde_json::json!({"x": x, "y": y, "w": w, "h": h,
+                                   "confidence": 0.9, "label": instruction})
+            })
+            .into_iter()
+            .collect();
+        let content = serde_json::json!({"units": "pixels", "candidates": candidates});
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": content.to_string()},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 40, "total_tokens": 940}
+        }))
+    }
+}
+
+/// #485: a canvas-style task completed with vision. The squares are pixels
+/// the accessibility tree does not name; `ui_locate` sends the real
+/// screenshot to the grounding model through the connector, the click at
+/// the returned point lands on no named element, so it stops for approval
+/// and nothing is sent until the exact click is approved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canvas_task_completes_with_vision_and_the_unresolved_click_waits_for_approval() {
+    use kernel::connector::CapabilityOverrides;
+    use kernel::desktop::{CoordinateFormat, GroundingSettings};
+    use wiremock::matchers::{method, path};
+
+    let test = "a_canvas_task_completes_with_vision_and_the_unresolved_click_waits_for_approval";
+    let Some(rig) = rig_with(test, &CANVAS).await else {
+        return;
+    };
+    let (kernel, agent) = (&rig.kernel, rig.agent);
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ColourModel)
+        .mount(&server)
+        .await;
+    let grounder: String = "grounder".into();
+    kernel.connector.set_capability_overrides(
+        &grounder,
+        CapabilityOverrides {
+            vision: Some(true),
+            ..CapabilityOverrides::default()
+        },
+    );
+    kernel
+        .register_provider(Arc::new(
+            adapters::openai_compatible::OpenAiCompatibleAdapter::new(
+                format!("{}/v1", server.uri()),
+                "colour-finder",
+            )
+            .with_id("grounder"),
+        ))
+        .unwrap();
+    kernel.configure_desktop(DesktopSettings {
+        grounding: GroundingSettings {
+            provider: Some(grounder),
+            model: Some("colour-finder".into()),
+            coordinate_format: CoordinateFormat::Pixels,
+            ..GroundingSettings::default()
+        },
+        ..settings_for(&CANVAS)
+    });
+
+    // The tree names the label, not the shapes.
+    let tree = rig.tree_with("clicked: none").await;
+    let outline = tree["outline"].as_str().unwrap();
+    assert!(!outline.contains("red"), "{outline}");
+
+    let located = call(
+        kernel,
+        agent,
+        "ui_locate",
+        serde_json::json!({"window": rig.window, "instruction": "the red square"}),
+    )
+    .await
+    .expect("ui_locate");
+    let red = located["candidates"][0].clone();
+    assert_eq!(red["resolved"], false, "{located}");
+    let (x, y) = (red["x"].as_i64().unwrap(), red["y"].as_i64().unwrap());
+    // The red square is drawn at 40,30 60x60 on the canvas at the window's
+    // top-left corner: its centre is 70,60.
+    assert!((x - 70).abs() <= 3 && (y - 60).abs() <= 3, "{located}");
+    let sent: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(sent.len(), 1, "one grounding request, no calibration");
+    assert!(String::from_utf8_lossy(&sent[0].body).contains("data:image/png;base64,"));
+
+    call(
+        kernel,
+        agent,
+        "ui_focus",
+        serde_json::json!({"window": rig.window}),
+    )
+    .await
+    .expect("ui_focus");
+    let click = serde_json::json!({"window": rig.window, "x": x, "y": y});
+    let preview = kernel
+        .desktop_action_preview(agent, "ui_click_at", &click)
+        .unwrap();
+    assert_eq!(preview["rule"], "desktop.raw.unresolved", "{preview}");
+    assert_eq!(preview["element"]["resolved"], false);
+    let denied = call(kernel, agent, "ui_click_at", click.clone())
+        .await
+        .unwrap_err();
+    assert!(denied.contains("requires User approval"), "{denied}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.tree_with("clicked: none").await;
+
+    kernel
+        .approve_tool_call(agent, "ui_click_at", &click, ApprovalPolicy::User)
+        .unwrap();
+    let clicked = call(kernel, agent, "ui_click_at", click).await.unwrap();
+    assert_eq!(clicked["approval"], "user", "{clicked}");
+    rig.tree_with("clicked: red").await;
+    rig.finish().await;
 }

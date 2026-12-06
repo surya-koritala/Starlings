@@ -288,12 +288,15 @@ replacement server.
 The desktop and TUI use separate authenticated public-wire connections for
 ordinary operator calls, one active ordered message stream, and exact-request
 cancellation. A live stream therefore cannot hold the operator snapshot path or
-the connection needed to cancel itself. Both freeze the request and agent
-identifiers and never retry a lost mutation. More specifically, the desktop UI
-freezes the request and agent identifiers for cancellation, and the TUI retains
-the same pair in its render-free state model.
+the connection needed to cancel itself. Both freeze the identifiers of what
+they stop and never retry a lost mutation. More specifically, the desktop chat
+view runs conversation turns (`start_turn`) on the stream connection,
+freezes the thread and turn identifiers for `interrupt_turn` and
+`steer_turn`, and answers a turn's server requests by request id on the
+control connection while the turn waits; the TUI retains the request and
+agent pair in its render-free state model.
 
-The desktop forwards bounded public stream events through a Tauri channel. The
+The desktop forwards the turn's items through a Tauri channel. The
 TUI generates an opaque request id, admits only one active turn, and forwards
 events through a 256-entry UI queue. If that projection queue fills, it counts
 omitted live events instead of growing without bound; the terminal result still
