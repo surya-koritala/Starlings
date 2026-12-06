@@ -83,6 +83,11 @@ pub const COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("skills", "List the skills that apply to this session", None),
     (
+        "receipt",
+        "Show the verified receipt of the latest turn, with its sub-agents' and verifiers'",
+        Some("[RECEIPT_ID]"),
+    ),
+    (
         "skill",
         "Enable or disable a skill",
         Some("enable|disable NAME [SCOPE]"),
@@ -167,7 +172,7 @@ pub fn tool_kind(name: &str) -> ToolKind {
         "write_file" | "edit_file" | "create_file" | "apply_patch" | "todo_write"
         | "memory_store" | "git_commit" => ToolKind::Edit,
         "delete_file" => ToolKind::Delete,
-        "grep" | "glob" | "web_search" | "discover_agents" => ToolKind::Search,
+        "grep" | "glob" | "web_search" | "discover_agents" | "tool_search" => ToolKind::Search,
         "run_command" => ToolKind::Execute,
         "web_fetch" | "browse_url" | "http_get" => ToolKind::Fetch,
         "ask_user" => ToolKind::Think,
@@ -748,6 +753,9 @@ impl Shared {
                 } else {
                     "Dry run off.\n".into()
                 }
+            }
+            "receipt" if rest.len() <= 1 => {
+                crate::session::receipt_report(&self.kernel, thread, rest.first().copied())
             }
             "skills" if rest.is_empty() => match self.hub.thread_skills(thread).await {
                 Ok(skills) => render_skills(&skills),

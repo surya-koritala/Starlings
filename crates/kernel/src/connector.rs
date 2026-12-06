@@ -2463,7 +2463,12 @@ impl AgentConnectorImpl {
                 request.tool_settings.max_offered_tools,
                 &request.tool_settings.core_tools,
             );
-            let more_tools_note = crate::function_calling::render_more_tools_note(&hidden);
+            let more_tools_note = crate::function_calling::render_more_tools_note(
+                &hidden,
+                offered
+                    .iter()
+                    .any(|tool| tool.name == crate::tools::TOOL_SEARCH),
+            );
             let envelope_key = format!("{}/{model_id}", adapter.id());
             let mut dialect = if self.strict_envelopes.contains_key(&envelope_key) {
                 crate::function_calling::EnvelopeDialect::Strict
@@ -3129,7 +3134,12 @@ impl LlmSession for ResilientSession {
             }
             Some(ToolCallTier::Native) | None => String::new(),
         };
-        prompt.push_str(&crate::function_calling::render_more_tools_note(&hidden));
+        prompt.push_str(&crate::function_calling::render_more_tools_note(
+            &hidden,
+            offered
+                .iter()
+                .any(|tool| tool.name == crate::tools::TOOL_SEARCH),
+        ));
         if prompt.is_empty() {
             return 0;
         }

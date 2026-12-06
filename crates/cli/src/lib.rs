@@ -110,7 +110,7 @@ pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
     )
     .with(
         Feature::Receipts,
-        Support::Unsupported("receipts are listed and verified with `starlingsctl receipts`; the REPL does not print them"),
+        Support::Partial("`/receipt [ID]` in the interactive REPL shows a turn's verified receipt with its sub-agents' and verifiers'; a headless run reports the receipt id with `--output json`; listing and offline verification are `starlingsctl receipt`"),
     )
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
     .with(
@@ -168,10 +168,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
         Feature::MemoryCommands,
         Support::Unsupported("ACP has no memory operations; use `starlingsctl memory`"),
     )
-    .with(
-        Feature::Receipts,
-        Support::Unsupported("ACP has no receipt operations; use `starlingsctl receipts`"),
-    )
+    .with(Feature::Receipts, Support::Supported)
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
     .with(Feature::Rewind, Support::Supported)
     .with(Feature::DryRun, Support::Supported)

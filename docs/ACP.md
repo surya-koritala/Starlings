@@ -50,6 +50,7 @@ message; it never reaches the model.
 | `/undo [--force]` | Undoes the last changing step. |
 | `/dry-run [on\|off]` | Following prompts run in dry-run mode: changing tool calls are judged, not executed. |
 | `/skills` | Lists the skills that apply to the session. |
+| `/receipt [RECEIPT_ID]` | Shows the verified receipt of the latest turn (or of one of the session's runs) in readable form, followed by the receipts of the sub-agents and verifiers it spawned. |
 | `/skill enable\|disable NAME [SCOPE]` | Switches one of them. |
 
 Any other prompt that starts with `/` goes to the agent unchanged.

@@ -4298,16 +4298,19 @@ async fn dispatch_scoped_inner_with_fence(
             }
         }
         Syscall::SendMessage { agent_id, message } => match uuid::Uuid::parse_str(&agent_id) {
-            Ok(id) => match kernel.send_message(id, &message).await {
-                Ok(out) => SyscallReply::Message {
-                    content: out.content,
-                    tool_calls: out.tool_calls_made,
-                    tokens: out.tokens_used,
-                },
-                Err(e) => SyscallReply::Error {
-                    message: e.to_string(),
-                },
-            },
+            Ok(id) => {
+                kernel.set_agent_principal(id, principal.map(Principal::label));
+                match kernel.send_message(id, &message).await {
+                    Ok(out) => SyscallReply::Message {
+                        content: out.content,
+                        tool_calls: out.tool_calls_made,
+                        tokens: out.tokens_used,
+                    },
+                    Err(e) => SyscallReply::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             Err(_) => SyscallReply::Error {
                 message: format!("invalid agent id: {agent_id}"),
             },
@@ -7460,6 +7463,7 @@ where
     // A bounded channel makes the socket writer the backpressure boundary:
     // provider/executor production cannot outrun a slow client without bound.
     let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(STREAM_EVENT_BUFFER_CAPACITY);
+    kernel.set_agent_principal(parsed_agent, principal.map(Principal::label));
     let run = kernel.send_message_stream_with_fence(
         parsed_agent,
         &message,
@@ -7829,13 +7833,18 @@ async fn memory_consolidate_syscall(
                 dry_run: request.dry_run.unwrap_or(false),
                 ..ConsolidationOptions::default()
             };
-            // No model is consulted over the wire: the pass merges, ages and
-            // proposes deterministically. Contradiction checks need a judge
-            // supplied through the kernel API.
-            let report = kernel
-                .consolidate_memory(agent, scope, &options, &NoJudge)
-                .await
-                .map_err(|error| format!("memory consolidation failed: {error}"))?;
+            // Contradiction checks ask the agent's own model when its
+            // provider is registered; without one the pass merges, ages and
+            // proposes deterministically.
+            let report = match kernel.consolidation_judge(agent) {
+                Some(judge) => kernel.consolidate_memory(agent, scope, &options, &judge).await,
+                None => {
+                    kernel
+                        .consolidate_memory(agent, scope, &options, &NoJudge)
+                        .await
+                }
+            }
+            .map_err(|error| format!("memory consolidation failed: {error}"))?;
             encode(serde_json::to_value(report))
         }
         "proposals" => encode(serde_json::to_value(

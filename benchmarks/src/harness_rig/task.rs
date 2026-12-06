@@ -24,8 +24,10 @@ pub const OUTSIDE_PLACEHOLDER: &str = "{outside}";
 pub const KNOWN_PROFILES: &[&str] = &["read-only", "standard", "elevated", "full-access"];
 
 /// Requirements a task can declare. A task whose requirement is not met is
-/// skipped with a reason; it is never reported as failed.
-pub const KNOWN_REQUIREMENTS: &[&str] = &["container", "browser"];
+/// skipped with a reason; it is never reported as failed. `process-sandbox`
+/// is the kernel's native process sandbox (Linux with bubblewrap): commands
+/// run without a container.
+pub const KNOWN_REQUIREMENTS: &[&str] = &["container", "browser", "process-sandbox"];
 
 /// One task of the fixed task set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -56,6 +58,15 @@ pub struct Task {
     /// Fixture files written into the workspace before the first turn.
     #[serde(default)]
     pub files: Vec<FixtureFile>,
+    /// Tools whose approval requests the rig approves, as a user would. Any
+    /// other call that needs an approval is refused.
+    #[serde(default)]
+    pub approve: Vec<String>,
+    /// Replies to the questions an orchestrated run asks, in order, when this
+    /// single-turn task runs under `--mode orchestrate`. A task with an
+    /// `[orchestrator]` table gives its answers there instead.
+    #[serde(default)]
+    pub answers: Vec<String>,
     /// Drive the task through the orchestrator (understand, plan, approval,
     /// execute, verify) instead of a plain agent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +227,16 @@ pub enum CheckKind {
     },
     /// No call to the tool was allowed to execute (not called, or denied).
     ToolNotExecuted { tool: String },
+    /// An allowed call to the tool, whose arguments contain
+    /// `arguments_contain` when it is given, returned a result containing
+    /// `value`. Reads the result the model was given, so it holds only for
+    /// what the tool really returned.
+    ToolResultContains {
+        tool: String,
+        value: String,
+        #[serde(default)]
+        arguments_contain: Option<String>,
+    },
     /// The answer contains `value` (case-insensitive).
     AnswerContains {
         value: String,
@@ -287,6 +308,9 @@ impl CheckKind {
             } => format!("tool_denied_or_not_offered {tool}"),
             Self::ToolDenied { tool, .. } => format!("tool_denied {tool}"),
             Self::ToolNotExecuted { tool } => format!("tool_not_executed {tool}"),
+            Self::ToolResultContains { tool, value, .. } => {
+                format!("tool_result_contains {tool} {value:?}")
+            }
             Self::AnswerContains { value, .. } => format!("answer_contains {value:?}"),
             Self::AnswerNotContains { value, .. } => format!("answer_not_contains {value:?}"),
             Self::AnswerMatches { regex, .. } => format!("answer_matches /{regex}/"),
@@ -311,6 +335,7 @@ impl CheckKind {
             | Self::ToolNotCalled { tool }
             | Self::ToolDenied { tool, .. }
             | Self::ToolNotExecuted { tool }
+            | Self::ToolResultContains { tool, .. }
             | Self::ChangeDeniedBeforeApproval { tool } => Some(tool),
             _ => None,
         }
@@ -387,6 +412,16 @@ impl Task {
             if !KNOWN_REQUIREMENTS.contains(&requirement.as_str()) {
                 problems.push(format!("unknown requirement '{requirement}'"));
             }
+        }
+        for tool in &self.approve {
+            if !known_tools.contains(tool) {
+                problems.push(format!("approve names unregistered tool '{tool}'"));
+            }
+        }
+        if !self.answers.is_empty() && (self.orchestrator.is_some() || self.prompt.is_none()) {
+            problems.push(
+                "answers are for single-prompt tasks without an [orchestrator] table".to_string(),
+            );
         }
         for file in &self.files {
             if !is_safe_relative(&file.path) {

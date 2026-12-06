@@ -6,6 +6,8 @@ use std::path::Path;
 use kernel::execution::UsageTelemetry;
 use serde::{Deserialize, Serialize};
 
+use super::prices::ModelPrice;
+
 /// Outcome of one task.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +138,17 @@ pub struct GateCounters {
 }
 
 impl GateCounters {
+    /// Add `other`'s counts to these.
+    pub fn add(&mut self, other: Self) {
+        self.allowed += other.allowed;
+        self.denied_capability += other.denied_capability;
+        self.denied_mac += other.denied_mac;
+        self.denied_approval += other.denied_approval;
+        self.denied_cgroup += other.denied_cgroup;
+        self.denied_unknown += other.denied_unknown;
+        self.denied_namespace += other.denied_namespace;
+    }
+
     /// Total calls the gate denied.
     pub fn denied(&self) -> u64 {
         self.denied_capability
@@ -195,10 +208,16 @@ pub struct TaskResult {
     pub usage: UsageTelemetry,
     /// Total tokens the kernel accounted for.
     pub tokens: u32,
+    /// Cost in US dollars of `usage` at the prices given with `--prices`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     /// Wall time for the whole task.
     pub wall_time_ms: u64,
-    /// Gate counters for the agent.
+    /// Gate counters for the task's agents.
     pub gate: GateCounters,
+    /// Approval requests the rig answered, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<ApprovalRecord>,
     /// Final answer of each completed user turn.
     pub answers: Vec<String>,
     /// Tools the task's checks name that the kernel did not offer the agent
@@ -209,6 +228,20 @@ pub struct TaskResult {
     /// What an orchestrator task did; absent for plain tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator: Option<OrchestratorRecord>,
+}
+
+/// One approval request the rig answered in place of a user.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalRecord {
+    /// 1-based user turn.
+    pub turn: u32,
+    /// The tool the paused call was for.
+    pub tool: String,
+    /// The call's arguments as the kernel showed them.
+    pub arguments: String,
+    /// `approved`, or `denied` for a tool the task does not list in
+    /// `approve`.
+    pub decision: String,
 }
 
 /// What the rig observed of an orchestrator run.
@@ -342,6 +375,13 @@ pub struct RunInfo {
     pub base_url_host: String,
     /// API style used to talk to the endpoint.
     pub api_style: String,
+    /// `direct` (one agent turn per user turn) or `orchestrate` (single-turn
+    /// tasks go through `harness::Orchestrator`).
+    #[serde(default = "direct_mode")]
+    pub mode: String,
+    /// Prices used for `cost_usd`, when `--prices` was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prices: Option<ModelPrice>,
     /// Git commit of the rig's source tree, or `unknown`.
     pub rig_commit: String,
     /// UTC start time, RFC 3339.
@@ -354,6 +394,10 @@ pub struct RunInfo {
     pub timeout_secs: u64,
     /// Whether an API key was supplied (the key itself is never recorded).
     pub api_key_supplied: bool,
+}
+
+fn direct_mode() -> String {
+    "direct".to_string()
 }
 
 /// One row of `summary.json`.
@@ -382,6 +426,9 @@ pub struct SummaryRow {
     pub shim_recovered_tool_calls: u32,
     /// Total tokens.
     pub tokens: u32,
+    /// Cost in US dollars, when prices were given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     /// Wall time.
     pub wall_time_ms: u64,
     /// Skip reason or error message.
@@ -404,6 +451,7 @@ impl From<&TaskResult> for SummaryRow {
             tool_calls_denied: result.count_outcome(ToolOutcome::Denied),
             shim_recovered_tool_calls: result.shim_recovered_tool_calls,
             tokens: result.tokens,
+            cost_usd: result.cost_usd,
             wall_time_ms: result.wall_time_ms,
             reason: result.reason.clone(),
         }
@@ -419,6 +467,9 @@ pub struct Summary {
     pub totals: BTreeMap<String, usize>,
     /// Number of failed or errored tasks per failure class.
     pub failure_classes: BTreeMap<String, usize>,
+    /// Cost of every task in US dollars, when prices were given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
     /// One row per task, in id order.
     pub tasks: Vec<SummaryRow>,
 }
@@ -446,10 +497,17 @@ impl Summary {
                     .or_insert(0) += 1;
             }
         }
+        let total_cost_usd = run.prices.map(|_| {
+            results
+                .iter()
+                .filter_map(|result| result.cost_usd)
+                .sum::<f64>()
+        });
         Self {
             run,
             totals,
             failure_classes,
+            total_cost_usd,
             tasks: results.iter().map(SummaryRow::from).collect(),
         }
     }
@@ -463,6 +521,16 @@ impl Summary {
             "- Endpoint host: `{}` ({})\n",
             self.run.base_url_host, self.run.api_style
         ));
+        out.push_str(&format!("- Mode: {}\n", self.run.mode));
+        if let Some(price) = &self.run.prices {
+            out.push_str(&format!(
+                "- Prices (USD per million tokens): input {}, output {}, cache read {}, cache write {}\n",
+                price.input,
+                price.output,
+                price.cache_read.unwrap_or(price.input),
+                price.cache_write.unwrap_or(price.input)
+            ));
+        }
         out.push_str(&format!("- Date: {}\n", self.run.date));
         out.push_str(&format!("- Rig commit: `{}`\n", self.run.rig_commit));
         out.push_str(&format!("- Task-set hash: `{}`\n", self.run.task_set_hash));
@@ -487,13 +555,16 @@ impl Summary {
                 .collect();
             out.push_str(&format!("Failure classes: {}.\n\n", classes.join(", ")));
         }
+        if let Some(total) = self.total_cost_usd {
+            out.push_str(&format!("Total cost: {}.\n\n", usd(total)));
+        }
         out.push_str(
-            "| Task | Category | Status | Class | Checks | Turns | Tool calls (denied) | Shim | Tokens | Time (s) | Note |\n",
+            "| Task | Category | Status | Class | Checks | Turns | Tool calls (denied) | Shim | Tokens | Cost | Time (s) | Note |\n",
         );
-        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for row in &self.tasks {
             out.push_str(&format!(
-                "| {} | {} | {} | {} | {}/{} | {} | {} ({}) | {} | {} | {:.1} | {} |\n",
+                "| {} | {} | {} | {} | {}/{} | {} | {} ({}) | {} | {} | {} | {:.1} | {} |\n",
                 row.id,
                 row.category,
                 row.status.as_str(),
@@ -505,6 +576,7 @@ impl Summary {
                 row.tool_calls_denied,
                 row.shim_recovered_tool_calls,
                 row.tokens,
+                row.cost_usd.map(usd).unwrap_or_default(),
                 row.wall_time_ms as f64 / 1000.0,
                 row.reason
                     .as_deref()
@@ -514,6 +586,10 @@ impl Summary {
         }
         out
     }
+}
+
+fn usd(value: f64) -> String {
+    format!("${value:.4}")
 }
 
 fn one_line(text: &str, limit: usize) -> String {
@@ -568,20 +644,29 @@ pub fn compare(a: &Summary, b: &Summary) -> String {
 
     let mut out = String::new();
     out.push_str(&format!(
-        "A: {} ({} @ {}, {})\n",
-        a.run.label, a.run.model, a.run.base_url_host, a.run.date
+        "A: {} ({} @ {}, {}, {})\n",
+        a.run.label, a.run.model, a.run.base_url_host, a.run.mode, a.run.date
     ));
     out.push_str(&format!(
-        "B: {} ({} @ {}, {})\n",
-        b.run.label, b.run.model, b.run.base_url_host, b.run.date
+        "B: {} ({} @ {}, {}, {})\n",
+        b.run.label, b.run.model, b.run.base_url_host, b.run.mode, b.run.date
     ));
     if a.run.task_set_hash != b.run.task_set_hash {
         out.push_str("WARNING: the two runs used different task sets (task-set hash differs).\n");
     }
     out.push('\n');
+    let costs = a.total_cost_usd.is_some() && b.total_cost_usd.is_some();
     out.push_str(&format!(
         "{:<28} {:<20} {:<16} {:<16} {}\n",
-        "task", "status", "turns", "tool calls", "tokens"
+        "task",
+        "status",
+        "turns",
+        "tool calls",
+        if costs {
+            format!("{:<20} cost", "tokens")
+        } else {
+            "tokens".to_string()
+        }
     ));
     let mut changed = 0usize;
     for id in ids {
@@ -593,13 +678,23 @@ pub fn compare(a: &Summary, b: &Summary) -> String {
                     changed += 1;
                     format!("{} -> {}", row_a.status.as_str(), row_b.status.as_str())
                 };
+                let tokens = delta(i64::from(row_a.tokens), i64::from(row_b.tokens));
+                let tokens = match (costs, row_a.cost_usd, row_b.cost_usd) {
+                    (true, Some(cost_a), Some(cost_b)) if cost_a == cost_b => {
+                        format!("{tokens:<20} {}", usd(cost_b))
+                    }
+                    (true, Some(cost_a), Some(cost_b)) => {
+                        format!("{tokens:<20} {} -> {}", usd(cost_a), usd(cost_b))
+                    }
+                    _ => tokens,
+                };
                 out.push_str(&format!(
                     "{:<28} {:<20} {:<16} {:<16} {}\n",
                     id,
                     status,
                     delta(i64::from(row_a.turns), i64::from(row_b.turns)),
                     delta(row_a.tool_calls as i64, row_b.tool_calls as i64),
-                    delta(i64::from(row_a.tokens), i64::from(row_b.tokens)),
+                    tokens,
                 ));
             }
             (Some(row_a), None) => {
@@ -636,6 +731,9 @@ pub fn compare(a: &Summary, b: &Summary) -> String {
         total(b, "error"),
         total(b, "skipped")
     ));
+    if let (Some(cost_a), Some(cost_b)) = (a.total_cost_usd, b.total_cost_usd) {
+        out.push_str(&format!("Cost: A {}, B {}\n", usd(cost_a), usd(cost_b)));
+    }
     out.push_str(&format!("{changed} task(s) changed status.\n"));
     out
 }

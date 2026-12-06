@@ -698,7 +698,7 @@ impl ConversationCaller {
     pub fn describe(&self) -> String {
         match &self.principal {
             None => "system".into(),
-            Some(principal) => format!("{}/{}", principal.tenant_id, principal.user_id),
+            Some(principal) => principal.label(),
         }
     }
 

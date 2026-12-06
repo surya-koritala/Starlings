@@ -214,12 +214,39 @@ Each pass stores a plain-language summary (what was examined, merged, aged,
 flagged and proposed) and logs a `memory_consolidation` action in the agent's
 audit log.
 
-The judge is supplied by the caller. The wire protocol and `starlingsctl` run
-the pass with `NoJudge`, which reports no contradictions; contradiction
-detection therefore needs a program that calls `consolidate_memory` through
-the kernel API with its own `ConsolidationJudge`. There is no scheduled
-pass: the init system has no timer units, so consolidation runs when it is
-asked for.
+### The judge
+
+The judge is supplied by the caller. `ModelJudge`
+(`AgentKernelImpl::consolidation_judge(agent)`) asks the agent's own model
+provider, when that provider is registered with the kernel: one
+non-streamed request per compared pair, with the two entries between
+`<<<`/`>>>` markers as data, and the reply must be exactly `contradiction`,
+`consistent` or `unsure`. Anything else, a failed request or a refused
+admission is `unsure`, so the pair is neither flagged nor cleared. Each
+request is admitted and charged against the agent's cgroup token quota, like
+a vision grounding call. The wire protocol and `starlingsctl memory
+consolidate` use `ModelJudge` when the agent's provider is registered and
+`NoJudge` (no contradictions reported) otherwise. A judge verdict never
+applies a change: a contradiction only becomes a proposal.
+
+### Scheduled pass
+
+```toml
+[memory]
+consolidation_interval_secs = 86400   # 0 (the default) turns the schedule off
+consolidation_max_judge_calls = 20    # per agent and pass; 0 asks no model
+```
+
+With an interval set, a kernel thread (like `ksmd`) wakes up once per
+interval, the first time one interval after start-up, and runs
+`AgentKernelImpl::run_scheduled_consolidation`: every agent whose memory
+entries were written or changed after its last pass ended (sessions since
+then; at most 64 agents per wake-up) gets one pass with the default options,
+at most `consolidation_max_judge_calls` judge requests, and `ModelJudge` when
+its provider is registered. The pass's own merges do not make the agent due
+again. Each scheduled pass is stored and logged like one run on command, so
+its summary is listed by `memory summaries`. The judge requests cost tokens:
+the schedule is off by default.
 
 ## Commands
 
