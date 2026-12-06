@@ -724,6 +724,228 @@ fn user_facing_status_docs_defer_to_the_registry() {
     );
 }
 
+/// Maturity words a document may use about a capability, with their tier.
+const TIER_WORDS: [(&str, usize); 7] = [
+    ("scaffolded", 0),
+    ("unit-tested", 1),
+    ("integrated", 2),
+    ("public-api-e2e", 3),
+    ("public-api e2e", 3),
+    ("production-qualified", 4),
+    ("production qualified", 4),
+];
+const HISTORICAL_BANNER: &str = "**Historical document.**";
+
+fn public_markdown(root: &Path) -> Vec<PathBuf> {
+    fn walk(directory: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = vec![root.join("README.md")];
+    walk(&root.join("docs"), &mut found);
+    found.sort();
+    found
+}
+
+/// Every line that names a capability as `` `id` `` and then a maturity word
+/// above that capability's registry tier, before the next capability name.
+/// A word right after "not", "below", "than" or "short of" is not a claim.
+fn tier_claim_errors(path: &str, text: &str, tiers: &BTreeMap<String, usize>) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        let mut mentions: Vec<(usize, usize, &str)> = Vec::new();
+        for id in tiers.keys() {
+            let quoted = format!("`{id}`");
+            for (start, _) in lower.match_indices(&quoted) {
+                mentions.push((start, start + quoted.len(), id.as_str()));
+            }
+        }
+        mentions.sort();
+        for (index, (_, end, id)) in mentions.iter().enumerate() {
+            let stop = mentions
+                .get(index + 1)
+                .map_or(lower.len(), |next| next.0.max(*end));
+            let segment = &lower[*end..stop];
+            for (word, tier) in TIER_WORDS {
+                for (at, _) in segment.match_indices(word) {
+                    let before = segment[..at].trim_end_matches(['`', '*', ' ']);
+                    let negated = ["not", "below", "than", "short of"]
+                        .iter()
+                        .any(|negation| before.ends_with(negation));
+                    if !negated && tier > tiers[*id] {
+                        errors.push(format!(
+                            "{path}:{}: `{id}` is described as {word}, above its registry tier {}",
+                            number + 1,
+                            MATURITY_MODEL[tiers[*id]]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn registry_tiers(registry: &Registry) -> BTreeMap<String, usize> {
+    registry
+        .capability
+        .iter()
+        .map(|capability| {
+            let tier = MATURITY_MODEL
+                .iter()
+                .position(|level| *level == capability.maturity)
+                .expect("registry_is_complete_and_honest validates maturity names");
+            (capability.id.clone(), tier)
+        })
+        .collect()
+}
+
+fn render_capability_status(registry: &Registry) -> String {
+    let mut page = String::from(
+        "# Capability status\n\n<!-- Generated from docs/capabilities.toml. Do not edit by hand:\n     \
+         run `STARLINGS_UPDATE_CAPABILITIES=1 cargo test --package integration-tests capability_registry`. -->\n\n\
+         The maturity of every capability, copied from [capabilities.toml](capabilities.toml),\n\
+         the only authority. The tiers, lowest first: `scaffolded`, `unit-tested`,\n\
+         `integrated`, `public-api-e2e`, `production-qualified`. Each row's `limitations`\n\
+         in the registry says what is not yet proven.\n\n\
+         | Capability | Title | Maturity | Release |\n| --- | --- | --- | --- |\n",
+    );
+    for capability in &registry.capability {
+        page.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            capability.id, capability.title, capability.maturity, capability.release
+        ));
+    }
+    page
+}
+
+#[test]
+fn capability_status_page_is_generated_from_the_registry() {
+    let path = workspace_root().join("docs/CAPABILITY_STATUS.md");
+    let rendered = render_capability_status(&load_registry());
+    if std::env::var_os("STARLINGS_UPDATE_CAPABILITIES").is_some() {
+        std::fs::write(&path, &rendered).expect("write docs/CAPABILITY_STATUS.md");
+    }
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        current == rendered,
+        "docs/CAPABILITY_STATUS.md does not match docs/capabilities.toml; regenerate it with \
+         STARLINGS_UPDATE_CAPABILITIES=1 cargo test --package integration-tests capability_registry"
+    );
+    let readme = read_workspace_file("README.md");
+    assert!(
+        readme.contains("docs/CAPABILITY_STATUS.md"),
+        "README.md must point at the generated capability status page"
+    );
+}
+
+#[test]
+fn downgrading_a_tier_without_a_doc_edit_fails() {
+    let mut registry = load_registry();
+    let current = read_workspace_file("docs/CAPABILITY_STATUS.md");
+    let capability = registry
+        .capability
+        .iter_mut()
+        .find(|capability| capability.maturity == "production-qualified")
+        .expect("at least one production-qualified capability");
+    capability.maturity = "integrated".into();
+    let id = capability.id.clone();
+    assert_ne!(
+        render_capability_status(&registry),
+        current,
+        "a downgrade of {id} must make the checked-in status page stale"
+    );
+
+    let mut tiers = registry_tiers(&registry);
+    tiers.insert("example".into(), 2);
+    let claim = "The `example` boundary is production-qualified on Linux.";
+    let errors = tier_claim_errors("docs/EXAMPLE.md", claim, &tiers);
+    assert_eq!(
+        errors,
+        ["docs/EXAMPLE.md:1: `example` is described as production-qualified, above its registry tier integrated"]
+    );
+    for honest in [
+        "The `example` boundary is integrated, not production-qualified.",
+        "`example` stays below `production-qualified`.",
+        "`example` (integrated) and `agent-lifecycle` (integrated).",
+    ] {
+        assert!(
+            tier_claim_errors("docs/EXAMPLE.md", honest, &tiers).is_empty(),
+            "{honest:?} must not count as an over-claim"
+        );
+    }
+}
+
+#[test]
+fn public_docs_never_claim_a_tier_above_the_registry() {
+    let root = workspace_root();
+    let tiers = registry_tiers(&load_registry());
+    let mut errors = Vec::new();
+    for path in public_markdown(&root) {
+        let relative = path.strip_prefix(&root).unwrap().display().to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        errors.extend(tier_claim_errors(&relative, &text, &tiers));
+        if !text.contains(HISTORICAL_BANNER) {
+            let lower = text.to_ascii_lowercase();
+            for phrase in [
+                "real operating system",
+                "kernel-mode",
+                "bootable kernel",
+                "real /proc",
+            ] {
+                if lower.contains(phrase) {
+                    errors.push(format!(
+                        "{relative} implies Linux equivalence ({phrase:?}); qualify it as an analogy"
+                    ));
+                }
+            }
+        }
+    }
+    for historical in ["docs/FULL_ROADMAP.md", "docs/COMPLETE_SPEC.md"] {
+        let text = read_workspace_file(historical);
+        if !(text.contains(HISTORICAL_BANNER) && text.contains("issues/105")) {
+            errors.push(format!(
+                "{historical} must be marked historical with a pointer to #105"
+            ));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "public claims exceed the evidence: {errors:#?}"
+    );
+}
+
+#[test]
+fn every_crate_describes_itself_without_claiming_to_be_an_os() {
+    let root = workspace_root();
+    let manifest: toml::Value = toml::from_str(&read_workspace_file("Cargo.toml")).unwrap();
+    let members = manifest["workspace"]["members"].as_array().unwrap();
+    for member in members {
+        let member = member.as_str().unwrap();
+        let crate_manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join(member).join("Cargo.toml")).unwrap())
+                .unwrap();
+        let description = crate_manifest["package"]
+            .get("description")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("{member}/Cargo.toml has no description"));
+        assert!(
+            !description.trim().is_empty()
+                && !description
+                    .to_ascii_lowercase()
+                    .contains("operating system"),
+            "{member} description must describe an agent runtime, not an OS: {description:?}"
+        );
+    }
+}
+
 #[test]
 fn canonical_client_contract_is_explicit_and_honest() {
     let protocol = read_workspace_file("docs/PROTOCOL.md");
