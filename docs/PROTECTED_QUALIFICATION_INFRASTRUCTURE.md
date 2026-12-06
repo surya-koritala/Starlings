@@ -82,3 +82,56 @@ python3 scripts/protected_qualification_plan.py \
 ```
 
 The example must report `not_run`; it is not qualification evidence.
+
+## AWS deployment (runbook)
+
+The runners, the provider endpoint and the object store run in one AWS
+account (`908494155939`, region `us-east-1`), administered by the repository
+owner (`surya-koritala`). `scripts/aws/ci_hosts.py` creates and manages every
+host; each one is tagged `Project=starlings-ci` and found again by its `Role`
+tag, so the script keeps no local state except the provider host's secrets
+(mode 0600 under `~/.starlings-ci/`).
+
+```bash
+python3 scripts/aws/ci_hosts.py status                 # hosts, state, hourly price, runner status
+python3 scripts/aws/ci_hosts.py up capacity            # launch, install the toolchain, register the runner
+python3 scripts/aws/ci_hosts.py stop capacity          # idle: stays registered (offline), EBS still billed
+python3 scripts/aws/ci_hosts.py start capacity         # before a dispatch; the runner reconnects
+python3 scripts/aws/ci_hosts.py down capacity          # deregister the runner and terminate the host
+```
+
+| Runner | Labels | Host | Owner |
+|---|---|---|---|
+| `starlings-capacity-1` | `self-hosted, linux, x64, starlings-capacity` | EC2 `c7i.2xlarge`, 300 GB gp3, Ubuntu 24.04 | repository owner |
+| `starlings-model-1` | `self-hosted, linux, x64, starlings-model` | EC2 `c7i.2xlarge`, 100 GB gp3, Ubuntu 24.04, GGUF under `/opt/starlings-models` (mode 0700, runner user) | repository owner |
+| `starlings-external-data-1` | `self-hosted, linux, x64, starlings-external-data` | EC2 `t3.large`, 60 GB gp3, Ubuntu 24.04 | repository owner |
+| `starlings-destructive-storage-1` | `self-hosted, linux, x64, starlings-destructive-storage` | not yet provisioned: it controls a separate victim instance (hypervisor force-stop, volume detach) | repository owner |
+| `starlings-review-1` | `self-hosted, linux, x64, starlings-review` | not provisioned: must be administered by the independent reviewer, a different person | reviewer |
+
+Every runner host installs Rust 1.97.1 (with clippy and rustfmt), `python3`,
+`jq`, `gh`, `git`, Docker and bubblewrap, and registers one repository runner
+as a systemd service running as an unprivileged `runner` user. Instance
+metadata requires IMDSv2. The security group admits no inbound traffic.
+
+The provider host (`Role=providers`, EC2 `g6.xlarge` with an NVIDIA L4) is not
+a runner. It serves Ollama and vLLM on loopback behind Caddy on an Elastic IP,
+with an automatic certificate for its `sslip.io` name. Only two secret path
+prefixes are proxied; every other path returns 404, and vLLM also requires its
+API key. The base URLs and the key exist only as `provider-qualification`
+environment secrets (`OLLAMA_BASE_URL`, `VLLM_BASE_URL`, `VLLM_API_KEY`).
+
+Environments (all restricted to `main` and tags matching `v*-rc.*`):
+
+| Environment | Required reviewers |
+|---|---|
+| `capacity-qualification` | repository owner |
+| `model-qualification` | repository owner |
+| `destructive-storage-qualification` | repository owner |
+| `external-data-qualification` | repository owner |
+| `provider-qualification` | repository owner (the nightly live-provider run now waits for approval) |
+| `phase1-review` | none yet: the independent reviewer, who may appear on no other environment |
+
+Enable variables set to `true`: `STARLINGS_CAPACITY_QUALIFICATION_ENABLED`,
+`STARLINGS_MODEL_QUALIFICATION_ENABLED`,
+`STARLINGS_EXTERNAL_DATA_QUALIFICATION_ENABLED`. The destructive-storage and
+review variables stay unset until those runners exist.
