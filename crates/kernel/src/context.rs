@@ -1404,13 +1404,16 @@ impl SqliteContextManager {
         )
     }
 
-    /// Name of this store's own managed-workspace directory, derived from
-    /// its immutable identity: `storage_meta.installation_id` plus a digest
-    /// of the canonical database path (see
-    /// [`SandboxManagerImpl::store_root_name`](crate::sandbox::SandboxManagerImpl::store_root_name)).
-    /// The same database at the same path always yields the same name.
-    /// `None` for an in-memory database, which has no durable identity.
-    pub fn workspace_store_name(&self) -> Result<Option<String>, ContextError> {
+    /// This store's durable workspace identity, assigned on first use: an
+    /// opaque store id kept beside the database in `<database>.workspace-store`
+    /// together with the canonical database path it was assigned for. It is
+    /// read or written while this manager holds the database lease. A file
+    /// that names another path came with a copied or moved database, which is
+    /// a different store, so it gets a fresh id and never shares the
+    /// original's workspace namespace. `None` for an in-memory database.
+    pub fn workspace_store_identity(
+        &self,
+    ) -> Result<Option<crate::sandbox::StoreIdentity>, ContextError> {
         let connection = self.conn.lock().map_err(|error| {
             ContextError::StorageError(format!("lock database for store identity: {error}"))
         })?;
@@ -1428,10 +1431,15 @@ impl SqliteContextManager {
                 "schema metadata installation_id is not a UUID".into(),
             ));
         }
-        Ok(Some(crate::sandbox::SandboxManagerImpl::store_root_name(
-            &installation_id,
-            &canonical,
-        )))
+        let database = canonical.to_string_lossy().into_owned();
+        Ok(Some(crate::sandbox::StoreIdentity {
+            store_id: crate::storage::workspace_store_id(&canonical, &database)?,
+            legacy_root_name: Some(crate::sandbox::SandboxManagerImpl::store_root_name(
+                &installation_id,
+                &canonical,
+            )),
+            database,
+        }))
     }
 
     /// Create an in-memory context manager (for testing).

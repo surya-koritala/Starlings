@@ -34,7 +34,6 @@ pub mod hooks;
 pub mod indexer;
 pub mod init_system;
 pub mod ipc;
-pub mod learning;
 pub mod llm_sched;
 pub mod mac;
 pub mod mcp;
@@ -51,7 +50,6 @@ pub mod operator_control;
 pub mod overlay;
 pub mod package;
 pub mod permissions;
-pub mod planning;
 pub mod policy;
 pub mod prerequisites;
 pub mod process_sandbox;
@@ -537,6 +535,11 @@ pub enum ConnectorError {
 
     #[error("Provider request cancelled: {0:?}")]
     Cancelled(ProviderErrorContext),
+
+    /// The adapter does not implement the requested operation (for example
+    /// model discovery). Permanent: retrying or failing over cannot help.
+    #[error("Provider operation unsupported: {0:?}")]
+    Unsupported(ProviderErrorContext),
 }
 
 impl ConnectorError {
@@ -620,6 +623,10 @@ impl ConnectorError {
         ))
     }
 
+    pub fn unsupported(provider: ProviderId, message: impl Into<String>) -> Self {
+        Self::Unsupported(Self::provider_context(provider, message, None))
+    }
+
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Authentication(context)
@@ -629,7 +636,8 @@ impl ConnectorError {
             | Self::ToolIncompatiblePrimary(context)
             | Self::ContentFiltered(context)
             | Self::Timeout(context)
-            | Self::Cancelled(context) => context.request_id.as_deref(),
+            | Self::Cancelled(context)
+            | Self::Unsupported(context) => context.request_id.as_deref(),
             Self::RateLimited(limit) => limit.context.request_id.as_deref(),
             Self::ProviderUnavailable(_)
             | Self::ConnectionFailed(_)
@@ -1803,15 +1811,15 @@ impl AgentKernelImpl {
         )?);
         let (event_tx, _) = broadcast::channel(256);
         let permission_manager = Arc::new(PermissionManager::new());
-        // Each store reconciles only its own managed-workspace directory,
-        // named after the store identity. In-memory stores get a
-        // per-instance directory that is removed with the kernel.
+        // Each store reconciles only its own managed-workspace namespace,
+        // named after its durable store id. In-memory stores get a
+        // per-instance namespace that is removed with the kernel.
         let sandbox_manager = Arc::new(
             match context_manager
-                .workspace_store_name()
+                .workspace_store_identity()
                 .map_err(KernelError::Context)?
             {
-                Some(name) => SandboxManagerImpl::with_store_name(name, false),
+                Some(identity) => SandboxManagerImpl::for_store(identity),
                 None => SandboxManagerImpl::new(),
             },
         );

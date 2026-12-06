@@ -256,8 +256,24 @@ impl LlmProviderAdapter for AnthropicAdapter {
             // is configured with `reasoning_effort = "none"`.
             prompt_caching: true,
             reasoning_effort: ReasoningEffortParameter::Native,
+            model_discovery: true,
             ..Default::default()
         }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
+        crate::model_discovery::list_anthropic(
+            &self.id,
+            &self.base_url,
+            &self.api_key,
+            &self.capabilities(),
+        )
+        .await
+    }
+
+    async fn model_info(&self, model_id: &str) -> ModelInfo {
+        // Listing is for operators; opening a session does not wait on it.
+        ModelInfo::new(model_id, self.capabilities(), ModelSource::Default)
     }
 
     async fn is_available(&self) -> bool {

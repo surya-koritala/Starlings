@@ -36,8 +36,11 @@ plaintext tool shim is separate.
 | OpenAI-compatible (generic), and the `glyd`, `openrouter`, `llamacpp` presets | Yes | Yes, SSE | Yes / yes, or a fallback tier per model | Prompt, completion, cached when present | Yes / yes | Vision flag where the listing reports it; no image content in the message contract | Configured endpoint and model; `GET {base}/models` discovery | **Not run** |
 | Candle/GGUF | Controlled decoder/drain fixtures; gated real-model test | Yes, token decode | No / no | Generated-token count; no input usage | Cooperative decode cancellation / wall timeout | Unsupported | CPU, quantized Llama-family GGUF; Simple, ChatML, or Llama 3 template | **Not run** |
 
-No adapter advertises audio. The OpenAI-compatible adapter (and its presets),
-vLLM and Ollama implement model discovery and report per-model capabilities,
+No adapter advertises audio. Every adapter whose provider has a model-listing
+endpoint implements model discovery (`model_discovery` is true exactly for
+these, checked by a test over every adapter; see
+[Model listing](#model-listing)). The OpenAI-compatible adapter (and its
+presets), vLLM and Ollama also read per-model capabilities from it,
 including a `vision` flag where the server's listing says the model reads
 images; `StandardMessage` still carries text only, so the flag is information,
 not a working image path. Every other field defaults to false, so callers
@@ -170,6 +173,36 @@ Tools:    native tier
 configuration file. If discovery fails the command still succeeds, shows the
 configured model with configured and default values, and says why discovery
 failed. (The sample above is the format produced against a mock listing.)
+
+### Model listing
+
+| Adapter | Listing | `model_discovery` |
+|---|---|---|
+| OpenAI, Groq, DeepSeek, vLLM, OpenAI-compatible and its presets | `GET {base}/models` (bearer key when set) | yes |
+| Hugging Face chat router | `GET {base}/models` | yes; the legacy text-generation API has no listing |
+| Gemini | `GET {base}/v1beta/models`, paged by `nextPageToken`; only models that serve `generateContent`, `models/` stripped | yes |
+| Anthropic | `GET {base}/models` ([Models API](https://docs.anthropic.com/en/api/models-list)), paged by `has_more` / `last_id` | yes |
+| Ollama | `GET /api/tags`, then `POST /api/show` | yes |
+| Azure OpenAI | none for deployments (the adapter calls one deployment) | no |
+| Candle/GGUF | none (a local model file) | no |
+
+An adapter without a listing returns the typed `ConnectorError::Unsupported`;
+any other error means the listing was tried and failed. Listings are bounded:
+five seconds, an 8 MiB body, 16 pages and 2,048 models, and redirects are not
+followed, so a key sent in a header never reaches another origin. A failed
+HTTP status keeps the shared bounded (8 KiB), redacted diagnostic; a body that
+is too large or not JSON fails with fixed text and is never echoed. The cloud
+adapters list only on request; opening a session does not wait on a listing.
+
+Operators can ask a running server for a registered provider's listing:
+
+```bash
+starlingsctl --addr 127.0.0.1:7777 --token "$SYSTEM_TOKEN" models openai
+```
+
+`ListProviderModels` (`KernelClient::list_provider_models`) needs the system
+token because it spends the provider's credential; a provider without a
+listing answers with a typed error, not an empty list.
 
 ### The context window is used
 

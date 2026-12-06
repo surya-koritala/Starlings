@@ -59,6 +59,19 @@ fn write_note(kernel: &AgentKernelImpl, id: kernel::AgentId, content: &str) {
         .expect("authorized workspace write");
 }
 
+fn leaf(workspace: &Path) -> String {
+    workspace
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The ownership-manifest directory of a managed workspace's namespace.
+fn control_dir(workspace: &Path) -> PathBuf {
+    workspace.parent().unwrap().join(".control")
+}
+
 fn read_note(kernel: &AgentKernelImpl, id: kernel::AgentId) -> String {
     let sandbox = kernel
         .sandbox_manager
@@ -168,14 +181,40 @@ fn a_store_reconciles_its_own_stale_workspaces_and_keeps_its_root() {
         .id;
     let live_workspace = workspace_of(&kernel, live);
     let store_root = live_workspace.parent().unwrap().to_path_buf();
-    // A crash between workspace creation and the agent row leaves an orphan.
-    let orphan = store_root.join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&orphan).unwrap();
+    // A crash between workspace creation and the agent row leaves an orphan
+    // whose ownership manifest was published first.
+    let orphan = kernel.sandbox_manager.new_managed_workspace_path();
+    kernel
+        .sandbox_manager
+        .create_managed_sandbox(
+            uuid::Uuid::new_v4(),
+            &SandboxConfig {
+                workspace_dir: orphan.clone(),
+                allowed_network_hosts: Some(Vec::new()),
+                max_disk_usage_bytes: None,
+                max_memory_bytes: None,
+                isolation_level: IsolationLevel::Filesystem,
+                container_image: None,
+            },
+        )
+        .unwrap();
     std::fs::write(orphan.join("partial"), b"orphan").unwrap();
+    let manifest = control_dir(&orphan).join(format!("{}.json", leaf(&orphan)));
+    assert!(manifest.is_file());
+    // A UUID directory nothing vouches for is not this store's to delete.
+    let unverified = store_root.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&unverified).unwrap();
+    std::fs::write(unverified.join("keep"), b"unverified").unwrap();
     drop(kernel);
 
     let kernel = AgentKernelImpl::with_db_path(&db).expect("reboot");
     assert!(!orphan.exists(), "a store's own orphan is reconciled");
+    assert!(!manifest.exists(), "and its manifest retired");
+    assert_eq!(
+        std::fs::read(unverified.join("keep")).unwrap(),
+        b"unverified",
+        "an unverified UUID directory is kept"
+    );
     assert!(live_workspace.exists());
     assert_eq!(workspace_of(&kernel, live), live_workspace);
     // The same store at the same path keeps the same root across restarts.
@@ -299,4 +338,81 @@ async fn in_memory_kernels_in_one_process_have_private_roots() {
     let root_a = workspace_a.parent().unwrap().to_path_buf();
     drop(a);
     assert!(!root_a.exists());
+}
+
+/// The namespace is named after an opaque store id kept beside the
+/// database. It survives restarts; a copy of the database (with its id
+/// file) at another path is a different store and gets its own namespace,
+/// even when both share one workspace base.
+#[test]
+fn a_store_keeps_its_id_and_a_copy_gets_its_own() {
+    let root = scratch("wsroot-store-id");
+    let db_a = root.join("a.db");
+    let db_b = root.join("b.db");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    let kernel = AgentKernelImpl::with_db_path(&db_a).expect("boot A");
+    let id = runtime
+        .block_on(kernel.create_agent_full(config("store-id")))
+        .unwrap()
+        .id;
+    let workspace = workspace_of(&kernel, id);
+    write_note(&kernel, id, "A's data");
+    let namespace = workspace.parent().unwrap().file_name().unwrap().to_owned();
+    let store_file = root.join("a.db.workspace-store");
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&store_file).unwrap()).unwrap();
+    assert_eq!(
+        namespace.to_string_lossy(),
+        format!("store-{}", recorded["store"].as_str().unwrap())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&store_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the store id file is owner-only");
+    }
+    // The manifest binds store, agent and workspace, outside the workspace.
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(control_dir(&workspace).join(format!("{}.json", leaf(&workspace)))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["store"], recorded["store"]);
+    assert_eq!(manifest["agent"], id.to_string());
+    assert_eq!(manifest["workspace"], leaf(&workspace));
+    assert!(std::fs::read_dir(&workspace)
+        .unwrap()
+        .all(|entry| entry.unwrap().file_name() == "note.txt"));
+    // The agent cannot reach the manifests through its workspace.
+    let sandbox = kernel.sandbox_manager.get_sandbox_for_agent(id).unwrap();
+    assert!(kernel
+        .sandbox_manager
+        .execute_filesystem(
+            sandbox,
+            "write",
+            &serde_json::json!({"path": "../.control/forged.json", "content": "{}"}),
+        )
+        .is_err());
+    assert!(!control_dir(&workspace).join("forged.json").exists());
+
+    // Copy A, id file included, and boot the copy beside A's workspaces.
+    drop(kernel);
+    std::fs::copy(&db_a, &db_b).unwrap();
+    std::fs::copy(&store_file, root.join("b.db.workspace-store")).unwrap();
+    let copy = AgentKernelImpl::with_db_path(&db_b).expect("boot the copy");
+    let copied: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("b.db.workspace-store")).unwrap()).unwrap();
+    assert_ne!(copied["store"], recorded["store"], "a copy is a new store");
+    assert_eq!(
+        std::fs::read(workspace.join("note.txt")).unwrap(),
+        b"A's data"
+    );
+    drop(copy);
+
+    let kernel = AgentKernelImpl::with_db_path(&db_a).expect("reboot A");
+    assert_eq!(workspace_of(&kernel, id), workspace, "same namespace");
+    assert_eq!(read_note(&kernel, id), "A's data");
+    runtime.block_on(kernel.stop_agent(id)).unwrap();
+    drop(kernel);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -52,7 +52,8 @@ pub fn is_transient(err: &ConnectorError) -> bool {
         | ConnectorError::InvalidRequest(_)
         | ConnectorError::ToolIncompatiblePrimary(_)
         | ConnectorError::ContentFiltered(_)
-        | ConnectorError::Cancelled(_) => false,
+        | ConnectorError::Cancelled(_)
+        | ConnectorError::Unsupported(_) => false,
     }
 }
 
@@ -1625,11 +1626,17 @@ pub trait LlmProviderAdapter: Send + Sync {
     }
     /// Models the provider reports, with whatever capabilities it exposes.
     ///
-    /// The default is an empty list for adapters without a discovery
-    /// endpoint. An error means discovery was attempted and failed; callers
-    /// treat that as non-fatal and fall back to configured or default values.
+    /// An adapter implements this exactly when its provider has a model
+    /// listing endpoint, and then also reports
+    /// [`ProviderCapabilities::model_discovery`]. The default is a typed
+    /// [`ConnectorError::Unsupported`]. Any other error means discovery was
+    /// attempted and failed; session callers treat that as non-fatal and fall
+    /// back to configured or default values.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
-        Ok(Vec::new())
+        Err(ConnectorError::unsupported(
+            self.id().clone(),
+            "model discovery is not supported by this adapter",
+        ))
     }
     /// Operator-facing explanation of why the provider cannot be reached,
     /// when the adapter can tell (for example, a local server that is not
@@ -1941,6 +1948,33 @@ impl AgentConnectorImpl {
             });
         self.apply_capability_overrides(adapter.id(), &mut info);
         info
+    }
+
+    /// The models a registered provider lists, for operators. Unlike session
+    /// discovery this is not best effort: an adapter without discovery returns
+    /// [`ConnectorError::Unsupported`] and a failed listing returns its error.
+    pub async fn list_provider_models(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Vec<ModelInfo>, ConnectorError> {
+        let adapter = self
+            .providers
+            .get(provider)
+            .map(|adapter| Arc::clone(adapter.value()))
+            .ok_or_else(|| {
+                ConnectorError::ProviderUnavailable("provider is not registered".into())
+            })?;
+        if !adapter.capabilities().model_discovery {
+            return Err(ConnectorError::unsupported(
+                provider.clone(),
+                "model discovery is not supported by this adapter",
+            ));
+        }
+        tokio::time::timeout(MODEL_DISCOVERY_TIMEOUT, adapter.list_models())
+            .await
+            .map_err(|_| {
+                ConnectorError::timeout(provider.clone(), "model discovery timed out", None)
+            })?
     }
 
     /// Tier that would carry tools for `provider` as a primary.

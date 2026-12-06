@@ -19,6 +19,8 @@ use crate::wire_io::{
 /// Stable feature identifiers announced by `hello`.
 pub const WIRE_FEATURES: &[&str] = &[
     "agent_enforcement_introspection",
+    "agent_gate_statistics",
+    "provider_model_discovery",
     "authorized_cluster_membership",
     "bounded_certificate_rollout",
     "cluster_ownership_leases",
@@ -490,6 +492,10 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "list_providers",
         fields: &[],
+    },
+    Variant {
+        tag: "list_provider_models",
+        fields: &[Field::required("provider_id", S)],
     },
     Variant {
         tag: "memory_store",
@@ -1165,6 +1171,7 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                 || !matches!(
                     variant.tag,
                     "send_message_stream"
+                        | "list_provider_models"
                         | "cancel_request"
                         | "enforce_storage_backup_retention"
                         | "storage_backup_status"
@@ -1475,11 +1482,19 @@ const REPLY_VARIANTS: &[Variant] = &[
             Field::required("pid", I),
             Field::required("capabilities", A),
             Field::required("namespaces", A),
+            Field::optional("gate_decisions", O),
         ],
     },
     Variant {
         tag: "providers",
         fields: &[Field::required("providers", A)],
+    },
+    Variant {
+        tag: "provider_models",
+        fields: &[
+            Field::required("provider_id", S),
+            Field::required("models", A),
+        ],
     },
     Variant {
         tag: "memory_stored",
@@ -2201,6 +2216,46 @@ mod tests {
     }
 
     #[test]
+    fn agent_info_gate_decisions_are_an_additive_reply_field() {
+        let description = protocol_description();
+        assert_eq!(description.protocol_version, 2);
+        assert_eq!(description.min_protocol_version, 1);
+        assert!(description
+            .features
+            .contains(&"agent_gate_statistics".to_string()));
+        let agent_info = description.reply_schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|variant| variant["properties"]["status"]["const"] == "agent_info")
+            .unwrap();
+        assert_eq!(agent_info["properties"]["gate_decisions"]["type"], "object");
+        assert!(!agent_info["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gate_decisions")));
+        let encoded = serde_json::to_value(crate::syscall_server::SyscallReply::AgentInfo {
+            pid: 1,
+            capabilities: vec![],
+            namespaces: vec![],
+            gate_decisions: crate::syscall_gate::GateStats::default(),
+        })
+        .unwrap();
+        let counters = encoded["gate_decisions"].as_object().unwrap();
+        assert_eq!(counters.len(), 8);
+        // A reply from a server without the field still parses, as zeros.
+        let old: crate::syscall_server::SyscallReply = serde_json::from_str(
+            r#"{"status":"agent_info","pid":7,"capabilities":[],"namespaces":[1]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            crate::syscall_server::SyscallReply::AgentInfo { gate_decisions, .. }
+                if gate_decisions == crate::syscall_gate::GateStats::default()
+        ));
+    }
+
+    #[test]
     fn versioned_golden_fixtures_parse_with_the_public_types() {
         let v1: crate::syscall_server::SyscallReply =
             serde_json::from_str(include_str!("../../../protocol/v1/error.json")).unwrap();
@@ -2324,7 +2379,7 @@ mod tests {
             }
         }
         assert_eq!(conformance_request_fixtures(1).unwrap().len(), 100);
-        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 153);
+        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 154);
         assert!(conformance_request_fixtures(0).is_err());
         assert!(conformance_request_fixtures(PROTOCOL_VERSION + 1).is_err());
     }

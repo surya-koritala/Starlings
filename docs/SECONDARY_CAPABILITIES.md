@@ -13,8 +13,6 @@ remains available for experiments.
 |---|---|---|---|---|---|
 | `editing` | kernel | Integrated through `edit_file`, `create_file`, and `delete_file` → `ResourceBroker` | Tool declaration → gate → mandatory workspace capability for every agent isolation level | Linux, macOS, Windows | **Integrated.** Atomic create/replace, permission preservation, UTF-8 and size bounds, special-file/final-symlink rejection, quota, ancestor-swap defense, trusted-workspace confinement, standalone-provider fail-closed behavior, and cancellation-safe blocking-worker permit ownership have deterministic tests. Live deployment-filesystem evidence and the broader #124 provider review still block production qualification. |
 | `function_calling` | runtime | Internal fallback from `AgentExecutor`; no standalone remote operation | Parsed calls re-enter normal named-tool resolution and the gate | Linux, macOS, Windows | **Integrated internal utility.** It grants no authority; malformed prose yields no call. Model/prompt robustness is not production-qualified. |
-| `planning` | runtime | In-process `PlanExecutor`; SDK has separately tested `patterns` over the public API | Tool steps use `AgentExecutor`; no public plan lifecycle or durable idempotency contract | Linux, macOS, Windows | **Experimental/deferred.** Do not advertise the kernel planning module as a v1 public service. |
-| `learning` | runtime | Optional in-process `RuleStore` attached to an executor | No tenant authorization, provenance, poisoning review, or durable governed ownership | Linux, macOS, Windows | **Experimental/deferred.** Not enabled by the default kernel and not public over the wire. |
 | `indexer` | developer tooling | Standalone `RepoMap::build` helper only | Direct host filesystem traversal; no agent sandbox/tenant boundary | Linux, macOS, Windows | **Deferred.** Not an agent-accessible v1 provider; ignore/secret/symlink/scale policy remains incomplete. |
 | `shell` | developer tooling | Parser and a few in-memory built-ins; no process-execution runtime path | No governed command executor | Linux, macOS, Windows | **Deferred.** It is not a supported agent shell and must not be used to execute untrusted commands. |
 | `github` | integrations | Standalone in-process HTTP client; not registered as a kernel provider/tool | Caller supplies a token directly; no kernel egress, credential, approval, or audit pipeline | Linux, macOS, Windows | **Deferred.** Not exposed in v1 API discovery. Use a separately governed tool integration. |
@@ -26,6 +24,13 @@ remains available for experiments.
 | `models` | data model | Rust data structures used by internal/tests | No executable capability by itself | Linux, macOS, Windows | **Internal model layer.** Presence is not model-serving or Wasm evidence. |
 | `prerequisites` | quality | Optional host-check helper; CI unit coverage only | Read-only host inspection | Linux, macOS, Windows | **Unit-tested utility.** Not a security boundary or production installer check. Unknown measurements fail the requested threshold rather than silently pass. |
 | `linux_compat` | architecture tests | Standalone analogy/test models only | Disconnected from `AgentKernelImpl` enforcement | Linux, macOS, Windows | **Explicitly outside v1 runtime.** It is not evidence of Linux ABI, kernel, device, network-stack, or filesystem compatibility. |
+
+Removed: `planning` (`generate_plan`, `PlanExecutor`) and `learning`
+(`RuleStore`) had no production caller once the CLI's `/plan` and `/learn`
+were removed, so they were deleted rather than kept as unadvertised code
+(#338). Planning with approval is the harness orchestrator
+([HARNESS.md](HARNESS.md)); durable, attributed agent knowledge is the memory
+store (`starlingsctl memory`) and project instructions.
 
 ## Rules enforced by this disposition
 

@@ -130,7 +130,7 @@ cargo test --package starlings-cli --test acp
 | `procfs`, `observability`, `event_loop` | /proc filesystem + audit logging |
 | `agentpkg`, `package`, `marketplace` | apt-like package manager |
 | `skills` | Loadable modules with module signing: signed, declared procedures loaded as data |
-| `execution`, `planning`, `editing`, `delegation` | The think→act→observe loop and multi-agent delegation |
+| `execution`, `editing`, `delegation` | The think→act→observe loop and multi-agent delegation |
 | `connector`, `mcp`, `github`, `database` | External-system integrations |
 
 The mapping isn't cosmetic — module boundaries, naming, and even error semantics deliberately echo the Linux kernel. Don't introduce abstractions that break the mapping; if a feature has no Linux analogue, that's a signal to reconsider where it should live.

@@ -68,7 +68,8 @@ pub use crate::wire_io::STREAM_EVENT_BUFFER_CAPACITY;
 /// The `Syscall`/`SyscallReply` schema is versioned independently of the crate
 /// release: bump this whenever a wire-breaking change lands (a removed/renamed
 /// variant or field, or a changed serialization). Additive, backward-compatible
-/// changes (a new optional syscall) do **not** bump it. A client negotiates with
+/// changes (a new optional syscall or a defaulted reply field) do **not** bump
+/// it. A client negotiates with
 /// [`Syscall::Hello`] and learns the server's `[MIN_PROTOCOL_VERSION, PROTOCOL_VERSION]`
 /// support window; an out-of-range client gets a clear error rather than silent
 /// breakage. See `RELEASING.md` ("Toward a stable API").
@@ -81,6 +82,10 @@ pub const MIN_PROTOCOL_VERSION: u32 = 1;
 #[cfg(test)]
 #[path = "identity_admin_tests.rs"]
 mod identity_admin_tests;
+
+#[cfg(test)]
+#[path = "gate_statistics_tests.rs"]
+mod gate_statistics_tests;
 
 /// Maximum duration accepted from an untrusted wire `WaitAgent` request.
 ///
@@ -529,6 +534,12 @@ pub enum Syscall {
     /// backends an agent can be created against and driven through
     /// [`SendMessage`](Self::SendMessage).
     ListProviders,
+    /// The models one registered provider lists (its model-discovery
+    /// endpoint). System only: it spends the provider's credential on an
+    /// outbound call. Adapters without discovery answer with a typed error.
+    ListProviderModels {
+        provider_id: String,
+    },
     /// Store an entry in long-term memory. `category` is the entry's kind:
     /// `fact` (default), `preference`, `procedure`, `project_note`, `lesson`,
     /// `instruction` or the older `learned_pattern`. Without options the entry
@@ -1740,10 +1751,21 @@ pub enum SyscallReply {
         pid: u64,
         capabilities: Vec<String>,
         namespaces: Vec<u64>,
+        /// This agent's gate decisions. The counters are process-local and
+        /// reset on process restart; they are not durable history. Older
+        /// servers omit the field, which then reads as all zeros.
+        #[serde(default)]
+        gate_decisions: crate::syscall_gate::GateStats,
     },
     /// The LLM providers registered with the kernel (reply to [`Syscall::ListProviders`]).
     Providers {
         providers: Vec<ProviderSummary>,
+    },
+    /// What one provider's model listing reports (reply to
+    /// [`Syscall::ListProviderModels`]).
+    ProviderModels {
+        provider_id: String,
+        models: Vec<crate::connector::ModelInfo>,
     },
     /// A fact was stored (reply to [`Syscall::MemoryStore`]); carries its id.
     MemoryStored {
@@ -2292,6 +2314,7 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
         Syscall::GateStats => (AccessLevel::System, "system.gate_stats", None),
         Syscall::AgentInfo { agent_id } => (AccessLevel::ReadOnly, "agent.info", Some(agent_id)),
         Syscall::ListProviders => (AccessLevel::ReadOnly, "provider.list", None),
+        Syscall::ListProviderModels { .. } => (AccessLevel::System, "provider.models", None),
         Syscall::MemoryStore { agent_id, .. } => {
             (AccessLevel::User, "memory.store", Some(agent_id))
         }
@@ -2535,6 +2558,26 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
 fn authorization_error() -> SyscallReply {
     SyscallReply::Error {
         message: AUTHORIZATION_DENIED.to_string(),
+    }
+}
+
+/// Typed reply for a failed model listing. Adapter diagnostics are already
+/// bounded and redacted; the reply only reaches system callers.
+fn provider_models_error(error: crate::ConnectorError) -> SyscallReply {
+    use crate::ConnectorError;
+    let (code, retryable) = match &error {
+        ConnectorError::ProviderUnavailable(_) => (WireErrorCode::NotFound, false),
+        ConnectorError::Unsupported(_) => (WireErrorCode::InvalidRequest, false),
+        ConnectorError::Timeout(_) => (WireErrorCode::Timeout, true),
+        error => (
+            WireErrorCode::Provider,
+            crate::connector::is_transient(error),
+        ),
+    };
+    SyscallReply::TypedError {
+        code,
+        message: format!("model discovery failed: {error}"),
+        retryable,
     }
 }
 
@@ -4467,6 +4510,7 @@ async fn dispatch_scoped_inner_with_fence(
                     pid: info.pid,
                     capabilities: info.capabilities,
                     namespaces: info.namespaces,
+                    gate_decisions: kernel.syscall_gate.agent_stats(id),
                 },
                 None => SyscallReply::Error {
                     message: format!("unknown agent: {agent_id}"),
@@ -4493,6 +4537,15 @@ async fn dispatch_scoped_inner_with_fence(
                 })
                 .collect();
             SyscallReply::Providers { providers }
+        }
+        Syscall::ListProviderModels { provider_id } => {
+            match kernel.connector.list_provider_models(&provider_id).await {
+                Ok(models) => SyscallReply::ProviderModels {
+                    provider_id,
+                    models,
+                },
+                Err(error) => provider_models_error(error),
+            }
         }
         Syscall::MemoryStore {
             agent_id,
@@ -12314,6 +12367,12 @@ memory = ["remember this"]
             (Syscall::GateStats, AccessLevel::System),
             (Syscall::ListProviders, AccessLevel::ReadOnly),
             (
+                Syscall::ListProviderModels {
+                    provider_id: "fixture".into(),
+                },
+                AccessLevel::System,
+            ),
+            (
                 Syscall::Hello {
                     protocol_version: 1,
                 },
@@ -12765,7 +12824,7 @@ memory = ["remember this"]
                     .to_string()
             })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(calls.len(), 153);
+        assert_eq!(calls.len(), 154);
         assert_eq!(fixture_tags, schema_tags);
     }
 

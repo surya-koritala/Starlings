@@ -319,6 +319,9 @@ pub mod streaming;
 pub mod vllm;
 
 #[cfg(test)]
+mod model_discovery_tests;
+
+#[cfg(test)]
 mod openai_tests;
 
 #[cfg(test)]

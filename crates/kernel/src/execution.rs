@@ -855,7 +855,6 @@ pub struct AgentExecutor {
     /// Where images a tool returned are kept; set by the kernel.
     attachment_store: Option<Arc<crate::vision::AttachmentStore>>,
     context_manager: Arc<SqliteContextManager>,
-    rule_store: Option<Arc<crate::learning::RuleStore>>,
     /// The syscall gate every tool call is checked against. **Mandatory** — it is
     /// a required constructor argument, so an executor cannot exist in an
     /// ungoverned state. Running without enforcement requires an explicit
@@ -1028,7 +1027,6 @@ impl AgentExecutor {
             tool_registry,
             attachment_store: None,
             context_manager,
-            rule_store: None,
             syscall_gate,
             budget_enforcer: None,
             llm_scheduler: None,
@@ -1891,11 +1889,6 @@ impl AgentExecutor {
         self.event_tx = None;
     }
 
-    /// Set a rule store for learning from corrections.
-    pub fn set_rule_store(&mut self, store: Arc<crate::learning::RuleStore>) {
-        self.rule_store = Some(store);
-    }
-
     /// Get a cancellation token for this executor.
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel_token.clone()
@@ -2062,13 +2055,6 @@ impl AgentExecutor {
             .prompt_block(self.agent_id)
         {
             self.messages.push(StandardMessage::system(block));
-        }
-
-        // Inject applicable correction rules
-        if let Some(ref store) = self.rule_store {
-            if let Some(rules_prompt) = store.rules_as_prompt(user_message) {
-                self.messages.push(StandardMessage::system(rules_prompt));
-            }
         }
 
         self.messages.push(StandardMessage::user(user_message));

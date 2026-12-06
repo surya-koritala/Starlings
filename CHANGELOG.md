@@ -46,6 +46,44 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   `docs/PARITY.md` and the rig README now point to the live runs in
   `docs/LIVE_ACCEPTANCE.md` instead of saying nothing ran live.
 
+- Per-agent gate counters: `AgentInfo` replies carry `gate_decisions`, the
+  agent's own allowed/denied/audited counts, so a tenant read-only key can
+  see why its agent's calls are denied without the system-wide snapshot.
+  `starlingsctl gate-stats AGENT_ID` prints them (no argument keeps the
+  process-wide output) and `KernelClient::agent_gate_stats` returns them.
+  Missing, namespace-hidden and invalidly declared tools now count as
+  `denied_unknown` for the calling agent, the same for hidden and missing
+  names. The counters are process-local and reset on restart. Additive:
+  protocol 2 is unchanged and older replies read as zeros (#339).
+- Model discovery for every provider with a listing endpoint: OpenAI, Groq,
+  DeepSeek, Gemini (paged), Anthropic (paged) and the Hugging Face chat
+  router join vLLM, Ollama and the OpenAI-compatible presets.
+  `model_discovery` is true exactly for adapters that implement
+  `list_models`, checked over every adapter; the trait default is now the
+  typed `ConnectorError::Unsupported` instead of an empty list. Listings are
+  bounded (5 s, 8 MiB, 16 pages, 2,048 models), never follow redirects and
+  fail with redacted errors. New system-only wire operation
+  `list_provider_models` (`starlingsctl models PROVIDER_ID`,
+  `KernelClient::list_provider_models`) (#361).
+- Managed-workspace ownership (#429): a persistent store's workspace
+  directory is now `store-<id>`, named after an opaque store id assigned
+  under the database lease and kept beside the database
+  (`<database>.workspace-store`, owner-only, bound to the canonical database
+  path, so a copied or moved database becomes a new store). Each workspace
+  has a versioned ownership manifest (store, agent, workspace) in the
+  store directory's private `.control` directory, outside every workspace,
+  written owner-only and durably before the workspace exists; boot
+  reconciliation removes only manifest-owned orphans and keeps any other
+  UUID directory. `.control/store.json` claims the directory for one store
+  and database. Workspaces in `<installation_id>-<digest>` directories from
+  the previous layout are still re-attached and never swept. Rootless Docker
+  sandboxes carry a `starlings.owner` label and crash cleanup removes only
+  the runtime's own containers.
+- Removed the kernel `planning` (`generate_plan`, `PlanExecutor`) and
+  `learning` (`RuleStore`, `AgentExecutor::set_rule_store`) modules. They
+  had no production caller after the CLI dropped `/plan` and `/learn`;
+  planning with approval is the harness orchestrator, and durable agent
+  knowledge is the memory store (#338).
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name

@@ -9,7 +9,7 @@ use starlings_sdk::ConnectionProfile;
 /// Canonical `starlingsctl` usage text, shared by the usage-error and
 /// explicit-help paths so the two can never drift apart.
 const USAGE: &str = "usage: starlingsctl [--addr HOST:PORT] [--token TOKEN] [--tenant TENANT_ID] \
-         <tenant-create|tenants|tenant-revoke|user-create|users|user-revoke|api-key-issue|api-keys|api-key-revoke|create|clone|list|inspect|message|stream|cancel|checkpoints|checkpoint-resume|checkpoint-delete|capabilities|vfs-mounts|vfs-open|vfs-invoke|vfs-close|vfs-data-open|vfs-kv-open|vfs-data-dup|vfs-data-read|vfs-data-write|vfs-data-list|vfs-data-stat|vfs-namespace-mounts|vfs-mount-entries|vfs-mount|vfs-unmount|vfs-workspace-mounts|vfs-workspace-open|vfs-open-at|vfs-dup|vfs-read|vfs-write|vfs-list|vfs-stat|providers|metrics|protocol|policy-validate|policy-explain|gate-stats|node-control-audit|cluster-membership-audit|cluster-certificate-rollout-audit|package-trust-key|package-revoke-key|package-publish|package-yank|package-fetch|package-search|package-install|package-rollback|package-remove|packages|package-run|pressure|tunables|tunable-set|tunable-rollback|tunable-history|status|pause|resume|stop|kill|wait|services|service-start|service-stop|service-restart|service-reload|service-history|backup-create|backup-retention|backup-status|data-inventory|backup-key-generate|backup-anchor-create|backup-verify|backup-restore|backup-disaster-recover|backup-corruption-recover|backup-remote-publish|backup-remote-fetch|storage-key-generate|storage-encrypt|storage-encrypt-recover|storage-key-rotate|storage-portable-export|storage-portable-verify|storage-portable-import|erase-agent|erase-user|erase-tenant|memory|skill> [ARGS...]\n\
+         <tenant-create|tenants|tenant-revoke|user-create|users|user-revoke|api-key-issue|api-keys|api-key-revoke|create|clone|list|inspect|message|stream|cancel|checkpoints|checkpoint-resume|checkpoint-delete|capabilities|vfs-mounts|vfs-open|vfs-invoke|vfs-close|vfs-data-open|vfs-kv-open|vfs-data-dup|vfs-data-read|vfs-data-write|vfs-data-list|vfs-data-stat|vfs-namespace-mounts|vfs-mount-entries|vfs-mount|vfs-unmount|vfs-workspace-mounts|vfs-workspace-open|vfs-open-at|vfs-dup|vfs-read|vfs-write|vfs-list|vfs-stat|providers|models|metrics|protocol|policy-validate|policy-explain|gate-stats|node-control-audit|cluster-membership-audit|cluster-certificate-rollout-audit|package-trust-key|package-revoke-key|package-publish|package-yank|package-fetch|package-search|package-install|package-rollback|package-remove|packages|package-run|pressure|tunables|tunable-set|tunable-rollback|tunable-history|status|pause|resume|stop|kill|wait|services|service-start|service-stop|service-restart|service-reload|service-history|backup-create|backup-retention|backup-status|data-inventory|backup-key-generate|backup-anchor-create|backup-verify|backup-restore|backup-disaster-recover|backup-corruption-recover|backup-remote-publish|backup-remote-fetch|storage-key-generate|storage-encrypt|storage-encrypt-recover|storage-key-rotate|storage-portable-export|storage-portable-verify|storage-portable-import|erase-agent|erase-user|erase-tenant|memory|skill> [ARGS...]\n\
          \n\
          public runtime commands:\n\
            starlingsctl [SERVER OPTIONS] tenant-create NAME\n\
@@ -56,6 +56,7 @@ const USAGE: &str = "usage: starlingsctl [--addr HOST:PORT] [--token TOKEN] [--t
            starlingsctl [SERVER OPTIONS] checkpoint-delete AGENT_ID CHECKPOINT_ID\n\
            starlingsctl [SERVER OPTIONS] capabilities AGENT_ID\n\
            starlingsctl [SERVER OPTIONS] providers\n\
+           starlingsctl [SERVER OPTIONS] models PROVIDER_ID   (system token; asks the provider)\n\
            starlingsctl [SERVER OPTIONS] metrics\n\
            starlingsctl [SERVER OPTIONS] protocol\n\
          \n\
@@ -94,7 +95,10 @@ const USAGE: &str = "usage: starlingsctl [--addr HOST:PORT] [--token TOKEN] [--t
            starlingsctl policy-explain POLICY_FILE --subject SUBJECT --action ACTION --object OBJECT\n\
          \n\
          system audit commands:\n\
-           starlingsctl [SERVER OPTIONS] gate-stats\n\
+           starlingsctl [SERVER OPTIONS] gate-stats [AGENT_ID]\n\
+             Without AGENT_ID: process-wide counters (system token). With AGENT_ID: that\n\
+             agent's counters (read access to an owned agent is enough). Counters are\n\
+             process-local and reset on restart.\n\
            starlingsctl [SERVER OPTIONS] node-control-audit [LIMIT]\n\
            starlingsctl [SERVER OPTIONS] cluster-membership-audit [LIMIT]\n\
            starlingsctl [SERVER OPTIONS] cluster-certificate-rollout-audit [LIMIT]\n\
@@ -1858,6 +1862,17 @@ async fn run_online(
             print_json(&providers, "provider health");
             return;
         }
+        "models" => {
+            let (Some(provider), None) = (args.next(), args.next()) else {
+                usage();
+            };
+            let models = client
+                .list_provider_models(provider)
+                .await
+                .unwrap_or_else(|error| fail(error));
+            print_json(&models, "provider models");
+            return;
+        }
         "metrics" => {
             if args.next().is_some() {
                 usage();
@@ -1875,13 +1890,15 @@ async fn run_online(
             return;
         }
         "gate-stats" => {
+            let agent_id = args.next();
             if args.next().is_some() {
                 usage();
             }
-            let stats = client
-                .gate_stats()
-                .await
-                .unwrap_or_else(|error| fail(error));
+            let stats = match agent_id {
+                Some(agent_id) => client.agent_gate_stats(agent_id).await,
+                None => client.gate_stats().await,
+            }
+            .unwrap_or_else(|error| fail(error));
             print_json(&stats, "gate enforcement counters");
             return;
         }
