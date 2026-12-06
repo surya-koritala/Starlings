@@ -531,14 +531,67 @@ paths are rejected.
 | Package metadata and trust roots | Node-local package registry and policy | Transactional per node; no cluster convergence guarantee | Versioned trust epoch distributed atomically or by a documented monotonic convergence protocol |
 | Authorization policy | Node-local kernel configuration and durable policy state | Enforced consistently across local entry points; not synchronized cluster-wide | Tenant policy epoch included in placement and mutation admission |
 | Quotas and accounting | Node-local durable quota ledger | Restart-safe per node; the same tenant can consume limits independently on several nodes | Cluster-wide reservation/commit protocol or conservatively partitioned quota grants |
-| Audit | Node-local audit stores; membership audit on the authority | Durable and ordered only within its store | Globally attributable event identity, node/authority terms, durable collection, and gap detection |
+| Audit | Each node's signed, hash-chained audit outbox; the replicated authority's retained receipts | Node events commit in the transaction of the mutation they describe and carry node id, process incarnation, sequence and an Ed25519 signature; authority events carry quorum sequence, leader term and log index, verified principal and tenant; tenant callers see other tenants' events redacted to identity and chain; collectors report gaps, retention floors, divergence, restarts and unreachable sources | External multi-host collection qualification (#315/#316) and audit coverage of further node-local mutations |
 | IPC and delegation | Owning-node kernel | Authorized locally; no cross-node delivery protocol | End-to-end principal/namespace propagation, ordering scope, idempotency key, and delivery guarantee |
+
+## Cluster audit events
+
+Every cluster audit event has an immutable, globally attributable identity
+(#433). Two streams exist:
+
+- **Node events.** Each node appends to its `cluster_audit_events` outbox
+  inside the same SQLite transaction as the mutation the event describes:
+  process start (`node_started`), node availability/profile changes
+  (`node_control`) and destination fence installation/retirement
+  (`fence_installed`, `fence_retired`). The id is
+  `<node_id>/<incarnation>/<sequence>`: the sequence is durable and monotonic,
+  and the incarnation is a fresh UUID per process start, so a database
+  restored from backup that reuses a sequence still yields a new id. Each event
+  chains the previous event's SHA-256 and is signed by the node's durable
+  Ed25519 identity key, which is independent of TLS leaf and CA rotation.
+  Free-text reasons are recorded only as `reason_sha256`; no secret, prompt or
+  tool payload is stored. A rolled-back mutation leaves no event, and the
+  crash-injection regression proves the event shares the mutation's commit.
+  The newest 65,536 events are retained; pages report `retained_from`, so
+  pruning appears to a collector as an explicit retention gap.
+- **Authority events.** The replicated state machine commits each accepted
+  external authority command and its receipt in one transaction. The event id
+  is `<cluster_id>/authority/<sequence>`; the dense quorum sequence, OpenRaft
+  leader term and log index, verified principal, tenant scope and command
+  digest are chained in sequence order. Every replica serves the identical
+  chain, so a lying member is visible as a mismatch.
+
+`list_cluster_audit_events` and `list_cluster_authority_audit_events` page the
+two streams by `after_sequence` (read-only access; the authority stream first
+passes a linearizable barrier). A tenant caller receives other tenants' events
+with identity, chain digests and signature but no kind, subject, actor or
+detail, so the chain stays verifiable without disclosure.
+
+The SDK `cluster_audit::AuditCollector` is the user-space collector. It
+verifies every node event against the node key from current authority
+membership (an unknown, left or revoked source, a key mismatch, a forged event
+or a broken authority chain is refused without changing state), ignores exact
+duplicates, accepts late events that fill a gap, and persists its cursors
+atomically. Its report is `complete` only when every expected source was
+reached and verified to its reported head with no missing interval, retention
+gap or divergence. Restarts are listed; a source whose head falls behind the
+cursor or whose new events do not chain to collected history (for example a
+backup restore) is reported as divergence. A failed pull marks the source
+unreachable. Collection never blocks or rolls back a committed mutation: the
+outbox is the durable evidence, and a collector outage only delays collection.
+
+Collected evidence is retained by the collector; a node's outbox keeps the
+newest 65,536 events. Backups and restores copy the outbox with the rest of the
+node database, and a restore is detectable as divergence as described above.
+The CI job `cluster-audit-evidence` keeps one complete and one intentionally
+incomplete collection report as artifacts. They are in-process evidence;
+multi-host collection is qualified with the chaos harness (#315).
 
 The [destination authority contract #432](https://github.com/surya-koritala/Starlings/issues/432)
 (online-only) and [quorum-allocated immutable agent identity #434](https://github.com/surya-koritala/Starlings/issues/434)
-are implemented with in-process CI evidence; their external multi-host
-qualification and [globally attributable durable audit #433](https://github.com/surya-koritala/Starlings/issues/433)
-remain open. Neither these nor independent principal proof complete epic #122.
+are implemented with in-process CI evidence, as is [globally attributable
+durable audit #433](https://github.com/surya-koritala/Starlings/issues/433);
+their external multi-host qualification remains open. Neither these nor independent principal proof complete epic #122.
 
 ## Current operation semantics
 
@@ -602,7 +655,7 @@ remain open. Neither these nor independent principal proof complete epic #122.
 | Duplicate agent ownership | Reconciliation compares every node with the durable authority directory, returns a conflict, and publishes neither arbitrary copy | Quorum-backed repair procedure and replicated workload evidence |
 | Stale route | In enabled mode a managed client receives a linearizable authority ownership read before each mutation, rejects released/expired/different ownership, propagates the committed authority term and same-owner renewal generation/expiry, and requires exact destination agreement before use; explicit reconciliation repairs exact same-owner evidence | Durable owner request identity and external partition qualification |
 | Client retry before visible output | Authority mutations accept a caller-stable UUID and return the original retained successful quorum result for an exact retry; reusing that retained ID for a different command fails closed. Rejections are not retained and never count as success. Local workload APIs remain safe only where their contract documents idempotency | Durable request identity and deduplication at each workload owner |
-| Retry after a side effect or partial model/tool output | Must not happen automatically; the result is terminal unless the operation contract proves idempotency | Side-effect journal and explicit at-most-once or at-least-once contract per operation |
+| Retry after a side effect or partial model/tool output | Must not happen automatically. Every wire operation declares a delivery contract ([DELIVERY_CONTRACTS.md](DELIVERY_CONTRACTS.md)); a fenced agent mutation with a caller-stable `operation_id` is journaled at the destination under its fence guard, so a retry replays the recorded outcome, a pending entry is refused, and a fence handoff never re-executes it | Journaled side effects across migration (#310) and external effects beyond the destination (tool-level idempotency keys); multi-host qualification of the journal (#315/#316) |
 | Clock skew | Join challenge and ownership expiry use authority time. Destination installation permits at most the five-minute lease horizon plus 30 seconds, rejects already-expired proofs, fails on rollback behind installation, and stops admission at the exact stored expiry | Supported-host clock discipline, alerting, and external skew/jump qualification |
 | Authority restart | Each voter restores its log, snapshots, immutable genesis, membership, ownership, receipts, and audit; a quorum elects a leader and catches up a restarted node | Cross-host disaster-recovery procedure and external qualification |
 | Workload restart | The same node database restores its agents and highest-token/retired destination tombstones; managed reconstruction recovers exact same-owner leases/fences and rejects ambiguous evidence | Checkpoint replication and quorum takeover publication |
@@ -763,6 +816,12 @@ non-migratable.
 5. Rolling upgrades, partition/clock-skew chaos qualification, and disaster
    recovery. Application-listener and Raft peer trust rotation now have bounded
    generation-fenced sequencing.
+
+[The cluster chaos harness](CLUSTER_CHAOS.md) (#315) runs real server
+processes over mTLS with kill/restart, partition, one-way partition, latency,
+clock skew/jump, live certificate revocation and stale-client faults, in
+process on Linux or against provisioned hosts. Its in-process runs are
+evidence for the harness; multi-host qualification is a run of hosts mode.
 
 The unchecked criteria in issue #122 remain unchecked until their implementation
 and exact-commit evidence exist. Documentation, a client-side route map, or a

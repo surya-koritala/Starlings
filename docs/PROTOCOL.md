@@ -976,6 +976,28 @@ distinct non-retryable `conflict` errors. Node-id keyed maps are JSON objects
 with canonical decimal keys. See
 [To change voters](DISTRIBUTED_CONTROL_PLANE.md#to-change-voters).
 
+### Cluster audit events
+
+`list_cluster_audit_events` and `list_cluster_authority_audit_events`
+(`after_sequence`, `limit`, both optional) are read-only, v2-only operations.
+They answer `cluster_audit_events` / `cluster_authority_audit_events` with a
+`page`: the node page carries `node_id`, `public_key`, `incarnation`,
+`head_sequence`, `retained_from` and signed hash-chained events; the authority
+page carries `cluster_id`, `head_sequence` and chained events with term and log
+index. Tenant callers receive other tenants' events with `redacted: true`. See
+[Cluster audit events](DISTRIBUTED_CONTROL_PLANE.md#cluster-audit-events).
+
+### Delivery contracts and journaled fenced mutations
+
+Each operation's retry contract is listed in
+[DELIVERY_CONTRACTS.md](DELIVERY_CONTRACTS.md). `fenced_agent_mutation`
+accepts an optional `operation_id` (UUID); the destination journals the nested
+mutation, a retry replays the recorded reply, and a pending id returns a
+non-retryable conflict. Fenced streams cannot carry an `operation_id`.
+`get_cluster_raft_metrics` (trusted-system, v2-only) answers
+`cluster_raft_metrics` with this node's local Raft role, term, leader, log
+positions and voters, without a quorum round trip.
+
 ### Independent principal authorization
 
 Protocol v2 advertises `cluster_principal_auth` for independently signed
