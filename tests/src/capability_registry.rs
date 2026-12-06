@@ -1589,13 +1589,15 @@ fn desktop_release_foundation_is_versioned_and_fail_closed() {
     for contract in [
         "**qualification artifacts only**",
         "Support tier",
-        "CI candidate; native signing and clean-host qualification pending",
+        "GPG signing wired, release key not provisioned; clean-host qualification pending",
         "SUPPORTED_PLATFORMS.md",
         "do not replace native platform signing",
         "signed-updater foundation",
         "TAURI_SIGNING_PRIVATE_KEY",
         "automatic downgrade is not enabled",
-        "public `v*` tag is deliberately rejected",
+        "scripts/verify_desktop_publication.py",
+        "Missing evidence is a failure, never a pass",
+        "An apt repository is out of scope",
         "failed-update, and operator-led rollback evidence",
     ] {
         assert!(
@@ -1608,8 +1610,18 @@ fn desktop_release_foundation_is_versioned_and_fail_closed() {
     for contract in [
         "desktop-release-contract:",
         "python3 scripts/verify_desktop_release.py",
-        "if: startsWith(github.ref, 'refs/tags/v')",
-        "exit 1",
+        "if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.desktop == 'true'",
+        "python3 scripts/verify_desktop_publication.py",
+        "TAG_DESKTOP: ${{ vars.DESKTOP_ASSETS_QUALIFIED }}",
+        "if: needs.desktop-release-contract.outputs.desktop == 'true'",
+        "environment: release-signing",
+        "linux_package_signatures.py sign",
+        "linux_package_signatures.py verify",
+        "scripts/build_release_evidence.py",
+        "scripts/verify_release_assets.py",
+        "--license-dir",
+        "--verify-tag --draft",
+        "gh release edit \"$GITHUB_REF_NAME\" --draft=false",
         "bundles: deb,appimage",
         "bundles: app,dmg",
         "bundles: msi,nsis",
@@ -1630,6 +1642,10 @@ fn desktop_release_foundation_is_versioned_and_fail_closed() {
             "desktop release workflow lost {contract:?}"
         );
     }
+    assert!(
+        !release.contains("Block public tags until native signing"),
+        "the unconditional tag block must stay replaced by the evidence check"
+    );
     assert!(
         !release.contains("CARGO_TARGET_DIR=target-b"),
         "release builds must not embed a different target path in the second binary"
