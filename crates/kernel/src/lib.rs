@@ -1470,6 +1470,19 @@ pub struct PeripheralRevocation {
     pub active_uses_cancelled: usize,
 }
 
+/// A peripheral call an agent made that needs, holds or is using a local
+/// operator grant, as the trusted local operator surface lists it. The call's
+/// arguments stay in the kernel; `state.resource_identity` names its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeripheralRequest {
+    /// Handle for [`AgentKernelImpl::approve_peripheral_request`] and
+    /// [`AgentKernelImpl::revoke_peripheral_request`].
+    pub id: u64,
+    /// Name of the agent that made the call.
+    pub agent_name: String,
+    pub state: PeripheralCallState,
+}
+
 impl AgentKernelImpl {
     const WATCHDOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     #[cfg(not(test))]
@@ -2539,6 +2552,13 @@ impl AgentKernelImpl {
                 "tool '{tool_name}' does not require approval"
             )));
         }
+        // The conversation answer path ends here; a peripheral grant comes
+        // only from the trusted local operator surface.
+        if prepared.request.resource_type == crate::resources::ResourceType::Peripheral {
+            return Err(KernelError::Policy(format!(
+                "tool '{tool_name}' is a peripheral operation: only the local operator can grant it"
+            )));
+        }
         if !approval.satisfies(prepared.authorization.security.approval_policy) {
             return Err(KernelError::Policy(format!(
                 "{approval:?} approval is insufficient for tool '{tool_name}'"
@@ -2799,6 +2819,85 @@ impl AgentKernelImpl {
             pending_grant_revoked,
             active_uses_cancelled,
         })
+    }
+
+    /// Peripheral calls waiting for, holding or using a local operator grant,
+    /// oldest first. A call that was granted and has finished, and a call
+    /// whose agent or tool is gone, is no longer listed. For the trusted
+    /// local operator surface only: never reachable from the wire, SDK,
+    /// packages or MCP.
+    pub fn peripheral_requests(&self) -> Vec<PeripheralRequest> {
+        let mut listed = Vec::new();
+        for request in self.syscall_gate.peripheral_requests() {
+            let state = match self.peripheral_call_state(
+                request.agent,
+                &request.tool,
+                &request.arguments,
+            ) {
+                Ok(state) => state,
+                Err(_) => {
+                    self.syscall_gate
+                        .settle_peripheral_request(request.id, None);
+                    continue;
+                }
+            };
+            if request.granted && !state.grant_pending && state.active_uses == 0 {
+                self.syscall_gate
+                    .settle_peripheral_request(request.id, None);
+                continue;
+            }
+            listed.push(PeripheralRequest {
+                id: request.id,
+                agent_name: self
+                    .agent_manager
+                    .get_agent_config(request.agent)
+                    .map(|config| config.name)
+                    .unwrap_or_default(),
+                state,
+            });
+        }
+        listed
+    }
+
+    fn peripheral_request(
+        &self,
+        id: u64,
+    ) -> Result<crate::syscall_gate::PeripheralRequestRecord, KernelError> {
+        self.syscall_gate
+            .peripheral_requests()
+            .into_iter()
+            .find(|request| request.id == id)
+            .ok_or_else(|| KernelError::Policy(format!("no peripheral request {id}")))
+    }
+
+    /// Grant the exact call of a listed peripheral request (see
+    /// [`approve_peripheral_call`](Self::approve_peripheral_call)).
+    pub fn approve_peripheral_request(
+        &self,
+        id: u64,
+        approval: crate::tools::ApprovalPolicy,
+    ) -> Result<PeripheralCallState, KernelError> {
+        let request = self.peripheral_request(id)?;
+        let state = self.approve_peripheral_call(
+            request.agent,
+            &request.tool,
+            &request.arguments,
+            approval,
+        )?;
+        self.syscall_gate.settle_peripheral_request(id, Some(true));
+        Ok(state)
+    }
+
+    /// Revoke a listed peripheral request: its unconsumed grant, and every
+    /// active use of the same exact call (see
+    /// [`revoke_peripheral_call`](Self::revoke_peripheral_call)). A request
+    /// that was never granted is refused and dropped from the list.
+    pub fn revoke_peripheral_request(&self, id: u64) -> Result<PeripheralRevocation, KernelError> {
+        let request = self.peripheral_request(id)?;
+        let revoked =
+            self.revoke_peripheral_call(request.agent, &request.tool, &request.arguments)?;
+        self.syscall_gate.settle_peripheral_request(id, None);
+        Ok(revoked)
     }
 
     /// Resolve the (Agent, Tool, Mount) namespaces for a group, creating them lazily.

@@ -491,6 +491,21 @@ pub trait AuditSink: Send + Sync {
     fn audit(&self, event: AuditEvent);
 }
 
+/// Most peripheral requests kept for the local operator at once.
+pub const MAX_PERIPHERAL_REQUESTS: usize = 64;
+
+/// A peripheral call the gate refused for want of a local operator grant.
+/// Its arguments never leave the kernel: the operator surface sees the
+/// opaque target identity only.
+#[derive(Clone)]
+pub(crate) struct PeripheralRequestRecord {
+    pub(crate) id: u64,
+    pub(crate) agent: uuid::Uuid,
+    pub(crate) tool: String,
+    pub(crate) arguments: serde_json::Value,
+    pub(crate) granted: bool,
+}
+
 /// The syscall gate.
 pub struct SyscallGate {
     /// Mutable MAC state is private so every production mutation must advance
@@ -537,6 +552,10 @@ pub struct SyscallGate {
     /// of their exact single-use grant. Only opaque contract/request digests
     /// and cooperative cancellation handles are retained.
     peripheral_activity: std::sync::Arc<crate::resources::PeripheralActivityMap>,
+    /// Peripheral calls refused for want of a local operator grant, for the
+    /// trusted local operator surface to list. Their arguments stay here.
+    peripheral_requests: std::sync::Mutex<Vec<PeripheralRequestRecord>>,
+    next_peripheral_request: AtomicU64,
     /// Monotonic PID allocator (starts at 1 so 0 stays reserved for "kernel").
     next_pid: AtomicU64,
     /// Global monotonic cgroup-membership revision allocator. Global ordering
@@ -764,6 +783,8 @@ impl SyscallGate {
             skill_scopes: DashMap::new(),
             approval_rules: DashMap::new(),
             peripheral_activity: std::sync::Arc::new(DashMap::new()),
+            peripheral_requests: std::sync::Mutex::new(Vec::new()),
+            next_peripheral_request: AtomicU64::new(1),
             next_pid: AtomicU64::new(1),
             next_cgroup_revision: AtomicU64::new(1),
             next_authorization_revision: AtomicU64::new(1),
@@ -1438,11 +1459,64 @@ impl SyscallGate {
         Some((pending_revoked, tokens.len()))
     }
 
-    /// Cancel all gate-admitted peripheral operations for one agent. Lifecycle
-    /// teardown calls this before draining its normal tool-call guards.
+    /// Cancel all gate-admitted peripheral operations for one agent and drop
+    /// its waiting peripheral requests. Lifecycle teardown calls this before
+    /// draining its normal tool-call guards.
     pub(crate) fn cancel_peripheral_for_agent(&self, kid: uuid::Uuid) -> usize {
         let _mutation = self.mutation_lock.lock().unwrap();
+        self.peripheral_requests
+            .lock()
+            .unwrap()
+            .retain(|request| request.agent != kid);
         self.cancel_peripheral_for_agent_locked(kid)
+    }
+
+    /// Remember a peripheral call the gate refused for want of a grant, so a
+    /// trusted local operator can list and grant it. Returns its id; the
+    /// same call asked again keeps its id. The oldest of more than
+    /// [`MAX_PERIPHERAL_REQUESTS`] is dropped.
+    pub(crate) fn note_peripheral_request(
+        &self,
+        kid: uuid::Uuid,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> u64 {
+        let mut requests = self.peripheral_requests.lock().unwrap();
+        if let Some(request) = requests
+            .iter()
+            .find(|r| r.agent == kid && r.tool == tool && &r.arguments == arguments)
+        {
+            return request.id;
+        }
+        let id = self.next_peripheral_request.fetch_add(1, Ordering::Relaxed);
+        requests.push(PeripheralRequestRecord {
+            id,
+            agent: kid,
+            tool: tool.to_string(),
+            arguments: arguments.clone(),
+            granted: false,
+        });
+        if requests.len() > MAX_PERIPHERAL_REQUESTS {
+            requests.remove(0);
+        }
+        id
+    }
+
+    pub(crate) fn peripheral_requests(&self) -> Vec<PeripheralRequestRecord> {
+        self.peripheral_requests.lock().unwrap().clone()
+    }
+
+    /// Mark a request granted (`Some(true)`) or drop it (`None`).
+    pub(crate) fn settle_peripheral_request(&self, id: u64, granted: Option<bool>) {
+        let mut requests = self.peripheral_requests.lock().unwrap();
+        match granted {
+            Some(granted) => {
+                if let Some(request) = requests.iter_mut().find(|r| r.id == id) {
+                    request.granted = granted;
+                }
+            }
+            None => requests.retain(|r| r.id != id),
+        }
     }
 
     fn cancel_peripheral_for_agent_locked(&self, kid: uuid::Uuid) -> usize {

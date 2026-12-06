@@ -114,6 +114,9 @@ mod desktop_action_props;
 #[cfg(test)]
 mod vision_attachments;
 
+#[cfg(test)]
+mod peripheral_grants;
+
 #[cfg(all(test, feature = "desktop", target_os = "linux"))]
 mod desktop_atspi;
 

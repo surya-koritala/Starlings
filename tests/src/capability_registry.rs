@@ -587,11 +587,66 @@ fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
         "peripheral_grant_has_visible_active_state_and_revokes_exact_use",
         "admitted_peripheral_use_is_revocable_before_provider_dispatch",
         "agent_kill_revokes_active_peripheral_use",
+        "pub fn peripheral_requests(",
+        "pub fn approve_peripheral_request(",
+        "pub fn revoke_peripheral_request(",
+        "only the local operator can grant it",
     ] {
         assert!(
             kernel.contains(contract),
             "trusted local approval surface lost {contract:?}"
         );
+    }
+
+    // The one surface that grants: the interactive CLI, on a terminal.
+    let surface = read_workspace_file("crates/cli/src/peripheral.rs");
+    let repl = read_workspace_file("crates/cli/src/main.rs");
+    assert!(surface.contains("needs a local terminal"));
+    assert!(repl.contains("starlings_cli::peripheral::run(kernel, cmd, atty_is_terminal())"));
+    assert!(read_workspace_file("crates/kernel/src/execution.rs")
+        .contains("needs_local_operator_grant"));
+    // No remote, SDK, starlingsctl, TUI, MCP or package surface reaches it.
+    let grant_api = [
+        "approve_peripheral",
+        "revoke_peripheral",
+        "peripheral_call_state",
+        "peripheral_requests",
+        "peripheral::",
+    ];
+    let mut remote = vec![
+        workspace_root().join("crates/cli/src/bin/starlingsctl.rs"),
+        workspace_root().join("crates/kernel/src/syscall_server.rs"),
+        workspace_root().join("crates/kernel/src/mcp_server.rs"),
+        workspace_root().join("crates/kernel/src/package.rs"),
+        workspace_root().join("crates/kernel/src/agent_package.rs"),
+    ];
+    for directory in [
+        "crates/sdk/src",
+        "crates/tui/src",
+        "crates/kernel/src/mcp",
+        "crates/harness-server/src",
+    ] {
+        let mut pending = vec![workspace_root().join(directory)];
+        while let Some(path) = pending.pop() {
+            for entry in std::fs::read_dir(&path).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    remote.push(path);
+                }
+            }
+        }
+    }
+    for path in remote {
+        let source = std::fs::read_to_string(&path).unwrap();
+        for name in grant_api {
+            assert!(
+                !source.contains(name),
+                "{} reaches the peripheral grant API ({name})",
+                path.display()
+            );
+        }
     }
 
     let resources = read_workspace_file("crates/kernel/src/resources.rs");
@@ -648,6 +703,7 @@ fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
         "pending-grant and active-use counts",
         "cooperatively cancels every active exact-match use",
         "No remote, SDK, package, or MCP surface can create, inspect, or revoke grants",
+        "The trusted in-process UI is the interactive `starlings` CLI",
     ] {
         assert!(
             row.contains(contract),

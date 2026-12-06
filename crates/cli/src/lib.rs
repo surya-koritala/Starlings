@@ -16,6 +16,8 @@ pub mod first_run;
 pub mod models;
 /// Terminal front end for the orchestrator (`--orchestrate`).
 pub mod orchestrate;
+/// `/peripheral`: the trusted local operator surface for peripheral grants.
+pub mod peripheral;
 pub mod policy;
 /// Provider registration shared by every first-party host surface.
 ///

@@ -3531,6 +3531,20 @@ impl AgentExecutor {
                     crate::syscall_gate::GateDenial::ApprovalRequired { policy, .. },
                 ) = &error
                 {
+                    // A peripheral call is granted by the operator at this
+                    // machine, never by a conversation client.
+                    if self
+                        .tool_registry
+                        .needs_local_operator_grant(&tool_call.name)
+                    {
+                        return Ok(ToolOutcome::denied(
+                            format!(
+                                "Tool '{}' was not executed: it needs a grant from the operator at the machine running the agent (the `/peripheral` command of the interactive `starlings` CLI). Tell the user, and call it again with the same arguments once they have granted it.",
+                                tool_call.name
+                            ),
+                            error.to_string(),
+                        ));
+                    }
                     // Ask only once per call: a decided call that is still
                     // refused (for example the grant did not match) is
                     // reported like any other denial.

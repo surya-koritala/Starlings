@@ -200,6 +200,12 @@ async fn handle_slash(
             }
             true
         }
+        "/peripheral" => {
+            if let Some(text) = starlings_cli::peripheral::run(kernel, cmd, atty_is_terminal()) {
+                println!("\x1b[90m{text}\x1b[0m");
+            }
+            true
+        }
         "/compact" => {
             if let Some(focus) = starlings_cli::session::parse_compact(cmd) {
                 let text = starlings_cli::session::run_compact(hub, thread, focus).await;
@@ -225,6 +231,10 @@ async fn handle_slash(
             println!("  /undo        Undo the last changing step (files)");
             println!("  /desktop stop|resume");
             println!("               Kill switch for desktop control, and its release");
+            println!("  /peripheral [list] | approve ID | revoke ID");
+            println!("               Grant or revoke an agent's camera, microphone, printer or");
+            println!("               device call (shown by target identity); during a turn,");
+            println!("               Ctrl-C revokes a peripheral use in progress");
             println!("  /help        This message\x1b[0m");
             true
         }
@@ -551,10 +561,16 @@ async fn main() {
     {
         let interrupt = Arc::clone(&interrupt);
         let in_turn = Arc::clone(&in_turn);
+        let kernel = Arc::clone(&kernel);
         tokio::spawn(async move {
             while tokio::signal::ctrl_c().await.is_ok() {
                 if in_turn.load(Ordering::SeqCst) {
-                    interrupt.notify_one();
+                    // A peripheral use in progress is revoked first; the
+                    // next Ctrl-C interrupts the turn.
+                    match starlings_cli::peripheral::revoke_active(&kernel) {
+                        Some(text) => eprintln!("\n\x1b[33m{text}\x1b[0m"),
+                        None => interrupt.notify_one(),
+                    }
                 } else {
                     std::process::exit(130);
                 }
@@ -634,6 +650,26 @@ async fn main() {
     // An interactive user can approve desktop actions, so the current
     // session may be controlled; headless modes are limited to an isolated one.
     kernel.set_desktop_attended(true);
+    // The peripheral in-use indicator: shown when a use starts, during turns.
+    {
+        let kernel = Arc::clone(&kernel);
+        let in_turn = Arc::clone(&in_turn);
+        tokio::spawn(async move {
+            let mut shown = Vec::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let now = if in_turn.load(Ordering::SeqCst) {
+                    starlings_cli::peripheral::in_use(&kernel)
+                } else {
+                    Vec::new()
+                };
+                for line in now.iter().filter(|line| !shown.contains(*line)) {
+                    eprintln!("\x1b[33m{line}\x1b[0m");
+                }
+                shown = now;
+            }
+        });
+    }
     eprintln!("\x1b[90mConversation: {thread} | /help for commands\x1b[0m");
     if orchestrated {
         eprintln!("\x1b[90mResearch runs; changes wait for your approval. /resume continues an interrupted run.\x1b[0m");

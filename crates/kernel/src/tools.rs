@@ -1552,7 +1552,18 @@ impl ToolRegistry {
                 },
             )
             .await
-            .map_err(ToolAuthorizationError::Denied)?;
+            .map_err(|denial| {
+                // A peripheral call waits for the local operator, who sees it
+                // by its opaque target identity only.
+                if matches!(
+                    denial,
+                    crate::syscall_gate::GateDenial::ApprovalRequired { .. }
+                ) && prepared.request.resource_type == ResourceType::Peripheral
+                {
+                    gate.note_peripheral_request(agent_id, name, arguments);
+                }
+                ToolAuthorizationError::Denied(denial)
+            })?;
         prepared.request.gate_admission = Some(proof);
         prepared.approval_rule = approval_rule;
         Ok((prepared, guard))
@@ -2043,6 +2054,19 @@ impl ToolRegistry {
         self.tools.get(name).is_some_and(|binding| {
             binding.resource_type == ResourceType::Memory && binding.operation == "skill_load"
         })
+    }
+
+    /// Whether `name` is granted only by a trusted local operator
+    /// ([`crate::AgentKernelImpl::approve_peripheral_call`]): a turn never
+    /// pauses to ask a conversation client for it.
+    pub fn needs_local_operator_grant(&self, name: &str) -> bool {
+        let _publication = self
+            .publication
+            .read()
+            .expect("tool registry publication lock poisoned");
+        self.tools
+            .get(name)
+            .is_some_and(|binding| binding.resource_type == ResourceType::Peripheral)
     }
 
     /// Whether `name` is bound to the user-question operation (`ask_user`).
