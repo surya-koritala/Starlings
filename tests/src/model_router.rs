@@ -572,10 +572,12 @@ async fn more_tools_than_the_limit_keeps_the_core_set_and_names_the_rest() {
 async fn a_hidden_tool_is_loaded_with_tool_search_and_then_offered() {
     let server = MockServer::start().await;
     let native = |name: &str, arguments: Value| {
-        completion(json!({"role": "assistant", "content": null, "tool_calls": [{
-            "id": format!("call_{name}"), "type": "function",
-            "function": {"name": name, "arguments": arguments.to_string()}
-        }]}))
+        completion(
+            json!({"role": "assistant", "content": null, "tool_calls": [{
+                "id": format!("call_{name}"), "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}
+            }]}),
+        )
     };
     let replies = [
         native("tool_search", json!({"names": ["write_file"]})),
