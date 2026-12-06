@@ -27,6 +27,11 @@ class SloDeploymentTests(unittest.TestCase):
             self.compose,
         )
         self.assertIn("/etc/prometheus/rules/starlings.yml", self.prometheus)
+        self.assertIn("./slo-load-rules.yml:/etc/prometheus/rules/slo-load.yml:ro", self.compose)
+        self.assertIn("/etc/prometheus/rules/slo-load.yml", self.prometheus)
+        rules = (DEPLOY / "slo-load-rules.yml").read_text(encoding="utf-8")
+        # The producer maps page/ticket to the evaluator's critical/warning.
+        self.assertEqual(set(re.findall(r"severity: (\w+)", rules)), {"page"})
         self.assertTrue((DEPLOY / "../../observability/prometheus-rules.yml").resolve().is_file())
 
     def test_server_is_pinned_loopback_and_probe_enabled(self):

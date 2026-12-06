@@ -79,6 +79,7 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ../../observability/prometheus-rules.yml:/etc/prometheus/rules/starlings.yml:ro
+      - ./slo-load-rules.yml:/etc/prometheus/rules/slo-load.yml:ro
       - prometheus-data:/prometheus
 
   alertmanager:
