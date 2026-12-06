@@ -45,6 +45,7 @@ impl KernelRuntime {
             self.spawn_scheduler_observer(generation),
             self.spawn_agent_watchdog(generation),
             self.spawn_service_supervisor(generation),
+            self.spawn_ledger_health_poll(generation),
         ];
         if self.kernel.backup_maintenance.config().enabled {
             handles.push(self.spawn_backup_maintenance(generation));
@@ -162,6 +163,24 @@ impl KernelRuntime {
                 if let Err(error) = kernel.service_supervisor_sweep().await {
                     tracing::error!(error = %error, "service supervisor sweep failed");
                 }
+            }
+        })
+    }
+
+    /// Quota-ledger health poll: once a second, probe durable quota storage
+    /// and accumulate healthy/unhealthy seconds for the release SLO.
+    fn spawn_ledger_health_poll(&self, generation: u64) -> tokio::task::JoinHandle<()> {
+        let kernel = self.kernel.clone();
+        let running = self.running.clone();
+        let active_generation = self.generation.clone();
+
+        Self::spawn_supervised(self.kernel.clone(), "ledger_health_poll", async move {
+            let mut tick = interval(Duration::from_secs(1));
+            while running.load(std::sync::atomic::Ordering::SeqCst)
+                && active_generation.load(std::sync::atomic::Ordering::SeqCst) == generation
+            {
+                tick.tick().await;
+                kernel.observe_ledger_health();
             }
         })
     }
@@ -491,8 +510,8 @@ mod tests {
             source
                 .matches(concat!("Self::spawn_", "supervised("))
                 .count(),
-            4,
-            "expected exactly the four kernel background loops to be supervised"
+            5,
+            "expected exactly the five kernel background loops to be supervised"
         );
         assert_eq!(
             source.matches(concat!("tokio::", "spawn(")).count(),

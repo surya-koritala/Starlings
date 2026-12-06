@@ -2884,10 +2884,38 @@ impl AgentExecutor {
     }
 
     /// Send to the LLM with transient-only retry and filter orphaned tool
-    /// messages before provider I/O.
+    /// messages before provider I/O. A call that reached a provider is counted
+    /// once by outcome, retries included.
     async fn send_with_retry(
         &self,
         tools: &[crate::connector::ToolDefinition],
+    ) -> Result<ProviderCall, KernelError> {
+        let mut call = self
+            .llm_scheduler
+            .as_ref()
+            .map(|(scheduler, _, _)| scheduler.observe_call());
+        let result = self.send_with_retry_observed(tools, &mut call).await;
+        if let Some(call) = call.as_mut() {
+            use crate::telemetry::ProviderCallOutcome;
+            call.finish(match &result {
+                Ok(_) => ProviderCallOutcome::Success,
+                Err(_) if self.cancel_token.is_cancelled() => ProviderCallOutcome::Cancelled,
+                Err(KernelError::Connector(crate::ConnectorError::Timeout(_))) => {
+                    ProviderCallOutcome::TimedOut
+                }
+                Err(KernelError::Connector(crate::ConnectorError::Cancelled(_))) => {
+                    ProviderCallOutcome::Cancelled
+                }
+                Err(_) => ProviderCallOutcome::Failed,
+            });
+        }
+        result
+    }
+
+    async fn send_with_retry_observed(
+        &self,
+        tools: &[crate::connector::ToolDefinition],
+        call: &mut Option<crate::telemetry::ProviderCallObservation<'_>>,
     ) -> Result<ProviderCall, KernelError> {
         self.session
             .validate_tool_policy(tools)
@@ -3115,6 +3143,9 @@ impl AgentExecutor {
                     }
                 }
             };
+            if let Some(call) = call.as_mut() {
+                call.invoked();
+            }
             let started = std::time::Instant::now();
             let (provider_events_tx, mut provider_events_rx) =
                 mpsc::channel(crate::wire_io::STREAM_EVENT_BUFFER_CAPACITY);
@@ -5710,6 +5741,56 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
     }
 
     #[tokio::test]
+    async fn provider_calls_are_counted_once_by_outcome() {
+        let scheduler = Arc::new(crate::llm_sched::LlmScheduler::new(2));
+        let executor = |fail: bool, release: Option<Arc<tokio::sync::Notify>>| {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let mut executor = AgentExecutor::new_unconfined(
+                uuid::Uuid::new_v4(),
+                Box::new(CountingContentSession {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    entered: Some(entered.clone()),
+                    release,
+                    fail,
+                    id: "mock".into(),
+                }),
+                mock_broker(),
+                Arc::new(ToolRegistry::new()),
+                mock_context_manager(),
+                "test".into(),
+            );
+            executor.set_llm_scheduler(scheduler.clone(), 1, 0);
+            (executor, entered)
+        };
+
+        let (mut ok, _) = executor(false, None);
+        assert_eq!(ok.run("succeed").await.unwrap().content, "done");
+        // A transient failure is retried; the call is still counted once.
+        let (mut failing, _) = executor(true, None);
+        assert!(failing.run("fail").await.is_err());
+        // A call cancelled while the provider holds it.
+        let (mut held, entered) = executor(false, Some(Arc::new(tokio::sync::Notify::new())));
+        let cancellation = held.cancel_token();
+        let entered = entered.notified();
+        let run = tokio::spawn(async move { held.run("cancel me").await });
+        entered.await;
+        cancellation.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("a cancelled provider call must end");
+
+        assert_eq!(
+            scheduler.metrics().calls,
+            crate::telemetry::OutcomeCounts {
+                success: 1,
+                failed: 1,
+                timed_out: 0,
+                cancelled: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn cancellation_while_waiting_for_llm_core_refunds_quota_without_provider_io() {
         let scheduler = Arc::new(crate::llm_sched::LlmScheduler::new(1));
         let held_core = scheduler.acquire(999, 0).await;
@@ -5747,6 +5828,11 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
 
         assert_eq!(output.content, "Cancelled.");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Never handed to a provider: not a provider call.
+        assert_eq!(
+            scheduler.metrics().calls,
+            crate::telemetry::OutcomeCounts::default()
+        );
         let stats = limiter.try_stats().unwrap();
         assert_eq!(stats.requests_this_minute, 0);
         assert_eq!(stats.tokens_this_minute, 0);

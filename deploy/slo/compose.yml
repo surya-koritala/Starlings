@@ -1,0 +1,122 @@
+# Release-SLO target deployment (#326): one Starlings server pinned to the RC
+# commit, Ollama, Prometheus (40-day retention, >= 35 required), Alertmanager
+# and the supervised load driver. Start it only through deploy.sh, which pins
+# the commit and freezes the hashed config and workload manifest.
+#
+# Third-party images run by the digest deploy.sh resolved and recorded.
+# Prometheus, Alertmanager and the driver share the server's network
+# namespace, so the server and its metrics listen on loopback only and no
+# insecure-remote override is needed. Prometheus (9091) and Alertmanager
+# (9093) are published on the host's loopback for the observation export.
+
+name: starlings-slo
+
+x-starlings-image: &starlings-image
+  image: starlings-slo:${RC_COMMIT:?run deploy.sh}
+  restart: unless-stopped
+
+services:
+  starlings-server:
+    <<: *starlings-image
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: runtime-default
+      labels:
+        org.opencontainers.image.revision: ${RC_COMMIT}
+        org.opencontainers.image.version: ${RC_TAG}
+    command: ["starlings-server", "127.0.0.1:7777"]
+    environment:
+      STARLINGS_SERVER_CONFIG: /etc/starlings/config.toml
+      STARLINGS_SERVER_TOKEN: ${STARLINGS_SERVER_TOKEN:?run deploy.sh}
+      STARLINGS_SERVER_METRICS_ADDR: 127.0.0.1:9464
+      STARLINGS_SERVER_QUALIFICATION_PROBES: "1"
+      STARLINGS_STORAGE_ENCRYPTION_REQUIRED: "true"
+      STARLINGS_STORAGE_KEY_PATH: /keys/storage.json
+      STARLINGS_STORAGE_KEY_ID: slo-storage-1
+      STARLINGS_STORAGE_KEY_AUTO_GENERATE: "true"
+      RUST_LOG: info
+      LOG_FORMAT: json
+    volumes:
+      - ${SLO_ROOT}/frozen/config.toml:/etc/starlings/config.toml:ro
+      - data:/data
+      - backups:/backups
+      - keys:/keys
+    ports:
+      - 127.0.0.1:9091:9091
+      - 127.0.0.1:9093:9093
+    depends_on:
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "printf '{\"op\":\"node_info\"}\\n' | nc -w2 -q1 127.0.0.1 7777 | grep -q 'authentication required\\|node_info'"
+      interval: 30s
+      timeout: 5s
+      retries: 6
+
+  ollama:
+    image: ${OLLAMA_IMAGE:?run deploy.sh}
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 12
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:?run deploy.sh}
+    restart: unless-stopped
+    network_mode: service:starlings-server
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=40d
+      - --web.listen-address=0.0.0.0:9091
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../../observability/prometheus-rules.yml:/etc/prometheus/rules/starlings.yml:ro
+      - ./slo-load-rules.yml:/etc/prometheus/rules/slo-load.yml:ro
+      - prometheus-data:/prometheus
+
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE:?run deploy.sh}
+    restart: unless-stopped
+    network_mode: service:starlings-server
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --data.retention=840h
+      - --web.listen-address=0.0.0.0:9093
+    volumes:
+      - ${SLO_ROOT}/frozen/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+
+  load-driver:
+    <<: *starlings-image
+    network_mode: service:starlings-server
+    entrypoint: ["slo-load-driver"]
+    command:
+      - steady
+      - --manifest
+      - /etc/starlings/slo-workload.toml
+    environment:
+      STARLINGS_ADDR: 127.0.0.1:7777
+      STARLINGS_SERVER_TOKEN: ${STARLINGS_SERVER_TOKEN}
+    volumes:
+      - ${SLO_ROOT}/frozen/slo-workload.toml:/etc/starlings/slo-workload.toml:ro
+      - ${SLO_ROOT}/evidence:/evidence
+    depends_on:
+      starlings-server:
+        condition: service_healthy
+
+volumes:
+  data:
+  backups:
+  keys:
+  ollama-models:
+  prometheus-data:
+  alertmanager-data:

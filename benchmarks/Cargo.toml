@@ -43,6 +43,10 @@ name = "soak-qualification"
 path = "src/bin/soak-qualification.rs"
 
 [[bin]]
+name = "slo-load-driver"
+path = "src/bin/slo-load-driver.rs"
+
+[[bin]]
 name = "remote-backup-qualification"
 path = "src/bin/remote-backup-qualification.rs"
 

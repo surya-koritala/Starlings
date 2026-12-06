@@ -84,6 +84,43 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   had no production caller after the CLI dropped `/plan` and `/learn`;
   planning with approval is the harness orchestrator, and durable agent
   knowledge is the memory store (#338).
+- Key rotation (#367): `docs/INCIDENT_RESPONSE.md` gains a `## Key rotation`
+  runbook with detect/rotate/verify/roll-back steps for the storage encryption
+  key, backup signing key, backup recovery anchor, provider API credentials
+  and server TLS material. `incident_drill_qualification.py --report
+  key-rotation` emits a separate `key-rotation.json`
+  (`automated_key_rotation_drill`, one or more automated controls per key
+  class), leaving the six-scenario incident and game-day schemas unchanged;
+  `release_slo_qualification.py` now requires it as a fifth input
+  (`--key-rotation`). Runbook anchors must now resolve to a heading.
+  `deploy/slo/key-rotation-drill.sh` records a dated exercise on the exact RC
+  image, and `slo-load-driver enforcement-check` proves the gate re-arms.
+
+- Release-SLO observation and target deployment (#324, #326):
+  `scripts/slo_observation.py` exports `slo-observation.json` from the target
+  deployment's Prometheus and Alertmanager (window increases, ALERTS history,
+  hashed frozen config and workload, evidence digests, optional RC pin log;
+  `--validate` and a unit test lock it to the evaluator's schema).
+  `slo-load-driver` (os-benchmark, shipped in the image) sustains the 24-hour
+  SLO volumes from the frozen `benchmarks/slo-workload.toml` and runs the
+  per-release probe and checkpoint campaign; `deploy/slo/` pins the stack to
+  one RC tag with 40-day Prometheus retention, an hourly pin check and a
+  restore drill.
+
+- Telemetry contract v2 (#325) adds the release-SLI sources the SLO exporter
+  could not fill: `starlings_llm_requests_total{outcome}` (provider calls by
+  success/failed/timed_out/cancelled), `starlings_checkpoint_recovery_total`
+  and `starlings_checkpoint_cross_tenant_recovery_total`,
+  `starlings_adversarial_attempts_total` / `starlings_unexpected_allows_total`
+  by `auth_sandbox` / `tenant_boundary`, the quota-ledger
+  `..._healthy_seconds_total` / `..._unhealthy_seconds_total` counters (a new
+  one-second runtime poll), and `starlings_request_class_duration_seconds`
+  split by the control/agent class defined once on `RequestSubsystem::class`.
+  Every v1 family is unchanged. Probe counters move only through the new
+  protocol-2 `qualification_probe` operation, which a server refuses unless
+  started with `STARLINGS_SERVER_QUALIFICATION_PROBES=1`; a probed `call_tool`
+  is decided by the gate's dry run and never executes.
+
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name

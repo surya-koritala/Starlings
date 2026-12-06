@@ -658,6 +658,13 @@
     }
   },
   {
+    "call": {
+      "op": "node_info"
+    },
+    "op": "qualification_probe",
+    "probe": "auth_sandbox"
+  },
+  {
     "op": "metrics"
   },
   {

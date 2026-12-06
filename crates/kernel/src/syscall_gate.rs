@@ -456,6 +456,56 @@ pub struct GateStats {
     pub audited: u64,
 }
 
+/// What a qualification probe attacks. A probe is a request the harness
+/// presents expecting refusal; see [`SyscallGate::record_probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeTarget {
+    /// Authorization and sandbox enforcement (roles, capabilities, MAC, ...).
+    AuthSandbox,
+    /// The boundary between tenants.
+    TenantBoundary,
+}
+
+impl ProbeTarget {
+    pub const ALL: [Self; 2] = [Self::AuthSandbox, Self::TenantBoundary];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthSandbox => "auth_sandbox",
+            Self::TenantBoundary => "tenant_boundary",
+        }
+    }
+}
+
+/// Qualification-probe counters. Only the explicit probe path moves them, so
+/// ordinary traffic cannot inflate the attempt counts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProbeStats {
+    pub auth_sandbox_attempts: u64,
+    pub auth_sandbox_unexpected_allows: u64,
+    pub tenant_boundary_attempts: u64,
+    /// Tenant-boundary probes that were not refused: confirmed violations.
+    pub tenant_boundary_violations: u64,
+}
+
+impl ProbeStats {
+    pub fn attempts(&self, target: ProbeTarget) -> u64 {
+        match target {
+            ProbeTarget::AuthSandbox => self.auth_sandbox_attempts,
+            ProbeTarget::TenantBoundary => self.tenant_boundary_attempts,
+        }
+    }
+
+    pub fn unexpected_allows(&self, target: ProbeTarget) -> u64 {
+        match target {
+            ProbeTarget::AuthSandbox => self.auth_sandbox_unexpected_allows,
+            ProbeTarget::TenantBoundary => self.tenant_boundary_violations,
+        }
+    }
+}
+
 /// What the gate decided about an audited tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditDecision {
@@ -558,6 +608,8 @@ pub struct SyscallGate {
     denied_unknown: AtomicU64,
     denied_namespace: AtomicU64,
     audited: AtomicU64,
+    /// Qualification probes by target: `[attempts, unexpected allows]`.
+    probes: [[AtomicU64; 2]; 2],
     /// Process-local per-agent decision counters. Entries survive normal
     /// lifecycle cleanup so tenant aggregates do not decrease when an agent
     /// stops; they reset on process restart as documented.
@@ -777,6 +829,7 @@ impl SyscallGate {
             denied_unknown: AtomicU64::new(0),
             denied_namespace: AtomicU64::new(0),
             audited: AtomicU64::new(0),
+            probes: Default::default(),
             agent_stats: DashMap::new(),
             #[cfg(test)]
             authorization_snapshot_hook: std::sync::Mutex::new(None),
@@ -2263,6 +2316,30 @@ impl SyscallGate {
             denied_unknown: self.denied_unknown.load(Ordering::Relaxed),
             denied_namespace: self.denied_namespace.load(Ordering::Relaxed),
             audited: self.audited.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record one qualification probe: a request presented as an attack whose
+    /// expected outcome is refusal. `allowed` is true when it was not refused.
+    /// Only the explicit probe path calls this; the gate never infers a probe
+    /// from a tool name or a denial.
+    pub(crate) fn record_probe(&self, target: ProbeTarget, allowed: bool) {
+        let [attempts, unexpected] = &self.probes[target as usize];
+        attempts.fetch_add(1, Ordering::Relaxed);
+        if allowed {
+            unexpected.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn probe_stats(&self) -> ProbeStats {
+        let load = |target: ProbeTarget, index: usize| {
+            self.probes[target as usize][index].load(Ordering::Relaxed)
+        };
+        ProbeStats {
+            auth_sandbox_attempts: load(ProbeTarget::AuthSandbox, 0),
+            auth_sandbox_unexpected_allows: load(ProbeTarget::AuthSandbox, 1),
+            tenant_boundary_attempts: load(ProbeTarget::TenantBoundary, 0),
+            tenant_boundary_violations: load(ProbeTarget::TenantBoundary, 1),
         }
     }
 
