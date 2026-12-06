@@ -836,6 +836,30 @@ pub enum Syscall {
     },
     /// Read one transactionally consistent authority discovery snapshot.
     GetClusterMembership,
+    /// Live OpenRaft voter-set change inside the current transport catalog.
+    /// The operator principal signs the `ReconfigureRaft` command; the quorum
+    /// admits the exact generation and the running leader executes it (#306).
+    ProposeClusterVoterChange {
+        operation_id: String,
+        target_voter_ids: std::collections::BTreeSet<u64>,
+        expected_generation: u64,
+        reason: String,
+        principal_proof: crate::cluster_principal::AuthorityPrincipalProof,
+    },
+    /// Live replacement of the complete Raft transport catalog (#306).
+    ProposeClusterTrustChange {
+        operation_id: String,
+        #[serde(with = "crate::cluster_consensus::node_id_map")]
+        target_catalog: std::collections::BTreeMap<u64, crate::cluster_consensus::ClusterRaftNode>,
+        expected_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlap_not_after: Option<DateTime<Utc>>,
+        reason: String,
+        principal_proof: crate::cluster_principal::AuthorityPrincipalProof,
+    },
+    /// Target voter/trust generations, voters, overlap, catalog digest and
+    /// settlement, as printed by `starlings-server` at startup.
+    GetClusterReconfigurationStatus,
     /// Read the durable membership mutation history.
     ListClusterMembershipAudit {
         #[serde(default = "default_tunable_audit_limit")]
@@ -1953,6 +1977,10 @@ pub enum SyscallReply {
     ClusterMembership {
         membership: crate::cluster_control::ClusterMembershipSnapshot,
     },
+    /// Live Raft reconfiguration target and settlement.
+    ClusterReconfigurationStatus {
+        reconfiguration: crate::cluster_runtime::ClusterReconfigurationStatus,
+    },
     /// Durable membership audit entries.
     ClusterMembershipAudit {
         entries: Vec<crate::cluster_control::ClusterMembershipAudit>,
@@ -2431,6 +2459,15 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
             (AccessLevel::System, "cluster.membership.state.set", None)
         }
         Syscall::GetClusterMembership => (AccessLevel::System, "cluster.membership.snapshot", None),
+        Syscall::ProposeClusterVoterChange { .. } => {
+            (AccessLevel::System, "cluster.voters.change", None)
+        }
+        Syscall::ProposeClusterTrustChange { .. } => {
+            (AccessLevel::System, "cluster.trust.change", None)
+        }
+        Syscall::GetClusterReconfigurationStatus => {
+            (AccessLevel::System, "cluster.reconfiguration.status", None)
+        }
         Syscall::ListClusterMembershipAudit { .. } => {
             (AccessLevel::System, "cluster.membership.audit", None)
         }
@@ -3180,6 +3217,9 @@ fn quarantine_recovery_call(call: &Syscall) -> bool {
             | Syscall::FinalizeClusterMemberCertificateRollout { .. }
             | Syscall::SetClusterMemberState { .. }
             | Syscall::GetClusterMembership
+            | Syscall::ProposeClusterVoterChange { .. }
+            | Syscall::ProposeClusterTrustChange { .. }
+            | Syscall::GetClusterReconfigurationStatus
             | Syscall::ListClusterMembershipAudit { .. }
             | Syscall::ListClusterCertificateRolloutAudit { .. }
             | Syscall::ClaimClusterAgentOwnership { .. }
@@ -3763,9 +3803,28 @@ fn authority_command_error(response: AuthorityResponse) -> SyscallReply {
                 | AuthorityRejection::SequenceExhausted
                 | AuthorityRejection::NotInitialized
                 | AuthorityRejection::CapacityReached => "replicated authority unavailable",
+                AuthorityRejection::GenerationMismatch => "reconfiguration generation mismatch",
+                AuthorityRejection::GenerationSkip => "reconfiguration generation skip",
+                AuthorityRejection::GenerationReuse => "reconfiguration generation reuse",
+                AuthorityRejection::ConcurrentReconfiguration => {
+                    "concurrent voter and trust reconfiguration"
+                }
             };
-            SyscallReply::Error {
-                message: format!("{category}: {message}"),
+            let message = format!("{category}: {message}");
+            if matches!(
+                reason,
+                AuthorityRejection::GenerationMismatch
+                    | AuthorityRejection::GenerationSkip
+                    | AuthorityRejection::GenerationReuse
+                    | AuthorityRejection::ConcurrentReconfiguration
+            ) {
+                SyscallReply::TypedError {
+                    code: WireErrorCode::Conflict,
+                    message,
+                    retryable: false,
+                }
+            } else {
+                SyscallReply::Error { message }
             }
         }
         other => SyscallReply::Error {
@@ -3797,6 +3856,51 @@ fn principal_proof_error(error: crate::cluster_principal::PrincipalProofError) -
         code: WireErrorCode::AuthorizationDenied,
         message: error.to_string(),
         retryable: false,
+    }
+}
+
+/// Bounded wait for the local node to observe an admitted live change; the
+/// leader continues past it and the status reports `settled: false`.
+const LIVE_RECONFIGURATION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn live_reconfiguration_unavailable() -> SyscallReply {
+    SyscallReply::TypedError {
+        code: WireErrorCode::Unavailable,
+        message: "live Raft reconfiguration requires the replicated cluster_raft authority".into(),
+        retryable: false,
+    }
+}
+
+/// Commit one operator-signed `ReconfigureRaft` command. A retry with the same
+/// operation id replays the retained quorum receipt and reports current status.
+async fn propose_cluster_reconfiguration(
+    kernel: &AgentKernelImpl,
+    command: AuthorityCommand,
+    principal_proof: crate::cluster_principal::AuthorityPrincipalProof,
+) -> SyscallReply {
+    let authority = match configured_cluster_authority(kernel) {
+        Ok(Some(authority)) => authority,
+        Ok(None) => return live_reconfiguration_unavailable(),
+        Err(error) => return authority_io_error(error),
+    };
+    let command = AuthorityCommand::Authorized {
+        command: Box::new(command),
+        principal_proof,
+    };
+    match commit_delegated_authority(kernel, &authority, command).await {
+        Ok(AuthorityResponse::RaftReconfigurationAuthorized {
+            reconfiguration, ..
+        }) => match authority
+            .wait_for_reconfiguration(&reconfiguration, LIVE_RECONFIGURATION_WAIT)
+            .await
+        {
+            Ok(status) => SyscallReply::ClusterReconfigurationStatus {
+                reconfiguration: status,
+            },
+            Err(error) => authority_io_error(error),
+        },
+        Ok(response) => authority_command_error(response),
+        Err(error) => authority_io_error(error),
     }
 }
 
@@ -5834,6 +5938,62 @@ async fn dispatch_call(
                 }
             }
         }
+        Syscall::ProposeClusterVoterChange {
+            operation_id,
+            target_voter_ids,
+            expected_generation,
+            reason,
+            principal_proof,
+        } => {
+            propose_cluster_reconfiguration(
+                kernel,
+                crate::cluster_runtime::raft_reconfiguration_command(
+                    operation_id,
+                    crate::cluster_consensus::RaftReconfigurationChange::Voters {
+                        target_voter_ids,
+                    },
+                    expected_generation,
+                    &kernel.cluster_control.identity().node_id,
+                    reason,
+                ),
+                principal_proof,
+            )
+            .await
+        }
+        Syscall::ProposeClusterTrustChange {
+            operation_id,
+            target_catalog,
+            expected_generation,
+            overlap_not_after,
+            reason,
+            principal_proof,
+        } => {
+            propose_cluster_reconfiguration(
+                kernel,
+                crate::cluster_runtime::raft_reconfiguration_command(
+                    operation_id,
+                    crate::cluster_consensus::RaftReconfigurationChange::TransportTrust {
+                        target_catalog,
+                        overlap_not_after,
+                    },
+                    expected_generation,
+                    &kernel.cluster_control.identity().node_id,
+                    reason,
+                ),
+                principal_proof,
+            )
+            .await
+        }
+        Syscall::GetClusterReconfigurationStatus => match configured_cluster_authority(kernel) {
+            Ok(Some(authority)) => match authority.reconfiguration_status().await {
+                Ok(status) => SyscallReply::ClusterReconfigurationStatus {
+                    reconfiguration: status,
+                },
+                Err(error) => authority_io_error(error),
+            },
+            Ok(None) => live_reconfiguration_unavailable(),
+            Err(error) => authority_io_error(error),
+        },
         Syscall::ListClusterMembershipAudit { limit } => {
             let authority = match configured_cluster_authority(kernel) {
                 Ok(authority) => authority,
@@ -9063,6 +9223,9 @@ impl SyscallServer {
                                 | Syscall::FinalizeClusterMemberCertificateRollout { .. }
                                 | Syscall::SetClusterMemberState { .. }
                                 | Syscall::GetClusterMembership
+                                | Syscall::ProposeClusterVoterChange { .. }
+                                | Syscall::ProposeClusterTrustChange { .. }
+                                | Syscall::GetClusterReconfigurationStatus
                                 | Syscall::ListClusterMembershipAudit { .. }
                                 | Syscall::ListClusterCertificateRolloutAudit { .. }
                                 | Syscall::ClaimClusterAgentOwnership { .. }
@@ -9480,6 +9643,7 @@ mod tests {
             ownerships: vec![ownership],
             ownership_audit: vec![audit],
             logical_time: now,
+            raft_reconfiguration: None,
         };
         let verify = |view: &crate::cluster_consensus::ReplicatedAuthorityView,
                       proof: &AgentMutationFenceProof,
@@ -12320,6 +12484,20 @@ memory = ["remember this"]
         }
     }
 
+    fn fixture_principal_proof() -> crate::cluster_principal::AuthorityPrincipalProof {
+        crate::cluster_principal::AuthorityPrincipalProof {
+            version: 1,
+            cluster_id: crate::cluster_principal::FIXTURE_CLUSTER_ID.into(),
+            principal_id: "00000000-0000-0000-0000-000000000900".into(),
+            principal_generation: 1,
+            operation_id: "00000000-0000-0000-0000-000000000001".into(),
+            command_sha256: "0".repeat(64),
+            issued_at: chrono::Utc::now(),
+            expires_at: chrono::Utc::now(),
+            signature_hex: "0".repeat(128),
+        }
+    }
+
     #[tokio::test]
     async fn authorization_policy_classifies_every_syscall_and_agent_resource() {
         let kernel = AgentKernelImpl::new().expect("kernel new");
@@ -13054,6 +13232,31 @@ memory = ["remember this"]
             ),
             (Syscall::GetClusterMembership, AccessLevel::System),
             (
+                Syscall::GetClusterReconfigurationStatus,
+                AccessLevel::System,
+            ),
+            (
+                Syscall::ProposeClusterVoterChange {
+                    operation_id: "00000000-0000-0000-0000-000000000001".into(),
+                    target_voter_ids: std::collections::BTreeSet::from([1]),
+                    expected_generation: 0,
+                    reason: "test".into(),
+                    principal_proof: fixture_principal_proof(),
+                },
+                AccessLevel::System,
+            ),
+            (
+                Syscall::ProposeClusterTrustChange {
+                    operation_id: "00000000-0000-0000-0000-000000000001".into(),
+                    target_catalog: std::collections::BTreeMap::new(),
+                    expected_generation: 0,
+                    overlap_not_after: None,
+                    reason: "test".into(),
+                    principal_proof: fixture_principal_proof(),
+                },
+                AccessLevel::System,
+            ),
+            (
                 Syscall::ListClusterMembershipAudit { limit: 10 },
                 AccessLevel::System,
             ),
@@ -13330,7 +13533,7 @@ memory = ["remember this"]
                     .to_string()
             })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(calls.len(), 156);
+        assert_eq!(calls.len(), 159);
         assert_eq!(fixture_tags, schema_tags);
     }
 

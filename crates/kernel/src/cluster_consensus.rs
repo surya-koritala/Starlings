@@ -132,6 +132,81 @@ pub struct AuthorityGenesis {
     pub operator_principals: Vec<crate::cluster_principal::AuthorityPrincipal>,
 }
 
+/// `BTreeMap<ClusterRaftNodeId, T>` as a JSON object with canonical decimal
+/// keys. Integer keys do not survive serde's buffered decoding inside the
+/// internally tagged wire enums.
+pub mod node_id_map {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, T: Serialize>(
+        map: &BTreeMap<u64, T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(map.iter().map(|(key, value)| (key.to_string(), value)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u64, T>, D::Error> {
+        BTreeMap::<String, T>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(key, value)| match key.parse::<u64>() {
+                Ok(id) if id.to_string() == key => Ok((id, value)),
+                _ => Err(serde::de::Error::custom(format!(
+                    "Raft node id {key:?} is not a canonical integer"
+                ))),
+            })
+            .collect()
+    }
+}
+
+/// Operator-requested live OpenRaft membership change (#306).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaftReconfigurationChange {
+    /// Replace the voter set inside the current transport catalog.
+    Voters {
+        target_voter_ids: BTreeSet<ClusterRaftNodeId>,
+    },
+    /// Replace the complete transport catalog. Entries supply the transport
+    /// identity, overlap leaves and `transport_peer_ca_sha256`; generation,
+    /// overlap expiry, catalog digest and voter metadata are derived.
+    TransportTrust {
+        #[serde(with = "node_id_map")]
+        target_catalog: BTreeMap<ClusterRaftNodeId, ClusterRaftNode>,
+        overlap_not_after: Option<DateTime<Utc>>,
+    },
+}
+
+impl RaftReconfigurationChange {
+    pub fn is_voters(&self) -> bool {
+        matches!(self, Self::Voters { .. })
+    }
+
+    pub fn kind(&self) -> &'static str {
+        if self.is_voters() {
+            "voter-set"
+        } else {
+            "transport-trust"
+        }
+    }
+}
+
+/// The latest quorum-authorized live reconfiguration. Every node derives the
+/// same target plan from it and the durable OpenRaft membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftReconfiguration {
+    pub operation_id: String,
+    pub change: RaftReconfigurationChange,
+    /// Durable generation this change advances to.
+    pub generation: u64,
+    pub authorized_by: String,
+    pub reason: String,
+    pub authorized_at: DateTime<Utc>,
+}
+
 /// Deterministic commands for the replicated membership and ownership
 /// authority. Every command carries a caller-stable operation UUID. Mutations
 /// also carry a proposed wall-clock value; the state machine converts it into
@@ -295,6 +370,18 @@ pub enum AuthorityCommand {
         reason: String,
         proposed_at: DateTime<Utc>,
     },
+    /// Authorize one live voter-set or transport-trust generation. The
+    /// running leader then executes the existing intent, learner catch-up and
+    /// joint-consensus or catalog-replacement path.
+    ReconfigureRaft {
+        operation_id: String,
+        change: RaftReconfigurationChange,
+        /// Current durable generation of the changed dimension.
+        expected_generation: u64,
+        actor: String,
+        reason: String,
+        proposed_at: DateTime<Utc>,
+    },
     /// Retire a published identity after deletion. Permanent tombstone.
     RetireAgentIdentity {
         operation_id: String,
@@ -328,7 +415,8 @@ impl AuthorityCommand {
             | Self::ReserveAgentIdentity { operation_id, .. }
             | Self::PublishAgentIdentity { operation_id, .. }
             | Self::AbortAgentIdentity { operation_id, .. }
-            | Self::RetireAgentIdentity { operation_id, .. } => operation_id,
+            | Self::RetireAgentIdentity { operation_id, .. }
+            | Self::ReconfigureRaft { operation_id, .. } => operation_id,
         }
     }
 }
@@ -348,6 +436,14 @@ pub enum AuthorityRejection {
     InvalidCommand,
     Conflict,
     CapacityReached,
+    /// The expected generation is older than the durable generation.
+    GenerationMismatch,
+    /// The expected generation is newer than the durable generation.
+    GenerationSkip,
+    /// The target generation is already authorized for a different target.
+    GenerationReuse,
+    /// Another voter or transport-trust change has not settled.
+    ConcurrentReconfiguration,
 }
 
 /// Response returned when an authority log entry is applied.
@@ -418,6 +514,13 @@ pub enum AuthorityResponse {
         identity: crate::cluster_identity::ClusterAgentIdentity,
         /// The lease written by the same commit, if any.
         ownership: Option<ClusterAgentOwnership>,
+        sequence: u64,
+        log_id: LogId<ClusterRaftNodeId>,
+        replayed: bool,
+    },
+    RaftReconfigurationAuthorized {
+        operation_id: String,
+        reconfiguration: RaftReconfiguration,
         sequence: u64,
         log_id: LogId<ClusterRaftNodeId>,
         replayed: bool,
@@ -494,6 +597,8 @@ struct ReplicatedControlPlaneState {
     ownerships: BTreeMap<String, ClusterAgentOwnership>,
     ownership_audit: Vec<ClusterAgentOwnershipAudit>,
     logical_time: DateTime<Utc>,
+    #[serde(default)]
+    raft_reconfiguration: Option<RaftReconfiguration>,
 }
 
 type MembershipRevisionEvidence = (ClusterMemberState, Option<String>, DateTime<Utc>);
@@ -522,6 +627,8 @@ pub struct ReplicatedAuthorityView {
     pub ownerships: Vec<ClusterAgentOwnership>,
     pub ownership_audit: Vec<ClusterAgentOwnershipAudit>,
     pub logical_time: DateTime<Utc>,
+    #[serde(default)]
+    pub raft_reconfiguration: Option<RaftReconfiguration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +797,7 @@ pub fn read_replicated_authority_view(
         ownerships: control.ownerships.into_values().collect(),
         ownership_audit: control.ownership_audit,
         logical_time: control.logical_time,
+        raft_reconfiguration: control.raft_reconfiguration,
     }))
 }
 
@@ -940,6 +1048,9 @@ fn validate_authority_state(state: &AuthorityState) -> Result<(), AnyError> {
                         })
                     })
                 }
+                AuthorityResponse::RaftReconfigurationAuthorized {
+                    reconfiguration, ..
+                } => reconfiguration.authorized_by == expected_actor,
                 AuthorityResponse::JoinChallengeIssued { .. } => true,
                 _ => false,
             };
@@ -965,7 +1076,7 @@ fn validate_authority_state(state: &AuthorityState) -> Result<(), AnyError> {
                         .ok_or_else(|| read_io("signed receipt has no committed clock evidence"))?;
                     crate::cluster_principal::set_committed_command_time(&mut command, at);
                 }
-                let actual = apply_authority_command(&mut replayed, command, log_id);
+                let actual = apply_authority_command(&mut replayed, None, command, log_id);
                 if actual != receipt.response {
                     return Err(read_io(
                         "principal history does not reproduce its committed response",
@@ -1050,6 +1161,13 @@ fn successful_response_metadata(
             log_id,
             replayed,
             ..
+        }
+        | AuthorityResponse::RaftReconfigurationAuthorized {
+            operation_id,
+            sequence,
+            log_id,
+            replayed,
+            ..
         } => Some((operation_id, *sequence, *log_id, *replayed)),
         AuthorityResponse::MetadataApplied { .. }
         | AuthorityResponse::AuthorityTimeAdvanced { .. }
@@ -1097,6 +1215,9 @@ fn response_matches_command(command: &AuthorityCommand, response: &AuthorityResp
                 | AuthorityCommand::AbortAgentIdentity { .. }
                 | AuthorityCommand::RetireAgentIdentity { .. },
             AuthorityResponse::AgentIdentityUpdated { .. }
+        ) | (
+            AuthorityCommand::ReconfigureRaft { .. },
+            AuthorityResponse::RaftReconfigurationAuthorized { .. }
         )
     )
 }
@@ -2318,8 +2439,12 @@ impl RaftLogStorage<ClusterRaftTypeConfig> for ClusterRaftLogStore {
     }
 }
 
+/// `membership` is the durable OpenRaft membership at this log position. It is
+/// `None` only while retained history is replayed for validation; it then
+/// admits no new outcome, it only reproduces successful retained responses.
 fn apply_authority_command(
     state: &mut AuthorityState,
+    membership: Option<&StoredMembership<ClusterRaftNodeId, ClusterRaftNode>>,
     command: AuthorityCommand,
     log_id: LogId<ClusterRaftNodeId>,
 ) -> AuthorityResponse {
@@ -2467,12 +2592,13 @@ fn apply_authority_command(
     if let Some(principal) = &verified {
         crate::cluster_principal::set_verified_audit_actor(&mut effective, &principal.principal_id);
     }
-    let response = match apply_new_authority_command(state, &effective, sequence, log_id) {
-        Ok(response) => response,
-        Err((reason, message)) => {
-            return rejected(canonical_id, state.sequence, log_id, reason, message)
-        }
-    };
+    let response =
+        match apply_new_authority_command(state, membership, &effective, sequence, log_id) {
+            Ok(response) => response,
+            Err((reason, message)) => {
+                return rejected(canonical_id, state.sequence, log_id, reason, message)
+            }
+        };
     if let Some(principal) = verified {
         if principal.kind == crate::cluster_principal::AuthorityPrincipalKind::Tenant {
             if let (Some(agent), Some(tenant), Some(control)) = (
@@ -2646,6 +2772,19 @@ fn replay_response(response: &AuthorityResponse) -> AuthorityResponse {
             log_id: *log_id,
             replayed: true,
         },
+        AuthorityResponse::RaftReconfigurationAuthorized {
+            operation_id,
+            reconfiguration,
+            sequence,
+            log_id,
+            ..
+        } => AuthorityResponse::RaftReconfigurationAuthorized {
+            operation_id: operation_id.clone(),
+            reconfiguration: reconfiguration.clone(),
+            sequence: *sequence,
+            log_id: *log_id,
+            replayed: true,
+        },
         AuthorityResponse::MetadataApplied { .. }
         | AuthorityResponse::AuthorityTimeAdvanced { .. }
         | AuthorityResponse::Rejected { .. } => {
@@ -2656,6 +2795,7 @@ fn replay_response(response: &AuthorityResponse) -> AuthorityResponse {
 
 fn apply_new_authority_command(
     state: &mut AuthorityState,
+    membership: Option<&StoredMembership<ClusterRaftNodeId, ClusterRaftNode>>,
     command: &AuthorityCommand,
     sequence: u64,
     log_id: LogId<ClusterRaftNodeId>,
@@ -3329,6 +3469,41 @@ fn apply_new_authority_command(
                 replayed: false,
             })
         }
+        AuthorityCommand::ReconfigureRaft {
+            change,
+            expected_generation,
+            actor,
+            reason,
+            proposed_at,
+            ..
+        } => {
+            validate_reason(reason).map_err(invalid_command)?;
+            let control = control_plane_mut(state)?;
+            crate::cluster_runtime::authorize_raft_reconfiguration(
+                control.raft_reconfiguration.as_ref(),
+                change,
+                *expected_generation,
+                membership,
+                control.logical_time.max(*proposed_at),
+            )?;
+            let authorized_at = advance_authority_time(control, *proposed_at)?;
+            let reconfiguration = RaftReconfiguration {
+                operation_id: operation_id.clone(),
+                change: change.clone(),
+                generation: expected_generation + 1,
+                authorized_by: actor.clone(),
+                reason: reason.clone(),
+                authorized_at,
+            };
+            control.raft_reconfiguration = Some(reconfiguration.clone());
+            Ok(AuthorityResponse::RaftReconfigurationAuthorized {
+                operation_id,
+                reconfiguration,
+                sequence,
+                log_id,
+                replayed: false,
+            })
+        }
         AuthorityCommand::AbortAgentIdentity {
             agent_id,
             owner_node_id,
@@ -3565,6 +3740,7 @@ fn validate_and_build_genesis(
         ownerships: BTreeMap::new(),
         ownership_audit: Vec::new(),
         logical_time: proposed_at,
+        raft_reconfiguration: None,
     })
 }
 
@@ -4666,7 +4842,12 @@ impl RaftStateMachine<ClusterRaftTypeConfig> for ClusterRaftStateMachine {
                             "initial principal genesis differs from the configured immutable seed",
                         )
                     } else {
-                        apply_authority_command(&mut state.authority, command, entry.log_id)
+                        apply_authority_command(
+                            &mut state.authority,
+                            Some(&state.membership),
+                            command,
+                            entry.log_id,
+                        )
                     }
                 }
             };
@@ -4997,7 +5178,7 @@ mod tests {
         } else {
             command
         };
-        super::apply_authority_command(state, command, log_id)
+        super::apply_authority_command(state, None, command, log_id)
     }
 
     #[tokio::test]
@@ -5088,7 +5269,7 @@ mod tests {
             },
             crate::cluster_principal::FIXTURE_CLUSTER_ID,
         );
-        super::apply_authority_command(&mut state, signed, log_id(1, 2));
+        super::apply_authority_command(&mut state, None, signed, log_id(1, 2));
         validate_authority_state(&state).unwrap();
         let control = state.control_plane.as_mut().unwrap();
         let mut forged = control.ownerships.values().next().unwrap().clone();
