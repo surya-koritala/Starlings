@@ -327,6 +327,31 @@ jobs:
             ${{ runner.temp }}/acp-check/deny
           if-no-files-found: ignore
 
+  desktop-atspi:
+    name: Desktop control against a real AT-SPI session (Xvfb)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: nscloud-ubuntu-24.04-amd64-4x16
+    env:
+      STARLINGS_REQUIRE_DESKTOP_TESTS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the isolated-session prerequisites
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          xvfb dbus at-spi2-core libatk-adaptor
+          python3-gi python3-gi-cairo gir1.2-gtk-3.0
+      - name: Build the desktop helper
+        run: cargo build -p starlings-resources --features desktop --locked
+      - name: Real helper, GTK applications, raw input and a vision canvas task
+        run: cargo test -p integration-tests --features desktop --locked desktop_atspi
+
   rust-supply-chain:
     name: Rust advisory, license, and source policy
     runs-on: nscloud-ubuntu-24.04-amd64-4x16

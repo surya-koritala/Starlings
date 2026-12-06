@@ -478,9 +478,20 @@ candidate boxes. A reply that is not that JSON is an error.
 - Each candidate's centre is resolved to the deepest named element of the
   latest tree that contains it. A resolved candidate comes back with its
   `ref`, role and name, and the agent should use `ui_act` with that ref.
-- The kernel trait is `kernel::desktop::Grounder`. A hosted computer-use API
-  would be another implementation of it, installed with
-  `install_desktop_grounder`. None is implemented.
+- One adapter serves a local and a hosted model: the kernel trait is
+  `kernel::desktop::Grounder`, and its implementation `ModelGrounder` sends
+  an OpenAI-shaped request through the connector, so a local server (vLLM,
+  llama.cpp) and a hosted vision model behind an OpenAI-compatible endpoint
+  are both just a `[desktop.grounding]` provider. #485 names no particular
+  hosted computer-use API, so none is implemented. A vendor tool that
+  answers with actions instead of boxes would be another `Grounder`,
+  installed with `install_desktop_grounder`, and its answer would still have
+  to come back as candidate boxes that the kernel resolves and governs.
+- The grounding call quota (`max_calls_per_minute`, across all agents) is
+  counted apart from the desktop action limit (`max_actions_per_minute`):
+  running out of one leaves the other untouched
+  (`vision_grounding_has_its_own_call_quota` in
+  `tests/src/desktop_control.rs`).
 
 A raw click is classified by where it lands. On a named element it is
 governed as that element, so a click on "Delete account" needs the same
@@ -591,13 +602,33 @@ is reached every desktop call fails until an operator resumes.
   button, sets text, enters a password with approval, takes screenshots,
   focuses the window, clicks, types, presses a key and a chord, and throws
   the kill switch, checking the helper process is gone. Each test prints
-  `SKIPPED` with the reason and returns when a requirement is missing.
+  `SKIPPED` with the reason and returns when a requirement is missing, or
+  fails when `STARLINGS_REQUIRE_DESKTOP_TESTS` is set.
+- The canvas test in the same file
+  (`a_canvas_task_completes_with_vision_and_the_unresolved_click_waits_for_approval`)
+  is the #485 task: a GTK application draws two squares on a drawing area,
+  which the tree shows as one unnamed element. `ui_locate` "the red square"
+  goes through `ModelGrounder` and the connector to a scripted
+  OpenAI-compatible endpoint that finds the red pixels in the real X
+  screenshot it is sent and answers a box in pixels. The candidate is
+  unresolved; `ui_click_at` there is refused with "requires User approval"
+  and the application sees no click; after the exact click is approved it
+  runs once and the application reports `clicked: red`.
 - Not exercised anywhere: `select`, `expand` and `scroll` on a real
   application; window activation under a window manager; any Wayland
   compositor; `session = "current"` against a real desktop; a real vision
-  model.
-- No workflow runs the real-desktop tests today. A job that does needs, on
-  Ubuntu: `xvfb`, `dbus`, `at-spi2-core`, `libatk-adaptor`, `python3-gi`,
-  `gir1.2-gtk-3.0`, and the two commands above.
+  model on the canvas task.
+- The CI job `desktop-atspi` runs these tests on Ubuntu with `xvfb`,
+  `dbus`, `at-spi2-core`, `libatk-adaptor`, `python3-gi`,
+  `python3-gi-cairo` and `gir1.2-gtk-3.0`, and
+  `STARLINGS_REQUIRE_DESKTOP_TESTS=1`.
+- The live step left for the canvas task: run the same test with the
+  scripted endpoint replaced by a real vision model, that is, point
+  `[desktop.grounding]` (`provider`, `model`, `base_url`) at a hosted or
+  local vision model and let an agent model drive `ui_locate` and
+  `ui_click_at` from the prompt "click the red square" with an approver
+  attached. It needs a model endpoint and a Linux host with the packages
+  above; the Qwen3-VL runs in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md)
+  (fault 3) are the closest so far.
   `cargo clippy -p starlings-resources -p integration-tests -p starlings-cli --features desktop --all-targets`
   covers the feature-gated code.
