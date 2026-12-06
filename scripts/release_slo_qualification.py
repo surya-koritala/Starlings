@@ -57,6 +57,15 @@ INCIDENT_SCENARIO_IDS = (
     "corrupt-database",
     "provider-outage",
 )
+# key-rotation.json is a separate automated report so the six-scenario tuple
+# above, shared with the incident drill and game day, stays unchanged.
+KEY_ROTATION_CLASSES = (
+    "storage-encryption-key",
+    "backup-signing-key",
+    "backup-recovery-anchor",
+    "provider-credential",
+    "server-tls",
+)
 GAME_DAY_REVIEW_CHECK_IDS = (
     "exact_release_candidate_exercised",
     "timeline_and_measurements_reviewed",
@@ -876,6 +885,64 @@ def _validate_incident(
     }
 
 
+def _validate_key_rotation(
+    report: dict[str, Any], expected_commit: str
+) -> dict[str, Any]:
+    _validate_source(report.get("source"), expected_commit, "key_rotation.source")
+    if report.get("schema_version") != 1:
+        raise QualificationError("key rotation schema version is unsupported")
+    if report.get("qualification_class") != "automated_key_rotation_drill":
+        raise QualificationError("key rotation classification is unsupported")
+    scenarios = report.get("scenarios")
+    if not isinstance(scenarios, list):
+        raise QualificationError("key_rotation.scenarios must be an array")
+    commands = [
+        command
+        for scenario in scenarios
+        if isinstance(scenario, dict) and isinstance(scenario.get("commands"), list)
+        for command in scenario["commands"]
+        if isinstance(command, dict)
+    ]
+    passed_ids = [
+        command.get("command_id")
+        for command in commands
+        if command.get("passed") is True and command.get("evidence_valid") is True
+    ]
+    checks = [
+        (
+            "automated_scope",
+            report.get("proof_scope") == "automated_technical_controls_only",
+        ),
+        ("automated_drill_passed", report.get("automated_drill_passed") is True),
+        ("child_report_passed", report.get("passed") is True),
+        ("child_production_claim_false", report.get("production_claim_allowed") is False),
+        (
+            "exact_scenario_present",
+            [scenario.get("scenario_id") for scenario in scenarios if isinstance(scenario, dict)]
+            == ["key-rotation"],
+        ),
+        ("every_command_evidence_passed", bool(commands) and len(passed_ids) == len(commands)),
+        (
+            "every_key_class_covered",
+            tuple(report.get("key_classes") or ()) == KEY_ROTATION_CLASSES
+            and all(
+                any(
+                    isinstance(command_id, str)
+                    and command_id.startswith(f"key-rotation.{key_class}.")
+                    for command_id in passed_ids
+                )
+                for key_class in KEY_ROTATION_CLASSES
+            ),
+        ),
+    ]
+    failed = [check_id for check_id, passed in checks if not passed]
+    return {
+        "passed": not failed,
+        "failed_checks": failed,
+        "key_class_count": len(KEY_ROTATION_CLASSES),
+    }
+
+
 def _validate_game_day(
     report: dict[str, Any],
     expected_commit: str,
@@ -1067,6 +1134,7 @@ def evaluate(
     soak_path: Path,
     incident_path: Path,
     game_day_path: Path,
+    key_rotation_path: Path,
     *,
     expected_commit: str,
     expected_environment: str,
@@ -1086,11 +1154,13 @@ def evaluate(
     soak, soak_sha = _load_json(soak_path, "resource soak")
     incident, incident_sha = _load_json(incident_path, "incident drill")
     game_day, game_day_sha = _load_json(game_day_path, "human game day")
+    key_rotation, key_rotation_sha = _load_json(key_rotation_path, "key rotation")
     metadata, targets = _validate_observation(
         observation, expected_commit, expected_environment, release_candidate
     )
     soak_result = _validate_soak(soak, expected_commit, expected_environment)
     incident_result = _validate_incident(incident, expected_commit)
+    key_rotation_result = _validate_key_rotation(key_rotation, expected_commit)
     tenant_isolation = next(
         target for target in targets if target["target_id"] == "tenant_isolation"
     )
@@ -1119,6 +1189,10 @@ def evaluate(
         for check_id in incident_result["failed_checks"]
     )
     eligibility_blockers.extend(
+        f"key_rotation.{check_id}"
+        for check_id in key_rotation_result["failed_checks"]
+    )
+    eligibility_blockers.extend(
         f"human_game_day.{check_id}"
         for check_id in game_day_result["failed_checks"]
     )
@@ -1141,12 +1215,14 @@ def evaluate(
             "resource_soak_sha256": soak_sha,
             "incident_drill_sha256": incident_sha,
             "human_game_day_sha256": game_day_sha,
+            "key_rotation_sha256": key_rotation_sha,
             "same_clean_source_commit": True,
             "same_target_environment": True,
         },
         "prerequisites": {
             "resource_soak": soak_result,
             "incident_drill": incident_result,
+            "key_rotation": key_rotation_result,
             "human_game_day": game_day_result,
         },
         "targets": targets,
@@ -1186,6 +1262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--resource-soak", type=Path)
     parser.add_argument("--incident-drill", type=Path)
     parser.add_argument("--game-day", type=Path)
+    parser.add_argument("--key-rotation", type=Path)
     parser.add_argument("--expected-commit")
     parser.add_argument("--expected-environment")
     parser.add_argument("--release-candidate")
@@ -1200,6 +1277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.resource_soak,
                 args.incident_drill,
                 args.game_day,
+                args.key_rotation,
                 args.expected_commit,
                 args.expected_environment,
                 args.release_candidate,
@@ -1217,6 +1295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--resource-soak": args.resource_soak,
             "--incident-drill": args.incident_drill,
             "--game-day": args.game_day,
+            "--key-rotation": args.key_rotation,
             "--expected-commit": args.expected_commit,
             "--expected-environment": args.expected_environment,
             "--release-candidate": args.release_candidate,
@@ -1230,6 +1309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.resource_soak,
             args.incident_drill,
             args.game_day,
+            args.key_rotation,
             expected_commit=args.expected_commit,
             expected_environment=args.expected_environment,
             release_candidate=args.release_candidate,

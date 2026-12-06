@@ -17,6 +17,7 @@ import slo_observation  # noqa: E402
 from test_release_slo_qualification import (  # noqa: E402
     valid_game_day,
     valid_incident,
+    valid_key_rotation,
     valid_soak,
 )
 
@@ -152,13 +153,16 @@ class Workspace:
     def evaluate(self):
         soak = self.root / "soak.json"
         incident = self.root / "incident.json"
+        rotation = self.root / "key-rotation.json"
         soak.write_text(json.dumps(valid_soak()), encoding="utf-8")
         incident.write_text(json.dumps(valid_incident()), encoding="utf-8")
+        rotation.write_text(json.dumps(valid_key_rotation()), encoding="utf-8")
         return evaluator.evaluate(
             self.output,
             soak,
             incident,
             self.game_day,
+            rotation,
             expected_commit=COMMIT,
             expected_environment=ENVIRONMENT,
             release_candidate=RELEASE_CANDIDATE,

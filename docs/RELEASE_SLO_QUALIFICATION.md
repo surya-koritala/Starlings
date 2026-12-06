@@ -8,7 +8,7 @@ commit, or mixed environment into production evidence.
 
 ## Required evidence drop
 
-The protected `starlings-capacity` runner reads four regular, non-symlink JSON
+The protected `starlings-capacity` runner reads five regular, non-symlink JSON
 files from the fixed directory configured by the
 `STARLINGS_SLO_EVIDENCE_DIR` repository environment variable:
 
@@ -18,6 +18,7 @@ files from the fixed directory configured by the
 | `resource-soak.json` | Eligible 24-hour `target_resource_soak` report for the same commit and environment |
 | `incident-drill.json` | Passing automated incident-control report for the same clean commit |
 | `game-day.json` | Eligible bounded human game-day report for the same exact release candidate, clean commit, and environment |
+| `key-rotation.json` | Passing automated key-rotation report (`automated_key_rotation_drill`, every key class covered) for the same clean commit, from `incident-drill-qualification.yml` |
 
 The workflow never uploads these raw files. It retains only the bounded
 calculated report and their SHA-256 digests. Keep the raw evidence in the
@@ -242,6 +243,7 @@ python3 scripts/release_slo_qualification.py \
   --resource-soak /controlled/evidence/resource-soak.json \
   --incident-drill /controlled/evidence/incident-drill.json \
   --game-day /controlled/evidence/game-day.json \
+  --key-rotation /controlled/evidence/key-rotation.json \
   --expected-commit 0123456789abcdef0123456789abcdef01234567 \
   --expected-environment staging-x64-8cpu-32g \
   --release-candidate v1.0.0-rc.1 \

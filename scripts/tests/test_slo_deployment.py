@@ -50,7 +50,7 @@ class SloDeploymentTests(unittest.TestCase):
         )
 
     def test_scripts_parse_and_reject_bad_targets_before_touching_docker(self):
-        for script in ("deploy.sh", "pin-check.sh", "restore-drill.sh"):
+        for script in ("deploy.sh", "pin-check.sh", "restore-drill.sh", "key-rotation-drill.sh"):
             subprocess.run(["bash", "-n", str(DEPLOY / script)], check=True)
         environment = {**os.environ, "SLO_ALERT_WEBHOOK": "http://127.0.0.1:1/hook"}
         for arguments, message in (

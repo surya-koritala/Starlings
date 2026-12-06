@@ -10,6 +10,18 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Key rotation (#367): `docs/INCIDENT_RESPONSE.md` gains a `## Key rotation`
+  runbook with detect/rotate/verify/roll-back steps for the storage encryption
+  key, backup signing key, backup recovery anchor, provider API credentials
+  and server TLS material. `incident_drill_qualification.py --report
+  key-rotation` emits a separate `key-rotation.json`
+  (`automated_key_rotation_drill`, one or more automated controls per key
+  class), leaving the six-scenario incident and game-day schemas unchanged;
+  `release_slo_qualification.py` now requires it as a fifth input
+  (`--key-rotation`). Runbook anchors must now resolve to a heading.
+  `deploy/slo/key-rotation-drill.sh` records a dated exercise on the exact RC
+  image, and `slo-load-driver enforcement-check` proves the gate re-arms.
+
 - Release-SLO observation and target deployment (#324, #326):
   `scripts/slo_observation.py` exports `slo-observation.json` from the target
   deployment's Prometheus and Alertmanager (window increases, ALERTS history,

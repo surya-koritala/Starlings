@@ -1,6 +1,7 @@
 # Incident response
 
-This runbook covers the six release-blocking incident classes in issue #125.
+This runbook covers the six release-blocking incident classes in issue #125
+and the key-rotation procedure #127 requires.
 Its commands and technical controls apply to the supported single-node Linux
 release candidate. Distributed failover, external alert delivery, provider
 status APIs, legal notification duties, and organization-specific contacts
@@ -268,6 +269,143 @@ all safe routes fail or external side effects cannot be reconciled.
 3. Restore normal admission gradually while watching waiting/active turns,
    permits, latency, error budget, quota receipts, and circuit state.
 
+## Key rotation
+
+**Trigger:** a scheduled rotation, a custody change (an operator leaves, a host
+or secret store changes hands), suspected exposure of key material, or a
+[credential compromise](#credential-compromise) that reached a key. A rotation
+forced by exposure is at least SEV-2; follow the credential-compromise
+containment first.
+
+Rules for every key class:
+
+- Generate new material with the commands below; never reuse or derive it
+  from the old material. Keep secrets out of config files that are hashed or
+  committed, shell history, logs and tickets.
+- Record, in the evidence store, the UTC time, operator, key ids and the
+  SHA-256 of the old and new key *files* (public trust roots and certificates
+  may be recorded whole). Never record key material.
+- Keep the old material, access-restricted, until everything it protects has
+  expired; it is what the rollback step uses.
+- After every rotation prove the kernel boots and the gate is armed again:
+  `slo-load-driver enforcement-check` (in the image) creates a read-only agent
+  and requires its `list_directory` to succeed and its `write_file` to be
+  refused by the kernel.
+- On the release-SLO deployment a rotation restarts the server and changes
+  key or config files: run it after the 30-day window closes, or on a second
+  instance of the same RC, never inside the window.
+
+`deploy/slo/key-rotation-drill.sh` runs a dated exercise of every class on a
+scratch instance of the exact RC image and writes the evidence record (see the
+end of this section). The automated controls run with
+`python3 scripts/incident_drill_qualification.py --report key-rotation`.
+
+### Storage encryption key
+
+1. **Detect.** The key file at `[storage_encryption] key_path` is due, exposed
+   or changed custody. `starlings_storage_encryption_enabled` must read 1
+   before and after.
+2. **Rotate.** Drain and stop the server. Then:
+
+   ```bash
+   starlingsctl storage-key-generate storage-2 /keys/storage-2.json
+   starlingsctl storage-key-rotate /data/share/starlings/starlings.db \
+     /keys/storage.json /keys/storage-2.json --confirm-offline
+   ```
+
+   Point `key_path` at the new key and add the old file to
+   `retired_key_paths` (`STARLINGS_STORAGE_RETIRED_KEY_PATHS` in the
+   container) so backups taken under it still verify, restore and expire.
+   Start the server.
+3. **Verify.** The server boots against the rotated database, the enforcement
+   check passes, a new backup verifies with
+   `starlingsctl backup-verify DIR --storage-key /keys/storage-2.json`, and an
+   older backup still verifies with the retired key. The automated control is
+   `storage_encryption::tests::offline_plaintext_migration_and_rotation_preserve_identity_and_fail_closed`.
+4. **Roll back.** Stop the server and rotate back with the retained key
+   (`storage-key-rotate DATABASE /keys/storage-2.json /keys/storage.json
+   --confirm-offline`), restore the previous `key_path`, start. A rotation
+   that fails leaves the database under its current key; keep using it.
+
+### Backup signing key
+
+1. **Detect.** The signing key at `[backup] signing_key_path` is due, exposed
+   or changed custody, or a backup fails signature verification.
+2. **Rotate.** `starlingsctl backup-key-generate backup-2 /keys/backup-2.pk8
+   /trust/backup-2.json`. Publish the new public trust root to the independent
+   trust store first, then set `signing_key_path`/`signing_key_id` (or
+   `STARLINGS_BACKUP_SIGNING_KEY_PATH`/`_ID`) and restart.
+3. **Verify.** Take a backup; `starlingsctl backup-verify DIR
+   --require-signature /trust/backup-2.json` passes and fails against the old
+   trust root, while earlier backups still verify against the retained old
+   root. Control:
+   `storage::tests::signed_backup_requires_the_independently_retained_matching_trust_root`.
+4. **Roll back.** Restore the previous `signing_key_path`/`signing_key_id` and
+   restart. Keep both trust roots published until every backup signed by the
+   abandoned key has expired.
+
+### Backup recovery anchor
+
+1. **Detect.** The signing key rotated, the anchored backup aged out of
+   retention, or the anchor's custody changed.
+2. **Rotate.** For the first backup signed by the current key:
+   `starlingsctl backup-anchor-create DIR /trust/backup-2.json
+   /anchors/anchor-2.json --storage-key KEY`, and move the anchor to
+   independent custody. Anchors are never overwritten.
+3. **Verify.** `starlingsctl backup-verify DIR --require-signature
+   /trust/backup-2.json --require-anchor /anchors/anchor-2.json` passes and a
+   different backup is rejected under that anchor. Control:
+   `storage::tests::recovery_anchor_pins_one_exact_signed_backup_and_never_overwrites`.
+4. **Roll back.** Keep using the previous anchor, which still pins its own
+   backup; destroy the new anchor only if its backup is withdrawn.
+
+### Provider API credentials
+
+1. **Detect.** The provider reports exposure, the credential is due, or usage
+   appears outside the deployment's own traffic.
+2. **Rotate.** Issue the new credential at the provider, store it in the
+   secret manager, update the deployment's environment (for example
+   `OPENAI_API_KEY`; provider keys are never in `config.toml`) and restart.
+   Revoke the old credential at the provider only after the next step.
+3. **Verify.** `starlingsctl providers` lists the provider as available, a
+   governed live turn succeeds, and the enforcement check passes. A revoked or
+   wrong key must fail as a typed `authentication` error that is never retried
+   or leaked: control
+   `streaming_conformance_tests::cancelled_native_attempt_makes_no_request_and_http_errors_stay_typed`.
+4. **Roll back.** While the old credential is not yet revoked, restore it in
+   the secret manager and restart. After revocation, roll forward with a third
+   credential instead.
+
+### Server TLS material
+
+1. **Detect.** The certificate nears expiry, the private key is exposed, or the
+   client CA or CRL changes.
+2. **Rotate.** Write the new certificate and key over the files named by
+   `STARLINGS_SERVER_TLS_CERT`/`STARLINGS_SERVER_TLS_KEY` (atomically, by
+   rename), then change the file named by
+   `STARLINGS_SERVER_TLS_RELOAD_TRIGGER`. The server reloads live; old
+   sessions drain.
+3. **Verify.** A client trusting only the new certificate connects
+   (`STARLINGS_TLS_CA=new.pem slo-load-driver enforcement-check`), one pinned to
+   the old certificate is refused, and the SDK's
+   `tls_peer_certificate_fingerprint` shows the new fingerprint. Control:
+   `syscall_server::tests::live_tls_reload_rotates_certificates_revokes_old_clients_and_drains_sessions`.
+4. **Roll back.** Restore the previous certificate and key files and change
+   the trigger again.
+
+### Recorded exercise
+
+`deploy/slo/key-rotation-drill.sh RC_COMMIT` (on the RC host, with the
+`starlings-slo:RC_COMMIT` image built by `deploy.sh`) boots a scratch server
+with the first generation of every key, takes and anchors a signed backup,
+rotates the TLS material live, then rotates the storage key, backup signing
+key, recovery anchor and server credential, boots again, and checks
+enforcement, the new backup chain and the old one. It writes
+`key-rotation-exercise-<UTC date>.json` with the RC commit, before/after
+digests per class and every check. Provider API credentials are rotated at the
+provider by the operator; the record holds their before/after digests when
+the operator passes the two key files, and marks the class operator-verified.
+
 ## Automated drill and evidence boundary
 
 Validate or execute the fixed six-playbook technical-control catalog:
@@ -276,7 +414,16 @@ Validate or execute the fixed six-playbook technical-control catalog:
 python3 scripts/incident_drill_qualification.py --validate
 python3 scripts/incident_drill_qualification.py \
   --output target/qualification/incident-drill.json
+python3 scripts/incident_drill_qualification.py --report key-rotation \
+  --output target/qualification/key-rotation.json
 ```
+
+Key rotation is a separate report, `key-rotation.json`
+(`qualification_class = automated_key_rotation_drill`), with at least one
+automated control per key class. Keeping it out of the six-scenario tuple
+leaves the incident-drill and human game-day schemas, and any evidence already
+collected under them, unchanged; the release-SLO evaluator consumes it
+alongside `incident-drill.json`.
 
 The scheduled `Incident drill qualification` workflow runs the exact commands,
 rejects empty test filters and malformed child evidence, binds the report to a
