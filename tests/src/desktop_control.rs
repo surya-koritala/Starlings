@@ -1406,6 +1406,7 @@ async fn the_kill_switch_reaches_through_the_helper_protocol() {
                 HelperInfo {
                     backend: "fake".into(),
                     platform: "test".into(),
+                    ..HelperInfo::default()
                 },
             )
             .await
