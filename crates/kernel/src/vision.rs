@@ -569,6 +569,29 @@ mod tests {
     }
 
     #[test]
+    fn conversations_with_and_without_images_survive_persistence() {
+        let store = crate::context::SqliteContextManager::in_memory().unwrap();
+        let owner = agent();
+        // A conversation written before attachments existed.
+        let legacy = r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","name":"read_file","arguments":{"path":"a"}}]},{"role":"tool","content":"text","tool_call_id":"c1"}]"#;
+        let old: Vec<StandardMessage> = serde_json::from_str(legacy).unwrap();
+        assert!(old.iter().all(|message| message.attachments.is_empty()));
+        assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
+        store.save_conversation("legacy", owner, &old).unwrap();
+        assert_eq!(store.load_conversation("legacy").unwrap(), old);
+
+        let mut with_image = old.clone();
+        with_image[0].attachments.push(ImagePart::reference(
+            "image/png",
+            format!("sha256:{}", "b".repeat(64)),
+        ));
+        store
+            .save_conversation("image", owner, &with_image)
+            .unwrap();
+        assert_eq!(store.load_conversation("image").unwrap(), with_image);
+    }
+
+    #[test]
     fn base64_encode_works() {
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
         assert_eq!(base64_encode(b"ab"), "YWI=");
