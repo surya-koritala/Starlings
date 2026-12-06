@@ -957,6 +957,25 @@ Raft peer leaves/CA roots through a bounded continuity-preserving overlap.
 Immutable application genesis, complete challenged application membership, and
 the current transport subset remain exact separate startup inputs.
 
+### Live Raft reconfiguration
+
+`propose_cluster_voter_change` (`operation_id`, `target_voter_ids`,
+`expected_generation`, `reason`, `principal_proof`) and
+`propose_cluster_trust_change` (`operation_id`, `target_catalog`,
+`expected_generation`, optional `overlap_not_after`, `reason`,
+`principal_proof`) are trusted-system, v2-only operations. The server builds
+the `ReconfigureRaft` authority command from those fields with its own
+`system-node:<id>` actor; `principal_proof` is the caller's operator signature
+over that command's digest (`transport_admin` class). Both answer
+`cluster_reconfiguration_status` with `reconfiguration` holding the target
+voter/trust generations, voters, overlap expiry, catalog digest, `settled`,
+the complete target `members` catalog and `last_authorized`; the
+trusted-system `get_cluster_reconfiguration_status` returns the same record.
+Generation mismatch, skip, reuse and a concurrent voter/trust change are
+distinct non-retryable `conflict` errors. Node-id keyed maps are JSON objects
+with canonical decimal keys. See
+[To change voters](DISTRIBUTED_CONTROL_PLANE.md#to-change-voters).
+
 ### Independent principal authorization
 
 Protocol v2 advertises `cluster_principal_auth` for independently signed

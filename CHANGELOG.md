@@ -10,6 +10,16 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Live Raft reconfiguration (#306): `propose_cluster_voter_change`,
+  `propose_cluster_trust_change` and `get_cluster_reconfiguration_status`
+  change the voter set or the complete transport catalog without restarting
+  any node. An operator principal signs a `ReconfigureRaft` command that the
+  quorum admits against the applied membership (distinct generation mismatch,
+  skip, reuse and concurrency errors); the running leader executes the
+  existing intent/catch-up/joint-consensus or catalog-replacement path.
+  `starlingsctl cluster reconfigure-voters`, `reconfigure-trust` and
+  `reconfiguration-status` are now backed. Config files are never rewritten;
+  restart with the converged generations.
 - Cluster authority (default-off `[cluster_raft]`): external membership and
   ownership writes now need an enrolled operator or tenant principal's
   Ed25519 signature in addition to the node delegation
