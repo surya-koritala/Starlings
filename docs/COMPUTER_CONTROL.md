@@ -88,6 +88,9 @@ page (`click`, `type`, `select`, `press`) also need `CAP_EXEC`, so a
   logins cannot be read back with the file tools. Nothing is shared between
   agents or between sessions of one agent.
 - **Downloads are refused** by the driver. There is no upload tool.
+- **A cancelled call closes the session.** The operation runs to its end in
+  its own task, so a browser that is starting is never orphaned; the session
+  is then closed and its profile removed.
 - **Chromium's own sandbox stays on** unless `no_sandbox = true`.
 
 ## Domain policy
@@ -571,11 +574,27 @@ is reached every desktop call fails until an operator resumes.
   (`STARLINGS_BROWSER_EXECUTABLE`, else `/opt/pw-browsers/chromium`). These
   tests set `no_sandbox = true` because they were written on a container that
   runs as root; nothing outside the tests sets it.
-- No workflow runs the real-browser tests today. A job that does would need a
-  Chromium installed on the runner, `STARLINGS_BROWSER_EXECUTABLE` pointing at
-  it, and `cargo test -p integration-tests --features browser browser_chromium`.
-  `cargo clippy -p starlings-resources -p integration-tests -p starlings-cli --features browser --all-targets`
-  covers the feature-gated code.
+- The `Real browser (Chromium)` job in `.github/workflows/ci.yml` runs them
+  on GitHub's `ubuntu-latest` runner: it installs the Chromium revision pinned
+  by `crates/tauri-app/ui/package-lock.json` with Playwright, points
+  `STARLINGS_BROWSER_EXECUTABLE` at it, sets `STARLINGS_REQUIRE_BROWSER=1` so a
+  missing browser fails instead of skipping, runs
+  `cargo test -p integration-tests --features browser --locked browser_`, and
+  runs Clippy over the feature-gated code.
+- `sessions_are_isolated_downloads_denied_and_processes_reaped` is the one
+  test the extended-security qualification cites (with Chromium's own sandbox
+  on, `STARLINGS_BROWSER_SANDBOX=1`): agent A's cookie is not sent for agent
+  B, a page that starts a download and an attachment navigation leave no file
+  in the temporary directory, the working directory, the home directory or
+  `~/Downloads`, and a cancelled navigation, an agent kill and an agent stop
+  each leave no Chromium process (found by profile path and descendants) and
+  no profile directory.
+- Default-suite tests prove that runtime discovery lists the browser
+  provider only while it is available, that an agent without
+  `CAP_NET_ACCESS` is refused before a browser starts, and that URL
+  credentials, query strings and fragments reach no error, audit record or
+  log line. `kernel::netfilter` tests prove the proxy resolves a name once
+  per connection and refuses a later private answer before connecting.
 
 ### Desktop
 

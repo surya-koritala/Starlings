@@ -274,29 +274,16 @@ fn provider_matrix_names_every_resource_provider_status_and_platform_contract() 
             "Linux host; digest-pinned Alpine container",
         ),
         ("`IpcResourceProvider`", "Linux; macOS; Windows"),
-        ("Kernel browser provider", "None — unavailable"),
+        (
+            "Kernel browser provider",
+            "Linux (operator-installed Chromium)",
+        ),
+        (
+            "Kernel desktop provider",
+            "Linux, X11 (isolated Xvfb session)",
+        ),
         ("Kernel peripheral provider", "None — unavailable"),
         ("Kernel computer-use provider", "None — unavailable"),
-        (
-            "`FilesystemProvider` (`resources` crate)",
-            "None — unavailable",
-        ),
-        (
-            "`NetworkProvider` (`resources` crate)",
-            "None — unavailable",
-        ),
-        (
-            "`ApplicationProvider` (`resources` crate)",
-            "None — unavailable",
-        ),
-        (
-            "`PeripheralProvider` (`resources` crate)",
-            "None — unavailable",
-        ),
-        (
-            "Feature-gated HTML/playwright helpers",
-            "Trusted operator process; feature-dependent",
-        ),
     ];
     for (provider, expected_platforms) in expected_platform_rows {
         let row = matrix
@@ -331,10 +318,8 @@ fn provider_matrix_names_every_resource_provider_status_and_platform_contract() 
     let root = workspace_root();
     let provider_sources = [
         "crates/kernel/src/lib.rs",
-        "crates/resources/src/application.rs",
-        "crates/resources/src/filesystem.rs",
-        "crates/resources/src/network.rs",
-        "crates/resources/src/peripheral.rs",
+        "crates/kernel/src/browser/mod.rs",
+        "crates/kernel/src/desktop/mod.rs",
     ];
     let mut implementations = BTreeMap::<String, BTreeSet<String>>::new();
     for relative in provider_sources {
@@ -476,61 +461,92 @@ fn distributed_consistency_contract_is_published_and_fail_closed() {
 }
 
 #[test]
-fn trusted_browser_helpers_remain_isolated_bounded_and_outside_runtime_discovery() {
-    let automation = read_workspace_file("crates/resources/src/playwright.rs");
+fn kernel_browser_provider_is_isolated_bounded_and_discovered_only_when_available() {
+    let driver = read_workspace_file("crates/resources/src/cdp.rs");
     for contract in [
         ".respect_https_errors()",
-        ".user_data_dir(profile.path())",
-        "SetDownloadBehaviorBehavior::Deny",
-        "browser.wait()",
-        "profile.close()",
+        ".user_data_dir(&launch.profile_dir)",
+        "\"Browser.setDownloadBehavior\"",
+        "json!({\"behavior\": \"deny\"})",
+        "--proxy-server=http://{}",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
         "MAX_SCREENSHOT_BYTES",
-        "MAX_INPUT_BYTES",
-        "browser URL is invalid or too large",
-        "live_browser_denies_downloads_isolates_sessions_and_removes_profiles",
     ] {
         assert!(
-            automation.contains(contract),
-            "trusted Chromium helper lost security contract {contract:?}"
+            driver.contains(contract),
+            "Chromium driver lost security contract {contract:?}"
         );
     }
-
-    let html = read_workspace_file("crates/resources/src/browser.rs");
+    let kernel = read_workspace_file("crates/kernel/src/browser/mod.rs");
     for contract in [
-        ".no_proxy()",
-        ".redirect(reqwest::redirect::Policy::none())",
-        "MAX_HTML_BYTES",
-        "MAX_CONTENT_CHARS",
-        "String::from_utf8(bytes)",
-        "project_document_link",
-        "trusted_web_fetch_is_bounded_strict_and_does_not_follow_redirects",
+        "fn available(&self) -> bool",
+        "manager.close_agent(agent).await",
+        "let _ = std::fs::remove_dir_all(session);",
+        "URLs with embedded credentials are refused",
     ] {
         assert!(
-            html.contains(contract),
-            "trusted HTML helper lost security contract {contract:?}"
+            kernel.contains(contract),
+            "kernel browser provider lost contract {contract:?}"
+        );
+    }
+    for (file, test) in [
+        (
+            "tests/src/browser_chromium.rs",
+            "sessions_are_isolated_downloads_denied_and_processes_reaped",
+        ),
+        (
+            "tests/src/browser_control.rs",
+            "the_browser_provider_is_discovered_only_while_available",
+        ),
+        (
+            "tests/src/browser_control.rs",
+            "a_profile_without_network_access_is_refused_before_a_browser_starts",
+        ),
+        (
+            "tests/src/browser_control.rs",
+            "url_secrets_never_reach_errors_audit_or_logs",
+        ),
+        (
+            "crates/kernel/src/netfilter.rs",
+            "proxy_never_reresolves_and_refuses_a_private_later_answer",
+        ),
+    ] {
+        assert!(
+            read_workspace_file(file).contains(&format!("fn {test}(")),
+            "{file} lost {test}"
+        );
+    }
+    // The legacy trusted-process helpers are gone; the kernel provider is
+    // the one browser path.
+    for removed in [
+        "crates/resources/src/playwright.rs",
+        "crates/resources/src/browser.rs",
+    ] {
+        assert!(
+            !workspace_root().join(removed).exists(),
+            "{removed} is back"
         );
     }
 
     let matrix = read_workspace_file("docs/PROVIDER_MATRIX.md");
-    let helper_row = matrix
-        .lines()
-        .find(|line| line.contains("Feature-gated HTML/playwright helpers"))
-        .expect("provider matrix must retain the trusted helper row");
-    assert!(helper_row.contains("**Experimental**"));
-    assert!(helper_row.contains("Trusted operator process"));
-    assert!(helper_row.contains("not `ResourceProvider` implementations"));
-
     let browser_row = matrix
         .lines()
         .find(|line| line.contains("Kernel browser provider"))
         .expect("provider matrix must retain the kernel browser row");
-    assert!(browser_row.contains("Experimental — unavailable"));
-    assert!(browser_row.contains("None — unavailable"));
-    assert!(
-        !read_workspace_file("crates/kernel/src/lib.rs")
-            .contains("register_provider(ResourceType::Browser"),
-        "trusted helper work must not silently publish an unqualified kernel browser provider"
-    );
+    assert!(browser_row.contains("**Experimental**"));
+    assert!(browser_row.contains("Linux (operator-installed Chromium)"));
+    assert!(!matrix.contains("Feature-gated HTML/playwright helpers"));
+
+    let ci = read_workspace_file(".github/workflows/ci.yml");
+    for contract in [
+        "STARLINGS_REQUIRE_BROWSER: \"1\"",
+        "cargo test -p integration-tests --features browser --locked",
+    ] {
+        assert!(
+            ci.contains(contract),
+            "CI lost real-browser contract {contract:?}"
+        );
+    }
 
     let qualification = read_workspace_file(".github/workflows/extended-security.yml");
     for contract in [
@@ -2154,11 +2170,11 @@ fn release_blocking_workflows_keep_their_security_contract() {
         "hung_process_cleanup",
         "Provider core live-path security controls",
         "Install the lockfile-pinned Chromium qualification runtime",
-        "live_browser_denies_downloads_isolates_sessions_and_removes_profiles",
+        "sessions_are_isolated_downloads_denied_and_processes_reaped",
         "browser_profiles_isolated_and_cleaned",
         "browser_sha256=",
         "Google Chrome for Testing|Chromium",
-        "kernel_browser_provider_unavailable",
+        "kernel_browser_provider_contract",
         "live_linux_provider_security_core",
         "scripts/provider_core_qualification.py",
         "provider-core-${{ github.sha }}",

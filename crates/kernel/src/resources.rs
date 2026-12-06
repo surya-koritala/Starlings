@@ -483,6 +483,12 @@ pub struct ResourceCapability {
 pub trait ResourceProvider: Send + Sync {
     fn resource_type(&self) -> ResourceType;
     fn supported_operations(&self) -> Vec<String>;
+    /// Whether the provider can serve calls now (its backend is installed
+    /// and enabled). Runtime discovery lists only available providers; a
+    /// call to an unavailable one still fails with the provider's own reason.
+    fn available(&self) -> bool {
+        true
+    }
     async fn execute(
         &self,
         operation: &str,
@@ -1466,7 +1472,7 @@ impl ResourceBroker for ResourceBrokerImpl {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let resource_type = provider.resource_type();
                     let operations = provider.supported_operations();
-                    (!operations.is_empty()).then(|| ResourceCapability {
+                    (!operations.is_empty() && provider.available()).then(|| ResourceCapability {
                         operations,
                         description: format!("{resource_type:?} provider"),
                         resource_type,

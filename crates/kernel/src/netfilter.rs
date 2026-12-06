@@ -786,6 +786,59 @@ mod tests {
         }
     }
 
+    /// DNS rebinding against the browser's proxy: each connection resolves
+    /// its name exactly once and is decided on that one answer, so there is
+    /// no second resolution to rebind, and a private answer (alone or after
+    /// a public one) is refused before any socket to it is opened. The
+    /// private address is a loopback listener that must never be reached.
+    #[tokio::test]
+    async fn proxy_never_reresolves_and_refuses_a_private_later_answer() {
+        struct Counting(Vec<SocketAddr>, std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl EgressResolver for Counting {
+            async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.0.clone())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let private = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let public: SocketAddr = format!("93.184.216.34:{}", private.port()).parse().unwrap();
+        let request = format!("CONNECT rebind.test:{} HTTP/1.1\r\n\r\n", private.port());
+        for answer in [vec![private], vec![public, private]] {
+            let resolver = Arc::new(Counting(answer, Default::default()));
+            let decisions = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&decisions);
+            let context = EgressProxyContext {
+                policy: Arc::new(EgressPolicy::new(
+                    ["rebind.test".to_string()],
+                    [],
+                    [private.port()],
+                )),
+                resolver: resolver.clone(),
+                audit: Arc::new(move |decision| sink.lock().unwrap().push(decision.clone())),
+            };
+            let response = exchange(context, &request).await;
+            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+            assert_eq!(resolver.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                decisions.lock().unwrap()[0].denial,
+                Some(EgressDenial::NonPublicAddress)
+            );
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// The allowed path, against an in-process listener. The loopback
     /// address is reachable only because the policy names it as an explicit
     /// IP literal; no real network is involved.

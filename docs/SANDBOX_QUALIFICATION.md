@@ -17,13 +17,9 @@ operator does not provide an explicit workspace. Even an explicitly trusted
 agent performs filesystem tool calls through the retained directory capability
 rooted at that workspace; trusted mode does not grant ambient host-file access.
 Packages, prompts, MCP metadata, SDK requests, and wire requests cannot select
-trusted mode or supply a valid gate proof/sandbox identity. The standalone
-`resources::FilesystemProvider` advertises no operations and returns typed
-unsupported errors because it cannot carry kernel-owned sandbox authority. The
-standalone `resources::NetworkProvider` does the same because it cannot carry
-the kernel's DNS, egress, lifecycle, or size-bound authority.
-The standalone `resources::ApplicationProvider` and the kernel metadata
-provider also cannot launch a host process; application execution is dispatched
+trusted mode or supply a valid gate proof/sandbox identity. The kernel
+metadata application provider cannot launch a host process; application
+execution is dispatched
 only to the container backend for a container-isolated sandbox, or to the
 opt-in Linux process sandbox described in [SANDBOX.md](SANDBOX.md) for a
 process-isolated one.

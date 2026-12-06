@@ -2275,6 +2275,10 @@ impl ResourceProvider for DesktopResourceProvider {
             .collect()
     }
 
+    fn available(&self) -> bool {
+        self.manager.availability().is_ok()
+    }
+
     async fn execute(
         &self,
         operation: &str,
