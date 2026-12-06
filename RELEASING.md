@@ -86,9 +86,10 @@ defines candidate OS floors, architectures, exact artifact names, dependencies,
 and native verification. Its CI drift check must pass before release qualification.
 
 Before tagging, manually dispatch `.github/workflows/release.yml` on the release
-branch. This qualification mode creates the complete signed evidence bundle but
-cannot publish a GitHub Release. A `v*` tag runs the same workflow and
-**publishes only if all of these pass** against the exact tagged commit:
+branch (set `desktop_assets` to also build the desktop installers). This
+qualification mode creates the complete signed evidence bundle but cannot publish
+a GitHub Release. A `v*` tag runs the same workflow and **publishes only if all
+of these pass** against the exact tagged commit:
 
 1. **Full required CI** — the same release-blocking workflow used by protected
    pull requests, including all three operating systems and the desktop,
@@ -105,35 +106,77 @@ cannot publish a GitHub Release. A `v*` tag runs the same workflow and
 5. **Supply-chain evidence** — each platform archive has a CycloneDX SBOM, the
    container has an SPDX SBOM, every asset appears in `SHA256SUMS`, and assets
    are keyless-signed with Sigstore and covered by GitHub build provenance.
-6. **Desktop installer qualification** — Linux Debian/AppImage, macOS DMG, and
-   Windows MSI/NSIS installers build from the production frontend on their
+6. **License files** — every CLI archive, desktop bundle and container image
+   carries `LICENSE`, `NOTICE` and a generated `THIRD-PARTY-LICENSES.txt`
+   (`scripts/build_third_party_licenses.py`); `scripts/verify_release_assets.py`
+   fails the run if an archive lacks one.
+7. **Release evidence** — `scripts/build_release_evidence.py` renders
+   `RELEASE-EVIDENCE.md` from the tagged tree: changelog, compatibility window and
+   protocol fixture diff, migration sources, rollback, known limitations,
+   checksums/signatures, SBOMs, provenance, and the SHA-256 of any qualification
+   report bound to the commit. A missing source fails the run.
+8. **Desktop installers, when switched on** — Linux Debian/AppImage, macOS DMG,
+   and Windows MSI/NSIS installers build from the production frontend on their
    native platform, carry a CycloneDX SBOM, and enter the same checksum,
-   Sigstore, and provenance bundle. These are qualification artifacts, not a
-   substitute for native platform trust.
+   Sigstore, and provenance bundle. A tag includes them only when
+   `DESKTOP_ASSETS_QUALIFIED` is `true` and `scripts/verify_desktop_publication.py`
+   finds native-signing, notarization, clean-host lifecycle and platform-matrix
+   evidence for the exact commit (see
+   [desktop distribution](docs/DESKTOP_DISTRIBUTION.md#fail-closed-publication)).
+   A failed desktop job blocks the release; a desktop set that is switched off
+   does not.
 
-Only then does the workflow publish a GitHub Release whose notes are the matching
-`CHANGELOG.md` section. Verify a downloaded release with:
+Only then does the workflow create a draft GitHub Release whose notes are the
+matching `CHANGELOG.md` section plus a list of any omitted asset classes, check
+the uploaded asset list with `scripts/verify_release_assets.py` (an empty or
+incomplete release fails), and publish it. Verify a downloaded release with:
 
 ```bash
 sha256sum --check SHA256SUMS
 cosign verify-blob \
   --bundle starlings-vX.Y.Z-x86_64-unknown-linux-gnu.zip.sigstore.json \
-  --certificate-identity-regexp 'github.com/surya-koritala/starlings' \
+  --certificate-identity https://github.com/surya-koritala/Starlings/.github/workflows/release.yml@refs/tags/vX.Y.Z \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   starlings-vX.Y.Z-x86_64-unknown-linux-gnu.zip
 gh attestation verify starlings-vX.Y.Z-x86_64-unknown-linux-gnu.zip \
-  --repo surya-koritala/starlings
+  --repo surya-koritala/Starlings
+unzip -l starlings-vX.Y.Z-x86_64-unknown-linux-gnu.zip | grep -E 'LICENSE|NOTICE|THIRD-PARTY'
 ```
+
+Releases `v0.1.0` to `v0.3.0` predate this workflow and have no assets;
+`scripts/backfill_release_evidence.sh --upload` attaches a backfilled
+`RELEASE-EVIDENCE.md` to each, stating what was and was not proven at the time.
 
 This is how "are we building the right product?" gets enforced mechanically: a
 release that can't contain a rogue agent or boot a server doesn't ship.
 
-Stable public tags are currently blocked by the desktop release contract. Native
-platform signing, macOS notarization, signed updater metadata, clean-host
-upgrade/rollback evidence, and the supported-platform matrix must land before
-that block can be removed. Restricted `vX.Y.Z-rc.N` tags use the separately
-scoped Linux CLI prerelease gate above. See
-[desktop distribution](docs/DESKTOP_DISTRIBUTION.md).
+Stable public tags publish the CLI archives, container images and supply-chain
+assets now; desktop installers join a release only through the evidence check
+above. Restricted `vX.Y.Z-rc.N` tags use the separately scoped Linux CLI
+prerelease gate above. See [desktop distribution](docs/DESKTOP_DISTRIBUTION.md).
+
+## After 1.0
+
+From `1.0.0` on, the rules in [docs/SUPPORT_POLICY.md](docs/SUPPORT_POLICY.md)
+replace the pre-1.0 rules in this file wherever they differ (the values are
+owner decisions still marked as proposed there):
+
+- **Versioning.** A wire-breaking, CLI-breaking or config-breaking change needs
+  a major version. A minor release may add and deprecate, never remove.
+- **Support.** The support window of the 1.0 line is 18 months of bug and
+  security fixes and 24 months of security fixes, from the v1.0.0 release date;
+  the supported versions table in `SECURITY.md` and `docs/SUPPORT_POLICY.md` is
+  updated in the release pull request.
+- **Protocol window.** Every 1.x server serves at least two protocol versions
+  (`MIN_PROTOCOL_VERSION` <= `PROTOCOL_VERSION` - 1), not only "the immediately
+  previous window unless retirement is explicit" as before 1.0.
+- **Upgrades.** An upgrade accepts databases from every release of the 3
+  previous minor lines and every 1.x release; each is listed in
+  `docs/SUPPORT_POLICY.md` with a fixture in `tests/fixtures/storage/`, and
+  `scripts/verify_support_policy.py` fails when one is missing.
+- **Deprecation notice.** A syscall variant, CLI flag or config key is removed
+  only after a deprecation notice of 2 minor releases and 6 months, announced
+  under `### Deprecated` in `CHANGELOG.md`.
 
 ## Repository merge policy
 

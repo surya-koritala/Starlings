@@ -4,6 +4,7 @@ version = "0.4.0-rc.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
+description = "The starlings CLI, the starlings-server wire service and the starlingsctl operator tool for the Starlings agent runtime."
 default-run = "starlings"
 
 [[bin]]

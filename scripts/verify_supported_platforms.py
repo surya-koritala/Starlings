@@ -9,6 +9,7 @@ import re
 import sys
 from pathlib import Path
 
+from build_cli_archive import BINARIES, LICENSE_FILES
 from collect_desktop_assets import FORMATS
 
 
@@ -45,6 +46,25 @@ def _matrix(workflow: str, job: str) -> list[dict[str, str]]:
     return rows
 
 
+CODE_BLOCK = re.compile(r"(?ms)^```[a-z]*\n(.*?)^```")
+ASSET_NAME = re.compile(r"starlings-(?:\$\{STARLINGS_TAG\}|\$StarlingsTag)-[A-Za-z0-9_.-]*[A-Za-z0-9]")
+
+
+def _command_asset_failures(workflow: str, document: str) -> list[str]:
+    """Every literal asset name in the verification commands is one the release produces."""
+    from verify_release_assets import asset_classes
+
+    required, optional = asset_classes(workflow, "TAG")
+    known = set().union(*required.values(), *optional.values())
+    failures = []
+    for block in CODE_BLOCK.findall(document):
+        for match in ASSET_NAME.findall(block):
+            name = re.sub(r"\$\{STARLINGS_TAG\}|\$StarlingsTag", "TAG", match)
+            if name not in known:
+                failures.append(f"verification command names {match}, which no release produces")
+    return failures
+
+
 def validate(root: Path) -> list[str]:
     failures: list[str] = []
     try:
@@ -54,7 +74,7 @@ def validate(root: Path) -> list[str]:
         archives = _matrix(workflow, "release-artifacts")
         documented: dict[tuple[str, str], list[str]] = {}
         for line in document.splitlines():
-            if not line.startswith(("| CLI |", "| Desktop |")):
+            if not line.startswith(("| CLI |", "| Desktop |", "| Container |")):
                 continue
             cells = [cell.strip() for cell in line.strip("|").split("|")]
             if len(cells) != 7 or any(not cell for cell in cells):
@@ -64,6 +84,18 @@ def validate(root: Path) -> list[str]:
             if key in documented:
                 failures.append(f"duplicate documented platform {key}")
             documented[key] = cells
+            # Desktop installers are not published until the desktop evidence gate passes.
+            published = cells[0] != "Desktop"
+            if cells[5].startswith("Published") != published or (
+                not published and not cells[5].startswith("Not published")
+            ):
+                failures.append(f"{cells[0]} {key[1]} support tier must start with "
+                                f"{'Published' if published else 'Not published'}")
+        container = re.search(r"(?ms)^  container:\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)", workflow)
+        if container is None or "    runs-on: ubuntu-latest\n" not in container.group(1):
+            failures.append("release container job must build on an x86_64 ubuntu-latest runner")
+        if [key for key in documented if key[0] == "Container"] != [("Container", "linux/amd64")]:
+            failures.append("document must list exactly one Container row, linux/amd64")
         expected: set[tuple[str, str]] = set()
         for kind, rows in (("CLI", archives), ("Desktop", desktop)):
             seen: set[str] = set()
@@ -96,12 +128,17 @@ def validate(root: Path) -> list[str]:
                         failures.append(f"missing numeric OS floor for {kind} {target}")
                     if target.split("-", 1)[0] not in cells[3]:
                         failures.append(f"documented architecture does not match {kind} {target}")
+        expected.add(("Container", "linux/amd64"))
         for key in sorted(expected - documented.keys()):
             failures.append(f"release matrix has undocumented artifact {key}")
         for key in sorted(documented.keys() - expected):
             failures.append(f"document lists artifact absent from release matrix {key}")
         if {row.get("target") for row in archives} != {row.get("target") for row in desktop}:
             failures.append("CLI and desktop native target sets must agree")
+        failures += _command_asset_failures(workflow, document)
+        for name in BINARIES + LICENSE_FILES:
+            if f"`{name}`" not in document:
+                failures.append(f"document must name archive member {name}")
         config = json.loads((root / "crates/tauri-app/tauri.conf.json").read_text(encoding="utf-8"))
         if config.get("bundle", {}).get("macOS", {}).get("minimumSystemVersion") != "13.0":
             failures.append("desktop macOS minimumSystemVersion must match documented 13.0 floor")

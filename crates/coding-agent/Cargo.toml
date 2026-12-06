@@ -4,6 +4,7 @@ version = "0.4.0-rc.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
+description = "starlings-code: bounded repository maintenance jobs run as governed Starlings agents."
 
 [[bin]]
 name = "starlings-code"

@@ -431,7 +431,7 @@ app, and `starlings-server` construct from config and then explicitly call
   `custom_tools.rs` + `tool_registry_share.rs` add user-defined/shareable tools.
   `tool_descriptors.rs` and `mount_table.rs` are disconnected experimental
   prototypes, not an alternate runtime. See
-  [`ADR-0001-PUBLIC-ABI.md`](ADR-0001-PUBLIC-ABI.md).
+  [`adr/ADR-0001-PUBLIC-ABI.md`](adr/ADR-0001-PUBLIC-ABI.md).
 - **Packages** — `package.rs` provides deterministic signed `.agent` archives,
   durable tenant trust/revocation, immutable publish/yank records, semver
   dependency locks, policy admission, and transactional

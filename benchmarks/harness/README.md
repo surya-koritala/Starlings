@@ -6,10 +6,13 @@ and records what really happened. Every task goes through the real kernel
 uses), so the syscall gate, the approval check and the sandbox are part of
 what is measured.
 
-**No live results are included yet.** The rig has only been run against a
-scripted local test server (`benchmarks/tests/harness_rig.rs`). Nothing in
-this directory says how any real model behaves. Results directories are
-ignored by git; do not commit them.
+**No live results are committed here.** The rig's regression tests run
+against a scripted local test server (`benchmarks/tests/harness_rig.rs`). The
+rig has also been run against real models: its browser, `file-edit-multi` and
+`policy-deny-network` tasks passed in the live pass of 2026-12-04 (rows R1-R3 in
+[docs/LIVE_ACCEPTANCE.md](../../docs/LIVE_ACCEPTANCE.md)); its orchestrator
+tasks have not. Those are single runs, not measured success rates. Results
+directories are ignored by git; do not commit them.
 
 ## Commands
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from build_cli_archive import ArchiveBuildError, BINARIES, build_archive
+from build_cli_archive import ArchiveBuildError, BINARIES, LICENSE_FILES, build_archive
 
 
 class CliArchiveBuildTests(unittest.TestCase):
@@ -37,6 +37,35 @@ class CliArchiveBuildTests(unittest.TestCase):
                 self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
                 self.assertEqual(stat.S_IFMT(info.external_attr >> 16), stat.S_IFREG)
                 self.assertEqual(stat.S_IMODE(info.external_attr >> 16), 0o755)
+
+    def test_release_archive_carries_license_files_deterministically(self):
+        licenses = self.root / "licenses"
+        licenses.mkdir()
+        for name in LICENSE_FILES:
+            (licenses / name).write_text(f"{name} text\n", encoding="utf-8")
+        first, second = self.root / "first.zip", self.root / "second.zip"
+        build_archive(self.source, first, licenses)
+        build_archive(self.source, second, licenses)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        with zipfile.ZipFile(first) as archive:
+            self.assertEqual(archive.namelist(), sorted(BINARIES + LICENSE_FILES))
+            for name in LICENSE_FILES:
+                info = archive.getinfo(name)
+                self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual(stat.S_IMODE(info.external_attr >> 16), 0o644)
+        (licenses / "NOTICE").unlink()
+        with self.assertRaisesRegex(ArchiveBuildError, "NOTICE must be a non-empty regular file"):
+            build_archive(self.source, self.root / "no-notice.zip", licenses)
+
+    def test_windows_archive_uses_exe_names(self):
+        for name in BINARIES:
+            (self.source / name).rename(self.source / f"{name}.exe")
+        output = self.root / "windows.zip"
+        build_archive(self.source, output, extension=".exe")
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(archive.namelist(), sorted(f"{name}.exe" for name in BINARIES))
+        with self.assertRaisesRegex(ArchiveBuildError, "extension"):
+            build_archive(self.source, self.root / "bad.zip", extension=".bat")
 
     def test_missing_non_executable_and_existing_output_fail_closed(self):
         (self.source / "starlings").unlink()

@@ -14,7 +14,7 @@
 # one platform, must be named explicitly in `limitations`.
 
 schema_version = 1
-updated = "2026-12-04"
+updated = "2026-12-06"
 model = [
   "scaffolded",
   "unit-tested",
@@ -62,7 +62,7 @@ public_entry_points = ["crates/cli/src/session.rs::run_turn", "crates/harness-se
 runtime_call_paths = ["crates/harness/src/orchestrator.rs::Orchestrator::handle", "crates/kernel/src/supervisor.rs::AgentKernelImpl::spawn_supervised_agent", "crates/kernel/src/syscall_gate/run_mode.rs::SyscallGate::approve_plan"]
 test_evidence = ["crates/harness/tests/suite/flow.rs", "crates/harness/tests/suite/subagents.rs", "crates/harness/tests/suite/session_files.rs", "crates/cli/tests/orchestrate.rs", "tests/src/os_enforcement.rs", "tests/src/gate_adversarial_props.rs", "crates/kernel/src/skills/tests.rs", "tests/src/skills.rs", "crates/cli/tests/skill_commands.rs", "tests/src/subagent_workspaces.rs"]
 platforms = ["linux", "macos", "windows"]
-limitations = ["Tested only with a scripted in-process model: no live model has been run, so prompt quality, triage accuracy, structured-output reliability, cost and latency are unknown. Replies are parsed from fenced JSON with one repair retry; router JSON-schema output is not used. The run-mode lockdown and plan approval are enforced in the syscall gate and covered by gate tests, but have had no independent security review. The orchestrator is hosted per thread by the conversation hub (see conversation-protocol); a plan approval left pending is lost when the hosting process restarts and the run is resumed with `--conversation`. Skills (#478, docs/SKILLS.md) are managed only by local starlingsctl commands, their turn restriction is applied by the agent executor rather than for direct wire or MCP callers, and declared network hosts are recorded but not separately enforced. Tests have been run on Linux only."]
+limitations = ["Regression tests use a scripted in-process model. A few live runs against real models are recorded in docs/LIVE_ACCEPTANCE.md (2026-12-04 and 2026-12-05); prompt quality, triage accuracy, structured-output reliability, cost and latency are not measured over a workload. Replies are parsed from fenced JSON with one repair retry; router JSON-schema output is not used. The run-mode lockdown and plan approval are enforced in the syscall gate and covered by gate tests, but have had no independent security review. The orchestrator is hosted per thread by the conversation hub (see conversation-protocol); a plan approval left pending is lost when the hosting process restarts and the run is resumed with `--conversation`. Skills (#478, docs/SKILLS.md) are managed only by local starlingsctl commands, their turn restriction is applied by the agent executor rather than for direct wire or MCP callers, and declared network hosts are recorded but not separately enforced. Tests have been run on Linux only."]
 
 [[capability]]
 id = "conversation-protocol"
@@ -77,7 +77,7 @@ public_entry_points = ["crates/sdk/src/conversation.rs::ThreadClient", "crates/h
 runtime_call_paths = ["crates/kernel/src/syscall_server.rs::dispatch", "crates/kernel/src/conversation.rs::authorize_answer", "crates/harness-server/src/hub.rs::ConversationHub", "crates/kernel/src/execution.rs::AgentExecutor"]
 test_evidence = ["crates/harness-server/tests/wire.rs", "crates/harness-server/tests/tui.rs", "crates/cli/tests/orchestrate.rs", "crates/cli/tests/acp.rs", "tests/src/surface_parity.rs", "scripts/tests/test_verify_wire_fixtures.py"]
 platforms = ["linux", "macos", "windows"]
-limitations = ["Tested only with a scripted in-process model: no live model has been run. The ACP agent targets protocol version 1 and is tested in process against the schema types in this repository; it has not been validated against a real ACP client. The desktop commands for turns are written but the desktop shell is not compiled in the default workspace run and the Svelte UI does not call them. Turns and pending server requests live in the hosting process: they survive a client reconnect, not a server restart. No agent- or service-scoped credential type exists on the wire, so the refusal of such a caller is covered through the roles that do exist (reader, other user, other tenant) and through the agent's own tool path. Steering applies to direct turns only. The orchestrator is not driven by a remote kernel client (`WireKernel`); it runs server-side only. Rewind and dry-run have no wire operation: only the `starlings` CLI reaches them (docs/PARITY.md). Tests have been run on Linux only."]
+limitations = ["Regression tests use a scripted in-process model; the CLI, server/SDK and ACP surfaces were each run a few times against real models (docs/LIVE_ACCEPTANCE.md, 2026-12-04). The ACP agent targets protocol version 1 and is tested in process against the schema types in this repository and live with a scripted JSON-RPC client; it has not been validated against a real ACP client. The desktop commands for turns are written but the desktop shell is not compiled in the default workspace run and the Svelte UI does not call them. Turns and pending server requests live in the hosting process: they survive a client reconnect, not a server restart. No agent- or service-scoped credential type exists on the wire, so the refusal of such a caller is covered through the roles that do exist (reader, other user, other tenant) and through the agent's own tool path. Steering applies to direct turns only. The orchestrator is not driven by a remote kernel client (`WireKernel`); it runs server-side only. Rewind and dry-run have no wire operation: only the `starlings` CLI reaches them (docs/PARITY.md). Tests have been run on Linux only."]
 
 [[capability]]
 id = "rust-coding-userland"
@@ -258,7 +258,7 @@ maturity = "production-qualified"
 release = "v0.6"
 tracking_issue = 116
 kernel_modules = ["tools"]
-source_paths = ["crates/kernel/src/syscall_server.rs", "docs/ADR-0001-PUBLIC-ABI.md"]
+source_paths = ["crates/kernel/src/syscall_server.rs", "docs/adr/ADR-0001-PUBLIC-ABI.md"]
 public_entry_points = ["crates/kernel/src/syscall_server.rs::Syscall"]
 runtime_call_paths = ["crates/kernel/src/syscall_server.rs::dispatch_scoped", "crates/kernel/src/execution.rs::AgentExecutor::execute_tool"]
 test_evidence = ["crates/kernel/src/syscall_server.rs", "crates/sdk/tests/kernel_client.rs", "tests/src/os_enforcement.rs"]
