@@ -1768,20 +1768,10 @@ fn write_manifest(path: &Path, manifest: &BackupManifest) -> Result<(), ContextE
 }
 
 fn read_manifest(path: &Path) -> Result<BackupManifest, ContextError> {
-    let size = require_regular_file(path, "backup manifest")?;
-    if size > MAX_MANIFEST_BYTES {
-        return Err(storage_error(format!(
-            "backup manifest {} exceeds {MAX_MANIFEST_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let file = File::open(path).map_err(|error| {
-        storage_error(format!(
-            "failed to open backup manifest {}: {error}",
-            path.display()
-        ))
-    })?;
-    serde_json::from_reader(file).map_err(|error| {
+    // Validate and read the one opened handle: a path swapped for a link
+    // after a separate check is never followed.
+    let bytes = read_bounded_regular_file(path, "backup manifest", MAX_MANIFEST_BYTES, false)?;
+    serde_json::from_slice(&bytes).map_err(|error| {
         storage_error(format!(
             "failed to parse backup manifest {}: {error}",
             path.display()
@@ -1803,20 +1793,11 @@ fn write_portable_storage_manifest(
 }
 
 fn read_portable_storage_manifest(path: &Path) -> Result<PortableStorageManifest, ContextError> {
-    let size = require_regular_file(path, "portable storage manifest")?;
-    if size > MAX_MANIFEST_BYTES {
-        return Err(storage_error(format!(
-            "portable storage manifest {} exceeds {MAX_MANIFEST_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let file = File::open(path).map_err(|error| {
-        storage_error(format!(
-            "failed to open portable storage manifest {}: {error}",
-            path.display()
-        ))
-    })?;
-    serde_json::from_reader(file).map_err(|error| {
+    // Validate and read the one opened handle: a path swapped for a link
+    // after a separate check is never followed.
+    let bytes =
+        read_bounded_regular_file(path, "portable storage manifest", MAX_MANIFEST_BYTES, false)?;
+    serde_json::from_slice(&bytes).map_err(|error| {
         storage_error(format!(
             "failed to parse portable storage manifest {}: {error}",
             path.display()
@@ -4462,6 +4443,13 @@ mod tests {
             std::os::windows::fs::symlink_file(source, destination)
         }
     }
+    /// A symbolic link to a regular file, on both platforms.
+    fn link_file(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        symlink(target, link).unwrap();
+    }
     use rusqlite::OptionalExtension;
     use std::io::{Seek, SeekFrom};
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -5887,18 +5875,9 @@ mod tests {
                 .to_string()
                 .contains("outside the backup directory")
         );
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(
-                &anchor_path,
-                directory.path.join("recovery-points/anchor-link.json"),
-            )
-            .unwrap();
-            assert!(load_backup_recovery_anchor(
-                &directory.path.join("recovery-points/anchor-link.json")
-            )
-            .is_err());
-        }
+        let anchor_link = directory.path.join("recovery-points/anchor-link.json");
+        link_file(&anchor_path, &anchor_link);
+        assert!(load_backup_recovery_anchor(&anchor_link).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5907,6 +5886,8 @@ mod tests {
                 0o600
             );
         }
+        #[cfg(windows)]
+        crate::windows_private_fs::verify_path(&anchor_path, false).unwrap();
     }
 
     #[test]
@@ -6032,16 +6013,12 @@ mod tests {
                 .trust_root(),
             trust
         );
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&private_key, directory.path.join("signing-link.pk8"))
-                .unwrap();
-            assert!(load_backup_signing_key(
-                &directory.path.join("signing-link.pk8"),
-                "release-2026.1"
-            )
-            .is_err());
-        }
+        link_file(&private_key, &directory.path.join("signing-link.pk8"));
+        assert!(load_backup_signing_key(
+            &directory.path.join("signing-link.pk8"),
+            "release-2026.1"
+        )
+        .is_err());
         assert!(generate_backup_signing_key_files(
             "release-2026.2",
             &private_key,
@@ -6093,6 +6070,14 @@ mod tests {
                 Err(error) => error,
             };
             assert!(error.to_string().contains("group or other"));
+        }
+        #[cfg(windows)]
+        {
+            crate::windows_private_fs::grant_world_read_for_test(&private_key, false);
+            assert!(
+                load_backup_signing_key(&private_key, "release-2026.1").is_err(),
+                "a signing key readable by another trustee must be rejected"
+            );
         }
     }
 
