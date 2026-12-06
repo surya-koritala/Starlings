@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use starlings_sdk::{
     AgentMutationFenceProof, AuthorityCommand, AuthorityResponse, ClusterAdmissionOperationIds,
     ClusterClient, ClusterMemberState, ConnectionProfile, ConnectionTransport, NodeAvailability,
-    NodeProfile, SdkError,
+    NodeProfile, RaftReconfigurationChange, SdkError,
 };
 use uuid::Uuid;
 
@@ -32,6 +32,10 @@ pub const USAGE: &str = "Usage: starlingsctl [SERVER OPTIONS] cluster COMMAND [O
   fence-install AGENT_ID <proof-json> --reason R
   fence-retire AGENT_ID <proof-json> --reason R
   fence-show AGENT_ID
+  reconfiguration-status
+  reconfigure-voters --voters ID[,ID...] --expected-generation N --reason R
+  reconfigure-trust --catalog PATH --expected-generation N --reason R
+                    [--overlap-not-after RFC3339]
 
 Every write accepts --operation-id UUID and prints the id used.
 Join/cert-prepare/cert-activate also accept --challenge-operation-id UUID.
@@ -45,9 +49,15 @@ The principal key signs on this client; API credentials and node keys cannot rep
 Certificate activation connects to the candidate leaf and re-admits the exact member generation.
 Draining rejects new work; it does not report completed migration or safe-to-stop status.
 
+Live reconfiguration requires the principal options (transport_admin class).
+reconfigure-voters/-trust use the durable generation from reconfiguration-status
+as --expected-generation; --catalog is a JSON object of Raft node id to the
+complete transport entry (endpoint, server_name, fingerprints, overlaps,
+identity_public_key, transport_peer_ca_sha256). Config files are never
+rewritten: set the converged generations and catalog before the next restart.
+
 Tracked commands unavailable until their kernel dependencies exist (nonzero exit):
-  reconfigure-voters / reconfigure-trust / reconfiguration-status: #306
-  drain-node / upgrade-node / remove-node: #314 (depends on #306 and #310)
+  drain-node / upgrade-node / remove-node: #314 (depends on #310)
   migrate-agent: #310
 Pending operation receipts require reconciliation; they never trigger automatic re-execution.";
 
@@ -98,6 +108,12 @@ enum Action {
         agent_id: String,
         proof: AgentMutationFenceProof,
         retire: bool,
+        reason: String,
+    },
+    ReconfigurationStatus,
+    Reconfigure {
+        change: RaftReconfigurationChange,
+        expected_generation: u64,
         reason: String,
     },
 }
@@ -214,11 +230,8 @@ pub fn parse(values: impl IntoIterator<Item = String>) -> Result<Command, String
         .next()
         .ok_or_else(|| "missing cluster command".to_string())?;
     let unavailable = match name.as_str() {
-        "reconfigure-voters" | "reconfigure-trust" | "reconfiguration-status" => Some(
-            "cluster live reconfiguration is unavailable; backend dependency #306 remains open",
-        ),
         "drain-node" | "upgrade-node" | "remove-node" => {
-            Some("cluster rolling operations are unavailable; backend #314 requires #306 and #310")
+            Some("cluster rolling operations are unavailable; backend #314 requires #310")
         }
         "migrate-agent" => {
             Some("cluster migration is unavailable; backend dependency #310 remains open")
@@ -257,6 +270,8 @@ pub fn parse(values: impl IntoIterator<Item = String>) -> Result<Command, String
             | "cert-finalize"
             | "fence-install"
             | "fence-retire"
+            | "reconfigure-voters"
+            | "reconfigure-trust"
     );
     let operation_id = if writing {
         Some(
@@ -280,6 +295,8 @@ pub fn parse(values: impl IntoIterator<Item = String>) -> Result<Command, String
                 | "cert-abort"
                 | "cert-finalize"
                 | "member-state"
+                | "reconfigure-voters"
+                | "reconfigure-trust"
         )
     {
         return Err("principal signing options require a replicated membership mutation".into());
@@ -409,6 +426,49 @@ pub fn parse(values: impl IntoIterator<Item = String>) -> Result<Command, String
                 agent_id: arguments.positional[0].clone(),
                 proof,
                 retire: name == "fence-retire",
+                reason: arguments.required("--reason")?,
+            }
+        }
+        "reconfiguration-status" => {
+            arguments.positional(0)?;
+            Action::ReconfigurationStatus
+        }
+        "reconfigure-voters" | "reconfigure-trust" => {
+            arguments.positional(0)?;
+            if principal.is_none() {
+                return Err("live reconfiguration requires the principal signing options".into());
+            }
+            let change = if name == "reconfigure-voters" {
+                let target_voter_ids = arguments
+                    .required("--voters")?
+                    .split(',')
+                    .map(|id| id.trim().parse::<u64>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "invalid --voters: expected comma-separated node ids")?;
+                RaftReconfigurationChange::Voters { target_voter_ids }
+            } else {
+                let path = arguments.required("--catalog")?;
+                let bytes = std::fs::read(&path).map_err(|_| format!("cannot read {path}"))?;
+                let target_catalog = serde_json::from_slice(&bytes).map_err(|_| {
+                    "invalid --catalog: expected a JSON object of Raft node entries"
+                })?;
+                let overlap_not_after = arguments
+                    .options
+                    .remove("--overlap-not-after")
+                    .map(|value| {
+                        chrono::DateTime::parse_from_rfc3339(&value)
+                            .map(|value| value.with_timezone(&chrono::Utc))
+                            .map_err(|_| "invalid --overlap-not-after".to_string())
+                    })
+                    .transpose()?;
+                RaftReconfigurationChange::TransportTrust {
+                    target_catalog,
+                    overlap_not_after,
+                }
+            };
+            Action::Reconfigure {
+                change,
+                expected_generation: arguments.number("--expected-generation")?,
                 reason: arguments.required("--reason")?,
             }
         }
@@ -694,6 +754,29 @@ pub async fn run(
                     .await?
             };
             json_value(&fence)?
+        }
+        Action::ReconfigurationStatus => {
+            json_value(&client.cluster_reconfiguration_status().await?)?
+        }
+        Action::Reconfigure {
+            change,
+            expected_generation,
+            reason,
+        } => {
+            let signer = signer
+                .as_mut()
+                .expect("parsed reconfiguration requires a principal");
+            json_value(
+                &signer
+                    .reconfigure(
+                        &mut client,
+                        id.as_deref().expect("write id"),
+                        change,
+                        expected_generation,
+                        &reason,
+                    )
+                    .await?,
+            )?
         }
         Action::Unavailable(_) => unreachable!(),
     };

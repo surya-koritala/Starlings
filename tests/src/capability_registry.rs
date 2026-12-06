@@ -810,10 +810,12 @@ fn canonical_client_contract_is_explicit_and_honest() {
         );
     }
     assert!(
-        cluster_cli.contains("#306")
-            && cluster_cli.contains("#310")
-            && cluster_cli.contains("#314"),
+        cluster_cli.contains("#310") && cluster_cli.contains("#314"),
         "missing cluster backends must remain explicitly tracked"
+    );
+    assert!(
+        !cluster_cli.contains("#306"),
+        "live reconfiguration is backed and must not be listed as unavailable"
     );
     assert!(
         starlingsctl.contains("policy::explain_file")
