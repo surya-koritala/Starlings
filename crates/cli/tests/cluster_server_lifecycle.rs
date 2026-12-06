@@ -109,6 +109,7 @@ fn write_cluster_config(
         data_dir,
         cluster_raft: ClusterRaftConfig {
             enabled: true,
+            destination_authority: Some(kernel::config::DestinationAuthorityMode::OnlineQuorum),
             authority_genesis_principals: {
                 vec![kernel::cluster_principal::AuthorityPrincipal {
                     principal_id: "00000000-0000-0000-0000-000000000900".into(),

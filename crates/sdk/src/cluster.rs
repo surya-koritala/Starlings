@@ -1033,14 +1033,9 @@ impl ClusterClient {
         let proof = ownership_proof(&authority.cluster_id, &ownership);
         let fence = self.nodes[idx]
             .client
-            .install_agent_mutation_fence(
+            .install_agent_mutation_fence_online(
                 &agent_id,
-                &proof.cluster_id,
-                &proof.owner_node_id,
-                proof.authority_term,
-                proof.authority_generation,
-                proof.fencing_token,
-                proof.proof_expires_at,
+                proof.clone(),
                 IDENTITY_RESERVATION_REASON,
             )
             .await
@@ -1199,14 +1194,9 @@ impl ClusterClient {
         let proof = ownership_proof(&authority.cluster_id, &recovered);
         let fence = self.nodes[idx]
             .client
-            .install_agent_mutation_fence(
+            .install_agent_mutation_fence_online(
                 agent_id,
-                &proof.cluster_id,
-                &proof.owner_node_id,
-                proof.authority_term,
-                proof.authority_generation,
-                proof.fencing_token,
-                proof.proof_expires_at,
+                proof.clone(),
                 "fence expired identity reservation",
             )
             .await?;

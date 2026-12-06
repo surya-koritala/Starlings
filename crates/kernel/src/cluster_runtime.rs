@@ -4065,6 +4065,7 @@ mod tests {
         std::fs::write(&peer_ca_path, ca.pem()).expect("write CA");
         ClusterRaftConfig {
             authority_genesis_principals: vec![crate::cluster_principal::fixture_operator()],
+            destination_authority: Some(crate::config::DestinationAuthorityMode::OnlineQuorum),
             enabled: true,
             bootstrap,
             node_id: peer.node_id,
@@ -5914,6 +5915,12 @@ mod tests {
         assert!(
             !matches!(no_quorum, Ok(Ok(_))),
             "isolated leader must not commit authority mutations"
+        );
+        let isolated_destination =
+            tokio::time::timeout(Duration::from_secs(5), isolated_handle.linearizable_view()).await;
+        assert!(
+            !matches!(isolated_destination, Ok(Ok(_))),
+            "an isolated destination cannot complete the online quorum read that fence installation requires"
         );
         let isolated_view = isolated_handle
             .local_view()

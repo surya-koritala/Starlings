@@ -534,6 +534,9 @@ pub struct NodeLoad {
     pub llm_requests_in_flight: usize,
     pub llm_requests_waiting: usize,
     pub llm_core_capacity: usize,
+    /// Destination authority contract the node enforces; `None` on a
+    /// standalone node or an older server.
+    pub destination_authority: Option<kernel::config::DestinationAuthorityMode>,
 }
 
 /// Signed response to a discovery nonce.
@@ -2073,6 +2076,7 @@ impl KernelClient {
                 llm_requests_in_flight,
                 llm_requests_waiting,
                 llm_core_capacity,
+                destination_authority,
             } => Ok(NodeLoad {
                 control,
                 agent_count,
@@ -2087,6 +2091,7 @@ impl KernelClient {
                 llm_requests_in_flight,
                 llm_requests_waiting,
                 llm_core_capacity,
+                destination_authority,
             }),
             other => Err(unexpected("NodeInfo", &other)),
         }
@@ -2783,6 +2788,7 @@ impl KernelClient {
         match self
             .call(Syscall::InstallAgentMutationFence {
                 operation_id: None,
+                authority_mode: None,
                 agent_id: agent_id.into(),
                 cluster_id: cluster_id.into(),
                 owner_node_id: owner_node_id.into(),
@@ -2814,6 +2820,7 @@ impl KernelClient {
         match self
             .call(Syscall::RetireAgentMutationFence {
                 operation_id: None,
+                authority_mode: None,
                 agent_id: agent_id.into(),
                 cluster_id: cluster_id.into(),
                 owner_node_id: owner_node_id.into(),
@@ -2845,6 +2852,46 @@ impl KernelClient {
         }
     }
 
+    /// Install under the online quorum destination contract. A server that
+    /// does not advertise the contract is refused before the request, because
+    /// an older destination would ignore the mode and admit the fence locally.
+    pub async fn install_agent_mutation_fence_online(
+        &mut self,
+        agent_id: impl Into<String>,
+        proof: AgentMutationFenceProof,
+        reason: impl Into<String>,
+    ) -> Result<AgentMutationFence, SdkError> {
+        if !self
+            .hello()
+            .await?
+            .features
+            .iter()
+            .any(|feature| feature == "destination_authority_online_quorum")
+        {
+            return Err(SdkError::Configuration(
+                "destination does not support the online_quorum authority contract".into(),
+            ));
+        }
+        match self
+            .call(Syscall::InstallAgentMutationFence {
+                operation_id: None,
+                authority_mode: Some(kernel::config::DestinationAuthorityMode::OnlineQuorum),
+                agent_id: agent_id.into(),
+                cluster_id: proof.cluster_id,
+                owner_node_id: proof.owner_node_id,
+                authority_term: proof.authority_term,
+                authority_generation: proof.authority_generation,
+                fencing_token: proof.fencing_token,
+                proof_expires_at: proof.proof_expires_at,
+                reason: reason.into(),
+            })
+            .await?
+        {
+            SyscallReply::AgentMutationFence { fence: Some(fence) } => Ok(fence),
+            other => Err(unexpected("AgentMutationFence", &other)),
+        }
+    }
+
     /// Install an exact destination proof with a durable local operation UUID.
     pub async fn install_agent_mutation_fence_with_operation_id(
         &mut self,
@@ -2856,6 +2903,7 @@ impl KernelClient {
         match self
             .call(Syscall::InstallAgentMutationFence {
                 operation_id: Some(operation_id.into()),
+                authority_mode: None,
                 agent_id: agent_id.into(),
                 cluster_id: proof.cluster_id,
                 owner_node_id: proof.owner_node_id,
@@ -2883,6 +2931,7 @@ impl KernelClient {
         match self
             .call(Syscall::RetireAgentMutationFence {
                 operation_id: Some(operation_id.into()),
+                authority_mode: None,
                 agent_id: agent_id.into(),
                 cluster_id: proof.cluster_id,
                 owner_node_id: proof.owner_node_id,

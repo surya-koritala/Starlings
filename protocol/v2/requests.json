@@ -640,6 +640,7 @@
   {
     "agent_id": "00000000-0000-0000-0000-000000000001",
     "authority_generation": 1,
+    "authority_mode": "online_quorum",
     "authority_term": 1,
     "cluster_id": "fixture",
     "fencing_token": 1,
@@ -652,6 +653,7 @@
   {
     "agent_id": "00000000-0000-0000-0000-000000000001",
     "authority_generation": 1,
+    "authority_mode": "online_quorum",
     "authority_term": 1,
     "cluster_id": "fixture",
     "fencing_token": 1,

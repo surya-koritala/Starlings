@@ -21,6 +21,7 @@ pub const WIRE_FEATURES: &[&str] = &[
     "agent_enforcement_introspection",
     "authorized_cluster_membership",
     "cluster_principal_auth",
+    "destination_authority_online_quorum",
     crate::cluster_operation_receipts::FEATURE,
     "bounded_certificate_rollout",
     "cluster_ownership_leases",
@@ -850,6 +851,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
         tag: "install_agent_mutation_fence",
         fields: &[
             Field::optional("operation_id", S),
+            Field::optional("authority_mode", S),
             Field::required("agent_id", S),
             Field::required("cluster_id", S),
             Field::required("owner_node_id", S),
@@ -864,6 +866,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
         tag: "retire_agent_mutation_fence",
         fields: &[
             Field::optional("operation_id", S),
+            Field::optional("authority_mode", S),
             Field::required("agent_id", S),
             Field::required("cluster_id", S),
             Field::required("owner_node_id", S),
@@ -1273,6 +1276,7 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                     ("signature_hex", JsonKind::String) => Value::String("00".into()),
                     ("availability", JsonKind::String) => Value::String("active".into()),
                     ("state", JsonKind::String) => Value::String("left".into()),
+                    ("authority_mode", JsonKind::String) => Value::String("online_quorum".into()),
                     ("kind", JsonKind::String) => Value::String("tools".into()),
                     ("request", JsonKind::Object) => serde_json::json!({"path":if variant.tag == "vfs_open_at" { "file.bin" } else { "/workspace/file.bin" },"kind":"file","rights":["read","stat"],"allow_missing":false}),
                     ("command", JsonKind::Object) => serde_json::json!({"Authorized": {

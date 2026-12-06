@@ -357,6 +357,9 @@ pub struct ClusterRaftConfig {
     /// Immutable public-only operator seed. No principal private key is held
     /// by a node; each caller supplies its independently signed command.
     pub authority_genesis_principals: Vec<crate::cluster_principal::AuthorityPrincipal>,
+    /// Destination verification contract. Required when `enabled`; the only
+    /// mode is `online_quorum` (no self-contained offline certificate).
+    pub destination_authority: Option<DestinationAuthorityMode>,
     /// Complete current challenged application membership, including members
     /// no longer present in the Raft transport catalog. Empty derives this
     /// list from `members` while the two catalogs are still identical.
@@ -407,6 +410,7 @@ impl Default for ClusterRaftConfig {
             authority_cluster_id: String::new(),
             authority_genesis_members: Vec::new(),
             authority_genesis_principals: Vec::new(),
+            destination_authority: None,
             authority_members: Vec::new(),
             listen_addr: "127.0.0.1:8788".into(),
             cluster_name: "starlings".into(),
@@ -433,6 +437,17 @@ impl Default for ClusterRaftConfig {
     }
 }
 
+/// How a destination proves ownership authority before it installs, retires
+/// or creates under a mutation fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestinationAuthorityMode {
+    /// A linearizable read of the replicated authority on every install,
+    /// retire and reserved creation. Admission fails closed without a quorum;
+    /// admitted work is bounded by the installed fence's committed expiry.
+    OnlineQuorum,
+}
+
 impl ClusterRaftConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.bootstrap && !self.enabled {
@@ -443,6 +458,11 @@ impl ClusterRaftConfig {
         }
         if self.node_id == 0 {
             return Err("cluster_raft.node_id 0 is reserved".into());
+        }
+        if self.destination_authority != Some(DestinationAuthorityMode::OnlineQuorum) {
+            return Err(
+                "cluster_raft.destination_authority must be set to \"online_quorum\"".into(),
+            );
         }
         let authority_cluster_id = uuid::Uuid::parse_str(&self.authority_cluster_id)
             .map_err(|_| "cluster_raft.authority_cluster_id must be a UUID".to_string())?;
@@ -2365,6 +2385,7 @@ mod tests {
         ClusterRaftConfig {
             enabled: true,
             authority_genesis_principals: vec![crate::cluster_principal::fixture_operator()],
+            destination_authority: Some(DestinationAuthorityMode::OnlineQuorum),
             bootstrap: true,
             node_id: 1,
             authority_cluster_id: "00000000-0000-0000-0000-000000000100".into(),
@@ -2411,6 +2432,27 @@ mod tests {
             "[cluster_raft]",
             "[cluster_raft]\nunknown_cluster_option = true",
         );
+        assert!(matches!(
+            Config::from_toml(&unknown),
+            Err(ConfigLoadError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn cluster_raft_destination_authority_mode_is_explicit_and_closed() {
+        let mut config = valid_cluster_raft_config();
+        config.destination_authority = None;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .contains("destination_authority"));
+        let serialized = toml::to_string_pretty(&Config {
+            cluster_raft: valid_cluster_raft_config(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(serialized.contains("destination_authority = \"online_quorum\""));
+        let unknown = serialized.replace("\"online_quorum\"", "\"offline_certificate\"");
         assert!(matches!(
             Config::from_toml(&unknown),
             Err(ConfigLoadError::Parse { .. })

@@ -904,6 +904,10 @@ pub enum Syscall {
     InstallAgentMutationFence {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_id: Option<String>,
+        /// Required destination contract. A destination that does not run it
+        /// refuses instead of admitting under its local authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authority_mode: Option<crate::config::DestinationAuthorityMode>,
         agent_id: String,
         cluster_id: String,
         owner_node_id: String,
@@ -917,6 +921,10 @@ pub enum Syscall {
     RetireAgentMutationFence {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_id: Option<String>,
+        /// Required destination contract. A destination that does not run it
+        /// refuses instead of admitting under its local authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authority_mode: Option<crate::config::DestinationAuthorityMode>,
         agent_id: String,
         cluster_id: String,
         owner_node_id: String,
@@ -1901,6 +1909,10 @@ pub enum SyscallReply {
         llm_requests_in_flight: usize,
         llm_requests_waiting: usize,
         llm_core_capacity: usize,
+        /// Destination authority contract this node enforces; absent for the
+        /// standalone single-node authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_authority: Option<crate::config::DestinationAuthorityMode>,
     },
     /// Signed proof that the server possesses the durable node private key.
     NodeIdentityProof {
@@ -3507,64 +3519,123 @@ async fn commit_delegated_authority(
     authority.commit(command, delegation).await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Resolve the destination contract for one fence request. A standalone node
+/// refuses a request that requires the online quorum contract instead of
+/// silently admitting it under its local single-node authority.
+fn destination_authority(
+    kernel: &AgentKernelImpl,
+    required: Option<crate::config::DestinationAuthorityMode>,
+) -> Result<Option<ClusterAuthorityHandle>, SyscallReply> {
+    let authority = configured_cluster_authority(kernel).map_err(authority_io_error)?;
+    if required.is_some() && authority.is_none() {
+        return Err(SyscallReply::TypedError {
+            code: WireErrorCode::IncompatibleVersion,
+            message: "destination does not run the online_quorum authority contract".into(),
+            retryable: false,
+        });
+    }
+    Ok(authority)
+}
+
+/// The online-only destination contract: a linearizable quorum read on every
+/// install/retire. There is no offline certificate; without a quorum the read
+/// fails and nothing is installed or retired.
 async fn verify_quorum_destination_authority(
+    kernel: &AgentKernelImpl,
     authority: &ClusterAuthorityHandle,
     agent_id: &str,
-    cluster_id: &str,
-    owner_node_id: &str,
-    authority_term: u64,
-    authority_generation: u64,
-    fencing_token: u64,
-    proof_expires_at: DateTime<Utc>,
+    proof: &AgentMutationFenceProof,
+    admission: bool,
 ) -> std::io::Result<()> {
     let view = authority.linearizable_view().await?;
+    let local_tenant = uuid::Uuid::parse_str(agent_id)
+        .ok()
+        .and_then(|agent| kernel.context_manager.agent_tenant(agent).ok().flatten());
     verify_quorum_destination_authority_view(
         &view,
         agent_id,
-        cluster_id,
-        owner_node_id,
-        authority_term,
-        authority_generation,
-        fencing_token,
-        proof_expires_at,
+        proof,
+        local_tenant.as_deref(),
+        admission,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Bind a destination fence to the exact cluster, immutable identity/tenant,
+/// authorizing principal, owner, committing term, generation, token and
+/// expiry. `admission` is false for retirement, which may always stop work
+/// under the exact revision even after its principal was revoked.
 fn verify_quorum_destination_authority_view(
     view: &crate::cluster_consensus::ReplicatedAuthorityView,
     agent_id: &str,
-    cluster_id: &str,
-    owner_node_id: &str,
-    authority_term: u64,
-    authority_generation: u64,
-    fencing_token: u64,
-    proof_expires_at: DateTime<Utc>,
+    proof: &AgentMutationFenceProof,
+    local_tenant: Option<&str>,
+    admission: bool,
 ) -> std::io::Result<()> {
+    let denied = |message: &str| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, message.to_owned())
+    };
     let ownership = view
         .ownerships
         .iter()
         .find(|ownership| ownership.agent_id == agent_id)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "destination authority rejected an unknown ownership record",
-            )
-        })?;
-    if view.membership.cluster_id != cluster_id
-        || ownership.owner_node_id != owner_node_id
-        || ownership.authority_term != authority_term
-        || ownership.generation != authority_generation
-        || ownership.fencing_token != fencing_token
-        || ownership.lease_expires_at != proof_expires_at
+        .ok_or_else(|| denied("destination authority rejected an unknown ownership record"))?;
+    if view.membership.cluster_id != proof.cluster_id
+        || ownership.owner_node_id != proof.owner_node_id
+        || ownership.authority_term != proof.authority_term
+        || ownership.generation != proof.authority_generation
+        || ownership.fencing_token != proof.fencing_token
+        || ownership.lease_expires_at != proof.proof_expires_at
         || ownership.state != crate::cluster_control::ClusterOwnershipState::Active
-        || view.logical_time >= proof_expires_at
+        || view.logical_time >= proof.proof_expires_at
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
+        return Err(denied(
             "destination authority rejected ownership evidence that is not the exact active quorum revision",
         ));
+    }
+    let identity = view.agent_identities.get(agent_id);
+    if identity.is_some_and(|identity| {
+        !matches!(
+            identity.state,
+            crate::cluster_identity::AgentIdentityState::Reserved
+                | crate::cluster_identity::AgentIdentityState::Active
+        )
+    }) {
+        return Err(denied(
+            "destination authority rejected a tombstoned agent identity",
+        ));
+    }
+    let bound_tenant = identity
+        .map(|identity| identity.tenant_id.as_deref())
+        .or_else(|| {
+            view.ownership_tenant_scopes
+                .get(agent_id)
+                .map(|tenant| Some(tenant.as_str()))
+        });
+    if let (Some(bound), Some(local)) = (bound_tenant, local_tenant) {
+        if crate::cluster_identity::local_tenant(bound) != local {
+            return Err(denied(
+                "destination authority rejected ownership bound to a foreign tenant",
+            ));
+        }
+    }
+    if admission && !view.genesis.operator_principals.is_empty() {
+        let principal = view
+            .ownership_audit
+            .iter()
+            .rev()
+            .find(|audit| audit.agent_id == agent_id && audit.generation == ownership.generation)
+            .and_then(|audit| audit.actor.strip_prefix("principal:"))
+            .and_then(|id| view.principals.get(id));
+        if !principal.is_some_and(|principal| {
+            !principal.revoked
+                && principal
+                    .expires_at
+                    .is_none_or(|expiry| expiry > view.logical_time)
+        }) {
+            return Err(denied(
+                "destination authority rejected a revision whose authorizing principal is not currently enrolled",
+            ));
+        }
     }
     Ok(())
 }
@@ -5361,6 +5432,10 @@ async fn dispatch_call(
                 llm_requests_in_flight: snapshot.llm_requests_in_flight as usize,
                 llm_requests_waiting: snapshot.llm_requests_waiting as usize,
                 llm_core_capacity: snapshot.llm_core_capacity as usize,
+                destination_authority: match configured_cluster_authority(kernel) {
+                    Ok(Some(_)) => Some(crate::config::DestinationAuthorityMode::OnlineQuorum),
+                    _ => None,
+                },
             }
         }
         Syscall::ProveNodeIdentity { challenge_hex } => {
@@ -6116,6 +6191,7 @@ async fn dispatch_call(
         }
         Syscall::InstallAgentMutationFence {
             operation_id: _,
+            authority_mode,
             agent_id,
             cluster_id,
             owner_node_id,
@@ -6125,22 +6201,22 @@ async fn dispatch_call(
             proof_expires_at,
             reason,
         } => {
-            let authority = match configured_cluster_authority(kernel) {
+            let authority = match destination_authority(kernel, authority_mode) {
                 Ok(authority) => authority,
-                Err(error) => return authority_io_error(error),
+                Err(reply) => return reply,
             };
             if let Some(authority) = authority {
-                if let Err(error) = verify_quorum_destination_authority(
-                    &authority,
-                    &agent_id,
-                    &cluster_id,
-                    &owner_node_id,
+                let proof = AgentMutationFenceProof {
+                    cluster_id: cluster_id.clone(),
+                    owner_node_id: owner_node_id.clone(),
                     authority_term,
                     authority_generation,
                     fencing_token,
                     proof_expires_at,
-                )
-                .await
+                };
+                if let Err(error) =
+                    verify_quorum_destination_authority(kernel, &authority, &agent_id, &proof, true)
+                        .await
                 {
                     return SyscallReply::Error {
                         message: format!(
@@ -6173,6 +6249,7 @@ async fn dispatch_call(
         }
         Syscall::RetireAgentMutationFence {
             operation_id: _,
+            authority_mode,
             agent_id,
             cluster_id,
             owner_node_id,
@@ -6182,20 +6259,21 @@ async fn dispatch_call(
             proof_expires_at,
             reason,
         } => {
-            let authority = match configured_cluster_authority(kernel) {
+            let authority = match destination_authority(kernel, authority_mode) {
                 Ok(authority) => authority,
-                Err(error) => return authority_io_error(error),
+                Err(reply) => return reply,
             };
             if let Some(authority) = authority {
-                if let Err(error) = verify_quorum_destination_authority(
-                    &authority,
-                    &agent_id,
-                    &cluster_id,
-                    &owner_node_id,
+                let proof = AgentMutationFenceProof {
+                    cluster_id: cluster_id.clone(),
+                    owner_node_id: owner_node_id.clone(),
                     authority_term,
                     authority_generation,
                     fencing_token,
                     proof_expires_at,
+                };
+                if let Err(error) = verify_quorum_destination_authority(
+                    kernel, &authority, &agent_id, &proof, false,
                 )
                 .await
                 {
@@ -9322,12 +9400,22 @@ mod tests {
     }
 
     #[test]
-    fn quorum_destination_verification_accepts_only_exact_active_revision() {
+    fn quorum_destination_verification_binds_revision_identity_tenant_and_principal() {
+        use crate::cluster_identity::{AgentIdentityState, ClusterAgentIdentity};
         let now = chrono::Utc::now();
         let cluster_id = uuid::Uuid::new_v4().to_string();
         let agent_id = uuid::Uuid::new_v4().to_string();
         let owner_node_id = uuid::Uuid::new_v4().to_string();
-        let proof_expires_at = now + chrono::Duration::seconds(60);
+        let tenant = uuid::Uuid::new_v4().to_string();
+        let operator = crate::cluster_principal::fixture_operator();
+        let proof = AgentMutationFenceProof {
+            cluster_id: cluster_id.clone(),
+            owner_node_id: owner_node_id.clone(),
+            authority_term: 7,
+            authority_generation: 13,
+            fencing_token: 11,
+            proof_expires_at: now + chrono::Duration::seconds(60),
+        };
         let ownership = crate::cluster_control::ClusterAgentOwnership {
             agent_id: agent_id.clone(),
             owner_node_id: owner_node_id.clone(),
@@ -9335,17 +9423,42 @@ mod tests {
             fencing_token: 11,
             generation: 13,
             state: crate::cluster_control::ClusterOwnershipState::Active,
-            lease_expires_at: proof_expires_at,
+            lease_expires_at: proof.proof_expires_at,
             updated_at: now,
             reason: "destination verification regression".into(),
         };
-        let mut view = crate::cluster_consensus::ReplicatedAuthorityView {
+        let audit = crate::cluster_control::ClusterAgentOwnershipAudit {
+            agent_id: agent_id.clone(),
+            generation: 13,
+            previous_owner_node_id: None,
+            owner_node_id: owner_node_id.clone(),
+            authority_term: 7,
+            fencing_token: 11,
+            operation: "claim".into(),
+            actor: format!("principal:{}", operator.principal_id),
+            reason: "destination verification regression".into(),
+            changed_at: now,
+        };
+        let identity = ClusterAgentIdentity {
+            agent_id: agent_id.clone(),
+            tenant_id: Some(tenant.clone()),
+            creator_principal_id: operator.principal_id.clone(),
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            creation_sha256: "0".repeat(64),
+            owner_node_id: owner_node_id.clone(),
+            reservation_fencing_token: 11,
+            state: AgentIdentityState::Active,
+            reserved_at: now,
+            updated_at: now,
+            creation_receipt: None,
+        };
+        let view = crate::cluster_consensus::ReplicatedAuthorityView {
             principals: crate::cluster_principal::fixture_registry(),
             principal_audit: Vec::new(),
             ownership_tenant_scopes: std::collections::BTreeMap::new(),
-            agent_identities: std::collections::BTreeMap::new(),
+            agent_identities: std::collections::BTreeMap::from([(agent_id.clone(), identity)]),
             genesis: crate::cluster_consensus::AuthorityGenesis {
-                operator_principals: vec![crate::cluster_principal::fixture_operator()],
+                operator_principals: vec![operator.clone()],
                 cluster_id: cluster_id.clone(),
                 members: Vec::new(),
             },
@@ -9360,84 +9473,108 @@ mod tests {
             membership_audit: Vec::new(),
             certificate_rollout_audit: Vec::new(),
             ownerships: vec![ownership],
-            ownership_audit: Vec::new(),
+            ownership_audit: vec![audit],
             logical_time: now,
         };
-        verify_quorum_destination_authority_view(
-            &view,
-            &agent_id,
-            &cluster_id,
-            &owner_node_id,
-            7,
-            13,
-            11,
-            proof_expires_at,
-        )
-        .expect("exact active quorum ownership revision");
+        let verify = |view: &crate::cluster_consensus::ReplicatedAuthorityView,
+                      proof: &AgentMutationFenceProof,
+                      local: Option<&str>,
+                      admission: bool| {
+            verify_quorum_destination_authority_view(view, &agent_id, proof, local, admission)
+        };
+        verify(&view, &proof, Some(&tenant), true).expect("exact active quorum revision");
+        verify(&view, &proof, None, true).expect("not yet created locally");
 
-        assert_eq!(
-            verify_quorum_destination_authority_view(
-                &view,
-                &uuid::Uuid::new_v4().to_string(),
-                &cluster_id,
-                &owner_node_id,
-                7,
-                13,
-                11,
-                proof_expires_at,
-            )
-            .unwrap_err()
-            .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert!(verify_quorum_destination_authority_view(
+        // Stale, conflicting, wrong-cluster, rollback and future proofs.
+        for change in 0..5 {
+            let mut stale = proof.clone();
+            match change {
+                0 => stale.authority_generation -= 1,
+                1 => stale.fencing_token += 1,
+                2 => stale.cluster_id = uuid::Uuid::new_v4().to_string(),
+                3 => stale.authority_term -= 1,
+                _ => stale.proof_expires_at += chrono::Duration::seconds(300),
+            }
+            assert_eq!(
+                verify(&view, &stale, Some(&tenant), true)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        // A foreign tenant cannot install or use another agent's proof.
+        assert!(verify(&view, &proof, Some("default"), true).is_err());
+        assert!(verify(
             &view,
-            &agent_id,
-            &cluster_id,
-            &owner_node_id,
-            7,
-            12,
-            11,
-            proof_expires_at,
-        )
-        .is_err());
-        assert!(verify_quorum_destination_authority_view(
-            &view,
-            &agent_id,
-            &uuid::Uuid::new_v4().to_string(),
-            &owner_node_id,
-            7,
-            13,
-            11,
-            proof_expires_at,
+            &proof,
+            Some(&uuid::Uuid::new_v4().to_string()),
+            false
         )
         .is_err());
 
-        view.ownerships[0].state = crate::cluster_control::ClusterOwnershipState::Released;
-        assert!(verify_quorum_destination_authority_view(
-            &view,
-            &agent_id,
-            &cluster_id,
-            &owner_node_id,
-            7,
-            13,
-            11,
-            proof_expires_at,
-        )
-        .is_err());
-        view.ownerships[0].state = crate::cluster_control::ClusterOwnershipState::Active;
-        view.logical_time = proof_expires_at;
-        assert!(verify_quorum_destination_authority_view(
-            &view,
-            &agent_id,
-            &cluster_id,
-            &owner_node_id,
-            7,
-            13,
-            11,
-            proof_expires_at,
-        )
-        .is_err());
+        let mut expired = view.clone();
+        expired.logical_time = proof.proof_expires_at;
+        assert!(verify(&expired, &proof, Some(&tenant), true).is_err());
+        let mut released = view.clone();
+        released.ownerships[0].state = crate::cluster_control::ClusterOwnershipState::Released;
+        assert!(verify(&released, &proof, Some(&tenant), true).is_err());
+        for tombstone in [AgentIdentityState::Aborted, AgentIdentityState::Retired] {
+            let mut retired = view.clone();
+            retired.agent_identities.get_mut(&agent_id).unwrap().state = tombstone;
+            assert!(verify(&retired, &proof, Some(&tenant), false).is_err());
+        }
+        // Revoking the authorizing principal stops new admission, never
+        // retirement of the exact revision.
+        let mut revoked = view.clone();
+        revoked
+            .principals
+            .get_mut(&operator.principal_id)
+            .unwrap()
+            .revoked = true;
+        assert!(verify(&revoked, &proof, Some(&tenant), true).is_err());
+        verify(&revoked, &proof, Some(&tenant), false).expect("retirement still allowed");
+        let mut unattributed = view.clone();
+        unattributed.ownership_audit[0].actor = format!("system-node:{owner_node_id}");
+        assert!(verify(&unattributed, &proof, Some(&tenant), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn standalone_destination_refuses_the_online_quorum_contract_instead_of_admitting_locally(
+    ) {
+        let kernel = AgentKernelImpl::new().unwrap();
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let install = Syscall::InstallAgentMutationFence {
+            operation_id: None,
+            authority_mode: Some(crate::config::DestinationAuthorityMode::OnlineQuorum),
+            agent_id: agent_id.clone(),
+            cluster_id: uuid::Uuid::new_v4().to_string(),
+            owner_node_id: kernel.cluster_control.identity().node_id.clone(),
+            authority_term: 1,
+            authority_generation: 1,
+            fencing_token: 1,
+            proof_expires_at: Utc::now() + chrono::Duration::seconds(60),
+            reason: "online contract required".into(),
+        };
+        assert!(matches!(
+            dispatch(&kernel, install).await,
+            SyscallReply::TypedError {
+                code: WireErrorCode::IncompatibleVersion,
+                retryable: false,
+                ..
+            }
+        ));
+        assert!(kernel
+            .cluster_control
+            .agent_mutation_fence(&agent_id)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            dispatch(&kernel, Syscall::NodeInfo).await,
+            SyscallReply::NodeInfo {
+                destination_authority: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -10777,6 +10914,7 @@ mod tests {
                 &kernel,
                 Syscall::InstallAgentMutationFence {
                     operation_id: None,
+                    authority_mode: None,
                     agent_id: agent_id.clone(),
                     cluster_id: cluster_id.clone(),
                     owner_node_id: owner_node_id.clone(),
@@ -10797,6 +10935,7 @@ mod tests {
         ));
         let handoff_call = Syscall::InstallAgentMutationFence {
             operation_id: None,
+            authority_mode: None,
             agent_id: agent_id.clone(),
             cluster_id: cluster_id.clone(),
             owner_node_id: owner_node_id.clone(),
@@ -10939,6 +11078,7 @@ mod tests {
                 &kernel,
                 Syscall::InstallAgentMutationFence {
                     operation_id: None,
+                    authority_mode: None,
                     agent_id: agent_id.clone(),
                     cluster_id: cluster_id.clone(),
                     owner_node_id: owner_node_id.clone(),
@@ -10982,6 +11122,7 @@ mod tests {
                 &handoff_kernel,
                 Syscall::InstallAgentMutationFence {
                     operation_id: None,
+                    authority_mode: None,
                     agent_id: handoff_agent_id,
                     cluster_id: handoff_cluster_id,
                     owner_node_id: handoff_owner_node_id,
@@ -11101,6 +11242,7 @@ mod tests {
         let proof_expires_at = Utc::now() + chrono::Duration::seconds(60);
         let install_call = Syscall::InstallAgentMutationFence {
             operation_id: None,
+            authority_mode: None,
             agent_id: agent_id.clone(),
             cluster_id,
             owner_node_id,
@@ -12970,6 +13112,7 @@ memory = ["remember this"]
             (
                 Syscall::InstallAgentMutationFence {
                     operation_id: None,
+                    authority_mode: None,
                     agent_id: "00000000-0000-0000-0000-000000000001".into(),
                     cluster_id: "00000000-0000-0000-0000-000000000005".into(),
                     owner_node_id: "00000000-0000-0000-0000-000000000004".into(),
@@ -12984,6 +13127,7 @@ memory = ["remember this"]
             (
                 Syscall::RetireAgentMutationFence {
                     operation_id: None,
+                    authority_mode: None,
                     agent_id: "00000000-0000-0000-0000-000000000001".into(),
                     cluster_id: "00000000-0000-0000-0000-000000000005".into(),
                     owner_node_id: "00000000-0000-0000-0000-000000000004".into(),

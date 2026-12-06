@@ -971,6 +971,16 @@ generation, class, scope, expiration, replay and genesis rules. Old token-only
 quorum mutation methods fail closed; the separately disabled single-node
 authority retains its legacy behavior.
 
+### Destination authority contract
+
+The destination contract is online-only: `destination_authority_online_quorum`
+is advertised, `node_info` returns `destination_authority: "online_quorum"` on
+a replicated node, and fence install/retire accept
+`authority_mode: "online_quorum"`, which a standalone node refuses with
+`incompatible_version`. Field-by-field rules, renewal/revocation, partition and
+mixed-version behavior are normative in
+[Destination authority contract: online quorum](DISTRIBUTED_CONTROL_PLANE.md#destination-authority-contract-online-quorum).
+
 ### Quorum-allocated agent identity
 
 Signed `ReserveAgentIdentity`, `PublishAgentIdentity`, `AbortAgentIdentity`
@@ -1068,8 +1078,10 @@ delegation; the leader binds it to the authenticated Raft source, active
 replicated membership, stable operation UUID, semantic command digest, and
 canonical system-node actor. A quorum-enabled destination independently
 performs a linearizable ownership read before installing or retiring a fence.
-That online verification is not an offline quorum certificate, and
-creation/claim/fence publication is not one atomic cross-database transaction.
+That online verification is the chosen online-only contract, not an offline
+quorum certificate. Quorum-allocated identity makes creation verifiable and
+reconcilable, but the destination row and the replicated record are still not
+one atomic cross-database transaction.
 There is no automatic migration, cluster-wide quota transaction,
 policy/package convergence, rolling-upgrade coordinator, or
 disaster-recovery controller.

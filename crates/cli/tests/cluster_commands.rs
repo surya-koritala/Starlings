@@ -493,6 +493,7 @@ async fn replicated_authority(
         node_id: 1,
         authority_cluster_id: authority_cluster_id.clone(),
         authority_genesis_principals: vec![principal],
+        destination_authority: Some(kernel::config::DestinationAuthorityMode::OnlineQuorum),
         listen_addr: address.to_string(),
         cluster_name: "offline-cli-certificate-proof".into(),
         members: vec![ClusterRaftMemberConfig {
