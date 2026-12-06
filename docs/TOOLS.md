@@ -345,6 +345,7 @@ after `delegate_task`, the model loads it with `tool_search`.
   `{process_id, status}`.
 
 The approval `run_command` needs covers `cwd` and `background` too: an exact
-grant is bound to all its arguments. `process_list` and `process_kill` need
+grant is bound to all its arguments, and a session approval rule never covers
+a call that sets either (it needs its own approval). `process_list` and `process_kill` need
 no approval; a profile that may not launch commands may not use them either.
 They are outside the core set: the model loads them with `tool_search`.

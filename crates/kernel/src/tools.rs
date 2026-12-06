@@ -1725,11 +1725,14 @@ impl ToolRegistry {
             && request.operation == "launch"
             && extracted("command")
         {
-            // A call that asks for a sandbox escalation needs its own grant.
-            if parameters
-                .get("escalation")
-                .is_some_and(|value| !value.is_null())
-            {
+            // A call that asks for a sandbox escalation, another working
+            // directory (it changes what relative arguments name) or a
+            // background job needs its own grant.
+            if ["escalation", "cwd", "background"].iter().any(|key| {
+                parameters
+                    .get(key)
+                    .is_some_and(|value| !value.is_null() && value != false)
+            }) {
                 eligible = false;
             }
             let mut argv = Vec::new();
