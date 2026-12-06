@@ -1291,7 +1291,7 @@ fn desktop_stream_and_checkpoint_controls_stay_on_the_public_wire_boundary() {
     for contract in [
         "separate authenticated public-wire connections",
         "cannot hold the operator snapshot path",
-        "freezes the request and agent identifiers",
+        "freezes the thread and turn identifiers",
         "requires the full checkpoint identifier",
     ] {
         assert!(
@@ -1333,10 +1333,13 @@ fn desktop_stream_and_checkpoint_controls_stay_on_the_public_wire_boundary() {
     }
 
     let chat = read_workspace_file("crates/tauri-app/ui/src/lib/ChatPanel.svelte");
-    assert!(chat.contains("invoke('stream_message'"));
-    assert!(chat.contains("invoke('cancel_message'"));
-    assert!(chat.contains("requestId: target.requestId"));
-    assert!(chat.contains("agentId: target.agentId"));
+    for contract in [
+        "invoke('start_turn', { agentId: threadId, turnId, input: text, mode, onItem })",
+        "invoke('interrupt_turn', { threadId: target.threadId, turnId: target.turnId })",
+        "requestId: request.request_id",
+    ] {
+        assert!(chat.contains(contract), "desktop chat lost {contract:?}");
+    }
 
     let detail = read_workspace_file("crates/tauri-app/ui/src/lib/AgentDetail.svelte");
     assert!(detail.contains("pendingCheckpointDelete.agentId"));
