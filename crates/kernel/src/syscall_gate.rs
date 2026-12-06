@@ -421,6 +421,7 @@ const CAPABILITY_NAMES: &[(u64, &str)] = &[
     (CapabilitySet::CAP_EXEC, "CAP_EXEC"),
     (CapabilitySet::CAP_ADMIN, "CAP_ADMIN"),
     (CapabilitySet::CAP_SYS_RESOURCE, "CAP_SYS_RESOURCE"),
+    (CapabilitySet::CAP_COMPUTER_USE, "CAP_COMPUTER_USE"),
 ];
 
 /// Human-readable name of one capability bit (`CAP_UNKNOWN_<bit>` for a bit

@@ -42,6 +42,19 @@ pub enum ResourceType {
     /// Tools served by an external MCP server that the kernel's `mcp`
     /// subsystem runs in its own sandbox or reaches through its egress policy.
     Mcp,
+    /// Screen capture, pointer and keyboard on an isolated display the
+    /// kernel's `computer_use` subsystem opens for one agent.
+    ComputerUse,
+}
+
+impl ResourceType {
+    /// Whether every call needs an exact single-use grant from the trusted
+    /// local operator ([`crate::AgentKernelImpl::approve_peripheral_call`]),
+    /// whatever the agent's isolation level, and is a revocable active use
+    /// while it runs.
+    pub fn is_operator_granted(&self) -> bool {
+        matches!(self, Self::Peripheral | Self::ComputerUse)
+    }
 }
 
 /// A request from an agent to access a resource.
@@ -111,6 +124,14 @@ pub(crate) fn provider_target_spec(
             // Desktop operations act on the one seat; which application,
             // window and element is bound into the request by the kernel.
             Some(ProviderTargetSpec::Constant("desktop:seat"))
+        }
+        (ResourceType::ComputerUse, operation)
+            if crate::computer_use::COMPUTER_USE_OPERATIONS.contains(&operation) =>
+        {
+            // Every operation acts on the agent's one isolated display.
+            Some(ProviderTargetSpec::Constant(
+                crate::computer_use::DISPLAY_TARGET,
+            ))
         }
         (ResourceType::Mcp, operation) if crate::mcp::MCP_OPERATIONS.contains(&operation) => {
             Some(ProviderTargetSpec::Bound(crate::mcp::MCP_TARGET_PREFIX))
@@ -846,6 +867,8 @@ impl ResourceBrokerImpl {
             (ResourceType::Desktop, 4),
             (ResourceType::Mcp, 16),
             (ResourceType::Peripheral, 8),
+            // A pointer and keyboard stream is serial.
+            (ResourceType::ComputerUse, 1),
             (ResourceType::Network, 64),
             (ResourceType::Ipc, 256),
             (ResourceType::Memory, 32),
@@ -915,6 +938,7 @@ impl ResourceBrokerImpl {
             ResourceType::Desktop => Ok(SandboxAction::PeripheralAccess(target)),
             ResourceType::Application => Ok(SandboxAction::ProcessExec(target)),
             ResourceType::Peripheral => Ok(SandboxAction::PeripheralAccess(target)),
+            ResourceType::ComputerUse => Ok(SandboxAction::ComputerUseAccess(target)),
             ResourceType::Ipc => Ok(SandboxAction::Ipc),
             ResourceType::Memory => Ok(SandboxAction::AgentData),
             // Never reached: MCP requests are confined by the MCP subsystem
@@ -1014,7 +1038,7 @@ impl ResourceBrokerImpl {
             } else {
                 Self::sandbox_action(request)?
             };
-            if request.resource_type == ResourceType::Peripheral {
+            if request.resource_type.is_operator_granted() {
                 manager
                     .intercept_action_with_operator_grant(actual, &action, approval_satisfied)
                     .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
@@ -1372,7 +1396,7 @@ impl ResourceBrokerImpl {
                 .map(|data| process_result(data, started.elapsed()))
                 .map_err(|error| ResourceError::OperationFailed(error.to_string()))
         } else {
-            let provider_cancellation = if request.resource_type == ResourceType::Peripheral {
+            let provider_cancellation = if request.resource_type.is_operator_granted() {
                 gate_admission
                     .as_ref()
                     .and_then(|admission| admission.peripheral_activity.as_ref())

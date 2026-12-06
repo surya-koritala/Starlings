@@ -48,6 +48,11 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `browser_wait` | Wait until text appears on the page, until an element (ref) is present, or for a fixed time in milliseconds | browser | CAP_NET_ACCESS | none | yes | no |
 | `check_inbox` | Receive the next pending message from your agent inbox (empty if none) | ipc | none | none | no | yes |
 | `complete_delegation` | Mark a task delegated to you (by its task_id) as completed | ipc | none | none | no | yes |
+| `computer_click` | Click at display coordinates (left button unless `button` says otherwise) | computer_use | CAP_COMPUTER_USE | user | no | no |
+| `computer_key` | Press one key or chord, for example enter, tab, escape or ctrl+s | computer_use | CAP_COMPUTER_USE | user | no | no |
+| `computer_move` | Move the pointer to display coordinates | computer_use | CAP_COMPUTER_USE | user | no | no |
+| `computer_screenshot` | Capture the whole isolated display as a PNG | computer_use | CAP_COMPUTER_USE | user | no | no |
+| `computer_type` | Type text with the keyboard into whatever has focus on the display | computer_use | CAP_COMPUTER_USE | user | no | no |
 | `create_directory` | Create a directory (and parent directories if needed) | write | CAP_FILE_WRITE | none | no | no |
 | `create_file` | Create a new file with the given content | write | CAP_FILE_WRITE | none | no | no |
 | `delegate_task` | Delegate a task to another agent by id; returns a task_id you can poll with delegation_status | ipc | none | none | no | yes |

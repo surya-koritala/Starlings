@@ -1146,8 +1146,8 @@ impl AgentExecutor {
         self.attachment_store = Some(store);
     }
 
-    /// The conversation message for one executed tool call. A desktop
-    /// screenshot result names an image the kernel stored for this agent;
+    /// The conversation message for one executed tool call. A desktop or
+    /// computer-use screenshot result names an image the kernel stored for this agent;
     /// that image is attached by reference. Nothing else can attach an
     /// image: the reference must be one this agent owns in the store.
     fn tool_result_message(
@@ -1158,7 +1158,9 @@ impl AgentExecutor {
     ) -> StandardMessage {
         let mut message = StandardMessage::tool_result(&tool_call.id, result);
         let Some(store) = self.attachment_store.as_ref().filter(|_| {
-            executed && crate::tools::DESKTOP_TOOL_NAMES.contains(&tool_call.name.as_str())
+            executed
+                && (crate::tools::DESKTOP_TOOL_NAMES.contains(&tool_call.name.as_str())
+                    || crate::tools::COMPUTER_USE_TOOL_NAMES.contains(&tool_call.name.as_str()))
         }) else {
             return message;
         };
@@ -3547,8 +3549,9 @@ impl AgentExecutor {
                     crate::syscall_gate::GateDenial::ApprovalRequired { policy, .. },
                 ) = &error
                 {
-                    // A peripheral call is granted by the operator at this
-                    // machine, never by a conversation client.
+                    // A peripheral or computer-use call is granted by the
+                    // operator at this machine, never by a conversation
+                    // client.
                     if self
                         .tool_registry
                         .needs_local_operator_grant(&tool_call.name)

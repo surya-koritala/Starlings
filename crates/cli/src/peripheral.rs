@@ -1,8 +1,9 @@
 //! `/peripheral`: the trusted local operator surface for peripheral grants.
 //!
 //! A peripheral call (camera, microphone, playback, printer, device
-//! credential) runs only with an exact, single-use grant from a person at the
-//! machine. This module is that person's view: the interactive `starlings`
+//! credential) or a computer-use call (screen, pointer and keyboard of the
+//! agent's isolated display) runs only with an exact, single-use grant from a
+//! person at the machine. This module is that person's view: the interactive `starlings`
 //! session lists the calls agents made, grants one, and revokes a grant or a
 //! use in progress. It drives the kernel in this process directly; nothing
 //! here is reachable from the wire, the SDK, `starlingsctl`, MCP or packages,
@@ -19,7 +20,10 @@ pub fn render(requests: &[PeripheralRequest]) -> String {
     if requests.is_empty() {
         return "No peripheral requests.".into();
     }
-    let mut text = format!("Peripheral requests ({}):", requests.len());
+    let mut text = format!(
+        "Peripheral requests, device or display ({}):",
+        requests.len()
+    );
     for request in requests {
         let state = &request.state;
         text.push_str(&format!(

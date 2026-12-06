@@ -61,7 +61,7 @@ pub trait SandboxManager: Send + Sync {
         action: &SandboxAction,
         operator_granted: bool,
     ) -> Result<(), SandboxError> {
-        if matches!(action, SandboxAction::PeripheralAccess(_)) {
+        if action.needs_operator_grant() {
             let _ = operator_granted;
             return Err(SandboxError::BoundaryViolation(
                 "peripheral access requires a supported grant-aware sandbox".into(),
@@ -156,10 +156,20 @@ pub enum SandboxAction {
     BrowserAccess(String),
     /// Peripheral operation name.
     PeripheralAccess(String),
+    /// The agent's isolated computer-use display.
+    ComputerUseAccess(String),
     /// Namespace-governed inter-agent communication.
     Ipc,
     /// Access to the caller's kernel-owned persistent data, with no host path.
     AgentData,
+}
+
+impl SandboxAction {
+    /// Whether the action is admitted only with the consumed gate-bound grant
+    /// of a trusted local operator, for every isolation level.
+    pub fn needs_operator_grant(&self) -> bool {
+        matches!(self, Self::PeripheralAccess(_) | Self::ComputerUseAccess(_))
+    }
 }
 
 /// Internal sandbox state.
@@ -2810,7 +2820,7 @@ impl SandboxManager for SandboxManagerImpl {
                     ));
                 }
             }
-            SandboxAction::PeripheralAccess(_) => {
+            SandboxAction::PeripheralAccess(_) | SandboxAction::ComputerUseAccess(_) => {
                 return Err(SandboxError::BoundaryViolation(
                     "peripheral access requires an exact trusted operator grant".into(),
                 ));
@@ -2827,7 +2837,7 @@ impl SandboxManager for SandboxManagerImpl {
         action: &SandboxAction,
         operator_granted: bool,
     ) -> Result<(), SandboxError> {
-        if !matches!(action, SandboxAction::PeripheralAccess(_)) {
+        if !action.needs_operator_grant() {
             return self.intercept_action(sandbox_id, action);
         }
         if !operator_granted {
@@ -3215,6 +3225,28 @@ mod tests {
         assert!(mgr
             .intercept_action_with_operator_grant(uuid::Uuid::new_v4(), &action, true)
             .is_err());
+    }
+
+    #[test]
+    fn computer_use_requires_the_operator_grant_even_when_trusted() {
+        let mgr = SandboxManagerImpl::new();
+        let trusted = mgr
+            .create_sandbox(
+                uuid::Uuid::new_v4(),
+                &SandboxConfig {
+                    isolation_level: IsolationLevel::Trusted,
+                    ..test_config()
+                },
+            )
+            .unwrap();
+        let action = SandboxAction::ComputerUseAccess("computer-use:display".into());
+        assert!(mgr.intercept_action(trusted, &action).is_err());
+        assert!(mgr
+            .intercept_action_with_operator_grant(trusted, &action, false)
+            .is_err());
+        assert!(mgr
+            .intercept_action_with_operator_grant(trusted, &action, true)
+            .is_ok());
     }
 
     #[test]

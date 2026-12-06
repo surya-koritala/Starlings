@@ -232,8 +232,10 @@ async fn handle_slash(
             println!("  /desktop stop|resume");
             println!("               Kill switch for desktop control, and its release");
             println!("  /peripheral [list] | approve ID | revoke ID");
-            println!("               Grant or revoke an agent's camera, microphone, printer or");
-            println!("               device call (shown by target identity); during a turn,");
+            println!("               Grant or revoke an agent's camera, microphone, printer,");
+            println!(
+                "               device or display call (shown by target identity); during a turn,"
+            );
             println!("               Ctrl-C revokes a peripheral use in progress");
             println!("  /help        This message\x1b[0m");
             true

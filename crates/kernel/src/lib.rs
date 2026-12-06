@@ -15,6 +15,7 @@ pub mod cloning;
 pub mod cluster_consensus;
 pub mod cluster_control;
 pub mod cluster_runtime;
+pub mod computer_use;
 pub mod config;
 pub mod connector;
 pub mod context;
@@ -1226,6 +1227,7 @@ pub struct AgentKernelImpl {
     pub tool_registry: Arc<ToolRegistry>,
     browser: Arc<crate::browser::BrowserManager>,
     desktop: Arc<crate::desktop::DesktopManager>,
+    computer_use: Arc<crate::computer_use::ComputerUseManager>,
     mcp: Arc<crate::mcp::McpManager>,
     attachments: Arc<crate::vision::AttachmentStore>,
     pub tool_vfs: crate::vfs::ToolVfs,
@@ -1973,6 +1975,29 @@ impl AgentKernelImpl {
                 }
             }));
         }
+        // Computer use: one isolated display per agent. It answers
+        // "computer use unavailable" until an entry point installs a driver
+        // (`install_computer_use_driver`) and enables it.
+        let computer_use = crate::computer_use::ComputerUseManager::new(
+            sandbox_manager.clone(),
+            observability.clone(),
+            attachments.clone(),
+        );
+        resource_broker
+            .register_provider(Box::new(
+                crate::computer_use::ComputerUseResourceProvider::new(computer_use.clone()),
+            ))
+            .expect("built-in computer-use provider registration must be unique");
+        {
+            // Offer the computer-use tools exactly while they can work.
+            let registry = Arc::downgrade(&tool_registry);
+            let manager = Arc::downgrade(&computer_use);
+            computer_use.set_change_listener(Box::new(move || {
+                if let (Some(registry), Some(manager)) = (registry.upgrade(), manager.upgrade()) {
+                    registry.set_offer_computer_use_tools(manager.availability().is_ok());
+                }
+            }));
+        }
         // MCP client: servers start only when an entry point calls
         // `connect_mcp_servers`; until then no MCP tool is registered.
         let mcp = crate::mcp::McpManager::new(
@@ -2014,6 +2039,7 @@ impl AgentKernelImpl {
             tool_registry,
             browser,
             desktop,
+            computer_use,
             mcp,
             attachments,
             tool_vfs: crate::vfs::ToolVfs::default(),
@@ -2429,6 +2455,24 @@ impl AgentKernelImpl {
         &self.attachments
     }
 
+    /// The kernel's computer-use subsystem.
+    pub fn computer_use(&self) -> &Arc<crate::computer_use::ComputerUseManager> {
+        &self.computer_use
+    }
+
+    /// Install the computer-use display driver (normally a
+    /// `computer_use::HelperDisplayDriver`). The computer-use tools are
+    /// offered to models once a driver is installed and computer use is
+    /// enabled.
+    pub fn install_computer_use_driver(&self, driver: Arc<dyn crate::computer_use::DisplayDriver>) {
+        self.computer_use.install_driver(driver);
+    }
+
+    /// Switch computer use on or off (off by default).
+    pub fn set_computer_use_enabled(&self, enabled: bool) {
+        self.computer_use.set_enabled(enabled);
+    }
+
     /// Install the low-level desktop driver (normally a
     /// `desktop::helper::HelperLauncher` for the `starlings-desktop-helper`
     /// binary). Desktop tools are offered to models once a driver is
@@ -2568,11 +2612,12 @@ impl AgentKernelImpl {
                 "tool '{tool_name}' does not require approval"
             )));
         }
-        // The conversation answer path ends here; a peripheral grant comes
-        // only from the trusted local operator surface.
-        if prepared.request.resource_type == crate::resources::ResourceType::Peripheral {
+        // The conversation answer path ends here; a peripheral or
+        // computer-use grant comes only from the trusted local operator
+        // surface.
+        if prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is a peripheral operation: only the local operator can grant it"
+                "tool '{tool_name}' is a peripheral or computer-use operation: only the local operator can grant it"
             )));
         }
         if !approval.satisfies(prepared.authorization.security.approval_policy) {
@@ -2681,9 +2726,9 @@ impl AgentKernelImpl {
             .tool_registry
             .prepare_execution(agent_id, tool_name, arguments)
             .map_err(KernelError::Policy)?;
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         let required = prepared.authorization.security.approval_policy;
@@ -2732,9 +2777,9 @@ impl AgentKernelImpl {
         tool_name: &str,
         prepared: &crate::tools::PreparedToolExecution,
     ) -> Result<PeripheralCallState, KernelError> {
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         let required = prepared.authorization.security.approval_policy;
@@ -2795,9 +2840,9 @@ impl AgentKernelImpl {
             .tool_registry
             .prepare_execution(agent_id, tool_name, arguments)
             .map_err(KernelError::Policy)?;
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         if prepared.authorization.security.approval_policy == crate::tools::ApprovalPolicy::None {
@@ -4465,6 +4510,8 @@ impl AgentKernelImpl {
         // So does its desktop session: an in-flight desktop call fails, the
         // seat is released, and its stored images are removed.
         self.desktop.close_agent(agent_id);
+        // And its isolated computer-use display, with what it started.
+        self.computer_use.close_agent(agent_id).await;
         self.attachments.remove_agent(agent_id);
         if let Some(sandbox_id) = self.sandbox_manager.get_sandbox_for_agent(agent_id) {
             if let Err(error) = self.sandbox_manager.destroy_sandbox(sandbox_id) {
@@ -7150,6 +7197,8 @@ impl AgentKernelImpl {
         self.browser.shutdown().await;
         // Kill the desktop helper: nothing acts on the desktop after this.
         self.desktop.shutdown().await;
+        // Close every isolated computer-use display.
+        self.computer_use.shutdown().await;
         // Stop every MCP server and remove its tools.
         self.mcp.shutdown().await;
 
