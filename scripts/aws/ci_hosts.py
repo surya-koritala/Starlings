@@ -164,6 +164,10 @@ chmod go+r /etc/apt/keyrings/githubcli.gpg
 echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" \
   > /etc/apt/sources.list.d/github-cli.list
 apt-get update -q && apt-get install -y -q gh
+# The native process sandbox (bubblewrap) needs unprivileged user namespaces, which Ubuntu 24.04's
+# AppArmor default blocks; these are dedicated CI hosts.
+echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/60-starlings-userns.conf
+sysctl -q --system || true
 """
 
 
