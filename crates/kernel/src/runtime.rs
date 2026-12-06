@@ -49,6 +49,16 @@ impl KernelRuntime {
         if self.kernel.backup_maintenance.config().enabled {
             handles.push(self.spawn_backup_maintenance(generation));
         }
+        let consolidation = self
+            .kernel
+            .context_manager
+            .memory_config()
+            .consolidation_interval_secs;
+        if consolidation > 0 {
+            handles.push(
+                self.spawn_memory_consolidation(generation, Duration::from_secs(consolidation)),
+            );
+        }
         handles
     }
 
@@ -141,6 +151,35 @@ impl KernelRuntime {
             {
                 tick.tick().await;
                 let _ = kernel.watchdog_sweep().await;
+            }
+        })
+    }
+
+    /// Scheduled memory consolidation (`ksmd`): every `period`, consolidate
+    /// the agents whose memory changed since their last pass. The first pass
+    /// runs one period after start-up.
+    fn spawn_memory_consolidation(
+        &self,
+        generation: u64,
+        period: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let kernel = self.kernel.clone();
+        let running = self.running.clone();
+        let active_generation = self.generation.clone();
+
+        Self::spawn_supervised(self.kernel.clone(), "memory_consolidation", async move {
+            let mut tick = interval_at(Instant::now() + period, period);
+            loop {
+                tick.tick().await;
+                if !running.load(std::sync::atomic::Ordering::SeqCst)
+                    || active_generation.load(std::sync::atomic::Ordering::SeqCst) != generation
+                {
+                    break;
+                }
+                let reports = kernel.run_scheduled_consolidation().await;
+                if !reports.is_empty() {
+                    tracing::info!(agents = reports.len(), "scheduled memory consolidation ran");
+                }
             }
         })
     }

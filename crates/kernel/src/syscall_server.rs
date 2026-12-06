@@ -7685,13 +7685,18 @@ async fn memory_consolidate_syscall(
                 dry_run: request.dry_run.unwrap_or(false),
                 ..ConsolidationOptions::default()
             };
-            // No model is consulted over the wire: the pass merges, ages and
-            // proposes deterministically. Contradiction checks need a judge
-            // supplied through the kernel API.
-            let report = kernel
-                .consolidate_memory(agent, scope, &options, &NoJudge)
-                .await
-                .map_err(|error| format!("memory consolidation failed: {error}"))?;
+            // Contradiction checks ask the agent's own model when its
+            // provider is registered; without one the pass merges, ages and
+            // proposes deterministically.
+            let report = match kernel.consolidation_judge(agent) {
+                Some(judge) => kernel.consolidate_memory(agent, scope, &options, &judge).await,
+                None => {
+                    kernel
+                        .consolidate_memory(agent, scope, &options, &NoJudge)
+                        .await
+                }
+            }
+            .map_err(|error| format!("memory consolidation failed: {error}"))?;
             encode(serde_json::to_value(report))
         }
         "proposals" => encode(serde_json::to_value(

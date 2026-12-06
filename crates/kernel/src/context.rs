@@ -39,8 +39,9 @@ pub use branching::{
 };
 pub(crate) use clone_store::clone_request_digest;
 pub use consolidation::{
-    AppliedChange, ConsolidationJudge, ConsolidationOptions, ConsolidationReport, JudgeVerdict,
-    MemoryProposal, NoJudge, ProposalKind, ProposalStatus,
+    parse_judge_reply, AppliedChange, ConsolidationJudge, ConsolidationOptions,
+    ConsolidationReport, JudgeVerdict, MemoryProposal, ModelJudge, NoJudge, ProposalKind,
+    ProposalStatus,
 };
 pub use memory_store::{
     render_memory_block, MemoryActor, MemoryConfig, MemoryHistoryEntry, MemoryHit, MemoryKind,
