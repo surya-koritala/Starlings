@@ -1281,6 +1281,56 @@ pub(crate) fn write_new_owner_only_file(
     persist
 }
 
+/// The durable store id of the database at `canonical_database` (see
+/// [`SqliteContextManager::workspace_store_identity`](crate::context::SqliteContextManager::workspace_store_identity)).
+/// The caller holds the database lease.
+pub(crate) fn workspace_store_id(
+    canonical_database: &Path,
+    database: &str,
+) -> Result<uuid::Uuid, ContextError> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StoreIdRecord {
+        version: u32,
+        store: uuid::Uuid,
+        database: String,
+    }
+    const LABEL: &str = "workspace store identity";
+    let path = companion_path(canonical_database, ".workspace-store");
+    let present = fs::symlink_metadata(&path).is_ok();
+    let existing = present
+        .then(|| read_bounded_regular_file(&path, LABEL, 4096, true).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<StoreIdRecord>(&bytes).ok())
+        .filter(|record| record.version == 1 && record.database == database);
+    if let Some(record) = existing {
+        return Ok(record.store);
+    }
+    let record = StoreIdRecord {
+        version: 1,
+        store: uuid::Uuid::new_v4(),
+        database: database.to_string(),
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|error| storage_error(error.to_string()))?;
+    if !present {
+        write_new_owner_only_file(&path, &bytes, LABEL)?;
+    } else {
+        // Copied or moved with its database (or unreadable as a private
+        // record): a different store. A new id never removes anything; the
+        // old namespace is left as it is.
+        tracing::warn!(path = %path.display(), "assigning a new workspace store id");
+        let staged = companion_path(&path, ".new");
+        remove_if_exists(&staged)?;
+        write_new_owner_only_file(&staged, &bytes, LABEL)?;
+        rename_durable(&staged, &path)
+            .map_err(|error| storage_error(format!("replace {LABEL}: {error}")))?;
+        if let Some(parent) = path.parent() {
+            sync_directory(parent)?;
+        }
+    }
+    Ok(record.store)
+}
+
 /// Generate a new backup signing key and independently retainable public trust
 /// file. Existing files are never overwritten.
 pub fn generate_backup_signing_key_files(

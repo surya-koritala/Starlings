@@ -1811,15 +1811,15 @@ impl AgentKernelImpl {
         )?);
         let (event_tx, _) = broadcast::channel(256);
         let permission_manager = Arc::new(PermissionManager::new());
-        // Each store reconciles only its own managed-workspace directory,
-        // named after the store identity. In-memory stores get a
-        // per-instance directory that is removed with the kernel.
+        // Each store reconciles only its own managed-workspace namespace,
+        // named after its durable store id. In-memory stores get a
+        // per-instance namespace that is removed with the kernel.
         let sandbox_manager = Arc::new(
             match context_manager
-                .workspace_store_name()
+                .workspace_store_identity()
                 .map_err(KernelError::Context)?
             {
-                Some(name) => SandboxManagerImpl::with_store_name(name, false),
+                Some(identity) => SandboxManagerImpl::for_store(identity),
                 None => SandboxManagerImpl::new(),
             },
         );

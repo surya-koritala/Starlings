@@ -366,6 +366,7 @@ async fn direct(campaign: &Campaign) -> Result<Value, Error> {
         // Even the benchmark-only non-kernel path retains the qualified
         // containment boundary. It never launches an ambient host test process.
         let test = kernel::docker_sandbox::execute_hardened(
+            "coding-comparison",
             j.parent,
             &directory.0,
             &campaign.image,
