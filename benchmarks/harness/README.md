@@ -351,9 +351,10 @@ are no live results for them.
   container. On a host without it the task is skipped with the reason. The
   scored evidence is the sandbox's own result (`"exit_code":0` from a
   `unittest` run), the unchanged test file and the removed bug. On Ubuntu:
-  `sudo apt-get install -y bubblewrap python3`. It has been run against the
-  scripted server only on hosts where the sandbox was available; elsewhere
-  the test checks the skip.
+  `sudo apt-get install -y bubblewrap python3`. The rig's test drives it with
+  the scripted server where the sandbox is available and checks the skip
+  elsewhere; so far that test has run only on macOS, where the task is
+  skipped, so the task itself has not been run end to end yet.
 - `browser-search-read` and `browser-consequential-click` need a rig built
   with the Chromium driver and a browser to start:
   `cargo run -p os-benchmark --features browser --bin harness-rig -- run ... --browser-executable /path/to/chromium`.
