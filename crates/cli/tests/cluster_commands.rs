@@ -1533,3 +1533,134 @@ async fn replicated_identity_is_reserved_verified_published_and_never_adopted_tw
     runtime.shutdown().await.unwrap();
     server.close().await;
 }
+
+/// Hosts for a formation run. `STARLINGS_CLUSTER_HOSTS` names a JSON file to
+/// target real servers (for example EC2 instances); without it the test starts
+/// three in-process TLS servers. The first node is the authority.
+#[derive(serde::Deserialize)]
+struct ClusterHosts {
+    ca: std::path::PathBuf,
+    token: String,
+    nodes: Vec<ClusterHost>,
+    /// Required when the authority runs `[cluster_raft]`.
+    #[serde(default)]
+    principal: Option<ClusterHostPrincipal>,
+}
+
+#[derive(serde::Deserialize)]
+struct ClusterHost {
+    address: String,
+    server_name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ClusterHostPrincipal {
+    cluster_id: String,
+    id: String,
+    generation: u64,
+    key: std::path::PathBuf,
+}
+
+async fn host_cli(hosts: &ClusterHosts, values: Vec<String>) -> Output {
+    let authority = &hosts.nodes[0];
+    binary(
+        &authority.address,
+        &hosts.token,
+        Some(hosts.ca.as_path()),
+        Some(&authority.server_name),
+        &values,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_hosts_form_a_cluster_with_starlingsctl_only() {
+    let root = tempfile::tempdir().unwrap();
+    let mut servers = Vec::new();
+    let hosts: ClusterHosts = match std::env::var_os("STARLINGS_CLUSTER_HOSTS") {
+        Some(path) => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
+        None => {
+            let issuer = ca();
+            let ca_path = root.path().join("ca.pem");
+            std::fs::write(&ca_path, issuer.pem()).unwrap();
+            for name in ["one", "two", "three"] {
+                servers.push(
+                    Server::start(
+                        &root.path().join(format!("{name}.db")),
+                        &format!("{name}.starlings.test"),
+                        &issuer,
+                    )
+                    .await,
+                );
+            }
+            ClusterHosts {
+                ca: ca_path,
+                token: TOKEN.into(),
+                nodes: servers
+                    .iter()
+                    .map(|server| ClusterHost {
+                        address: server.address.clone(),
+                        server_name: server.hostname.clone(),
+                    })
+                    .collect(),
+                principal: None,
+            }
+        }
+    };
+    let authority = &hosts.nodes[0];
+    for node in &hosts.nodes {
+        let mut values = args(&[
+            "cluster",
+            "join",
+            "--authority",
+            &authority.address,
+            "--node",
+            &node.address,
+            "--node-server-name",
+            &node.server_name,
+            "--reason",
+            "configured host formation",
+        ]);
+        if let Some(principal) = &hosts.principal {
+            values.extend(args(&[
+                "--principal-id",
+                &principal.id,
+                "--principal-generation",
+                &principal.generation.to_string(),
+                "--principal-cluster-id",
+                &principal.cluster_id,
+                "--principal-key",
+                principal.key.to_str().unwrap(),
+            ]));
+        }
+        let joined = host_cli(&hosts, values).await;
+        assert!(
+            joined.success,
+            "join {}: {}",
+            node.address,
+            String::from_utf8_lossy(&joined.stderr)
+        );
+        let record: Value = serde_json::from_slice(&joined.stdout).unwrap();
+        assert_eq!(record["record"]["member"]["endpoint"], node.address);
+        assert_eq!(record["record"]["member"]["state"], "active");
+    }
+    let listed = host_cli(&hosts, args(&["cluster", "members"])).await;
+    assert!(
+        listed.success,
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let members: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    for node in &hosts.nodes {
+        assert!(
+            members["members"].as_array().unwrap().iter().any(|member| {
+                member["endpoint"] == node.address.as_str() && member["state"] == "active"
+            }),
+            "{} is not an active member",
+            node.address
+        );
+    }
+    for server in servers {
+        server.close().await;
+    }
+}
