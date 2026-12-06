@@ -359,6 +359,61 @@ async fn anything_but_an_explicit_allow_refuses_the_call() {
 }
 
 #[tokio::test]
+async fn allow_always_installs_the_offered_session_rule() {
+    let mut client = client(false, "standard", |call| match call.round() {
+        0 => Reply::Tool("run_command", json!({"command": "git", "args": ["status"]})),
+        1 => Reply::Tool(
+            "run_command",
+            json!({"command": "git", "args": ["status", "--short"]}),
+        ),
+        _ => Reply::Text("checked".into()),
+    })
+    .await;
+    client.initialize().await;
+    let session = client.new_session().await;
+    let id = client
+        .send("session/prompt", prompt(&session, "check the repository"))
+        .await;
+    let mut asked = Vec::new();
+    let (response, seen) = client
+        .until_response(id, |request| {
+            asked.push(request.clone());
+            Some(json!({"outcome": {"outcome": "selected", "optionId": "allow_session"}}))
+        })
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    // The rule covers `git status --short`: only the first call asked.
+    assert_eq!(asked.len(), 1, "{asked:#?}");
+    let options: Vec<(&str, &str)> = asked[0]["params"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| {
+            (
+                option["optionId"].as_str().unwrap(),
+                option["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        options,
+        [
+            ("allow", "allow_once"),
+            ("allow_session", "allow_always"),
+            ("reject", "reject_once")
+        ]
+    );
+    let finished = updates(&seen, "tool_call_update");
+    assert_eq!(finished.len(), 2, "{seen:#?}");
+    for update in finished {
+        let text = update["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(!text.starts_with("denied"), "{update}");
+    }
+}
+
+#[tokio::test]
 async fn session_cancel_ends_the_prompt_as_cancelled() {
     let mut client = client(false, "standard", |call| {
         if call.prompt.contains("slow") {

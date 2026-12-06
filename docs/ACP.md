@@ -58,11 +58,16 @@ Any other prompt that starts with `/` goes to the agent unchanged.
 
 ## Permissions
 
-A call that needs approval is sent as `session/request_permission` with two
-options, allow once and reject once. Only an explicit allow approves the
-call; a rejection, a cancelled outcome, an unknown option or an error denies
-it. "Always allow" is not offered, because the gate's approvals are exact and
-single use.
+A call that needs approval is sent as `session/request_permission` with
+allow once and reject once. When the server offers a session approval rule
+for the call (see
+[Session approval rules](PROTOCOL.md#session-approval-rules)), a third
+option, "Allow for this session" (`allow_session`, kind `allow_always`),
+approves the call and installs the rule the server suggests: later calls it
+covers in this session run without asking. Calls no rule may approve
+(deletes and sub-agents' calls among them) get only the two single-use
+options. Only an explicit allow approves the call; a rejection, a cancelled
+outcome, an unknown option or an error denies it.
 
 An orchestrator plan is sent the same way, with tool call id `plan-v<N>`.
 Allow approves the plan and reject rejects it. ACP has no way to ask for

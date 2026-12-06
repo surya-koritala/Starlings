@@ -40,7 +40,7 @@ named under each surface.
 | Dry-run | yes | no [32] | yes | pending [33] | yes | yes |
 | Computer/browser control visibility | partial [34] | pending [35] | pending [36] | pending [37] | pending [38] | partial [39] |
 | Skills | partial [40] | no [41] | partial [42] | pending [43] | partial [44] | partial [45] |
-| Session approval rules | partial [46] | pending [47] | partial [48] | partial [49] | yes | pending [50] |
+| Session approval rules | partial [46] | pending [47] | partial [48] | partial [49] | yes | partial [50] |
 | Context compaction | partial [51] | partial [52] | partial [53] | partial [54] | yes | partial [55] |
 
 ## Notes
@@ -94,7 +94,7 @@ named under each surface.
 47. **Session approval rules — starlings-code** (pending): the kernel and the wire support session approval rules (`approve_session`, `approval_rules_list`, `approval_rule_revoke`), but this surface offers only allow-once
 48. **Session approval rules — TUI** (partial): `s` at an approval prompt installs the rule the server suggests; the prefix cannot be edited and rules are not listed in the TUI
 49. **Session approval rules — desktop** (partial): "Allow for this session" installs the rule the server suggests; the prefix cannot be edited and rules are not listed or revoked
-50. **Session approval rules — ACP** (pending): the kernel and the wire support session approval rules (`approve_session`, `approval_rules_list`, `approval_rule_revoke`), but this surface offers only allow-once
+50. **Session approval rules — ACP** (partial): "Allow for this session" (`allow_always`) installs the rule the server suggests; the prefix cannot be edited and rules are not listed or revoked
 51. **Context compaction — starlings CLI** (partial): automatic compaction on every turn and `/compact [focus]` in the interactive REPL; there is no headless flag
 52. **Context compaction — starlings-code** (partial): automatic compaction applies to its kernel turns; a batch job has no command to compact by hand
 53. **Context compaction — TUI** (partial): automatic compaction is shown as a note in the conversation view; the TUI has no `/compact` command, so compacting by hand is `thread_compact` through the SDK

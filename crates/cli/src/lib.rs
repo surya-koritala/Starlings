@@ -170,6 +170,10 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
         Support::Unsupported("ACP has no receipt operations; use `starlingsctl receipts`"),
     )
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
+    .with(
+        Feature::SessionApprovalRules,
+        Support::Partial("\"Allow for this session\" (`allow_always`) installs the rule the server suggests; the prefix cannot be edited and rules are not listed or revoked"),
+    )
     .with(Feature::Rewind, Support::Supported)
     .with(Feature::DryRun, Support::Supported)
     .with(
