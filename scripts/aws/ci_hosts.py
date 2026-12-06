@@ -31,7 +31,7 @@ UBUNTU = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/eb
 DLAMI = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id"
 RUST = "1.97.1"
 # On-demand USD/hour, us-east-1, for the status line only (not a bill).
-PRICE = {"c7i.2xlarge": 0.357, "c7i.xlarge": 0.179, "t3.large": 0.083, "g6.xlarge": 0.805}
+PRICE = {"c7i.8xlarge": 1.428, "c7i.2xlarge": 0.357, "c7i.xlarge": 0.179, "t3.large": 0.083, "g6.xlarge": 0.805}
 
 # Pinned provider models (recorded in docs/PROVIDER_MATRIX.md once the host has served them).
 OLLAMA_MODEL = "qwen2.5:7b"
@@ -49,6 +49,8 @@ HOSTS = {
     "destructive-storage": {"type": "c7i.xlarge", "disk": 60, "label": "starlings-destructive-storage",
                             "data_disk": 50},
     "providers": {"type": "g6.xlarge", "disk": 150, "gpu": True, "public_web": True},
+    # Remote build/test box for branches (not a runner): SSH from the operator's address only.
+    "build": {"type": "c7i.8xlarge", "disk": 400, "ssh": True},
 }
 
 
@@ -116,6 +118,33 @@ def web_group():
             "--port", str(port), "--cidr", "0.0.0.0/0")
     aws("ec2", "create-tags", "--resources", sg, "--tags", json.dumps(tags("web-group")))
     return sg
+
+
+def ssh_group():
+    """SSH from this operator machine's public address only, for the build box."""
+    vpc = aws("ec2", "describe-vpcs", "--filters", "Name=isDefault,Values=true", query="Vpcs[0].VpcId")
+    name = f"{PROJECT}-ssh"
+    sg = aws("ec2", "describe-security-groups", "--filters", f"Name=group-name,Values={name}",
+             f"Name=vpc-id,Values={vpc}", query="SecurityGroups[0].GroupId")
+    if not sg:
+        sg = aws("ec2", "create-security-group", "--group-name", name, "--vpc-id", vpc,
+                 "--description", "Starlings CI build box - SSH from the operator address only", query="GroupId")
+        aws("ec2", "create-tags", "--resources", sg, "--tags", json.dumps(tags("ssh-group")))
+    ip = run(["curl", "-fsS", "-m", "10", "https://checkip.amazonaws.com"])
+    rules = aws("ec2", "describe-security-groups", "--group-ids", sg, query="SecurityGroups[0].IpPermissions") or []
+    if not any(r.get("CidrIp") == f"{ip}/32" for p in rules for r in p.get("IpRanges", [])):
+        aws("ec2", "authorize-security-group-ingress", "--group-id", sg, "--protocol", "tcp", "--port", "22",
+            "--cidr", f"{ip}/32")
+    return sg
+
+
+def build_setup():
+    return base_setup() + f"""
+apt-get install -y -q docker.io clang lld rsync
+usermod -aG docker ubuntu
+sudo -u ubuntu bash -lc 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {RUST} -c clippy,rustfmt'
+touch /var/lib/starlings-ci-ready
+"""
 
 
 def base_setup():
@@ -262,6 +291,12 @@ def cmd_up(a):
             run(["gh", "variable", "set", name, "-R", REPO, "--env", "provider-qualification", "--body", value])
         print(f"providers: {spec['type']} {iid} at https://{host}/ (paths are secret); "
               "OLLAMA_BASE_URL, VLLM_BASE_URL, VLLM_API_KEY set on provider-qualification")
+        return
+    if role == "build":
+        iid = launch(role, build_setup(), sgs + [ssh_group()], spec)
+        ip = aws("ec2", "describe-instances", "--instance-ids", iid,
+                 query="Reservations[0].Instances[0].PublicIpAddress")
+        print(f"build: {spec['type']} {iid} ubuntu@{ip} (ready when /var/lib/starlings-ci-ready exists)")
         return
     token = gh("api", "-X", "POST", f"repos/{REPO}/actions/runners/registration-token", "--jq", ".token")
     version = gh("api", "repos/actions/runner/releases/latest", "--jq", ".tag_name").lstrip("v")
