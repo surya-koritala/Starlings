@@ -134,6 +134,7 @@ pub(crate) fn provider_target_spec(
         (ResourceType::Memory, "todo_read" | "todo_write") => {
             Some(ProviderTargetSpec::Constant("todo:self"))
         }
+        (ResourceType::Memory, "tool_search") => Some(ProviderTargetSpec::Constant("tools:self")),
         (ResourceType::Memory, "store" | "query" | "stat" | "update" | "retract" | "list") => {
             Some(ProviderTargetSpec::Constant("memory:self"))
         }

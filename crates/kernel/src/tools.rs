@@ -114,7 +114,7 @@ impl SecurityAction {
             (
                 ResourceType::Memory,
                 "query" | "list" | "stat" | "kv_get" | "kv_list" | "kv_dir_stat" | "kv_stat"
-                | "todo_read" | "skill_load" | "skill_file",
+                | "todo_read" | "skill_load" | "skill_file" | "tool_search",
             ) => Some(Self::Read),
             (
                 ResourceType::Memory,
@@ -678,8 +678,9 @@ pub struct ToolRegistry {
 
 /// The built-in tools offered to a model by default (25). Every other built-in
 /// stays registered and callable — it is only left out of the offered set so
-/// the model's tool list stays small. Tools from MCP servers, packages and
-/// `tools.toml` are always offered. `docs/TOOLS.md` documents the full set.
+/// the model's tool list stays small, and [`TOOL_SEARCH`] loads it on demand.
+/// Tools from MCP servers, packages and `tools.toml` are always offered.
+/// `docs/TOOLS.md` documents the full set.
 pub const CORE_TOOL_NAMES: [&str; 25] = [
     "read_file",
     "write_file",
@@ -703,10 +704,17 @@ pub const CORE_TOOL_NAMES: [&str; 25] = [
     "send_agent_message",
     "check_inbox",
     "delegate_task",
-    "delegation_status",
     "complete_delegation",
     "discover_agents",
+    TOOL_SEARCH,
 ];
+
+/// The loader: finds tools that are not in the model's list and loads them
+/// for the agent's later model calls. Answered by the agent loop
+/// ([`crate::execution`]), not by a resource provider.
+pub const TOOL_SEARCH: &str = "tool_search";
+/// Most tools one `tool_search` call loads.
+pub const TOOL_SEARCH_MAX_LOADED: usize = 8;
 
 fn builtin_tool_names() -> &'static std::collections::HashSet<String> {
     static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
@@ -3990,6 +3998,23 @@ impl ToolRegistry {
             security: ToolSecurity::constant(SecurityAction::Ipc, "ipc:user"),
         })
         .expect("built-in ask_user security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: TOOL_SEARCH.into(),
+            description: "Load tools that are not in your list: more tools exist than are shown. Give `names` to load those tools, or a `query` of keywords to find and load the best matches; with neither, list what can be loaded. Loaded tools can be called from your next step.".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords matched against tool names and descriptions"},
+                    "names": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Exact tool names to load"}
+                },
+                "additionalProperties": false
+            }),
+            resource_type: ResourceType::Memory,
+            operation: "tool_search".into(),
+            security: ToolSecurity::constant(SecurityAction::Read, "tools:self"),
+        })
+        .expect("built-in tool_search security declaration must be valid");
     }
 
     /// Register the supervision tools: `ask_parent` (a sub-agent asks the
@@ -4147,7 +4172,7 @@ impl ToolRegistry {
         self.register(ToolBinding {
             name: "delegate_task".into(),
             description: "Delegate a task to another agent by id; returns a task_id you can poll \
-                          with delegation_status. The recipient must share a namespace with you."
+                          with delegation_status (load it with tool_search). The recipient must share a namespace with you."
                 .into(),
             parameters_schema: serde_json::json!({
                 "type": "object",

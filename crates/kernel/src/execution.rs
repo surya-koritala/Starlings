@@ -951,6 +951,9 @@ pub struct AgentExecutor {
     /// Standing limit on the tool definitions offered to the model. `None`
     /// offers everything the gate could admit.
     offered_tools: Option<Vec<String>>,
+    /// Tools the model loaded with `tool_search`, in load order. They are
+    /// offered first in every later model call of this executor.
+    loaded_tools: std::sync::Mutex<Vec<String>>,
     /// Shape of the turn being run, when the caller asked for one.
     turn_shape: Option<TurnShape>,
     #[allow(dead_code)]
@@ -1065,6 +1068,7 @@ impl AgentExecutor {
             turn_messages_before: None,
             turn_user_digest: None,
             offered_tools: None,
+            loaded_tools: std::sync::Mutex::new(Vec::new()),
             turn_shape: None,
             system_prompt,
             project_instructions: None,
@@ -2257,10 +2261,12 @@ impl AgentExecutor {
             .turn_shape
             .as_ref()
             .and_then(|shape| shape.tools.as_ref())
-            .or(self.offered_tools.as_ref());
-        if let Some(limit) = limit {
+            .or(self.offered_tools.as_ref())
+            .cloned();
+        if let Some(limit) = &limit {
             tools.retain(|tool| limit.contains(&tool.name));
         }
+        self.offer_loaded_tools(&mut tools, limit.as_deref()).await;
         let mut turn = TurnState {
             user_message,
             tool_calls_made: seed_tool_calls,
@@ -2298,6 +2304,8 @@ impl AgentExecutor {
             // Steering boundary: after the previous round's tool results,
             // before the next model call.
             self.apply_steering().await;
+            // Tools loaded by the previous round's `tool_search`.
+            self.offer_loaded_tools(&mut tools, limit.as_deref()).await;
 
             // Page out old context to keep the active window within the token
             // budget before each LLM call (no-op when the budget is 0).
@@ -3441,6 +3449,165 @@ impl AgentExecutor {
             .await;
     }
 
+    /// The definition of `name` when it can be offered to this agent: it is
+    /// visible to the agent and the gate does not refuse it statically.
+    async fn loadable_definition(&self, name: &str) -> Option<crate::connector::ToolDefinition> {
+        if !self.syscall_gate.tool_visible_to_agent(self.agent_id, name) {
+            return None;
+        }
+        let security = self.tool_registry.security(name)?;
+        if self
+            .syscall_gate
+            .static_tool_denial(self.agent_id, name, &security)
+            .await
+            .is_some()
+        {
+            return None;
+        }
+        self.tool_registry.definition_of(name)
+    }
+
+    /// Put the tools loaded with `tool_search` first in `tools` (adding the
+    /// ones not offered by default), so a provider limit on offered tools
+    /// keeps them. A turn limited to some tools (`limit`) stays limited.
+    async fn offer_loaded_tools(
+        &self,
+        tools: &mut Vec<crate::connector::ToolDefinition>,
+        limit: Option<&[String]>,
+    ) {
+        let loaded = self
+            .loaded_tools
+            .lock()
+            .map(|loaded| loaded.clone())
+            .unwrap_or_default();
+        let mut first = Vec::new();
+        for name in loaded {
+            if limit.is_some_and(|limit| !limit.contains(&name)) {
+                continue;
+            }
+            match tools.iter().position(|tool| tool.name == name) {
+                Some(index) => first.push(tools.remove(index)),
+                None => first.extend(self.loadable_definition(&name).await),
+            }
+        }
+        if !first.is_empty() {
+            first.append(tools);
+            *tools = first;
+        }
+    }
+
+    /// Answer a `tool_search` call: load the named tools, or the best
+    /// matches of the query, or list what can be loaded.
+    async fn search_tools(&self, arguments: &serde_json::Value) -> serde_json::Value {
+        use crate::tools::{TOOL_SEARCH, TOOL_SEARCH_MAX_LOADED};
+        let summary = |tool: &crate::connector::ToolDefinition| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description.lines().next().unwrap_or_default(),
+            })
+        };
+        let names: Vec<String> = arguments["names"]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let query = arguments["query"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase();
+        let mut found = Vec::new();
+        let mut not_found = Vec::new();
+        if !names.is_empty() {
+            for name in names.iter().take(TOOL_SEARCH_MAX_LOADED * 2) {
+                match self.loadable_definition(name).await {
+                    Some(tool) if tool.name != TOOL_SEARCH => found.push(tool),
+                    _ => not_found.push(name.clone()),
+                }
+            }
+        } else {
+            // What the model cannot see by default.
+            let offered: std::collections::HashSet<String> = self
+                .tool_registry
+                .offered_definitions_for_agent(&self.syscall_gate, self.agent_id)
+                .await
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            let mut hidden = Vec::new();
+            for tool in self
+                .tool_registry
+                .definitions_for_agent(&self.syscall_gate, self.agent_id)
+            {
+                if !offered.contains(&tool.name) {
+                    if let Some(tool) = self.loadable_definition(&tool.name).await {
+                        hidden.push(tool);
+                    }
+                }
+            }
+            let words: Vec<&str> = query
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| word.len() > 1)
+                .collect();
+            if words.is_empty() {
+                let listed: Vec<serde_json::Value> = hidden.iter().map(summary).collect();
+                return serde_json::json!({
+                    "loaded": [],
+                    "available": listed,
+                    "note": "Nothing was loaded. Call tool_search with names (or a query) to load tools.",
+                });
+            }
+            let mut scored: Vec<(usize, crate::connector::ToolDefinition)> = hidden
+                .into_iter()
+                .map(|tool| {
+                    let name = tool.name.to_lowercase();
+                    let description = tool
+                        .description
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let score = words
+                        .iter()
+                        .map(|word| {
+                            2 * usize::from(name.contains(word))
+                                + usize::from(description.contains(word))
+                        })
+                        .sum();
+                    (score, tool)
+                })
+                .filter(|(score, _)| *score > 0)
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            found = scored
+                .into_iter()
+                .take(TOOL_SEARCH_MAX_LOADED)
+                .map(|(_, tool)| tool)
+                .collect();
+        }
+        let loaded: Vec<String> = found.iter().map(|tool| tool.name.clone()).collect();
+        if let Ok(mut all) = self.loaded_tools.lock() {
+            for name in &loaded {
+                if !all.contains(name) {
+                    all.push(name.clone());
+                }
+            }
+        }
+        serde_json::json!({
+            "loaded": loaded,
+            "tools": found.iter().map(summary).collect::<Vec<_>>(),
+            "not_found": not_found,
+            "note": if loaded.is_empty() {
+                "Nothing was loaded."
+            } else {
+                "These tools can be called from your next step."
+            },
+        })
+    }
+
     /// Run one tool call through the gate. `Err(policy)` means the gate
     /// asked for an approval this turn is able to wait for.
     async fn execute_tool_step(
@@ -3546,6 +3713,23 @@ impl AgentExecutor {
                 ));
             }
         };
+
+        // The loader: the gate admitted the read-only call; the result and
+        // the newly offered tools come from this agent's own view.
+        if prepared_tool.request.resource_type == crate::resources::ResourceType::Memory
+            && prepared_tool.request.operation == crate::tools::TOOL_SEARCH
+        {
+            return Ok(ToolOutcome {
+                result: self.search_tools(&tool_call.arguments).await.to_string(),
+                decision: ToolGateDecision::Allowed,
+                executed: true,
+                files_changed: Vec::new(),
+                dry_run: None,
+                failure: None,
+                approval_source: None,
+                hook_runs: Vec::new(),
+            });
+        }
 
         // A resumed `ask_user` call: the gate has admitted it, and the user's
         // answer is the tool result.
@@ -4050,6 +4234,171 @@ mod tests {
             usage: LlmUsage::reported(0, 1, 0),
             tool_calls: Vec::new(),
         }
+    }
+
+    /// Replays scripted replies and records the tool names of every request.
+    struct LoaderSession {
+        replies: std::sync::Mutex<std::collections::VecDeque<LlmResponse>>,
+        seen: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        results: Arc<std::sync::Mutex<Vec<String>>>,
+        id: String,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmSession for LoaderSession {
+        async fn send(
+            &self,
+            messages: Vec<StandardMessage>,
+        ) -> Result<LlmResponse, ConnectorError> {
+            self.send_with_tools(messages, &[]).await
+        }
+
+        async fn send_with_tools(
+            &self,
+            messages: Vec<StandardMessage>,
+            tools: &[ToolDefinition],
+        ) -> Result<LlmResponse, ConnectorError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(tools.iter().map(|tool| tool.name.clone()).collect());
+            if let Some(last) = messages.last().filter(|message| message.role == "tool") {
+                self.results.lock().unwrap().push(last.content.clone());
+            }
+            Ok(self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| content_response("done")))
+        }
+
+        fn provider_id(&self) -> &crate::ProviderId {
+            &self.id
+        }
+    }
+
+    fn tool_search_call(id: &str, arguments: serde_json::Value) -> LlmResponse {
+        LlmResponse {
+            provider_metadata: None,
+            content: String::new(),
+            finish_reason: Some("tool_calls".into()),
+            tokens_used: 1,
+            usage: LlmUsage::reported(0, 1, 0),
+            tool_calls: vec![crate::connector::ToolCall::new(
+                id,
+                crate::tools::TOOL_SEARCH,
+                arguments,
+            )],
+        }
+    }
+
+    /// #470: `tool_search` loads tools that are not offered by default; they
+    /// are offered first from the next model call on, in later turns too. A
+    /// tool the gate refuses the agent statically cannot be loaded.
+    #[tokio::test]
+    async fn tool_search_loads_tools_for_the_next_steps() {
+        use crate::agent_struct::CapabilitySet;
+        use crate::cgroups::CgroupManager;
+        use crate::syscall_gate::SyscallGate;
+
+        let gate = Arc::new(SyscallGate::with_mac(
+            Arc::new(CgroupManager::new()),
+            false,
+            Vec::new(),
+        ));
+        let registry = Arc::new(ToolRegistry::with_default_toolset());
+        let run = |capabilities: CapabilitySet, replies: Vec<LlmResponse>| {
+            let gate = gate.clone();
+            let registry = registry.clone();
+            async move {
+                let agent_id = uuid::Uuid::new_v4();
+                gate.register_agent(agent_id, capabilities, None);
+                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut executor = AgentExecutor::new(
+                    agent_id,
+                    Box::new(LoaderSession {
+                        replies: std::sync::Mutex::new(replies.into()),
+                        seen: seen.clone(),
+                        results: results.clone(),
+                        id: "loader".into(),
+                    }),
+                    mock_broker(),
+                    registry,
+                    mock_context_manager(),
+                    gate,
+                    "test".into(),
+                );
+                executor.run("work").await.unwrap();
+                (executor, seen, results)
+            }
+        };
+
+        let (mut executor, seen, results) = run(
+            CapabilitySet::all(),
+            vec![
+                tool_search_call(
+                    "c1",
+                    serde_json::json!({"names": ["stat_path", "no_such_tool"]}),
+                ),
+                tool_search_call("c2", serde_json::json!({"query": "key-value store"})),
+                content_response("done"),
+            ],
+        )
+        .await;
+        let seen_calls = seen.lock().unwrap().clone();
+        assert_eq!(seen_calls.len(), 3);
+        assert!(seen_calls[0].contains(&"tool_search".to_string()));
+        assert!(!seen_calls[0].contains(&"stat_path".to_string()));
+        // Loaded tools are offered first, so a provider limit keeps them.
+        assert_eq!(seen_calls[1][0], "stat_path");
+        assert!(
+            seen_calls[2].contains(&"kv_get".to_string()),
+            "{:?}",
+            seen_calls[2]
+        );
+        let first: serde_json::Value = serde_json::from_str(&results.lock().unwrap()[0]).unwrap();
+        assert_eq!(first["loaded"], serde_json::json!(["stat_path"]));
+        assert_eq!(first["not_found"], serde_json::json!(["no_such_tool"]));
+        let second: serde_json::Value = serde_json::from_str(&results.lock().unwrap()[1]).unwrap();
+        assert!(second["loaded"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("kv_get")));
+        // A later turn still offers what was loaded.
+        executor.run("more work").await.unwrap();
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last[0], "stat_path");
+
+        // Without CAP_FILE_WRITE, kv_put cannot be loaded; with no arguments
+        // the search lists what could be.
+        let (_, _, results) = run(
+            CapabilitySet::none(),
+            vec![
+                tool_search_call("d1", serde_json::json!({"names": ["kv_put"]})),
+                tool_search_call("d2", serde_json::json!({})),
+                content_response("done"),
+            ],
+        )
+        .await;
+        let results = results.lock().unwrap().clone();
+        let refused: serde_json::Value = serde_json::from_str(&results[0]).unwrap();
+        assert_eq!(refused["loaded"], serde_json::json!([]));
+        assert_eq!(refused["not_found"], serde_json::json!(["kv_put"]));
+        let listed: serde_json::Value = serde_json::from_str(&results[1]).unwrap();
+        let names: Vec<&str> = listed["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"stat_path"), "{names:?}");
+        assert!(!names.contains(&"kv_put"), "{names:?}");
+        assert!(
+            !names.contains(&"read_file"),
+            "offered tools are not listed"
+        );
     }
 
     #[tokio::test]

@@ -997,6 +997,7 @@ fn default_core_tools() -> Vec<String> {
         "git_status",
         "git_diff",
         "http_get",
+        "tool_search",
     ]
     .into_iter()
     .map(str::to_owned)

@@ -268,6 +268,7 @@ impl ResourceProvider for MemoryResourceProvider {
             "kv_stat",
             "todo_read",
             "todo_write",
+            "tool_search",
             "skill_load",
             "skill_file",
             "skill_propose",
@@ -288,38 +289,42 @@ impl ResourceProvider for MemoryResourceProvider {
         {
             return Err(failed("agent not found"));
         }
-        let allowed: &[&str] = match operation {
-            "store" => &[
-                "agent",
-                "content",
-                "category",
-                "kind",
-                "scope",
-                "confidence",
-            ],
-            "query" => &[
-                "agent",
-                "query",
-                "kind",
-                "scope",
-                "min_confidence",
-                "include_untrusted",
-                "limit",
-            ],
-            "update" => &["agent", "id", "content", "confidence"],
-            "retract" => &["agent", "id", "reason"],
-            "list" => &["agent", "kind", "scope"],
-            "confirm" => &["agent", "id"],
-            "kv_get" => &["agent", "key", "offset"],
-            "kv_stat" => &["agent", "key"],
-            "kv_put" => &["agent", "key", "value"],
-            "stat" | "kv_list" | "kv_dir_stat" | "todo_read" => &["agent"],
-            "todo_write" => &["agent", "items"],
-            "skill_load" => &["agent", "name"],
-            "skill_file" => &["agent", "name", "path", "offset"],
-            "skill_propose" => &["agent", "name", "description", "body"],
-            _ => return Err(failed("unsupported memory operation")),
-        };
+        let allowed: &[&str] =
+            match operation {
+                "store" => &[
+                    "agent",
+                    "content",
+                    "category",
+                    "kind",
+                    "scope",
+                    "confidence",
+                ],
+                "query" => &[
+                    "agent",
+                    "query",
+                    "kind",
+                    "scope",
+                    "min_confidence",
+                    "include_untrusted",
+                    "limit",
+                ],
+                "update" => &["agent", "id", "content", "confidence"],
+                "retract" => &["agent", "id", "reason"],
+                "list" => &["agent", "kind", "scope"],
+                "confirm" => &["agent", "id"],
+                "kv_get" => &["agent", "key", "offset"],
+                "kv_stat" => &["agent", "key"],
+                "kv_put" => &["agent", "key", "value"],
+                "stat" | "kv_list" | "kv_dir_stat" | "todo_read" => &["agent"],
+                "todo_write" => &["agent", "items"],
+                "skill_load" => &["agent", "name"],
+                "skill_file" => &["agent", "name", "path", "offset"],
+                "skill_propose" => &["agent", "name", "description", "body"],
+                "tool_search" => return Err(failed(
+                    "tool_search loads tools into an agent turn; it is answered by the agent loop",
+                )),
+                _ => return Err(failed("unsupported memory operation")),
+            };
         if parameters
             .as_object()
             .is_none_or(|object| object.keys().any(|key| !allowed.contains(&key.as_str())))
