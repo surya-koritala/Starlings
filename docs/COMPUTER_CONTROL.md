@@ -579,12 +579,16 @@ is reached every desktop call fails until an operator resumes.
   tests set `no_sandbox = true` because they were written on a container that
   runs as root; nothing outside the tests sets it.
 - The `Real browser (Chromium)` job in `.github/workflows/ci.yml` runs them
-  on GitHub's `ubuntu-latest` runner: it installs the Chromium revision pinned
-  by `crates/tauri-app/ui/package-lock.json` with Playwright, points
-  `STARLINGS_BROWSER_EXECUTABLE` at it, sets `STARLINGS_REQUIRE_BROWSER=1` so a
+  on GitHub's `ubuntu-latest` runner: it downloads Chrome for Testing
+  131.0.6778.85 (digest-pinned), points `STARLINGS_BROWSER_EXECUTABLE` at it, sets `STARLINGS_REQUIRE_BROWSER=1` so a
   missing browser fails instead of skipping, runs
   `cargo test -p integration-tests --features browser --locked browser_`, and
   runs Clippy over the feature-gated code.
+- **Known incompatibility.** With Chrome for Testing 151.0.7922.34 (the
+  revision the UI lockfile's Playwright installs) every real-browser test
+  fails, on `main` as well: `Page.navigate` and `Page.getFrameTree` time out
+  in the CDP driver. All eight pass with 131.0.6778.85 on Linux. The driver
+  needs fixing for current Chrome before the pin can move.
 - `sessions_are_isolated_downloads_denied_and_processes_reaped` is the one
   test the extended-security qualification cites (with Chromium's own sandbox
   on, `STARLINGS_BROWSER_SANDBOX=1`): agent A's cookie is not sent for agent

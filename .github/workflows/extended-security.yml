@@ -232,23 +232,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
           toolchain: 1.97.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 22.12.0
-          cache: npm
-          cache-dependency-path: crates/tauri-app/ui/package-lock.json
-      - name: Install the lockfile-pinned Chromium qualification runtime
-        working-directory: crates/tauri-app/ui
+      # Chrome for Testing 131, digest-pinned: the CDP driver times out on
+      # Chrome for Testing 151 (see docs/COMPUTER_CONTROL.md).
+      - name: Install the pinned Chromium qualification runtime
         run: |
-          npm ci
-          npx --no-install playwright install --with-deps chromium
+          set -euo pipefail
+          version=131.0.6778.85
+          curl -sSfLo "${RUNNER_TEMP}/chrome.zip" \
+            "https://storage.googleapis.com/chrome-for-testing-public/${version}/linux64/chrome-linux64.zip"
+          echo "3a6d928b0002ec012a53b6bb65dcaf95add008adc223c961d566d824982a767e  ${RUNNER_TEMP}/chrome.zip" \
+            | sha256sum -c -
+          mkdir -p "${HOME}/.cache/starlings-chromium"
+          unzip -q "${RUNNER_TEMP}/chrome.zip" -d "${HOME}/.cache/starlings-chromium"
       - name: Allow Chromium's user-namespace sandbox through AppArmor
         run: |
           set -euo pipefail
-          browser_executable="$(
-            find "${HOME}/.cache/ms-playwright" -type f \
-              -name chrome -perm -u+x -path '*/chromium-*' -print -quit
-          )"
+          browser_executable="${HOME}/.cache/starlings-chromium/chrome-linux64/chrome"
           test -n "${browser_executable}"
           profile=/etc/apparmor.d/starlings-chromium-qualification
           {
