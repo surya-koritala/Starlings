@@ -168,9 +168,13 @@ chown runner:runner /opt/starlings-models/SHA256SUMS
 def providers_setup(host, token, vllm_key):
     return base_setup() + f"""
 curl -fsSL https://ollama.com/install.sh | sh
+mkdir -p /etc/systemd/system/ollama.service.d
+printf '[Service]\nEnvironment=OLLAMA_KEEP_ALIVE=-1\n' > /etc/systemd/system/ollama.service.d/keepalive.conf
+systemctl daemon-reload
 systemctl enable --now ollama
 for i in $(seq 1 30); do curl -fs http://127.0.0.1:11434/api/tags && break; sleep 2; done
 ollama pull {OLLAMA_MODEL}
+curl -fs http://127.0.0.1:11434/api/generate -d '{{"model":"{OLLAMA_MODEL}","prompt":"hi","stream":false}}' > /dev/null
 mkdir -p /opt/hf
 docker run -d --name vllm --restart unless-stopped --gpus all -p 127.0.0.1:8000:8000 -v /opt/hf:/root/.cache/huggingface \
   {VLLM_IMAGE} --model {VLLM_MODEL} --api-key {shlex.quote(vllm_key)} --gpu-memory-utilization 0.45 \
