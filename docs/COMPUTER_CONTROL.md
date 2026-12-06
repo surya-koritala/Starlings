@@ -588,16 +588,18 @@ is reached every desktop call fails until an operator resumes.
   tests set `no_sandbox = true` because they were written on a container that
   runs as root; nothing outside the tests sets it.
 - The `Real browser (Chromium)` job in `.github/workflows/ci.yml` runs them
-  on GitHub's `ubuntu-latest` runner: it downloads Chrome for Testing
-  131.0.6778.85 (digest-pinned), points `STARLINGS_BROWSER_EXECUTABLE` at it, sets `STARLINGS_REQUIRE_BROWSER=1` so a
+  on GitHub's `ubuntu-latest` runner: it installs the Chromium revision pinned
+  by `crates/tauri-app/ui/package-lock.json` with Playwright, points
+  `STARLINGS_BROWSER_EXECUTABLE` at it, sets `STARLINGS_REQUIRE_BROWSER=1` so a
   missing browser fails instead of skipping, runs
   `cargo test -p integration-tests --features browser --locked browser_`, and
-  runs Clippy over the feature-gated code.
-- **Known incompatibility.** With Chrome for Testing 151.0.7922.34 (the
-  revision the UI lockfile's Playwright installs) every real-browser test
-  fails, on `main` as well: `Page.navigate` and `Page.getFrameTree` time out
-  in the CDP driver. All eight pass with 131.0.6778.85 on Linux. The driver
-  needs fixing for current Chrome before the pin can move.
+  runs Clippy over the feature-gated code. Playwright 1.65.2 installs Chrome
+  for Testing 159.0.8154.6.
+- Chrome compatibility: the real-browser tests pass with Chrome for Testing
+  131.0.6778.85, 151.0.7922.34, 158.0.8127.107 (stable on 2026-12-06) and
+  159.0.8154.6. The driver does not disable Chrome's `OptimizationHints`
+  feature: with it disabled, Chrome 151 stops answering the page session once
+  a document has loaded, so every navigation timed out.
 - `sessions_are_isolated_downloads_denied_and_processes_reaped` is the one
   test the extended-security qualification cites (with Chromium's own sandbox
   on, `STARLINGS_BROWSER_SANDBOX=1`): agent A's cookie is not sent for agent
@@ -606,6 +608,11 @@ is reached every desktop call fails until an operator resumes.
   `~/Downloads`, and a cancelled navigation, an agent kill and an agent stop
   each leave no Chromium process (found by profile path and descendants) and
   no profile directory.
+- `a_restart_reaps_the_chromium_a_crashed_run_left` starts a real Chromium
+  on a profile under a store's directory, as a crashed run leaves it, and
+  checks that the next start of that store kills it and every helper process
+  and removes the profile; `browser_control.rs` checks the same with a
+  stand-in process and that another store's browser keeps running.
 - Default-suite tests prove that runtime discovery lists the browser
   provider only while it is available, that an agent without
   `CAP_NET_ACCESS` is refused before a browser starts, and that URL

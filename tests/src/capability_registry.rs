@@ -2172,7 +2172,7 @@ fn release_blocking_workflows_keep_their_security_contract() {
         "stdout_limit_enforced",
         "hung_process_cleanup",
         "Provider core live-path security controls",
-        "Install the pinned Chromium qualification runtime",
+        "Install the lockfile-pinned Chromium qualification runtime",
         "sessions_are_isolated_downloads_denied_and_processes_reaped",
         "browser_profiles_isolated_and_cleaned",
         "browser_sha256=",
