@@ -9897,9 +9897,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_application_provider_exposes_only_launch() {
+    async fn builtin_application_provider_runs_nothing_itself() {
         let provider = BuiltinAppProvider;
-        assert_eq!(provider.supported_operations(), vec!["launch"]);
+        assert_eq!(
+            provider.supported_operations(),
+            vec!["launch", "process_list", "process_kill"]
+        );
+        for operation in ["process_list", "process_kill"] {
+            let error = provider
+                .execute(operation, &serde_json::json!({}))
+                .await
+                .expect_err("background commands live in the process sandbox");
+            assert!(error.to_string().contains("native process sandbox"));
+        }
         let error = provider
             .execute(
                 "launch",

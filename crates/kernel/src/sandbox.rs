@@ -2395,6 +2395,9 @@ impl SandboxManagerImpl {
                 )));
             }
         }
+        // `cwd` and `background` are checked here too, so a bad value fails
+        // before any backend is chosen.
+        Self::process_options(&serde_json::Value::Object(parameters.clone()))?;
         let program = parameters
             .get("command")
             .and_then(serde_json::Value::as_str)
