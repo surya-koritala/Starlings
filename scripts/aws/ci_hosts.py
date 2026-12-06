@@ -142,7 +142,7 @@ def build_setup():
     return base_setup() + f"""
 apt-get install -y -q docker.io clang lld rsync
 usermod -aG docker ubuntu
-sudo -u ubuntu bash -lc 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {RUST} -c clippy,rustfmt'
+sudo -u ubuntu bash -lc 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {RUST} -c clippy,rustfmt,llvm-tools-preview'
 touch /var/lib/starlings-ci-ready
 """
 
@@ -171,7 +171,7 @@ def runner_setup(role, label, token, version, extra=""):
 apt-get install -y -q docker.io
 id runner || useradd -m -s /bin/bash runner
 usermod -aG docker runner
-sudo -u runner bash -lc 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {RUST} -c clippy,rustfmt'
+sudo -u runner bash -lc 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {RUST} -c clippy,rustfmt,llvm-tools-preview'
 {extra}
 mkdir -p /home/runner/actions-runner && cd /home/runner/actions-runner
 curl -fsSL https://github.com/actions/runner/releases/download/v{version}/actions-runner-linux-x64-{version}.tar.gz | tar xz
