@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 BINARIES = ("starlings", "starlings-server", "starlings-tui", "starlingsctl", "starlings-code")
+LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt")
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 
 
@@ -38,8 +39,16 @@ def _read_executable(path: Path) -> bytes:
         raise ArchiveBuildError(f"cannot read release binary {path.name}: {error}") from error
 
 
-def build_archive(source: Path, output: Path) -> None:
-    """Create one byte-stable zip with exactly the supported CLI binaries."""
+def _read_notice(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+        raise ArchiveBuildError(f"license file {path.name} must be a non-empty regular file")
+    return path.read_bytes()
+
+
+def build_archive(
+    source: Path, output: Path, license_dir: Path | None = None, extension: str = ""
+) -> None:
+    """Create one byte-stable zip with the CLI binaries and, for releases, the license files."""
 
     try:
         source_metadata = source.lstat()
@@ -54,7 +63,13 @@ def build_archive(source: Path, output: Path) -> None:
     except OSError as error:
         raise ArchiveBuildError(f"cannot prepare output directory: {error}") from error
 
-    payloads = {name: _read_executable(source / name) for name in BINARIES}
+    if extension not in ("", ".exe"):
+        raise ArchiveBuildError("binary extension must be empty or .exe")
+    payloads = {
+        name + extension: (_read_executable(source / (name + extension)), 0o755) for name in BINARIES
+    }
+    if license_dir is not None:
+        payloads.update({name: (_read_notice(license_dir / name), 0o644) for name in LICENSE_FILES})
     try:
         with zipfile.ZipFile(
             output,
@@ -63,11 +78,12 @@ def build_archive(source: Path, output: Path) -> None:
             compresslevel=9,
         ) as archive:
             for name in sorted(payloads):
+                payload, mode = payloads[name]
                 info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
-                info.external_attr = (stat.S_IFREG | 0o755) << 16
+                info.external_attr = (stat.S_IFREG | mode) << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
-                archive.writestr(info, payloads[name])
+                archive.writestr(info, payload)
     except (OSError, zipfile.BadZipFile) as error:
         try:
             output.unlink()
@@ -80,9 +96,16 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--license-dir", type=Path, help="directory holding LICENSE, NOTICE and THIRD-PARTY-LICENSES.txt")
+    parser.add_argument("--extension", default="", help="binary file extension (.exe on Windows)")
     args = parser.parse_args()
     try:
-        build_archive(args.source.resolve(), args.output.absolute())
+        build_archive(
+            args.source.resolve(),
+            args.output.absolute(),
+            args.license_dir.resolve() if args.license_dir else None,
+            args.extension,
+        )
     except ArchiveBuildError as error:
         print(f"CLI archive build failed: {error}", file=sys.stderr)
         return 1

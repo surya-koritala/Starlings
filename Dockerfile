@@ -41,11 +41,13 @@ FROM rust:1.99.0-slim-bookworm@sha256:452176c0cefca88c0b3184ce85a4eb03e3d4fa05d2
 # Build-time system deps:
 #   build-essential -> C toolchain (cc) for openssl-sys / wasmtime / ring etc.
 #   pkg-config + libssl-dev -> for reqwest's native-tls (openssl-sys)
+#   python3 -> writes THIRD-PARTY-LICENSES.txt (build stage only)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         pkg-config \
         libssl-dev \
+        python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
@@ -61,7 +63,12 @@ RUN cargo build --release --locked \
         -p starlings-cli \
         -p os-benchmark \
     && cargo build --release --locked \
-        -p starlings-kernel --bin starlings-sandbox-forwarder
+        -p starlings-kernel --bin starlings-sandbox-forwarder \
+    && python3 scripts/build_third_party_licenses.py \
+        --target "$(rustc -vV | sed -n 's/^host: //p')" \
+        --package starlings-cli --package os-benchmark --package starlings-kernel \
+        --title "the Starlings container image" \
+        --output /build/THIRD-PARTY-LICENSES.txt
 
 ############################
 # Stage 2 — runtime
@@ -95,6 +102,8 @@ COPY --from=builder /build/target/release/starlingsctl       /usr/local/bin/star
 COPY --from=builder /build/target/release/os-demo       /usr/local/bin/os-demo
 COPY --from=builder /build/target/release/os-benchmark  /usr/local/bin/os-benchmark
 COPY --from=builder /build/target/release/stress-test   /usr/local/bin/stress-test
+COPY LICENSE NOTICE /usr/share/doc/starlings/
+COPY --from=builder /build/THIRD-PARTY-LICENSES.txt /usr/share/doc/starlings/
 
 # Entrypoint generates the config.toml that the CLI needs. The provider URL and
 # model can ONLY come from config.toml (no env var selects them), so the
