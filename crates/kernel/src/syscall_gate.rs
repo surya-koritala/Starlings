@@ -229,6 +229,7 @@ struct AgentAuthorizationSnapshot {
     namespaces: Vec<NamespaceId>,
     registration_revision: u64,
     authorization_revision: u64,
+    mac_label_revision: u64,
     /// Run-mode (lockdown) verdict. Carried in the snapshot so a plan
     /// revocation racing final admission fails the call closed.
     plan_gate: run_mode::PlanGate,
@@ -494,10 +495,17 @@ pub trait AuditSink: Send + Sync {
 /// The syscall gate.
 pub struct SyscallGate {
     /// Mutable MAC state is private so every production mutation must advance
-    /// `mac_revision`; otherwise a policy/label/enforcing change could race the
-    /// final tool-slot admission and leave an old allow verdict usable.
+    /// `mac_revision` (policy, enforcing mode, resource labels) or the
+    /// subject's entry in `mac_label_revisions` (agent labels); otherwise a
+    /// change could race the final tool-slot admission and leave an old allow
+    /// verdict usable.
     mac: Mutex<MacEngine>,
     mac_revision: AtomicU64,
+    /// Per-subject label generations, allocated from
+    /// `next_authorization_revision`. A verdict depends on the caller's own
+    /// label only, so labeling one agent (every agent creation does) must not
+    /// stale another agent's in-flight admission.
+    mac_label_revisions: DashMap<Pid, u64>,
     pub cgroups: std::sync::Arc<CgroupManager>,
     /// When `true`, `check_tool_call` short-circuits to `Allow` for every call.
     /// This is the **single, explicit, greppable** way to run ungoverned — built
@@ -652,6 +660,10 @@ impl SyscallGate {
                 namespaces: record.namespaces.clone(),
                 registration_revision: record.registration_revision,
                 authorization_revision: record.authorization_revision,
+                mac_label_revision: self
+                    .mac_label_revisions
+                    .get(&record.pid)
+                    .map_or(0, |revision| *revision),
                 plan_gate: self.plan_gate(kid),
             },
             tool_namespace: self.tool_namespace_state(tool_name),
@@ -686,9 +698,9 @@ impl SyscallGate {
     /// slot at the same mutation boundary. Any intervening mutation, including a
     /// change-then-restore or UUID unregister/re-register ABA, fails closed.
     ///
-    /// MAC mutators do not take `mutation_lock`: they advance `mac_revision`
-    /// before changing protected state. This final sequentially-consistent
-    /// revision read is their authorization linearization boundary. An update
+    /// MAC mutators do not take `mutation_lock`: they advance `mac_revision`, or
+    /// the labeled subject's generation, before changing protected state. This
+    /// final read is their authorization linearization boundary. An update
     /// ordered before it makes the snapshot stale; an update ordered after it
     /// begins after this call's final admission.
     fn acquire_tool_call_if_unchanged(
@@ -752,6 +764,7 @@ impl SyscallGate {
         Self {
             mac: Mutex::new(mac),
             mac_revision: AtomicU64::new(1),
+            mac_label_revisions: DashMap::new(),
             cgroups,
             unconfined: false,
             default_cgroup,
@@ -889,10 +902,14 @@ impl SyscallGate {
         mac.load_policy_toml(source)
     }
 
-    /// Change an agent's MAC subject label and invalidate in-flight verdicts.
+    /// Change an agent's MAC subject label and invalidate that agent's
+    /// in-flight verdicts. Other agents' verdicts do not read this label.
     pub async fn label_mac_agent(&self, pid: Pid, label: crate::mac::SecurityLabel) {
         let mut mac = self.mac.lock().await;
-        self.mac_revision.fetch_add(1, Ordering::SeqCst);
+        let revision = self
+            .next_authorization_revision
+            .fetch_add(1, Ordering::SeqCst);
+        self.mac_label_revisions.insert(pid, revision);
         mac.label_agent(pid, label);
     }
 
@@ -1172,6 +1189,7 @@ impl SyscallGate {
             .ok_or(GateMutationError::UnknownAgent(kid))?;
         self.cgroups.try_remove_agent(rec.cgroup, rec.pid)?;
         self.records.remove(&kid);
+        self.mac_label_revisions.remove(&rec.pid);
         self.approvals
             .retain(|(agent, _, _, _, _), _| *agent != kid);
         self.run_modes.remove(&kid);
@@ -1194,6 +1212,7 @@ impl SyscallGate {
             .ok_or(GateMutationError::UnknownAgent(kid))?;
         self.cgroups.force_remove_agent(rec.cgroup, rec.pid)?;
         self.records.remove(&kid);
+        self.mac_label_revisions.remove(&rec.pid);
         self.approvals
             .retain(|(agent, _, _, _, _), _| *agent != kid);
         self.run_modes.remove(&kid);
@@ -2767,6 +2786,213 @@ mod tests {
             0
         );
         clear_mac_checked_hook(&gate);
+    }
+
+    fn trusted_only_policy() -> Vec<PolicyRule> {
+        vec![
+            PolicyRule {
+                subject: "trusted".into(),
+                action: "*".into(),
+                object: "*".into(),
+                decision: "allow".into(),
+            },
+            PolicyRule {
+                subject: "*".into(),
+                action: "*".into(),
+                object: "*".into(),
+                decision: "deny".into(),
+            },
+        ]
+    }
+
+    fn spawn_registry_read(
+        gate: &std::sync::Arc<SyscallGate>,
+        registry: &std::sync::Arc<crate::tools::ToolRegistry>,
+        kid: uuid::Uuid,
+    ) -> tokio::task::JoinHandle<
+        Result<crate::cgroups::ToolCallGuard, crate::tools::ToolAuthorizationError>,
+    > {
+        let (gate, registry) = (gate.clone(), registry.clone());
+        tokio::spawn(async move {
+            registry
+                .authorize_and_acquire_call(
+                    &gate,
+                    kid,
+                    "list_directory",
+                    &serde_json::json!({"path": "."}),
+                )
+                .await
+                .map(|(_, guard)| guard)
+        })
+    }
+
+    /// Capacity run 47690263355: a call failed with
+    /// `AuthorizationStateChanged` because another agent was created, and so
+    /// MAC-labeled, between its MAC verdict and its final admission. Its own
+    /// verdict never depended on that label.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn labeling_another_agent_during_admission_keeps_the_call_admitted() {
+        let (gate, cgroups) = fresh_gate();
+        let kid = uuid::Uuid::new_v4();
+        let pid = gate.register_agent(kid, CapabilitySet::all(), None);
+        gate.set_mac_enforcing(true).await;
+        gate.load_mac_policy(trusted_only_policy()).await;
+        gate.label_mac_agent(pid, "trusted".into()).await;
+        let registry = std::sync::Arc::new(crate::tools::ToolRegistry::new());
+        let (mut mac_checked, release) = install_mac_checked_hook(&gate);
+        let pending = spawn_registry_read(&gate, &registry, kid);
+        mac_checked
+            .recv()
+            .await
+            .expect("authorization must finish its MAC allow");
+
+        let other = gate.register_agent(uuid::Uuid::new_v4(), CapabilitySet::all(), None);
+        gate.label_mac_agent(other, "blocked".into()).await;
+        release.notify_one();
+
+        let guard = pending
+            .await
+            .unwrap()
+            .expect("another agent's label must not stale this call");
+        assert_eq!(
+            cgroups.get(cgroups.root()).unwrap().usage.active_tool_calls,
+            1
+        );
+        drop(guard);
+        clear_mac_checked_hook(&gate);
+    }
+
+    /// The same race through the kernel: `create_agent_full` labels every new
+    /// agent, as the 32 workers of the tool-heavy capacity profile did while
+    /// the first workers were already calling tools.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_creation_during_admission_keeps_another_agents_call_admitted() {
+        let kernel = crate::AgentKernelImpl::new().unwrap();
+        let config = |name: &str| crate::AgentConfig {
+            name: name.into(),
+            task: "admission race regression".into(),
+            llm_provider: "test".into(),
+            permission_profile: "full-access".into(),
+            priority: Default::default(),
+            sandbox_config: None,
+        };
+        let caller = kernel.create_agent_full(config("caller")).await.unwrap().id;
+        let (mut mac_checked, release) = install_mac_checked_hook(&kernel.syscall_gate);
+        let pending = spawn_registry_read(&kernel.syscall_gate, &kernel.tool_registry, caller);
+        mac_checked
+            .recv()
+            .await
+            .expect("authorization must finish its MAC allow");
+
+        kernel.create_agent_full(config("newcomer")).await.unwrap();
+        release.notify_one();
+
+        drop(
+            pending
+                .await
+                .unwrap()
+                .expect("creating another agent must not stale this call"),
+        );
+        clear_mac_checked_hook(&kernel.syscall_gate);
+    }
+
+    mod label_race_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Relabel {
+            Caller { trusted: bool },
+            Other { index: usize, trusted: bool },
+        }
+
+        fn label(trusted: bool) -> String {
+            if trusted { "trusted" } else { "blocked" }.into()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+            /// Label changes landing between a call's MAC verdict and its final
+            /// admission. Changes to other agents never fail the call. Any
+            /// change to the caller's own label, even one that restores it,
+            /// fails it closed without a slot, so a call never runs under a
+            /// label that changed to deny. A fresh call then sees the final label.
+            #[test]
+            fn relabels_during_admission_stale_only_the_relabeled_agent(
+                relabels in proptest::collection::vec(
+                    prop_oneof![
+                        any::<bool>().prop_map(|trusted| Relabel::Caller { trusted }),
+                        (0usize..3, any::<bool>())
+                            .prop_map(|(index, trusted)| Relabel::Other { index, trusted }),
+                    ],
+                    0..6,
+                )
+            ) {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let (gate, cgroups) = fresh_gate();
+                    let kid = uuid::Uuid::new_v4();
+                    let pid = gate.register_agent(kid, CapabilitySet::all(), None);
+                    gate.set_mac_enforcing(true).await;
+                    gate.load_mac_policy(trusted_only_policy()).await;
+                    gate.label_mac_agent(pid, label(true)).await;
+                    let mut others = Vec::new();
+                    for _ in 0..3 {
+                        let other = gate.register_agent(uuid::Uuid::new_v4(), CapabilitySet::all(), None);
+                        gate.label_mac_agent(other, label(true)).await;
+                        others.push(other);
+                    }
+                    let registry = std::sync::Arc::new(crate::tools::ToolRegistry::new());
+                    let (mut mac_checked, release) = install_mac_checked_hook(&gate);
+                    let pending = spawn_registry_read(&gate, &registry, kid);
+                    mac_checked.recv().await.expect("authorization must finish its MAC allow");
+
+                    let mut caller_trusted = None;
+                    for relabel in &relabels {
+                        match *relabel {
+                            Relabel::Caller { trusted } => {
+                                gate.label_mac_agent(pid, label(trusted)).await;
+                                caller_trusted = Some(trusted);
+                            }
+                            Relabel::Other { index, trusted } => {
+                                gate.label_mac_agent(others[index], label(trusted)).await;
+                            }
+                        }
+                    }
+                    release.notify_one();
+                    let active = || cgroups.get(cgroups.root()).unwrap().usage.active_tool_calls;
+                    match (caller_trusted, pending.await.unwrap()) {
+                        (None, Ok(guard)) => {
+                            assert_eq!(active(), 1);
+                            drop(guard);
+                        }
+                        (Some(_), Err(crate::tools::ToolAuthorizationError::Denied(
+                            GateDenial::AuthorizationStateChanged,
+                        ))) => assert_eq!(active(), 0),
+                        (expected, other) => panic!(
+                            "caller relabel {expected:?} produced {:?}",
+                            other.map(|_| ())
+                        ),
+                    }
+
+                    clear_mac_checked_hook(&gate);
+                    let fresh = spawn_registry_read(&gate, &registry, kid).await.unwrap();
+                    if caller_trusted.unwrap_or(true) {
+                        drop(fresh.expect("a trusted caller is admitted"));
+                    } else {
+                        assert!(matches!(
+                            fresh,
+                            Err(crate::tools::ToolAuthorizationError::Denied(GateDenial::MacDeny { .. }))
+                        ));
+                    }
+                    assert_eq!(active(), 0);
+                });
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
