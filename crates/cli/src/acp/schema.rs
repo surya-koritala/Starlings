@@ -8,8 +8,9 @@
 //!
 //! Every ACP type the agent reads or writes is defined in this one module so
 //! that a schema change is a change here and nowhere else. The types were
-//! written from the published schema; they have **not** been validated
-//! against a real ACP client (see `docs/ACP.md`). Unknown fields are ignored
+//! written from the published schema and checked against acpx, a published
+//! ACP client on the official TypeScript SDK (`scripts/acp_client_check.py`,
+//! see `docs/ACP.md`). Unknown fields are ignored
 //! on input and optional fields are omitted on output, which is what the
 //! protocol asks of both sides.
 

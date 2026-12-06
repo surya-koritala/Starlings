@@ -143,7 +143,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
     SurfaceCapabilities::new(
         "ACP",
         "starlings-cli",
-        "`starlings acp`, an Agent Client Protocol agent on stdio; covered by `crates/cli/tests/acp.rs` in process, not validated against a real ACP client",
+        "`starlings acp`, an Agent Client Protocol agent on stdio; covered by `crates/cli/tests/acp.rs` in process and by `scripts/acp_client_check.py` against acpx, a published ACP client",
     )
     .with(Feature::Streaming, Support::Supported)
     .with(Feature::Interrupt, Support::Supported)

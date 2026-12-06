@@ -11,9 +11,9 @@
 //! exact, single-use approval any other surface gives.
 //!
 //! All ACP wire types live in [`schema`](crate::acp::schema), which names the specification
-//! version it targets. The agent has been exercised only against the
-//! in-process client in `crates/cli/tests/acp.rs`; it has not been validated
-//! against a real ACP client.
+//! version it targets. The agent is exercised by the in-process client in
+//! `crates/cli/tests/acp.rs` and by acpx, a published ACP client
+//! (`scripts/acp_client_check.py`).
 
 pub mod schema;
 
