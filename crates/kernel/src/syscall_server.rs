@@ -4171,19 +4171,19 @@ async fn dispatch_scoped_inner_with_fence(
             }
         }
         Syscall::SendMessage { agent_id, message } => match uuid::Uuid::parse_str(&agent_id) {
-            Ok(id) => match {
+            Ok(id) => {
                 kernel.set_agent_principal(id, principal.map(Principal::label));
-                kernel.send_message(id, &message).await
-            } {
-                Ok(out) => SyscallReply::Message {
-                    content: out.content,
-                    tool_calls: out.tool_calls_made,
-                    tokens: out.tokens_used,
-                },
-                Err(e) => SyscallReply::Error {
-                    message: e.to_string(),
-                },
-            },
+                match kernel.send_message(id, &message).await {
+                    Ok(out) => SyscallReply::Message {
+                        content: out.content,
+                        tool_calls: out.tool_calls_made,
+                        tokens: out.tokens_used,
+                    },
+                    Err(e) => SyscallReply::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             Err(_) => SyscallReply::Error {
                 message: format!("invalid agent id: {agent_id}"),
             },
