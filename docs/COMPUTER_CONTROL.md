@@ -692,11 +692,25 @@ started isolated (`STARLINGS_DESKTOP_SESSION=isolated`); the driver refuses a
 helper that does not report one. Closing the session kills the helper and
 the bus, stops Xvfb (so it removes its socket and lock file) and removes
 the runtime directory. The Linux backend is the AT-SPI2 device event
-controller (pointer and keyboard) and X11 (whole-screen capture). No entry
-point installs the driver yet: an embedding enables computer use with
+controller (pointer and keyboard) and X11 (whole-screen capture). The
+`starlings` CLI installs the driver for the same helper desktop control uses
+(`[desktop] helper`, `STARLINGS_DESKTOP_HELPER`, then beside `starlings`;
+build it with `cargo build -p starlings-resources --features desktop`), and
+the configuration turns computer use on:
+
+```toml
+[computer_use]
+enabled = true
+# Allow rules for the `computer_use` MAC action, placed ahead of the MAC
+# policy (whose defaults deny it). Leave empty to decide in a policy file.
+allow_profiles = ["full-access"]
+```
+
+An embedding does the same with
 `AgentKernelImpl::install_computer_use_driver` and
-`set_computer_use_enabled(true)`, and runtime discovery lists the provider
-only while both hold.
+`set_computer_use_enabled(true)`. Runtime discovery lists the provider only
+while a driver is installed, computer use is enabled and the driver is
+available (the helper, `Xvfb` and `dbus-daemon` are found).
 
 Not available: macOS and Windows have no isolated backend
 (`HelperDisplayDriver` reports itself unavailable there, so the provider is
@@ -715,8 +729,9 @@ Wayland; multiple displays; drag, scroll and double click.
   availability, the helper refuses display operations outside an isolated
   session, and an isolated command carries none of the user session's
   variables.
-- `tests/src/computer_use_live.rs` (feature `desktop`, Linux) starts the
-  isolated display through the real helper, takes a screenshot, clicks,
+- `tests/src/computer_use_live.rs` (feature `desktop`, Linux) enables
+  computer use through `[computer_use]` and the CLI's driver wiring, starts
+  the isolated display through the real helper, takes a screenshot, clicks,
   types, kills the agent while a capture is in flight, and checks that no
   helper, Xvfb, bus or AT-SPI process and no session directory, X lock file
   or X socket is left. It prints `SKIPPED` and returns when a requirement is

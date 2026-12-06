@@ -1734,6 +1734,7 @@ impl AgentKernelImpl {
         kernel.resource_broker.web_config().set_search(web_search);
         kernel.configure_browser(config.browser.clone());
         kernel.configure_desktop(config.desktop.clone());
+        kernel.set_computer_use_enabled(config.computer_use.enabled);
         kernel.configure_mcp(config.mcp.clone())?;
         kernel.set_prompt_caching(config.provider.prompt_caching);
         *kernel

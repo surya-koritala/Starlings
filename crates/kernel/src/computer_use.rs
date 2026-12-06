@@ -89,6 +89,32 @@ pub fn mac_allow_rules<'a>(
         .collect()
 }
 
+/// Operator configuration for computer use (`[computer_use]` in
+/// `config.toml`). The helper is found as for desktop control (`[desktop]
+/// helper`, `STARLINGS_DESKTOP_HELPER`, then beside the executable).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComputerUseSettings {
+    /// Whether agents may use the computer-use tools. Off by default.
+    pub enabled: bool,
+    /// Permission profiles allowed the `computer_use` MAC action while
+    /// computer use is enabled. Their allow rules go ahead of the MAC policy
+    /// (inline rules or policy file), whose defaults deny the action. Empty
+    /// leaves the decision to the policy. Only `full-access` holds
+    /// `CAP_COMPUTER_USE`.
+    pub allow_profiles: Vec<String>,
+}
+
+impl ComputerUseSettings {
+    /// The MAC rules these settings put ahead of the policy.
+    pub fn mac_rules(&self) -> Vec<crate::mac::PolicyRule> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        mac_allow_rules(self.allow_profiles.iter().map(String::as_str))
+    }
+}
+
 /// Opens isolated display sessions. An implementation must never return a
 /// session on the operator's own display.
 #[async_trait::async_trait]

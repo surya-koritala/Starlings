@@ -1,6 +1,7 @@
 //! Live Linux qualification of computer use (#334): the real
 //! `starlings-desktop-helper` in an isolated session started by
-//! `kernel::computer_use::HelperDisplayDriver`.
+//! `kernel::computer_use::HelperDisplayDriver`, enabled through
+//! `[computer_use]` and the CLI's driver wiring.
 //!
 //! Built only with the `desktop` feature on Linux. It needs the helper
 //! binary (`cargo build -p starlings-resources --features desktop`, or
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kernel::computer_use::HelperDisplayDriver;
+use kernel::computer_use::ComputerUseSettings;
 use kernel::desktop::helper::RUNTIME_DIR_PREFIX;
 use kernel::tools::ApprovalPolicy;
 use kernel::AgentKernelImpl;
@@ -150,19 +151,19 @@ async fn isolated_display_capture_click_type_then_kill_leaves_nothing() {
     let processes_before = session_processes();
     let files_before = session_files();
 
-    let mut rules = kernel::computer_use::mac_allow_rules(["full-access"]);
-    rules.extend(kernel::config::Config::default().mac_rules);
-    let kernel = Arc::new(
-        AgentKernelImpl::with_context_manager(
-            Arc::new(kernel::context::SqliteContextManager::in_memory().unwrap()),
-            &kernel::config::BudgetConfig::default(),
-            true,
-            &rules,
-        )
-        .expect("kernel"),
-    );
-    kernel.install_computer_use_driver(Arc::new(HelperDisplayDriver::new(Some(helper))));
-    kernel.set_computer_use_enabled(true);
+    // Enabled the way an operator does: `[computer_use]` in the
+    // configuration and the CLI's driver wiring.
+    let mut config = kernel::config::Config {
+        data_dir: std::env::temp_dir().join(format!("starlings-cu-live-{}", uuid::Uuid::new_v4())),
+        ..kernel::config::Config::default()
+    };
+    config.desktop.helper = Some(helper);
+    config.computer_use = ComputerUseSettings {
+        enabled: true,
+        allow_profiles: vec!["full-access".into()],
+    };
+    let kernel = Arc::new(AgentKernelImpl::from_config(&config).expect("kernel"));
+    starlings_cli::providers::install_computer_use(&kernel, &config);
     kernel
         .computer_use()
         .availability()
@@ -259,5 +260,7 @@ async fn isolated_display_capture_click_type_then_kill_leaves_nothing() {
         session_files().difference(&files_before).cloned().collect()
     })
     .await;
+    drop(kernel);
+    let _ = std::fs::remove_dir_all(&config.data_dir);
     println!("computer_use_live: PASS no session process or file is left");
 }
