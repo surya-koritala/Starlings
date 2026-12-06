@@ -16,7 +16,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 from verify_supported_platforms import _matrix, validate as validate_platforms
@@ -117,7 +116,7 @@ def main() -> int:
     except (OSError, ValueError) as error:
         failures = [str(error)]
     for failure in failures:
-        print(f"::error title=Desktop publication evidence missing::{failure}", file=sys.stderr)
+        print(f"::error title=Desktop publication evidence missing::{failure}")
     if not failures:
         print(f"desktop publication evidence verified for {args.tag}@{args.commit}")
     return int(bool(failures))
