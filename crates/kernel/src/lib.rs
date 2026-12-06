@@ -1104,13 +1104,22 @@ impl ResourceProvider for BuiltinAppProvider {
         ResourceType::Application
     }
     fn supported_operations(&self) -> Vec<String> {
-        vec!["launch".into()]
+        vec![
+            "launch".into(),
+            "process_list".into(),
+            "process_kill".into(),
+        ]
     }
     async fn execute(
         &self,
         operation: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ResourceError> {
+        if matches!(operation, "process_list" | "process_kill") {
+            return Err(ResourceError::OperationFailed(
+                "background commands exist only in the native process sandbox".into(),
+            ));
+        }
         if operation != "launch" {
             return Err(ResourceError::UnsupportedOperation {
                 resource: "Application".into(),

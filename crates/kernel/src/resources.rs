@@ -116,6 +116,9 @@ pub(crate) fn provider_target_spec(
             Some(ProviderTargetSpec::Bound(crate::mcp::MCP_TARGET_PREFIX))
         }
         (ResourceType::Application, "launch") => Some(ProviderTargetSpec::Argument("command")),
+        (ResourceType::Application, "process_list" | "process_kill") => {
+            Some(ProviderTargetSpec::Constant("process:self"))
+        }
         (ResourceType::Application, "install" | "uninstall") => {
             Some(ProviderTargetSpec::Argument("package"))
         }
@@ -569,6 +572,10 @@ fn process_request(
 /// Normalize a process backend result to the stable `run_command` shape:
 /// `{exit_code, stdout, stderr, truncated, duration_ms}`.
 fn process_result(data: serde_json::Value, elapsed: std::time::Duration) -> serde_json::Value {
+    // A background command returns its job id, not an outcome.
+    if data.get("process_id").is_some() {
+        return data;
+    }
     let mut truncated = false;
     let mut stream = |name: &str| {
         let text = data
@@ -1264,7 +1271,9 @@ impl ResourceBrokerImpl {
                         )
                         .await
                         .map(|pending| (pending, crate::file_checkpoints::StepKind::FileTool))
-                } else if let Some(sandbox_id) = isolated_process {
+                } else if let Some(sandbox_id) =
+                    isolated_process.filter(|_| request.operation == "launch")
+                {
                     store
                         .before_process(Arc::clone(manager), sandbox_id)
                         .await
@@ -1354,18 +1363,30 @@ impl ResourceBrokerImpl {
                     .as_ref()
                     .expect("sandbox identity came from a sandbox manager"),
             );
-            let (parameters, timeout) = process_request(&request.parameters)?;
-            let started = std::time::Instant::now();
-            tokio::time::timeout(timeout, manager.execute_process(sandbox_id, &parameters))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(crate::SandboxError::BoundaryViolation(format!(
-                        "command timed out after {} seconds",
-                        timeout.as_secs()
-                    )))
-                })
-                .map(|data| process_result(data, started.elapsed()))
-                .map_err(|error| ResourceError::OperationFailed(error.to_string()))
+            match request.operation.as_str() {
+                "process_list" => manager
+                    .list_processes(sandbox_id, &request.parameters)
+                    .await
+                    .map_err(|error| ResourceError::OperationFailed(error.to_string())),
+                "process_kill" => manager
+                    .kill_process(sandbox_id, &request.parameters)
+                    .await
+                    .map_err(|error| ResourceError::OperationFailed(error.to_string())),
+                _ => {
+                    let (parameters, timeout) = process_request(&request.parameters)?;
+                    let started = std::time::Instant::now();
+                    tokio::time::timeout(timeout, manager.execute_process(sandbox_id, &parameters))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(crate::SandboxError::BoundaryViolation(format!(
+                                "command timed out after {} seconds",
+                                timeout.as_secs()
+                            )))
+                        })
+                        .map(|data| process_result(data, started.elapsed()))
+                        .map_err(|error| ResourceError::OperationFailed(error.to_string()))
+                }
+            }
         } else {
             let provider_cancellation = if request.resource_type == ResourceType::Peripheral {
                 gate_admission

@@ -139,6 +139,27 @@ pub trait SandboxManager: Send + Sync {
         sandbox_id: SandboxId,
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError>;
+    /// The background commands of the sandbox (`process_list`): every job,
+    /// or one (`process_id`) with all the output kept.
+    async fn list_processes(
+        &self,
+        _sandbox_id: SandboxId,
+        _parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        Err(SandboxError::BoundaryViolation(
+            "background processes are not supported by this sandbox".into(),
+        ))
+    }
+    /// Stop one background command of the sandbox (`process_kill`).
+    async fn kill_process(
+        &self,
+        _sandbox_id: SandboxId,
+        _parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        Err(SandboxError::BoundaryViolation(
+            "background processes are not supported by this sandbox".into(),
+        ))
+    }
     fn isolation_level(&self, sandbox_id: SandboxId) -> Result<IsolationLevel, SandboxError>;
     fn get_sandbox_for_agent(&self, agent_id: AgentId) -> Option<SandboxId>;
 }
@@ -189,6 +210,9 @@ struct SandboxState {
 pub struct SandboxManagerImpl {
     sandboxes: DashMap<SandboxId, SandboxState>,
     agent_sandboxes: DashMap<AgentId, SandboxId>,
+    /// Background commands of each sandbox (`run_command` with
+    /// `background`); destroying the sandbox stops them.
+    process_tables: DashMap<SandboxId, Arc<crate::process_sandbox::ProcessTable>>,
     /// Operator settings for the native process sandbox.
     process_settings: std::sync::RwLock<crate::process_sandbox::ProcessSandboxSettings>,
     /// Directory that holds this kernel's managed workspaces. `None` keeps
@@ -298,6 +322,7 @@ impl SandboxManagerImpl {
         Self {
             sandboxes: DashMap::new(),
             agent_sandboxes: DashMap::new(),
+            process_tables: DashMap::new(),
             process_settings: Default::default(),
             workspace_root: std::sync::RwLock::new(None),
             store_name,
@@ -415,6 +440,7 @@ impl SandboxManagerImpl {
                 native::LaunchSpec {
                     bwrap: &bwrap,
                     workspace: &workspace,
+                    working_dir: None,
                     program: &invocation.program,
                     arguments: &invocation.arguments,
                     limits,
@@ -2360,7 +2386,10 @@ impl SandboxManagerImpl {
             SandboxError::BoundaryViolation("process parameters must be an object".into())
         })?;
         for key in parameters.keys() {
-            if !matches!(key.as_str(), "command" | "args" | "escalation") {
+            if !matches!(
+                key.as_str(),
+                "command" | "args" | "escalation" | "cwd" | "background"
+            ) {
                 return Err(SandboxError::BoundaryViolation(format!(
                     "unsupported process parameter: {key}"
                 )));
@@ -2424,6 +2453,101 @@ impl SandboxManagerImpl {
             ),
         };
         Ok((program.to_string(), validated, escalation))
+    }
+
+    /// The `cwd` and `background` options of a command call. `cwd` must be
+    /// a relative path that names no parent (`..`); `.` and an empty string
+    /// mean the workspace itself.
+    pub(crate) fn process_options(
+        parameters: &serde_json::Value,
+    ) -> Result<(Option<PathBuf>, bool), SandboxError> {
+        let invalid = |message: &str| SandboxError::BoundaryViolation(message.to_string());
+        let cwd = match parameters.get("cwd") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| invalid("cwd must be a string"))?;
+                if text.len() > 1024 || text.contains('\0') {
+                    return Err(invalid("cwd exceeds the supported bound"));
+                }
+                let path = Path::new(text);
+                if path.is_absolute()
+                    || path.components().any(|part| {
+                        !matches!(
+                            part,
+                            std::path::Component::Normal(_) | std::path::Component::CurDir
+                        )
+                    })
+                {
+                    return Err(invalid(
+                        "cwd must be a directory inside the workspace, given relative to it, without ..",
+                    ));
+                }
+                let normal: PathBuf = path
+                    .components()
+                    .filter(|part| matches!(part, std::path::Component::Normal(_)))
+                    .collect();
+                (!normal.as_os_str().is_empty()).then_some(normal)
+            }
+        };
+        let background = match parameters.get("background") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| invalid("background must be true or false"))?,
+        };
+        Ok((cwd, background))
+    }
+
+    /// Resolve a validated `cwd` against the sandbox's workspace: it must be
+    /// an existing directory whose real path lies inside the workspace.
+    /// Returns its real path relative to the workspace.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn working_directory(state: &SandboxState, cwd: &Path) -> Result<PathBuf, SandboxError> {
+        let refused = || {
+            SandboxError::BoundaryViolation(format!(
+                "cwd {} is not a directory inside the workspace",
+                cwd.display()
+            ))
+        };
+        let workspace = std::fs::canonicalize(&state.workspace_dir).map_err(|_| refused())?;
+        let target = std::fs::canonicalize(workspace.join(cwd)).map_err(|_| refused())?;
+        if !target.is_dir() {
+            return Err(refused());
+        }
+        target
+            .strip_prefix(&workspace)
+            .map(Path::to_path_buf)
+            .map_err(|_| refused())
+    }
+
+    /// The `process_id` of a `process_list` / `process_kill` call, the only
+    /// parameter either takes.
+    fn process_id_parameter(
+        parameters: &serde_json::Value,
+        required: bool,
+    ) -> Result<Option<&str>, SandboxError> {
+        let invalid = |message: &str| SandboxError::BoundaryViolation(message.to_string());
+        let object = parameters
+            .as_object()
+            .ok_or_else(|| invalid("process parameters must be an object"))?;
+        if object.keys().any(|key| key != "process_id") {
+            return Err(invalid("the only process parameter is process_id"));
+        }
+        match object.get("process_id") {
+            Some(serde_json::Value::String(id)) if !id.is_empty() && id.len() <= 32 => {
+                Ok(Some(id.as_str()))
+            }
+            None | Some(serde_json::Value::Null) if !required => Ok(None),
+            _ => Err(invalid("process_id must be the id run_command returned")),
+        }
+    }
+
+    /// The background command table of a sandbox.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn process_table(&self, sandbox_id: SandboxId) -> Arc<crate::process_sandbox::ProcessTable> {
+        Arc::clone(&self.process_tables.entry(sandbox_id).or_default())
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2500,12 +2624,67 @@ impl SandboxManagerImpl {
         use crate::process_sandbox as native;
 
         let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
+        let (cwd, background) = Self::process_options(parameters)?;
+        let working_dir = cwd
+            .map(|cwd| Self::working_directory(state, &cwd))
+            .transpose()?;
         let settings = self.process_settings();
         let bwrap = native::availability(&settings).map_err(SandboxError::BoundaryViolation)?;
         if state.verification_view && escalation.is_some() {
             return Err(SandboxError::BoundaryViolation(
                 "a verification command cannot request an escalation".into(),
             ));
+        }
+        if background {
+            // A job runs beside the agent's later calls, so it gets nothing
+            // a single call could be granted: no escalation, no network, no
+            // verification copy.
+            if state.verification_view || escalation.is_some() {
+                return Err(SandboxError::BoundaryViolation(
+                    "a background command cannot request an escalation or run as a verification command".into(),
+                ));
+            }
+            let table = self.process_table(state.id);
+            if !table.has_room() {
+                return Err(SandboxError::BoundaryViolation(format!(
+                    "at most {} background commands run at once; stop one with process_kill",
+                    native::MAX_BACKGROUND_PROCESSES
+                )));
+            }
+            let mut child = native::spawn_service(
+                native::LaunchSpec {
+                    bwrap: &bwrap,
+                    workspace: &state.workspace_dir,
+                    working_dir: working_dir.as_deref(),
+                    program: &program,
+                    arguments: &arguments,
+                    limits: native::ProcessLimits::for_sandbox(
+                        state.max_memory_bytes,
+                        state.max_disk_usage_bytes,
+                    ),
+                    readonly_paths: &settings.readonly_paths,
+                    writable_paths: &[],
+                    network: None,
+                },
+                &[],
+            )
+            .map_err(SandboxError::BoundaryViolation)?;
+            drop(child.stdin.take());
+            let cwd = working_dir.as_deref().map(|dir| dir.to_string_lossy());
+            let process_id = table
+                .adopt(
+                    child,
+                    &program,
+                    &arguments,
+                    cwd.as_deref(),
+                    native::MAX_BACKGROUND_LIFETIME,
+                )
+                .map_err(SandboxError::BoundaryViolation)?;
+            return Ok(serde_json::json!({
+                "process_id": process_id,
+                "background": true,
+                "sandbox": {"backend": "bubblewrap", "network": "none"},
+            }));
         }
         if let Some(request) = &escalation {
             self.admit_escalation(state, &settings, &program, &arguments, request)?;
@@ -2624,6 +2803,7 @@ impl SandboxManagerImpl {
         let result = native::execute(native::LaunchSpec {
             bwrap: &bwrap,
             workspace: workspace_dir,
+            working_dir: working_dir.as_deref(),
             program: &program,
             arguments: &arguments,
             limits: native::ProcessLimits::for_sandbox(
@@ -2650,11 +2830,20 @@ impl SandboxManagerImpl {
             ));
         }
         let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
+        let (cwd, background) = Self::process_options(parameters)?;
         if escalation.is_some() {
             return Err(SandboxError::BoundaryViolation(
                 "escalation requests are not supported by the container backend".into(),
             ));
         }
+        if background {
+            return Err(SandboxError::BoundaryViolation(
+                "background commands need the native process sandbox; the container backend runs one command at a time".into(),
+            ));
+        }
+        let working_dir = cwd
+            .map(|cwd| Self::working_directory(state, &cwd))
+            .transpose()?;
         let image = state
             .container_image
             .as_deref()
@@ -2670,6 +2859,7 @@ impl SandboxManagerImpl {
             crate::docker_sandbox::execute_hardened(
                 state.agent_id,
                 &state.workspace_dir,
+                working_dir.as_deref(),
                 image,
                 state.max_memory_bytes,
                 &program,
@@ -2680,7 +2870,7 @@ impl SandboxManagerImpl {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (image, program, arguments);
+            let _ = (image, program, arguments, working_dir);
             Err(SandboxError::BoundaryViolation(
                 "container isolation is unsupported on this platform".into(),
             ))
@@ -2720,6 +2910,10 @@ impl SandboxManager for SandboxManagerImpl {
         #[cfg(target_os = "linux")]
         if state.isolation_level == IsolationLevel::Container {
             crate::docker_sandbox::cleanup_agent_best_effort(state.agent_id);
+        }
+        // Background commands end with their sandbox.
+        if let Some((_, table)) = self.process_tables.remove(&sandbox_id) {
+            table.stop_all();
         }
         // Quiesce every filesystem sandbox and revoke its shared directory
         // capability before publishing destruction. This is required for
@@ -2940,6 +3134,38 @@ impl SandboxManager for SandboxManagerImpl {
             ));
         }
         Self::execute_process_inner(&state, parameters).await
+    }
+
+    async fn list_processes(
+        &self,
+        sandbox_id: SandboxId,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        let process = Self::process_id_parameter(parameters, false)?;
+        match self.process_tables.get(&sandbox_id) {
+            Some(table) => table.list(process),
+            None => crate::process_sandbox::ProcessTable::default().list(process),
+        }
+        .map_err(SandboxError::BoundaryViolation)
+    }
+
+    async fn kill_process(
+        &self,
+        sandbox_id: SandboxId,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        let process = Self::process_id_parameter(parameters, true)?.unwrap_or_default();
+        let table = self
+            .process_tables
+            .get(&sandbox_id)
+            .map(|table| Arc::clone(&table))
+            .ok_or_else(|| {
+                SandboxError::BoundaryViolation(format!("no background process '{process}'"))
+            })?;
+        table
+            .kill(process)
+            .await
+            .map_err(SandboxError::BoundaryViolation)
     }
 
     fn isolation_level(&self, sandbox_id: SandboxId) -> Result<IsolationLevel, SandboxError> {
@@ -3344,6 +3570,62 @@ mod tests {
             }),
         )
         .is_err());
+    }
+
+    #[test]
+    fn working_directory_and_background_options_are_validated() {
+        let options = |value: serde_json::Value| SandboxManagerImpl::process_options(&value);
+        assert_eq!(
+            options(serde_json::json!({"command": "ls"})).unwrap(),
+            (None, false)
+        );
+        assert_eq!(
+            options(serde_json::json!({"cwd": "./src/app/", "background": true})).unwrap(),
+            (Some(PathBuf::from("src/app")), true)
+        );
+        assert_eq!(
+            options(serde_json::json!({"cwd": "."})).unwrap(),
+            (None, false)
+        );
+        for bad in [
+            serde_json::json!({"cwd": "../outside"}),
+            serde_json::json!({"cwd": "src/../../x"}),
+            serde_json::json!({"cwd": "/etc"}),
+            serde_json::json!({"cwd": 7}),
+            serde_json::json!({"cwd": "a\u{0}b"}),
+            serde_json::json!({"background": "yes"}),
+        ] {
+            assert!(options(bad.clone()).is_err(), "{bad}");
+        }
+        // Both are accepted next to the command itself.
+        assert!(
+            SandboxManagerImpl::validate_process_parameters(&serde_json::json!({
+                "command": "make", "cwd": "src", "background": true
+            }))
+            .is_ok()
+        );
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("src/app")).unwrap();
+        std::fs::write(workspace.path().join("file"), "x").unwrap();
+        let mgr = SandboxManagerImpl::new();
+        let sandbox = mgr
+            .create_sandbox(
+                uuid::Uuid::new_v4(),
+                &SandboxConfig {
+                    workspace_dir: workspace.path().to_path_buf(),
+                    ..test_config()
+                },
+            )
+            .unwrap();
+        let state = mgr.sandboxes.get(&sandbox).unwrap().clone();
+        assert_eq!(
+            SandboxManagerImpl::working_directory(&state, Path::new("src/app")).unwrap(),
+            PathBuf::from("src/app")
+        );
+        for bad in ["missing", "file"] {
+            assert!(SandboxManagerImpl::working_directory(&state, Path::new(bad)).is_err());
+        }
     }
 
     #[test]
