@@ -197,7 +197,7 @@ fn registry_is_complete_and_honest() {
     }
     assert_eq!(
         registry.capability.len(),
-        28,
+        29,
         "every roadmap child issue must have a capability decision"
     );
 
@@ -248,7 +248,8 @@ fn registry_is_complete_and_honest() {
         "adding or removing a public kernel module requires a capability classification"
     );
 
-    let expected_issues: BTreeSet<u64> = (106..=128).chain([392, 393, 394, 472, 488]).collect();
+    let expected_issues: BTreeSet<u64> =
+        (106..=128).chain([334, 392, 393, 394, 472, 488]).collect();
     assert_eq!(
         issues, expected_issues,
         "every child roadmap issue must be represented exactly once"
@@ -576,7 +577,7 @@ fn kernel_browser_provider_is_isolated_bounded_and_discovered_only_when_availabl
 fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
     let tools = read_workspace_file("crates/kernel/src/tools.rs");
     for contract in [
-        "binding.resource_type == ResourceType::Peripheral",
+        "binding.resource_type.is_operator_granted()",
         "binding.security.approval_policy == ApprovalPolicy::None",
         "binding.security.sandbox_requirement != SandboxRequirement::Required",
         "ResourceType::Peripheral,\n                \"capture_image\"",
@@ -667,6 +668,7 @@ fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
 
     let resources = read_workspace_file("crates/kernel/src/resources.rs");
     for contract in [
+        "matches!(self, Self::Peripheral | Self::ComputerUse)",
         "pub(crate) struct PeripheralActivityLease",
         "peripheral_activity: Option<PeripheralActivityLease>",
         "peripheral gate admission lease required",
@@ -2600,4 +2602,75 @@ fn release_blocking_workflows_keep_their_security_contract() {
             );
         }
     }
+}
+
+#[test]
+fn computer_use_is_isolated_operator_granted_and_not_promoted() {
+    // The provider reaches a display only through a launcher that refuses
+    // every session but a fresh isolated one.
+    let provider = read_workspace_file("crates/kernel/src/computer_use.rs");
+    assert!(provider.contains("HelperLauncher::isolated("));
+    for forbidden in ["DesktopSessionMode::Current", "HelperLauncher::new("] {
+        assert!(
+            !provider.contains(forbidden),
+            "computer use must not reach {forbidden}"
+        );
+    }
+    for (file, contract) in [
+        (
+            "crates/kernel/src/desktop/helper.rs",
+            "this launcher starts the desktop helper in an isolated session only",
+        ),
+        (
+            "crates/kernel/src/desktop/protocol.rs",
+            "if op.starts_with(\"display_\") && !isolated",
+        ),
+        (
+            "crates/kernel/src/config.rs",
+            "action: crate::tools::SecurityAction::ComputerUse.as_str().into(),",
+        ),
+        (
+            "crates/kernel/src/tools.rs",
+            "Self::ComputerUse => vec![CapabilitySet::CAP_COMPUTER_USE],",
+        ),
+        (
+            ".github/workflows/computer-use-qualification.yml",
+            "STARLINGS_REQUIRE_DESKTOP: \"1\"",
+        ),
+        (
+            "scripts/computer_use_qualification.py",
+            "\"production_claim_allowed\": False",
+        ),
+    ] {
+        assert!(
+            read_workspace_file(file).contains(contract),
+            "{file} lost {contract:?}"
+        );
+    }
+
+    let matrix = read_workspace_file("docs/PROVIDER_MATRIX.md");
+    let row = matrix
+        .lines()
+        .find(|line| line.contains("Kernel computer-use provider"))
+        .expect("computer-use row");
+    for claim in [
+        "`screen_capture`, `pointer_move`, `pointer_click`, `key_press`, `key_type`",
+        "**Experimental — unavailable**",
+        "**None — unavailable**",
+        "computer-use-qualification.yml",
+        "#127",
+    ] {
+        assert!(row.contains(claim), "computer-use row lost {claim:?}");
+    }
+
+    let registry = load_registry();
+    let entry = registry
+        .capability
+        .iter()
+        .find(|capability| capability.id == "computer-use")
+        .expect("computer-use capability");
+    assert_ne!(entry.maturity, "production-qualified");
+    assert_eq!(entry.qualification_issue, Some(127));
+    assert_eq!(entry.v1_disposition.as_deref(), Some("excluded-from-v1"));
+    assert!(entry.limitations.iter().any(|item| item.contains("#127")));
 }

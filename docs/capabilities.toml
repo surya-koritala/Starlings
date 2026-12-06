@@ -584,3 +584,34 @@ runtime_call_paths = ["crates/kernel/src/vfs.rs::AgentKernelImpl::vfs_open", "cr
 test_evidence = ["crates/sdk/tests/vfs.rs", "crates/sdk/tests/workspace_vfs.rs", "crates/sdk/tests/namespace_mounts.rs", "crates/sdk/tests/data_vfs.rs", "crates/kernel/src/vfs.rs::tests", "crates/kernel/src/vfs/mounts.rs::tests", "crates/kernel/src/vfs/workspace.rs::tests"]
 platforms = ["linux", "macos", "windows"]
 limitations = ["Tool/workspace/memory/KV/local IPC mounts and process-local namespace controls are implemented. Cross-node IPC and durable mount configuration remain separate work.", "Handles are ephemeral, lost on restart, and not inherited by clones. Mount tables restart with built-in defaults; custom configuration is process-local.", "Independent security review and full VFS production qualification remain pending in #392."]
+
+[[capability]]
+id = "computer-use"
+title = "Isolated computer-use display provider"
+owner = "security"
+maturity = "integrated"
+release = "v1.0"
+tracking_issue = 334
+qualification_issue = 127
+v1_disposition = "excluded-from-v1"
+kernel_modules = ["computer_use"]
+source_paths = ["crates/kernel/src/computer_use.rs", "crates/kernel/src/desktop/helper.rs", "crates/kernel/src/desktop/protocol.rs", "crates/resources/src/desktop/atspi.rs", "crates/resources/src/desktop/x11.rs", "docs/COMPUTER_CONTROL.md", "docs/PROVIDER_MATRIX.md"]
+public_entry_points = ["crates/kernel/src/lib.rs::AgentKernelImpl::install_computer_use_driver", "crates/kernel/src/lib.rs::AgentKernelImpl::approve_peripheral_call", "crates/cli/src/peripheral.rs::run"]
+runtime_call_paths = ["crates/kernel/src/tools.rs::ToolRegistry::authorize_and_acquire_call", "crates/kernel/src/resources.rs::ResourceBrokerImpl::execute", "crates/kernel/src/computer_use.rs::ComputerUseResourceProvider::execute_controlled"]
+test_evidence = [
+  "tests/src/computer_use.rs::the_gate_refuses_before_a_display_opens",
+  "tests/src/computer_use.rs::every_operation_needs_a_consumed_grant_even_for_a_trusted_agent",
+  "tests/src/computer_use.rs::out_of_bounds_points_and_oversize_input_fail_closed",
+  "tests/src/computer_use.rs::a_revoked_call_a_stop_and_a_kill_each_close_the_session",
+  "tests/src/computer_use.rs::screenshot_bytes_never_reach_results_errors_audit_or_logs",
+  "tests/src/computer_use.rs::discovery_and_the_offered_tools_follow_availability",
+  "tests/src/computer_use.rs::the_helper_serves_display_operations_only_in_an_isolated_session",
+  "crates/kernel/src/desktop/helper.rs::tests::an_isolated_command_carries_no_variable_of_the_user_session",
+  "crates/kernel/src/desktop/helper.rs::tests::an_isolated_launcher_never_starts_the_current_session",
+  "crates/kernel/src/sandbox.rs::tests::computer_use_requires_the_operator_grant_even_when_trusted",
+  "crates/kernel/src/computer_use.rs::tests",
+  "tests/src/computer_use_live.rs::isolated_display_capture_click_type_then_kill_leaves_nothing",
+  ".github/workflows/computer-use-qualification.yml",
+]
+platforms = ["linux", "macos", "windows"]
+limitations = ["Experimental and excluded from v1 until the independent security review in #127. The kernel provider, gate, grant and bounds are exercised on every platform with a fake display driver and the helper protocol over an in-memory stream. The only backend is Linux X11 (AT-SPI2 input, X11 capture) in an isolated Xvfb session; it is exercised only by the computer-use qualification workflow, which has not produced evidence yet, so no platform is qualified. macOS and Windows have no isolated backend: the driver reports itself unavailable there. No entry point installs the driver. The isolated session is a private display, bus and runtime directory, not a virtual machine: the helper runs as the same operating-system user with its files and network."]
