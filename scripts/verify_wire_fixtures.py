@@ -24,6 +24,8 @@ SUPPORTED_VERSIONS = (1, 2)
 V2_ONLY_OPERATIONS = {
     "approval_rule_revoke",
     "approval_rules_list",
+    "submit_signed_authority_command",
+    "get_authority_principal_registry",
     "abort_cluster_member_certificate_rollout",
     "cancel_request",
     "claim_cluster_agent_ownership",
