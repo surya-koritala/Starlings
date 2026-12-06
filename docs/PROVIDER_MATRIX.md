@@ -35,3 +35,26 @@ provider’s remaining #124 criteria, target-platform/live-path evidence, and
 the independent #127 security and release review. Runtime discovery remains
 authoritative for what an agent can call; empty or absent providers are not
 advertised.
+
+## Live LLM qualification endpoints
+
+The `Live provider qualification` workflow reaches self-hosted runtimes over
+HTTPS on one AWS GPU host (`scripts/aws/ci_hosts.py up providers`, EC2
+`g6.xlarge`, NVIDIA L4 24 GB, account `908494155939`, `us-east-1`).
+
+| Provider | Endpoint secret | Pinned model | Endpoint owner | Rotation owner |
+|---|---|---|---|---|
+| `ollama` | `OLLAMA_BASE_URL` | `qwen2.5:7b` (Ollama digest `845dbda0ea48`), kept loaded (`OLLAMA_KEEP_ALIVE=-1`) | repository owner | repository owner |
+| `vllm` | `VLLM_BASE_URL`, `VLLM_API_KEY` | `Qwen/Qwen2.5-3B-Instruct`, image `vllm/vllm-openai` | repository owner | repository owner |
+
+Network path: both servers listen on loopback only. Caddy, on an Elastic IP
+with an automatic certificate for its `sslip.io` name, proxies exactly two
+secret path prefixes and answers 404 to everything else; vLLM also requires
+its API key. The full URLs exist only as `provider-qualification` environment
+secrets. To rotate, delete `~/.starlings-ci/providers.json` on the operator
+machine and run `ci_hosts.py down providers` then `up providers`; the new
+secrets are written to the environment automatically.
+
+The first passing dispatch with both runtimes was run 47696037438 on
+2026-12-06 (`ollama` and `vllm` live contracts both `passed`). The hosted
+third provider still needs its API key.
