@@ -189,6 +189,8 @@ struct ClusterAuthority {
     actor: Option<String>,
 }
 
+type SignFn = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
 /// Caller-owned principal key for replicated identity and lease commands.
 /// The SDK never derives it from an API credential or a node identity.
 #[derive(Clone)]
@@ -196,7 +198,7 @@ pub struct AuthoritySigner {
     principal_id: String,
     generation: u64,
     tenant_id: Option<String>,
-    sign: Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>,
+    sign: SignFn,
 }
 
 impl AuthoritySigner {

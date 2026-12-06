@@ -3525,14 +3525,15 @@ async fn commit_delegated_authority(
 fn destination_authority(
     kernel: &AgentKernelImpl,
     required: Option<crate::config::DestinationAuthorityMode>,
-) -> Result<Option<ClusterAuthorityHandle>, SyscallReply> {
-    let authority = configured_cluster_authority(kernel).map_err(authority_io_error)?;
+) -> Result<Option<ClusterAuthorityHandle>, Box<SyscallReply>> {
+    let authority = configured_cluster_authority(kernel)
+        .map_err(|error| Box::new(authority_io_error(error)))?;
     if required.is_some() && authority.is_none() {
-        return Err(SyscallReply::TypedError {
+        return Err(Box::new(SyscallReply::TypedError {
             code: WireErrorCode::IncompatibleVersion,
             message: "destination does not run the online_quorum authority contract".into(),
             retryable: false,
-        });
+        }));
     }
     Ok(authority)
 }
@@ -3673,11 +3674,11 @@ async fn reserved_identity_receipt(
     tenant: Option<&str>,
     creation_sha256: &str,
     allow_published: bool,
-) -> Result<crate::cluster_identity::AgentCreationReceipt, SyscallReply> {
+) -> Result<crate::cluster_identity::AgentCreationReceipt, Box<SyscallReply>> {
     let view = authority
         .linearizable_view()
         .await
-        .map_err(authority_io_error)?;
+        .map_err(|error| Box::new(authority_io_error(error)))?;
     let node_id = &kernel.cluster_control.identity().node_id;
     verify_reserved_identity_view(
         &view,
@@ -3687,8 +3688,10 @@ async fn reserved_identity_receipt(
         creation_sha256,
         allow_published,
     )
-    .map_err(|message| SyscallReply::Error {
-        message: format!("replicated authority conflict: {message}"),
+    .map_err(|message| {
+        Box::new(SyscallReply::Error {
+            message: format!("replicated authority conflict: {message}"),
+        })
     })?;
     let payload = crate::cluster_identity::agent_creation_receipt_payload(
         &view.membership.cluster_id,
@@ -3700,8 +3703,10 @@ async fn reserved_identity_receipt(
     let signature = kernel
         .cluster_control
         .sign_challenge(&payload)
-        .map_err(|error| SyscallReply::Error {
-            message: error.to_string(),
+        .map_err(|error| {
+            Box::new(SyscallReply::Error {
+                message: error.to_string(),
+            })
         })?;
     Ok(crate::cluster_identity::AgentCreationReceipt {
         node_id: node_id.clone(),
@@ -4178,7 +4183,7 @@ async fn dispatch_call(
                     .await
                     {
                         Ok(receipt) => receipt,
-                        Err(reply) => return reply,
+                        Err(reply) => return *reply,
                     };
                     // An exact retry after a lost reply returns the same
                     // receipt; a different existing row is never overwritten.
@@ -6203,7 +6208,7 @@ async fn dispatch_call(
         } => {
             let authority = match destination_authority(kernel, authority_mode) {
                 Ok(authority) => authority,
-                Err(reply) => return reply,
+                Err(reply) => return *reply,
             };
             if let Some(authority) = authority {
                 let proof = AgentMutationFenceProof {
@@ -6261,7 +6266,7 @@ async fn dispatch_call(
         } => {
             let authority = match destination_authority(kernel, authority_mode) {
                 Ok(authority) => authority,
-                Err(reply) => return reply,
+                Err(reply) => return *reply,
             };
             if let Some(authority) = authority {
                 let proof = AgentMutationFenceProof {
@@ -6342,7 +6347,7 @@ async fn dispatch_call(
             .await
             {
                 Ok(receipt) => SyscallReply::AgentCreationReceipt { receipt },
-                Err(reply) => reply,
+                Err(reply) => *reply,
             }
         }
         Syscall::GetAgentMutationFence { agent_id } => {
