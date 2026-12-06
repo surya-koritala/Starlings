@@ -20,6 +20,7 @@ use crate::wire_io::{
 pub const WIRE_FEATURES: &[&str] = &[
     "agent_enforcement_introspection",
     "agent_gate_statistics",
+    "provider_model_discovery",
     "authorized_cluster_membership",
     "bounded_certificate_rollout",
     "cluster_ownership_leases",
@@ -491,6 +492,10 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "list_providers",
         fields: &[],
+    },
+    Variant {
+        tag: "list_provider_models",
+        fields: &[Field::required("provider_id", S)],
     },
     Variant {
         tag: "memory_store",
@@ -1166,6 +1171,7 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                 || !matches!(
                     variant.tag,
                     "send_message_stream"
+                        | "list_provider_models"
                         | "cancel_request"
                         | "enforce_storage_backup_retention"
                         | "storage_backup_status"
@@ -1482,6 +1488,13 @@ const REPLY_VARIANTS: &[Variant] = &[
     Variant {
         tag: "providers",
         fields: &[Field::required("providers", A)],
+    },
+    Variant {
+        tag: "provider_models",
+        fields: &[
+            Field::required("provider_id", S),
+            Field::required("models", A),
+        ],
     },
     Variant {
         tag: "memory_stored",
@@ -2366,7 +2379,7 @@ mod tests {
             }
         }
         assert_eq!(conformance_request_fixtures(1).unwrap().len(), 100);
-        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 153);
+        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 154);
         assert!(conformance_request_fixtures(0).is_err());
         assert!(conformance_request_fixtures(PROTOCOL_VERSION + 1).is_err());
     }

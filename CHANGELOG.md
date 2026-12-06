@@ -19,6 +19,16 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   `denied_unknown` for the calling agent, the same for hidden and missing
   names. The counters are process-local and reset on restart. Additive:
   protocol 2 is unchanged and older replies read as zeros (#339).
+- Model discovery for every provider with a listing endpoint: OpenAI, Groq,
+  DeepSeek, Gemini (paged), Anthropic (paged) and the Hugging Face chat
+  router join vLLM, Ollama and the OpenAI-compatible presets.
+  `model_discovery` is true exactly for adapters that implement
+  `list_models`, checked over every adapter; the trait default is now the
+  typed `ConnectorError::Unsupported` instead of an empty list. Listings are
+  bounded (5 s, 8 MiB, 16 pages, 2,048 models), never follow redirects and
+  fail with redacted errors. New system-only wire operation
+  `list_provider_models` (`starlingsctl models PROVIDER_ID`,
+  `KernelClient::list_provider_models`) (#361).
 - Removed the kernel `planning` (`generate_plan`, `PlanExecutor`) and
   `learning` (`RuleStore`, `AgentExecutor::set_rule_store`) modules. They
   had no production caller after the CLI dropped `/plan` and `/learn`;

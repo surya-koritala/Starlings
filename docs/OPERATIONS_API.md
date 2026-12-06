@@ -135,7 +135,9 @@ verified run. Marketplace ratings/download counters are not part of the v1
 surface.
 
 Provider health is currently availability plus timeout evidence; provider
-error taxonomies, circuit breakers, model discovery, and external contract
-tests remain tracked by issue #120. Per-agent gate counters reset on restart,
+error taxonomies, circuit breakers and external contract tests remain tracked
+by issue #120. A registered provider's model listing is available to system
+callers through `ListProviderModels` (`starlingsctl models PROVIDER_ID`; see
+[PROVIDERS.md](PROVIDERS.md#model-listing)). Per-agent gate counters reset on restart,
 and this API is an agent-runtime control surface rather than a Linux `/proc`
 mount or a claim of Linux-kernel equivalence.

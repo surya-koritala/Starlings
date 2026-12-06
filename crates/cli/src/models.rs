@@ -50,6 +50,8 @@ pub async fn list_models(config: &Config) -> Result<ModelListing, String> {
     let overrides = &config.provider.capabilities;
     let (mut models, discovery_error) = match adapter.list_models().await {
         Ok(models) => (models, None),
+        // No listing endpoint: show the configured model, as before.
+        Err(kernel::ConnectorError::Unsupported(_)) => (Vec::new(), None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
     match models.iter_mut().find(|model| model.id == configured_model) {

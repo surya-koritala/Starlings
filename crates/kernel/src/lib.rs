@@ -535,6 +535,11 @@ pub enum ConnectorError {
 
     #[error("Provider request cancelled: {0:?}")]
     Cancelled(ProviderErrorContext),
+
+    /// The adapter does not implement the requested operation (for example
+    /// model discovery). Permanent: retrying or failing over cannot help.
+    #[error("Provider operation unsupported: {0:?}")]
+    Unsupported(ProviderErrorContext),
 }
 
 impl ConnectorError {
@@ -618,6 +623,10 @@ impl ConnectorError {
         ))
     }
 
+    pub fn unsupported(provider: ProviderId, message: impl Into<String>) -> Self {
+        Self::Unsupported(Self::provider_context(provider, message, None))
+    }
+
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Authentication(context)
@@ -627,7 +636,8 @@ impl ConnectorError {
             | Self::ToolIncompatiblePrimary(context)
             | Self::ContentFiltered(context)
             | Self::Timeout(context)
-            | Self::Cancelled(context) => context.request_id.as_deref(),
+            | Self::Cancelled(context)
+            | Self::Unsupported(context) => context.request_id.as_deref(),
             Self::RateLimited(limit) => limit.context.request_id.as_deref(),
             Self::ProviderUnavailable(_)
             | Self::ConnectionFailed(_)

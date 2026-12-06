@@ -2761,6 +2761,24 @@ impl KernelClient {
         }
     }
 
+    /// The models one registered provider lists through its model-discovery
+    /// endpoint. Needs a system connection: the lookup spends the provider's
+    /// credential. A provider without discovery fails with a typed error.
+    pub async fn list_provider_models(
+        &mut self,
+        provider_id: impl Into<String>,
+    ) -> Result<Vec<kernel::connector::ModelInfo>, SdkError> {
+        match self
+            .call(Syscall::ListProviderModels {
+                provider_id: provider_id.into(),
+            })
+            .await?
+        {
+            SyscallReply::ProviderModels { models, .. } => Ok(models),
+            other => Err(unexpected("ProviderModels", &other)),
+        }
+    }
+
     /// Store a fact in an agent's long-term memory. `category` is one of
     /// `preference` / `learned_pattern` / `fact` / `instruction` (defaults to
     /// `fact` when `None`). Returns the new fact's id.
@@ -4017,6 +4035,7 @@ fn safe_to_replay_after_reconnect(call: &Syscall) -> bool {
             | Syscall::GateStats
             | Syscall::AgentInfo { .. }
             | Syscall::ListProviders
+            | Syscall::ListProviderModels { .. }
             | Syscall::MemoryQuery { .. }
             | Syscall::StorageGet { .. }
             | Syscall::StorageList { .. }

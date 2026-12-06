@@ -1,10 +1,12 @@
-//! Model discovery for OpenAI-compatible and Ollama endpoints.
+//! Model discovery for every provider with a model-listing endpoint.
 //!
 //! `GET {base}/models` is the one listing every OpenAI-compatible server
 //! implements, but each reports a model's limits under its own field names.
 //! This module reads the documented spellings and turns them into
 //! [`ModelInfo`] values; anything a server does not report keeps the
-//! adapter's own default.
+//! adapter's own default. Gemini and Anthropic page their listings.
+
+use std::time::Duration;
 
 use kernel::connector::{ModelInfo, ModelSource, ProviderCapabilities, ReasoningEffortParameter};
 use kernel::ConnectorError;
@@ -14,6 +16,210 @@ use serde_json::Value;
 const MAX_MODELS: usize = 2_048;
 /// Upper bound on a model identifier.
 const MAX_MODEL_ID_BYTES: usize = 1_024;
+/// Upper bound on one listing response body.
+const MAX_LISTING_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on pages followed in a paged listing.
+const MAX_LISTING_PAGES: usize = 16;
+const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn listing_error(detail: &str) -> ConnectorError {
+    ConnectorError::ProtocolError(format!("model listing {detail}"))
+}
+
+/// A client that never follows redirects, so a key sent in a header
+/// (`x-api-key`, `x-goog-api-key`) cannot reach another origin. A redirect
+/// is reported as the HTTP error it is.
+fn listing_client() -> Result<reqwest::Client, ConnectorError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(LISTING_TIMEOUT)
+        .build()
+        .map_err(|_| ConnectorError::ConnectionFailed("model listing client unavailable".into()))
+}
+
+/// Send one listing request. HTTP failures carry the shared bounded (8 KiB),
+/// redacted diagnostic; an oversized or non-JSON body fails with fixed text
+/// and is never echoed.
+async fn fetch_listing(
+    provider: &str,
+    request: reqwest::RequestBuilder,
+) -> Result<Value, ConnectorError> {
+    let mut response = request
+        .send()
+        .await
+        .map_err(|error| crate::transport_error(provider, error))?;
+    if !response.status().is_success() {
+        return Err(crate::provider_http_error(provider, response).await);
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_LISTING_BYTES as u64)
+    {
+        return Err(listing_error("exceeds the 8 MiB limit"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| crate::transport_error(provider, error))?
+    {
+        if bytes.len() + chunk.len() > MAX_LISTING_BYTES {
+            return Err(listing_error("exceeds the 8 MiB limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| listing_error("is not valid JSON"))
+}
+
+/// `GET {base}/models`, the OpenAI listing, with an optional bearer key.
+pub(crate) async fn list_openai_compatible(
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    defaults: &ProviderCapabilities,
+) -> Result<Vec<ModelInfo>, ConnectorError> {
+    let mut request = listing_client()?.get(format!("{}/models", base_url.trim_end_matches('/')));
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let listing = fetch_listing(provider, request).await?;
+    Ok(into_infos(parse_openai_models(&listing)?, defaults))
+}
+
+/// Gemini's `GET {base}/v1beta/models`, paged by `nextPageToken`. Only
+/// models that serve `generateContent` (what the adapter calls) are kept;
+/// `models/` is stripped from each resource name.
+pub(crate) async fn list_gemini(
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    defaults: &ProviderCapabilities,
+) -> Result<Vec<ModelInfo>, ConnectorError> {
+    let client = listing_client()?;
+    let url = format!("{}/v1beta/models", base_url.trim_end_matches('/'));
+    let models = paged(
+        provider,
+        |cursor| {
+            let request = client
+                .get(&url)
+                .header("x-goog-api-key", api_key)
+                .query(&[("pageSize", "1000")]);
+            match cursor {
+                Some(token) => request.query(&[("pageToken", token)]),
+                None => request,
+            }
+        },
+        |page| {
+            let entries = page
+                .get("models")
+                .and_then(Value::as_array)
+                .ok_or_else(|| listing_error("has no models array"))?;
+            let generates = |entry: &&Value| {
+                entry
+                    .get("supportedGenerationMethods")
+                    .is_none_or(|methods| {
+                        string_list_contains(methods, &["generateContent"]) == Some(true)
+                    })
+            };
+            Ok(entries
+                .iter()
+                .filter(generates)
+                .filter_map(openai_entry)
+                .map(|mut model| {
+                    if let Some(id) = model.id.strip_prefix("models/") {
+                        model.id = id.to_string();
+                    }
+                    model
+                })
+                .collect())
+        },
+        |page| match page.get("nextPageToken") {
+            None => Ok(None),
+            Some(Value::String(token)) => Ok((!token.is_empty()).then(|| token.clone())),
+            Some(_) => Err(listing_error("has an invalid page token")),
+        },
+    )
+    .await?;
+    Ok(into_infos(models, defaults))
+}
+
+/// Anthropic's Models API, `GET {base}/models`, paged by `has_more` and
+/// `last_id` (<https://docs.anthropic.com/en/api/models-list>).
+pub(crate) async fn list_anthropic(
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    defaults: &ProviderCapabilities,
+) -> Result<Vec<ModelInfo>, ConnectorError> {
+    let client = listing_client()?;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let models = paged(
+        provider,
+        |cursor| {
+            let request = client
+                .get(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .query(&[("limit", "1000")]);
+            match cursor {
+                Some(after) => request.query(&[("after_id", after)]),
+                None => request,
+            }
+        },
+        |page| {
+            page.get("data")
+                .and_then(Value::as_array)
+                .ok_or_else(|| listing_error("has no data array"))?;
+            parse_openai_models(page)
+        },
+        |page| match page.get("has_more") {
+            Some(Value::Bool(true)) => page
+                .get("last_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(|id| Some(id.to_string()))
+                .ok_or_else(|| listing_error("has more pages but no last_id")),
+            _ => Ok(None),
+        },
+    )
+    .await?;
+    Ok(into_infos(models, defaults))
+}
+
+/// Follow a paged listing: at most [`MAX_LISTING_PAGES`] pages and
+/// [`MAX_MODELS`] models; a repeated cursor is an error, not a loop.
+async fn paged(
+    provider: &str,
+    request: impl Fn(Option<&str>) -> reqwest::RequestBuilder,
+    entries: impl Fn(&Value) -> Result<Vec<DiscoveredModel>, ConnectorError>,
+    next: impl Fn(&Value) -> Result<Option<String>, ConnectorError>,
+) -> Result<Vec<DiscoveredModel>, ConnectorError> {
+    let mut models = Vec::new();
+    let mut cursors = Vec::new();
+    for _ in 0..MAX_LISTING_PAGES {
+        let page = fetch_listing(provider, request(cursors.last().map(String::as_str))).await?;
+        models.extend(entries(&page)?);
+        if models.len() >= MAX_MODELS {
+            models.truncate(MAX_MODELS);
+            return Ok(models);
+        }
+        match next(&page)? {
+            None => return Ok(models),
+            Some(cursor) if cursors.contains(&cursor) => {
+                return Err(listing_error("repeated a page cursor"))
+            }
+            Some(cursor) => cursors.push(cursor),
+        }
+    }
+    Err(listing_error("has more than 16 pages"))
+}
+
+fn into_infos(models: Vec<DiscoveredModel>, defaults: &ProviderCapabilities) -> Vec<ModelInfo> {
+    models
+        .into_iter()
+        .map(|model| model.into_model_info(defaults))
+        .collect()
+}
 
 /// What one listing entry says about a model. `None` means "not reported".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

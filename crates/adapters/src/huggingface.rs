@@ -308,8 +308,30 @@ impl LlmProviderAdapter for HuggingFaceAdapter {
                 "huggingface-text-generation"
             }
             .into(),
+            model_discovery: self.chat_completions,
             ..Default::default()
         }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
+        if !self.chat_completions {
+            return Err(ConnectorError::unsupported(
+                self.id.clone(),
+                "the text-generation API has no model listing; use the chat router",
+            ));
+        }
+        crate::model_discovery::list_openai_compatible(
+            &self.id,
+            &self.base_url,
+            &self.api_key,
+            &self.capabilities(),
+        )
+        .await
+    }
+
+    async fn model_info(&self, model_id: &str) -> ModelInfo {
+        // Listing is for operators; opening a session does not wait on it.
+        ModelInfo::new(model_id, self.capabilities(), ModelSource::Default)
     }
 
     async fn is_available(&self) -> bool {
