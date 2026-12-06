@@ -11,8 +11,11 @@ when a feature is left undeclared, or when anything short of "yes" has no reason
 `pending` is not built yet. Features marked † are required of every surface: a surface
 without full support must say why. The others are newer kernel features.
 
-None of this has been run against a live model; the declarations rest on the tests
-named under each surface.
+The declarations rest on the tests named under each surface. The `starlings` CLI
+(with `--orchestrate`), `starlings-server` with the SDK `ThreadClient`, and ACP with a
+scripted client were also run against real models on 2026-12-04; what worked and what
+failed is in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md). The TUI, the desktop app and
+`starlings-code` have not been run against a live model.
 
 ## Surfaces
 

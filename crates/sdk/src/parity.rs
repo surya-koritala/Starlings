@@ -304,8 +304,11 @@ pub fn render_parity_matrix(surfaces: &[SurfaceCapabilities]) -> String {
          `yes` works; `partial` works with the stated gap; `no` is deliberately not offered;\n\
          `pending` is not built yet. Features marked † are required of every surface: a surface\n\
          without full support must say why. The others are newer kernel features.\n\n\
-         None of this has been run against a live model; the declarations rest on the tests\n\
-         named under each surface.\n\n",
+         The declarations rest on the tests named under each surface. The `starlings` CLI\n\
+         (with `--orchestrate`), `starlings-server` with the SDK `ThreadClient`, and ACP with a\n\
+         scripted client were also run against real models on 2026-12-04; what worked and what\n\
+         failed is in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md). The TUI, the desktop app and\n\
+         `starlings-code` have not been run against a live model.\n\n",
     );
     text.push_str("## Surfaces\n\n");
     for surface in surfaces {

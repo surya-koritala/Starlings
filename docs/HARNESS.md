@@ -11,13 +11,13 @@ every tool call any agent makes still goes through
 `ToolRegistry::authorize_and_acquire_call`. The harness decides *what to ask
 for*; the kernel decides *what may run*.
 
-> **Nothing here has been tried against a live model.** Every test drives a
-> real in-memory kernel with a scripted, in-process model. The prompts in
-> `crates/harness/prompts/` are first drafts: whether a real model triages
-> sensibly, writes useful briefs, keeps to the JSON shapes, asks good
-> questions, or produces plans worth approving is unknown. So are latency,
-> token cost and how often the repair retry is needed. See
-> [What has not been tried](#what-has-not-been-tried).
+> **Live runs.** The orchestrator was run end to end against real models on
+> 2026-12-04 and 2026-12-05: approve, request changes, reject, an unattainable
+> goal, research only, plan-approved commands and an auxiliary triage model.
+> What worked and what failed is in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md);
+> each row there is one or a few runs, not a measured success rate. The test
+> suite still drives a real in-memory kernel with a scripted, in-process model.
+> See [What has not been tried](#what-has-not-been-tried).
 
 ## State machine
 
@@ -606,19 +606,26 @@ requests); `[budgets] agent_tokens_per_min` and `tpm` still bound a run.
 
 ## What has not been tried
 
-Everything that involves a real model:
+The live passes recorded in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md) ran the
+orchestrator against real models, mostly `anthropic/claude-haiku-5.5` through
+OpenRouter: rows 4a-4e, the sub-agent approval re-run, plan-approved commands
+and the auxiliary triage model (P5). The independent verifier ran and wrote
+signed records; faults found were fixed with regression tests and re-run. Each
+of those is one or a few runs. Still not established:
 
-- whether triage picks sensible modes, and how often the heuristics fallback
-  is used;
-- whether models keep to the schema-constrained or fenced-JSON replies;
-- whether a verifier model collects evidence and cites it in the form the
-  harness validates, and whether it resists instructions planted in files;
-- the quality of briefs, done-contracts, plans and reports;
+- how often triage picks a sensible mode, and how often the heuristics
+  fallback is used, over many requests;
+- how reliably models keep to the schema-constrained or fenced-JSON replies
+  beyond the few models and runs in the pass;
+- whether a verifier model resists instructions planted in the files it reads;
+- the quality of briefs, done-contracts, plans and reports beyond those runs;
 - whether sub-agents use `ask_parent` and `spawn_agent` sensibly, and whether
   the main agent's answers to them are any good;
-- token cost, latency and behaviour under the default rate limits;
+- token cost and latency over a workload rather than per run, and behaviour
+  under the default rate limits beyond the quota wait seen in row 2;
 - the rig's orchestrator tasks (`benchmarks/harness`, category
-  `orchestrator`) have only been run against scripted replies.
+  `orchestrator`) against a real model: only its browser, `file-edit-multi`
+  and `policy-deny-network` tasks have been run live (rows R1-R3).
 
 Also not done: a desktop view of an orchestrated run (the Tauri commands
 exist but the Svelte UI does not call them, and the desktop shell is not
