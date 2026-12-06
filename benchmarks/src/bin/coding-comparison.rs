@@ -368,6 +368,7 @@ async fn direct(campaign: &Campaign) -> Result<Value, Error> {
         let test = kernel::docker_sandbox::execute_hardened(
             j.parent,
             &directory.0,
+            None,
             &campaign.image,
             Some(1024 * 1024 * 1024),
             "cargo",
