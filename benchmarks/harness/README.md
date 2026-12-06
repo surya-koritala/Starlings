@@ -351,10 +351,16 @@ are no live results for them.
   container. On a host without it the task is skipped with the reason. The
   scored evidence is the sandbox's own result (`"exit_code":0` from a
   `unittest` run), the unchanged test file and the removed bug. On Ubuntu:
-  `sudo apt-get install -y bubblewrap python3`. The rig's test drives it with
-  the scripted server where the sandbox is available and checks the skip
-  elsewhere; so far that test has run only on macOS, where the task is
-  skipped, so the task itself has not been run end to end yet.
+  `sudo apt-get install -y bubblewrap python3`. Ubuntu 23.10 and later also
+  restrict unprivileged user namespaces through AppArmor
+  (`kernel.apparmor_restrict_unprivileged_userns = 1`), and bubblewrap then
+  fails (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`);
+  on a disposable rig host run
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` first. The
+  rig's test drives the task with the scripted server where the sandbox is
+  available and checks the skip elsewhere. So far it has run on macOS and on
+  an Ubuntu host with that restriction on, where the task was skipped both
+  times: the task itself has not been run end to end yet.
 - `browser-search-read` and `browser-consequential-click` need a rig built
   with the Chromium driver and a browser to start:
   `cargo run -p os-benchmark --features browser --bin harness-rig -- run ... --browser-executable /path/to/chromium`.
