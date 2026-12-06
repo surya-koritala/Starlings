@@ -1,17 +1,23 @@
-//! Image attachments on messages (#485): what reaches the provider.
+//! Image attachments on messages (#485, #360): what reaches the provider.
 //!
 //! Providers are wiremock servers; no live model is involved. An image is
-//! sent only to a model whose capabilities report vision. Everywhere else it
-//! becomes a text note, so the request never carries image bytes a model
-//! cannot read.
+//! sent only to a model whose capabilities report vision, through an adapter
+//! that translates it. An image the user sent to any other target is refused
+//! with a typed error before a request is made; a tool's image becomes a text
+//! note, so the request never carries image bytes a model cannot read.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use adapters::anthropic::AnthropicAdapter;
+use adapters::azure_openai::AzureOpenAiAdapter;
+use adapters::gemini::GeminiAdapter;
+use adapters::huggingface::HuggingFaceAdapter;
+use adapters::openai::OpenAiAdapter;
 use adapters::openai_compatible::OpenAiCompatibleAdapter;
+use adapters::vllm::VllmAdapter;
 use kernel::connector::*;
-use kernel::AgentKernelImpl;
+use kernel::{AgentKernelImpl, ConnectorError};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -21,12 +27,20 @@ use crate::desktop_control::{desktop, kernel_allowing_desktop, settings, FakeDri
 
 const IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nnot-a-real-picture";
 const IMAGE_BASE64: &str = "iVBORw0KGgpub3QtYS1yZWFsLXBpY3R1cmU=";
+const QUESTION: &str = "What is in this picture?";
 
 fn vision(enabled: bool) -> CapabilityOverrides {
     CapabilityOverrides {
         vision: Some(enabled),
         ..CapabilityOverrides::default()
     }
+}
+
+fn chat_reply() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    }))
 }
 
 async fn bodies(server: &MockServer, route: &str) -> Vec<Value> {
@@ -40,17 +54,19 @@ async fn bodies(server: &MockServer, route: &str) -> Vec<Value> {
         .collect()
 }
 
-/// A user message with one image, and a tool result with another.
-fn conversation(kernel: &AgentKernelImpl) -> Vec<StandardMessage> {
-    let agent = uuid::Uuid::new_v4();
-    let first = kernel.attachments().put(agent, "image/png", IMAGE).unwrap();
-    let second = kernel
+/// The user's question with one image.
+fn question(kernel: &AgentKernelImpl) -> Vec<StandardMessage> {
+    let mut question = StandardMessage::user(QUESTION);
+    question.attachments = vec![kernel
         .attachments()
-        .put(agent, "image/png", b"\x89PNG\r\n\x1a\nsecond")
-        .unwrap();
-    assert!(first.data_ref.starts_with("sha256:"));
-    let mut question = StandardMessage::user("What is in this picture?");
-    question.attachments = vec![first];
+        .put(uuid::Uuid::new_v4(), "image/png", IMAGE)
+        .unwrap()];
+    assert!(question.attachments[0].data_ref.starts_with("sha256:"));
+    vec![question]
+}
+
+/// A tool call whose result carries a screenshot, after a plain question.
+fn screenshot(kernel: &AgentKernelImpl) -> Vec<StandardMessage> {
     let mut call = StandardMessage::assistant("");
     call.tool_calls = Some(vec![ToolCall {
         id: "call_1".into(),
@@ -59,64 +75,118 @@ fn conversation(kernel: &AgentKernelImpl) -> Vec<StandardMessage> {
         malformed: None,
     }]);
     let mut result = StandardMessage::tool_result("call_1", "{\"path\":\"shot.png\"}");
-    result.attachments = vec![second];
-    vec![question, call, result]
+    result.attachments = vec![kernel
+        .attachments()
+        .put(
+            uuid::Uuid::new_v4(),
+            "image/png",
+            b"\x89PNG\r\n\x1a\nsecond",
+        )
+        .unwrap()];
+    vec![StandardMessage::user(QUESTION), call, result]
 }
 
-async fn openai_shaped(overrides: Option<CapabilityOverrides>) -> Value {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-        })))
-        .mount(&server)
-        .await;
+/// Both: the user's image and a screenshot.
+fn conversation(kernel: &AgentKernelImpl) -> Vec<StandardMessage> {
+    let mut messages = screenshot(kernel);
+    messages[0] = question(kernel).remove(0);
+    messages
+}
+
+/// Register `adapter` on a fresh kernel, set its vision, and send the
+/// conversation `messages` builds through the connector.
+async fn send(
+    adapter: Arc<dyn LlmProviderAdapter>,
+    overrides: Option<CapabilityOverrides>,
+    messages: fn(&AgentKernelImpl) -> Vec<StandardMessage>,
+) -> Result<SendOutcome, ConnectorError> {
     let kernel = AgentKernelImpl::new().unwrap();
-    let provider: String = "openai-compatible".into();
+    let provider = adapter.id().clone();
     if let Some(overrides) = overrides {
         kernel
             .connector
             .set_capability_overrides(&provider, overrides);
     }
-    kernel
-        .register_provider(Arc::new(OpenAiCompatibleAdapter::new(
-            format!("{}/v1", server.uri()),
-            "fixture-model",
-        )))
-        .unwrap();
+    kernel.register_provider(adapter).unwrap();
     kernel
         .connector
-        .send_with_failover(
-            &provider,
-            conversation(&kernel),
-            &[],
-            SendMode::NonStreaming,
-        )
+        .send_with_failover(&provider, messages(&kernel), &[], SendMode::NonStreaming)
         .await
-        .expect("send");
-    bodies(&server, "/v1/chat/completions")
-        .await
-        .pop()
-        .expect("one request")
+}
+
+async fn chat_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(chat_reply())
+        .mount(&server)
+        .await;
+    server
+}
+
+fn openai_compatible(server: &MockServer) -> Arc<dyn LlmProviderAdapter> {
+    Arc::new(OpenAiCompatibleAdapter::new(
+        format!("{}/v1", server.uri()),
+        "fixture-model",
+    ))
+}
+
+/// The OpenAI chat-completions image part of [`IMAGE`].
+fn image_url_part() -> Value {
+    json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{IMAGE_BASE64}")}})
+}
+
+/// Every adapter that sends images, with vision on: the user's image is a
+/// content part of the user's message, in exactly the provider's shape.
+#[tokio::test]
+async fn each_vision_adapter_sends_the_users_image_in_its_request_shape() {
+    let server = chat_server().await;
+    let uri = server.uri();
+    let openai_shaped: [(&str, Arc<dyn LlmProviderAdapter>); 4] = [
+        ("/v1/chat/completions", openai_compatible(&server)),
+        (
+            "/openai/chat/completions",
+            Arc::new(OpenAiAdapter::new("key".into()).with_base_url(format!("{uri}/openai"))),
+        ),
+        (
+            "/vllm/chat/completions",
+            Arc::new(VllmAdapter::new(String::new()).with_base_url(format!("{uri}/vllm"))),
+        ),
+        (
+            "/hf/chat/completions",
+            Arc::new(
+                HuggingFaceAdapter::new("key".into())
+                    .with_chat_completions()
+                    .with_base_url(format!("{uri}/hf")),
+            ),
+        ),
+    ];
+    for (route, adapter) in openai_shaped {
+        assert!(adapter.sends_image_attachments(), "{route}");
+        send(adapter, Some(vision(true)), question)
+            .await
+            .unwrap_or_else(|error| panic!("{route}: {error}"));
+        let body = bodies(&server, route).await.pop().expect(route);
+        assert_eq!(
+            body["messages"][0],
+            json!({"role": "user", "content": [{"type": "text", "text": QUESTION}, image_url_part()]}),
+            "{route}"
+        );
+        // The digest reference is kernel bookkeeping, not wire content.
+        assert!(!body.to_string().contains("data_ref"), "{route}");
+    }
 }
 
 #[tokio::test]
-async fn openai_shaped_request_carries_images_for_a_vision_model() {
-    let body = openai_shaped(Some(vision(true))).await;
+async fn openai_shaped_request_carries_a_tool_image_after_the_tool_results() {
+    let server = chat_server().await;
+    send(openai_compatible(&server), Some(vision(true)), conversation)
+        .await
+        .expect("send");
+    let body = bodies(&server, "/v1/chat/completions").await.pop().unwrap();
     let messages = body["messages"].as_array().unwrap();
-    let url = format!("data:image/png;base64,{IMAGE_BASE64}");
-
-    // The user's image is a content part of the user's message.
-    let question = &messages[0];
-    assert_eq!(question["role"], "user");
     assert_eq!(
-        question["content"],
-        json!([
-            {"type": "text", "text": "What is in this picture?"},
-            {"type": "image_url", "image_url": {"url": url}}
-        ])
+        messages[0]["content"],
+        json!([{"type": "text", "text": QUESTION}, image_url_part()])
     );
     // A tool message cannot hold an image in this wire format: the tool
     // result stays text and its image follows in a user message.
@@ -132,26 +202,90 @@ async fn openai_shaped_request_carries_images_for_a_vision_model() {
         .as_str()
         .unwrap()
         .starts_with("data:image/png;base64,"));
-    // The digest reference is kernel bookkeeping, not wire content.
-    assert!(!body.to_string().contains("data_ref"));
 }
 
+fn assert_refused(result: Result<SendOutcome, ConnectorError>, why: &str) {
+    match result {
+        Err(ConnectorError::UnsupportedContent(reason)) => {
+            assert!(reason.contains(why), "{reason}")
+        }
+        other => panic!("expected unsupported content, got {other:?}"),
+    }
+}
+
+/// The user's image is refused with a typed error, and no request is sent,
+/// by a model without vision and by every adapter that cannot carry images
+/// even when its model reports vision.
 #[tokio::test]
-async fn openai_shaped_request_omits_images_for_a_model_without_vision() {
+async fn a_target_that_cannot_take_the_users_image_refuses_it_without_a_request() {
+    let server = chat_server().await;
+    let uri = server.uri();
     for overrides in [Some(vision(false)), None] {
-        let body = openai_shaped(overrides).await;
+        assert_refused(
+            send(openai_compatible(&server), overrides.clone(), question).await,
+            "does not accept images",
+        );
+        assert_refused(
+            send(
+                Arc::new(AnthropicAdapter::new("key".into()).with_base_url(uri.clone())),
+                overrides,
+                question,
+            )
+            .await,
+            "does not accept images",
+        );
+    }
+    let blind: [Arc<dyn LlmProviderAdapter>; 3] = [
+        Arc::new(AzureOpenAiAdapter::new(
+            uri.clone(),
+            "deployment".into(),
+            "key".into(),
+        )),
+        Arc::new(GeminiAdapter::new("key".into()).with_base_url(uri.clone())),
+        Arc::new(HuggingFaceAdapter::new("key".into()).with_base_url(uri.clone())),
+    ];
+    for adapter in blind {
+        assert!(!adapter.sends_image_attachments(), "{}", adapter.id());
+        assert_refused(
+            send(adapter, Some(vision(true)), question).await,
+            "does not accept images",
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// An image whose media type is not declared is refused, not noted, even for
+/// a vision model.
+#[tokio::test]
+async fn an_undeclared_media_type_on_the_users_image_is_refused_without_a_request() {
+    let server = chat_server().await;
+    assert_refused(
+        send(openai_compatible(&server), Some(vision(true)), |kernel| {
+            let mut messages = question(kernel);
+            messages[0].attachments[0].media_type = "image/svg+xml".into();
+            messages
+        })
+        .await,
+        "image/svg+xml",
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// A screenshot still reaches a model without vision as a note, so desktop
+/// and browser tools keep working with text-only models.
+#[tokio::test]
+async fn a_tool_image_becomes_a_note_for_a_model_without_vision() {
+    let server = chat_server().await;
+    for overrides in [Some(vision(false)), None] {
+        send(openai_compatible(&server), overrides, screenshot)
+            .await
+            .expect("send");
+        let body = bodies(&server, "/v1/chat/completions").await.pop().unwrap();
         let text = body.to_string();
         assert!(!text.contains("image_url"), "{text}");
         assert!(!text.contains("base64"), "{text}");
-        assert!(!text.contains(IMAGE_BASE64), "{text}");
         let messages = body["messages"].as_array().unwrap();
-        // Every message is plain text, and says an image was left out.
-        let question = messages[0]["content"].as_str().expect("plain text");
-        assert!(question.starts_with("What is in this picture?"));
-        assert!(
-            question.contains("omitted: the model does not accept images"),
-            "{question}"
-        );
+        assert_eq!(messages[0]["content"], QUESTION);
         let tool = messages.iter().find(|m| m["role"] == "tool").unwrap();
         assert!(tool["content"]
             .as_str()
@@ -161,7 +295,42 @@ async fn openai_shaped_request_omits_images_for_a_model_without_vision() {
     }
 }
 
-async fn anthropic_shaped(overrides: Option<CapabilityOverrides>) -> Value {
+/// Failover skips a target that cannot take the user's image without
+/// calling it; when no target can, the typed error comes back.
+#[tokio::test]
+async fn failover_skips_a_target_without_vision_and_refuses_when_none_has_it() {
+    let (blind, seeing) = (chat_server().await, chat_server().await);
+    for backup_sees in [true, false] {
+        let kernel = AgentKernelImpl::new().unwrap();
+        let (primary, backup): (String, String) = ("blind".into(), "seeing".into());
+        for (id, server, sees) in [(&primary, &blind, false), (&backup, &seeing, backup_sees)] {
+            kernel.connector.set_capability_overrides(id, vision(sees));
+            kernel
+                .register_provider(Arc::new(
+                    OpenAiCompatibleAdapter::new(format!("{}/v1", server.uri()), "m")
+                        .with_id(id.as_str()),
+                ))
+                .unwrap();
+        }
+        kernel.connector.set_backup(&primary, &backup);
+        let result = kernel
+            .connector
+            .send_with_failover(&primary, question(&kernel), &[], SendMode::NonStreaming)
+            .await;
+        if backup_sees {
+            assert_eq!(result.unwrap().served_by, backup);
+            let body = bodies(&seeing, "/v1/chat/completions").await.pop().unwrap();
+            assert_eq!(body["messages"][0]["content"][1], image_url_part());
+        } else {
+            assert_refused(result, "does not accept images");
+        }
+        assert!(blind.received_requests().await.unwrap().is_empty());
+    }
+    assert_eq!(seeing.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn anthropic_request_carries_image_blocks_for_a_vision_model() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/messages"))
@@ -172,37 +341,14 @@ async fn anthropic_shaped(overrides: Option<CapabilityOverrides>) -> Value {
         })))
         .mount(&server)
         .await;
-    let kernel = AgentKernelImpl::new().unwrap();
-    let provider: String = "anthropic".into();
-    if let Some(overrides) = overrides {
-        kernel
-            .connector
-            .set_capability_overrides(&provider, overrides);
-    }
-    kernel
-        .register_provider(Arc::new(
-            AnthropicAdapter::new("test-key".to_string()).with_base_url(server.uri()),
-        ))
-        .unwrap();
-    kernel
-        .connector
-        .send_with_failover(
-            &provider,
-            conversation(&kernel),
-            &[],
-            SendMode::NonStreaming,
-        )
-        .await
-        .expect("send");
-    bodies(&server, "/messages")
-        .await
-        .pop()
-        .expect("one request")
-}
-
-#[tokio::test]
-async fn anthropic_request_carries_image_blocks_for_a_vision_model() {
-    let body = anthropic_shaped(Some(vision(true))).await;
+    send(
+        Arc::new(AnthropicAdapter::new("test-key".to_string()).with_base_url(server.uri())),
+        Some(vision(true)),
+        conversation,
+    )
+    .await
+    .expect("send");
+    let body = bodies(&server, "/messages").await.pop().unwrap();
     let messages = body["messages"].as_array().unwrap();
     let image = json!({
         "type": "image",
@@ -213,7 +359,7 @@ async fn anthropic_request_carries_image_blocks_for_a_vision_model() {
     assert!(question.contains(&image), "{question:?}");
     assert!(question
         .iter()
-        .any(|block| block["type"] == "text" && block["text"] == "What is in this picture?"));
+        .any(|block| block["type"] == "text" && block["text"] == QUESTION));
 
     // The tool result's image is inside the tool_result block.
     let result = messages
@@ -227,20 +373,6 @@ async fn anthropic_request_carries_image_blocks_for_a_vision_model() {
         .iter()
         .any(|block| block["type"] == "image" && block["source"]["media_type"] == "image/png"));
     assert!(inner.iter().any(|block| block["type"] == "text"));
-}
-
-#[tokio::test]
-async fn anthropic_request_omits_images_for_a_model_without_vision() {
-    for overrides in [Some(vision(false)), None] {
-        let body = anthropic_shaped(overrides).await;
-        let text = body.to_string();
-        assert!(!text.contains("\"image\""), "{text}");
-        assert!(!text.contains(IMAGE_BASE64), "{text}");
-        assert!(
-            text.contains("omitted: the model does not accept images"),
-            "{text}"
-        );
-    }
 }
 
 #[tokio::test]

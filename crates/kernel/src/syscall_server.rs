@@ -1504,6 +1504,9 @@ impl WireErrorCode {
             (Self::AuthorizationDenied, false)
         } else if message.contains("primary provider tool incompatibility") {
             (Self::Provider, false)
+        } else if message.contains("unsupported content") {
+            // The request itself carries what the model cannot take.
+            (Self::InvalidArgument, false)
         } else if message.contains("bad request") {
             (Self::InvalidRequest, false)
         } else if message.contains("invalid agent id") || message.contains("invalid ") {
@@ -9081,6 +9084,17 @@ mod tests {
         assert_eq!(
             WireErrorCode::classify("cgroup token quota exceeded"),
             (WireErrorCode::QuotaExceeded, true)
+        );
+    }
+
+    #[test]
+    fn unsupported_content_is_a_final_caller_error() {
+        let error = crate::KernelError::Connector(crate::ConnectorError::UnsupportedContent(
+            "provider 'p' model 'm' is unavailable for images".into(),
+        ));
+        assert_eq!(
+            WireErrorCode::classify(&error.to_string()),
+            (WireErrorCode::InvalidArgument, false)
         );
     }
 

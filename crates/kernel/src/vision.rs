@@ -74,7 +74,6 @@ pub const MAX_IMAGES_PER_REQUEST: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Media types an attachment may have.
 pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
-
 /// Owner and digest of a stored image.
 type BlobKey = (crate::AgentId, String);
 /// Media type and bytes of a stored image.
@@ -210,16 +209,40 @@ impl AttachmentStore {
 
 /// Make the attachments of `messages` ready for one request.
 ///
-/// For a model that accepts images, the newest [`MAX_IMAGES_PER_REQUEST`]
-/// attachments get their bytes from `store`; everything else — older images,
-/// missing or oversized blobs, and every image when the model has no vision
-/// — is removed and named in a text note appended to the message, so the
-/// model knows an image existed and was not shown.
+/// The images of the newest user message are what the user sent with this
+/// turn: when the model has no vision, or one has an undeclared media type,
+/// the request is refused with the reason and nothing is changed.
+///
+/// Otherwise, for a model that accepts images, the newest
+/// [`MAX_IMAGES_PER_REQUEST`] attachments get their bytes from `store`;
+/// everything else — older images, missing or oversized blobs, and every
+/// tool image when the model has no vision — is removed and named in a text
+/// note appended to the message, so the model knows an image existed and was
+/// not shown.
 pub fn prepare_attachments(
     messages: &mut [StandardMessage],
     vision: bool,
     store: Option<&AttachmentStore>,
-) {
+) -> Result<(), String> {
+    if let Some(user) = messages.iter().rev().find(|message| message.role == "user") {
+        if !user.attachments.is_empty() && !vision {
+            return Err(format!(
+                "the model does not accept images ({} sent with the user's message)",
+                user.attachments.len()
+            ));
+        }
+        if let Some(part) = user
+            .attachments
+            .iter()
+            .find(|part| !IMAGE_MEDIA_TYPES.contains(&part.media_type.as_str()))
+        {
+            return Err(format!(
+                "image media type '{}' is not one of {}",
+                crate::browser::outline::bounded_label(&part.media_type, 60),
+                IMAGE_MEDIA_TYPES.join(", ")
+            ));
+        }
+    }
     let total: usize = messages
         .iter()
         .map(|message| message.attachments.len())
@@ -268,6 +291,7 @@ pub fn prepare_attachments(
             message.content.push_str(&note);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -310,7 +334,7 @@ mod tests {
         let part = store.put(agent(), "image/png", &[7_u8; 4096]).unwrap();
         let mut messages = vec![StandardMessage::tool_result("call-1", "{}")];
         messages[0].attachments.push(part.clone());
-        prepare_attachments(&mut messages, true, Some(&store));
+        prepare_attachments(&mut messages, true, Some(&store)).unwrap();
         assert!(messages[0].attachments[0].data.is_some());
         let stored = serde_json::to_string(&messages[0]).unwrap();
         assert!(stored.contains(&part.data_ref));
@@ -336,11 +360,11 @@ mod tests {
             })
             .collect();
         let mut blind = messages.clone();
-        prepare_attachments(&mut blind, false, Some(&store));
+        prepare_attachments(&mut blind, false, Some(&store)).unwrap();
         assert!(blind.iter().all(|message| message.attachments.is_empty()
             && message.content.contains("the model does not accept images")));
 
-        prepare_attachments(&mut messages, true, Some(&store));
+        prepare_attachments(&mut messages, true, Some(&store)).unwrap();
         let sent: usize = messages.iter().map(|m| m.attachments.len()).sum();
         assert_eq!(sent, MAX_IMAGES_PER_REQUEST);
         assert!(messages[0].content.contains("only the latest"));
@@ -352,9 +376,49 @@ mod tests {
             "image/png",
             format!("sha256:{}", "0".repeat(64)),
         ));
-        prepare_attachments(&mut missing, true, Some(&store));
+        prepare_attachments(&mut missing, true, Some(&store)).unwrap();
         assert!(missing[0].attachments.is_empty());
         assert!(missing[0].content.contains("no longer available"));
+    }
+
+    #[test]
+    fn the_users_images_are_refused_not_dropped() {
+        let store = AttachmentStore::in_memory();
+        let owner = agent();
+        let mut question = StandardMessage::user("what is this?");
+        question.attachments.push(
+            store
+                .put(owner, "image/png", b"\x89PNG\r\n\x1a\nuser")
+                .unwrap(),
+        );
+        let mut screenshot = StandardMessage::tool_result("c1", "shot");
+        screenshot.attachments.push(
+            store
+                .put(owner, "image/png", b"\x89PNG\r\n\x1a\ntool")
+                .unwrap(),
+        );
+        let messages = vec![question, screenshot];
+
+        let mut blind = messages.clone();
+        let error = prepare_attachments(&mut blind, false, Some(&store)).unwrap_err();
+        assert!(error.contains("does not accept images"), "{error}");
+        assert_eq!(blind, messages, "a refused request is left as it was");
+
+        let mut undeclared = messages.clone();
+        undeclared[0].attachments[0].media_type = "image/svg+xml".into();
+        let error = prepare_attachments(&mut undeclared, true, Some(&store)).unwrap_err();
+        assert!(error.contains("image/svg+xml"), "{error}");
+
+        // An older user's image is history: a note, as before.
+        let mut later = messages.clone();
+        later.push(StandardMessage::user("and now?"));
+        prepare_attachments(&mut later, false, Some(&store)).unwrap();
+        assert!(later[0]
+            .content
+            .contains("the model does not accept images"));
+        assert!(later[1]
+            .content
+            .contains("the model does not accept images"));
     }
 
     #[test]

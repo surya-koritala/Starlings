@@ -537,6 +537,12 @@ pub enum ConnectorError {
 
     #[error("Provider request cancelled: {0:?}")]
     Cancelled(ProviderErrorContext),
+
+    /// The request holds content the target cannot take (an image the user
+    /// sent, for a model or adapter without vision). Refused before any
+    /// provider I/O; retrying the same request cannot succeed.
+    #[error("Unsupported content: {0}")]
+    UnsupportedContent(String),
 }
 
 impl ConnectorError {
@@ -635,7 +641,8 @@ impl ConnectorError {
             | Self::ConnectionFailed(_)
             | Self::ProtocolError(_)
             | Self::StreamError(_)
-            | Self::PartialStream(_) => None,
+            | Self::PartialStream(_)
+            | Self::UnsupportedContent(_) => None,
         }
     }
 }
