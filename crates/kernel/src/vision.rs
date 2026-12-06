@@ -74,6 +74,25 @@ pub const MAX_IMAGES_PER_REQUEST: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Media types an attachment may have.
 pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+/// Prompt tokens the estimate charges for each image a request can carry.
+/// Providers bill an image by tiles or patches of its downscaled area, not
+/// by its bytes; this is a fixed upper charge above what a full-screen
+/// screenshot costs at the high-detail settings of the vision adapters.
+pub const IMAGE_PROMPT_TOKENS: u32 = 5_000;
+
+/// Prompt tokens the images of `messages` add to a request: the newest
+/// [`MAX_IMAGES_PER_REQUEST`] at [`IMAGE_PROMPT_TOKENS`] each. Older ones
+/// are sent as a short note that the serialised reference already covers.
+pub fn prompt_tokens(messages: &[StandardMessage]) -> u32 {
+    let images: usize = messages
+        .iter()
+        .map(|message| message.attachments.len())
+        .sum();
+    u32::try_from(images.min(MAX_IMAGES_PER_REQUEST))
+        .unwrap_or(u32::MAX)
+        .saturating_mul(IMAGE_PROMPT_TOKENS)
+}
+
 /// Owner and digest of a stored image.
 type BlobKey = (crate::AgentId, String);
 /// Media type and bytes of a stored image.
@@ -419,6 +438,20 @@ mod tests {
         assert!(later[1]
             .content
             .contains("the model does not accept images"));
+    }
+
+    #[test]
+    fn the_prompt_estimate_charges_the_images_that_can_be_sent() {
+        let mut messages = vec![StandardMessage::user("hi")];
+        assert_eq!(prompt_tokens(&messages), 0);
+        let part = ImagePart::reference("image/png", format!("sha256:{}", "a".repeat(64)));
+        messages[0].attachments.push(part.clone());
+        assert_eq!(prompt_tokens(&messages), IMAGE_PROMPT_TOKENS);
+        messages[0].attachments = vec![part; MAX_IMAGES_PER_REQUEST + 3];
+        assert_eq!(
+            prompt_tokens(&messages),
+            IMAGE_PROMPT_TOKENS * MAX_IMAGES_PER_REQUEST as u32
+        );
     }
 
     #[test]

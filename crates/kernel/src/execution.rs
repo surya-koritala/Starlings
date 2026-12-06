@@ -1314,8 +1314,10 @@ impl AgentExecutor {
         // framing all become provider input on the next round. The structural
         // floor prevents an incomplete provider hook from under-reserving a
         // known prompt; a more accurate provider estimate can only raise it.
+        // Images are references here; their tokens are a fixed charge.
         let structural_floor = Self::conservative_serialized_tokens(messages)
-            .saturating_add((messages.len() as u32).saturating_mul(4));
+            .saturating_add((messages.len() as u32).saturating_mul(4))
+            .saturating_add(crate::vision::prompt_tokens(messages));
         self.session
             .estimate_prompt_tokens(messages)
             .map_or(structural_floor, |estimate| estimate.max(structural_floor))
@@ -4348,6 +4350,26 @@ mod tests {
         assert!(
             executor.estimate_prompt_tokens(&messages) >= serialized_bytes,
             "the structural floor must never assume fewer than one token per serialized byte"
+        );
+
+        // An image is a short reference in the message but a fixed charge
+        // in the estimate, so accounting does not count only its digest.
+        let text_only = executor.estimate_prompt_tokens(&messages);
+        let mut with_image = messages.clone();
+        with_image[0]
+            .attachments
+            .push(crate::connector::ImagePart::reference(
+                "image/png",
+                format!("sha256:{}", "c".repeat(64)),
+            ));
+        let serialized_reference = u32::try_from(
+            serde_json::to_vec(&with_image).unwrap().len()
+                - serde_json::to_vec(&messages).unwrap().len(),
+        )
+        .unwrap();
+        assert_eq!(
+            executor.estimate_prompt_tokens(&with_image) - text_only,
+            serialized_reference + crate::vision::IMAGE_PROMPT_TOKENS
         );
     }
 
