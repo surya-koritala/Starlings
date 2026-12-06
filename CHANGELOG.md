@@ -10,6 +10,42 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Releases: a stable `v*` tag now publishes the five CLI archives, both
+  container images, their SBOMs, `SHA256SUMS`, a Sigstore bundle per asset,
+  provenance and a generated `RELEASE-EVIDENCE.md`, without waiting for the
+  desktop installers. Desktop installers are optional (`desktop_assets` input,
+  `DESKTOP_ASSETS_QUALIFIED` variable); the unconditional tag block is replaced
+  by `scripts/verify_desktop_publication.py`, which fails closed unless native
+  signing, notarization, clean-host lifecycle and platform-matrix evidence
+  exist for the exact commit. Publication creates a draft, checks the uploaded
+  asset list with `scripts/verify_release_assets.py` (an empty or incomplete
+  release fails) and names any omitted asset class in the notes. Linux
+  `.deb`/`.AppImage` assets get detached GPG signatures from the protected
+  `release-signing` environment when its key is provisioned, verified on a
+  separate runner with only the published key. (#340, #348, #349, #372)
+- Licensing: every CLI archive, desktop bundle and container image carries
+  `LICENSE`, `NOTICE` and a generated `THIRD-PARTY-LICENSES.txt`
+  (`scripts/build_third_party_licenses.py`), and the release fails if an
+  archive lacks one. `CONTRIBUTING.md` states the inbound Apache-2.0 grant.
+  (#371)
+- Release evidence: `scripts/build_release_evidence.py --tag vX.Y.Z` renders
+  the changelog, compatibility window and protocol fixture diff, migration
+  sources, rollback, known limitations, checksums, SBOMs, provenance and the
+  digests of qualification reports bound to the commit from the tagged tree;
+  `scripts/backfill_release_evidence.sh` backfills v0.1.0 to v0.3.0. (#372)
+- Docs: `docs/SUPPORTED_PLATFORMS.md` separates published CLI/container rows
+  from unpublished desktop rows and checks the asset names in its commands
+  (#346); a generated `docs/CAPABILITY_STATUS.md` and a test that no public
+  doc claims a tier above `docs/capabilities.toml` (#373); every crate has a
+  description; `CODE_OF_CONDUCT.md`, `GOVERNANCE.md`, `SUPPORT.md`, issue and
+  pull request templates, an ADR process in `docs/adr/`, and response targets,
+  supported versions, an embargo, advisories and safe harbour in `SECURITY.md`
+  (#369); `docs/SUPPORT_POLICY.md` with the support window, SLO targets and
+  deprecation notice as proposed owner decisions, checked by
+  `scripts/verify_support_policy.py` (#370). `docs/HARNESS.md`,
+  `docs/PARITY.md` and the rig README now point to the live runs in
+  `docs/LIVE_ACCEPTANCE.md` instead of saying nothing ran live.
+
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name
