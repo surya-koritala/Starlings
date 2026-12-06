@@ -335,14 +335,14 @@ already met them:
 | Required SLI | Measurement | Target | Window |
 | --- | --- | --- | --- |
 | Availability | `success / (success + failed + timed_out + cancelled)` | at least 99.5% | rolling 30 days |
-| Syscall latency | request histogram, split by bounded subsystem | non-agent/tool p95 below 1 second; agent p95 below 30 seconds with provider profile | rolling 24 hours |
+| Syscall latency | `starlings_request_class_duration_seconds` by `class`, excluding `rejected` | `control` p95 below 1 second; `agent` (agent, checkpoint, memory, tool) p95 below 30 seconds with provider profile | rolling 24 hours |
 | Queue wait | turn/LLM wait-time deltas divided by admissions, plus waiting/capacity and starvation totals | mean below 250 ms and zero starvation increments under the qualified profile | rolling 24 hours |
-| LLM success | eligible `starlings` request outcomes, provider health/circuit state, and exact live-provider qualification | at least 99% excluding policy/quota rejection | rolling 24 hours |
+| LLM success | `starlings_llm_requests_total` outcomes, provider health/circuit state, and exact live-provider qualification | at least 99% excluding policy/quota rejection (`starlings_quota_denied_total{dimension="requests"}`) | rolling 24 hours |
 | Tool success | eligible `tool` request outcomes and gate decisions | at least 99.5% after allowed admission | rolling 24 hours |
-| Auth and sandbox denial | rejected auth requests and bounded gate denial reasons | zero unexpected allows; denial volume has no success target | per release and incident |
-| Data durability | quota-ledger health, storage encryption state, signed-backup success/freshness, and restore drill | ledger healthy continuously; verified backup within 25 hours; restore drill passes | continuous/per release |
-| Checkpoint recovery | exact release checkpoint pause/restart/resume qualification report | 100% recovered or documented safe rejection; zero cross-tenant recovery | per release |
-| Tenant isolation | authorization/gate evidence plus adversarial cross-tenant suite and game day | zero confirmed isolation violations | per release |
+| Auth and sandbox denial | `starlings_adversarial_attempts_total` / `starlings_unexpected_allows_total{target="auth_sandbox"}` from tagged probes | zero unexpected allows; denial volume has no success target | per release and incident |
+| Data durability | `starlings_quota_storage_{healthy,unhealthy}_seconds_total`, storage encryption state, signed-backup success/freshness, and restore drill | ledger healthy continuously; verified backup within 25 hours; restore drill passes | continuous/per release |
+| Checkpoint recovery | `starlings_checkpoint_recovery_total` by outcome and `starlings_checkpoint_cross_tenant_recovery_total` | 100% recovered or documented safe rejection; zero cross-tenant recovery | per release |
+| Tenant isolation | tagged `tenant_boundary` probes (`starlings_unexpected_allows_total` are confirmed violations) plus the game day | zero confirmed isolation violations | per release |
 
 Eligible availability requests are `success + failed + timed_out + cancelled`.
 `rejected` is excluded because policy enforcement and invalid input are expected
