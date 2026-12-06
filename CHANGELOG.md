@@ -10,6 +10,11 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Removed the kernel `planning` (`generate_plan`, `PlanExecutor`) and
+  `learning` (`RuleStore`, `AgentExecutor::set_rule_store`) modules. They
+  had no production caller after the CLI dropped `/plan` and `/learn`;
+  planning with approval is the harness orchestrator, and durable agent
+  knowledge is the memory store (#338).
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name

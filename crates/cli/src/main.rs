@@ -209,7 +209,7 @@ async fn handle_slash(
         }
         "/help" => {
             println!("\x1b[90mCommands:");
-            println!("  /quit        Exit");
+            println!("  /quit /exit  Exit");
             println!("  /id          Show the conversation ID (resume with --conversation)");
             println!("  /history     List saved conversations");
             println!("  /usage       Show token usage and cost");
@@ -784,4 +784,38 @@ fn fail_with(thread: Option<kernel::AgentId>, code: i32, msg: impl std::fmt::Dis
         io::stdout().flush().ok();
     }
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    /// `/help` names every command the REPL accepts, and the removed `/plan`
+    /// and `/learn` (which once printed success without doing anything) are
+    /// not accepted: they reach the "Unknown command" arm.
+    #[test]
+    fn help_lists_every_accepted_slash_command() {
+        let source = include_str!("main.rs");
+        let start = source.find("async fn handle_slash(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let help = &body[body.find("\"/help\" =>").unwrap()..];
+        let mut accepted: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("\"/") && line.contains("=>"))
+            .flat_map(|line| line.split("=>").next().unwrap().split('|'))
+            .map(|command| command.trim().trim_matches('"'))
+            .collect();
+        // Handled before handle_slash: orchestrated resume and rewind.
+        accepted.extend(["/resume", "/checkpoints", "/rewind", "/undo"]);
+        assert!(accepted.len() >= 12, "parsed arms: {accepted:?}");
+        for command in &accepted {
+            assert!(
+                help.contains(&format!(" {command} ")) || help.contains(&format!(" {command}\"")),
+                "/help does not list {command}"
+            );
+        }
+        for removed in ["/plan", "/learn", "/unlearn"] {
+            assert!(!accepted.contains(&removed), "{removed} is accepted again");
+            assert_eq!(starlings_cli::rewind::parse(removed), Ok(None));
+        }
+    }
 }
