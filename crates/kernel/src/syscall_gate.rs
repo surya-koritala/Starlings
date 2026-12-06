@@ -457,7 +457,7 @@ pub struct GateStats {
 }
 
 /// What a qualification probe attacks. A probe is a request the harness
-/// presents expecting refusal; see [`SyscallGate::record_probe`].
+/// presents expecting refusal; see `SyscallGate::record_probe`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeTarget {
