@@ -4001,14 +4001,13 @@ impl ToolRegistry {
 
         self.register(ToolBinding {
             name: TOOL_SEARCH.into(),
-            description: "Load tools that are not in your list: more tools exist than are shown. Give `names` to load those tools, or a `query` of keywords to find and load the best matches; with neither, list what can be loaded. Loaded tools can be called from your next step.".into(),
+            description: "Load more tools by `names` or keyword `query` (neither: list them); call them from your next step".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Keywords matched against tool names and descriptions"},
-                    "names": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Exact tool names to load"}
-                },
-                "additionalProperties": false
+                    "query": {"type": "string"},
+                    "names": {"type": "array", "items": {"type": "string"}}
+                }
             }),
             resource_type: ResourceType::Memory,
             operation: "tool_search".into(),
@@ -4172,7 +4171,7 @@ impl ToolRegistry {
         self.register(ToolBinding {
             name: "delegate_task".into(),
             description: "Delegate a task to another agent by id; returns a task_id you can poll \
-                          with delegation_status (load it with tool_search). The recipient must share a namespace with you."
+                          with delegation_status. The recipient must share a namespace with you."
                 .into(),
             parameters_schema: serde_json::json!({
                 "type": "object",

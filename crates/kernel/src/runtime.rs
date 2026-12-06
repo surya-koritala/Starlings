@@ -530,8 +530,8 @@ mod tests {
             source
                 .matches(concat!("Self::spawn_", "supervised("))
                 .count(),
-            4,
-            "expected exactly the four kernel background loops to be supervised"
+            5,
+            "expected exactly the five kernel background loops to be supervised"
         );
         assert_eq!(
             source.matches(concat!("tokio::", "spawn(")).count(),

@@ -51,7 +51,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `complete_delegation` | Mark a task delegated to you (by its task_id) as completed | ipc | none | none | no | yes |
 | `create_directory` | Create a directory (and parent directories if needed) | write | CAP_FILE_WRITE | none | no | no |
 | `create_file` | Create a new file with the given content | write | CAP_FILE_WRITE | none | no | no |
-| `delegate_task` | Delegate a task to another agent by id; returns a task_id you can poll with delegation_status (load it with tool_search) | ipc | none | none | no | yes |
+| `delegate_task` | Delegate a task to another agent by id; returns a task_id you can poll with delegation_status | ipc | none | none | no | yes |
 | `delegation_status` | Check a delegated task's status by task_id (pending/in_progress/completed/failed/unknown) | ipc | none | none | yes | no |
 | `delete_file` | Delete a file | delete | CAP_FILE_DELETE | user | no | yes |
 | `discover_agents` | List the other agents you can address (name, id, state) so you can send_agent_message or delegate_task to them by name or id | ipc | none | none | yes | yes |
@@ -88,7 +88,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `stat_path` | Read bounded file or directory metadata inside your workspace | read | none | none | yes | no |
 | `todo_read` | Read your todo list | read | none | none | yes | yes |
 | `todo_write` | Replace your todo list (your working plan) | write | CAP_FILE_WRITE | none | no | yes |
-| `tool_search` | Load tools that are not in your list: more tools exist than are shown | read | none | none | yes | yes |
+| `tool_search` | Load more tools by `names` or keyword `query` (neither: list them); call them from your next step | read | none | none | yes | yes |
 | `ui_act` | Act on the element with the given ref: press (its default action), set_value (replace its text; needs value), select, focus, expand or scroll | desktop | CAP_EXEC | none | no | no |
 | `ui_apps` | List the application windows you may control: window id, application, title, focus and size | desktop | CAP_EXEC | none | yes | no |
 | `ui_click_at` | Last resort: click at window-relative pixel coordinates in the focused window | desktop | CAP_EXEC | none | no | no |
@@ -297,8 +297,8 @@ a restart the model loads again. The result is
 `{loaded, tools:[{name, description}], not_found, note}`, or
 `{loaded: [], available:[{name, description}], note}` for a listing.
 `tool_search` is answered by the agent loop; called over the syscall wire it
-returns an error. `delegation_status` left the core set to make room for it
-(load it with `tool_search` after `delegate_task`).
+returns an error. `delegation_status` left the core set to make room for it:
+after `delegate_task`, the model loads it with `tool_search`.
 
 ## Asking the user
 
