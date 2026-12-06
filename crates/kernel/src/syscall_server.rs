@@ -13151,6 +13151,12 @@ memory = ["remember this"]
                 AccessLevel::System,
             ),
             (
+                Syscall::GetAgentCreationReceipt {
+                    agent_id: "00000000-0000-0000-0000-000000000001".into(),
+                },
+                AccessLevel::System,
+            ),
+            (
                 Syscall::ListAgentMutationFenceAudit {
                     agent_id: None,
                     limit: 10,
