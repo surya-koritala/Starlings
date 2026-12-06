@@ -24,6 +24,8 @@ SUPPORTED_VERSIONS = (1, 2)
 V2_ONLY_OPERATIONS = {
     "approval_rule_revoke",
     "approval_rules_list",
+    "submit_signed_authority_command",
+    "get_authority_principal_registry",
     "abort_cluster_member_certificate_rollout",
     "cancel_request",
     "claim_cluster_agent_ownership",
@@ -34,6 +36,7 @@ V2_ONLY_OPERATIONS = {
     "get_cluster_agent_ownership",
     "get_cluster_membership",
     "get_agent_mutation_fence",
+    "get_agent_creation_receipt",
     "install_agent_mutation_fence",
     "issue_cluster_join_challenge",
     "list_cluster_agent_ownerships",

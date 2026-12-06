@@ -48,12 +48,20 @@ pub use conversation::{
 };
 pub use kernel::auth::{ApiKeyDescriptor, IssuedApiKey, Role, Tenant, User};
 pub use kernel::cloning::CloneResult;
+pub use kernel::cluster_consensus::{AuthorityCommand, AuthorityResponse};
 pub use kernel::cluster_control::{
     AgentMutationFence, AgentMutationFenceAudit, AgentMutationFenceState, ClusterAgentOwnership,
     ClusterAgentOwnershipAudit, ClusterCertificateRollout, ClusterCertificateRolloutAudit,
     ClusterCertificateRolloutPhase, ClusterJoinChallenge, ClusterMember, ClusterMemberRegistration,
     ClusterMemberState, ClusterMembershipAudit, ClusterMembershipSnapshot, ClusterOwnershipState,
     NodeAvailability, NodeControlAudit, NodeControlStatus, NodeIdentity, NodeProfile,
+};
+pub use kernel::cluster_identity::{
+    agent_creation_sha256, AgentCreationReceipt, AgentIdentityState, ClusterAgentIdentity,
+};
+pub use kernel::cluster_principal::{
+    sign_authority_principal, AuthorityCommandClass, AuthorityPrincipal, AuthorityPrincipalKind,
+    AuthorityPrincipalProof, PrincipalProofError,
 };
 /// Environment lookups that still honour the pre-rename `AGENTOS_*` /
 /// `AGENT_SERVER_*` names, with a one-time deprecation warning.
@@ -155,9 +163,9 @@ pub mod parity;
 pub mod patterns;
 
 pub use cluster::{
-    ClusterClient, ClusterMaintenanceConfig, ClusterMaintenanceStatus, ClusterReconciliationReport,
-    NodeHandle, PlacedAgent, Placement, PlacementConstraints, DEFAULT_OWNERSHIP_LEASE_SECONDS,
-    DEFAULT_OWNERSHIP_RENEW_INTERVAL,
+    AuthoritySigner, ClusterAdmissionOperationIds, ClusterClient, ClusterMaintenanceConfig,
+    ClusterMaintenanceStatus, ClusterReconciliationReport, NodeHandle, PlacedAgent, Placement,
+    PlacementConstraints, DEFAULT_OWNERSHIP_LEASE_SECONDS, DEFAULT_OWNERSHIP_RENEW_INTERVAL,
 };
 pub use patterns::{
     Decision, DirectiveReasoner, FnPlanner, PlanRun, Planner, PlannerExecutor, ReActLoop,
@@ -546,6 +554,9 @@ pub struct NodeLoad {
     pub llm_requests_in_flight: usize,
     pub llm_requests_waiting: usize,
     pub llm_core_capacity: usize,
+    /// Destination authority contract the node enforces; `None` on a
+    /// standalone node or an older server.
+    pub destination_authority: Option<kernel::config::DestinationAuthorityMode>,
 }
 
 /// Signed response to a discovery nonce.
@@ -734,6 +745,7 @@ impl KernelClient {
     ) -> Result<String, SdkError> {
         self.create_agent_request(None, name, task, provider, profile, priority)
             .await
+            .map(|(id, _)| id)
     }
 
     /// Create an agent using an authority-reserved UUID and its exact
@@ -749,6 +761,40 @@ impl KernelClient {
     ) -> Result<String, SdkError> {
         self.create_agent_request(Some(reservation), name, task, provider, profile, priority)
             .await
+            .map(|(id, _)| id)
+    }
+
+    /// Create an authority-reserved agent and return the destination-signed
+    /// creation receipt a replicated destination issues after verifying the
+    /// committed identity. An exact retry returns the same receipt.
+    pub async fn create_reserved_agent(
+        &mut self,
+        reservation: ReservedAgentIdentity,
+        name: impl Into<String>,
+        task: impl Into<String>,
+        provider: Option<String>,
+        profile: Option<String>,
+        priority: Option<u8>,
+    ) -> Result<(String, Option<AgentCreationReceipt>), SdkError> {
+        self.create_agent_request(Some(reservation), name, task, provider, profile, priority)
+            .await
+    }
+
+    /// Ask a destination to re-sign the creation receipt of a local agent
+    /// that exactly matches its committed identity.
+    pub async fn agent_creation_receipt(
+        &mut self,
+        agent_id: impl Into<String>,
+    ) -> Result<AgentCreationReceipt, SdkError> {
+        match self
+            .call(Syscall::GetAgentCreationReceipt {
+                agent_id: agent_id.into(),
+            })
+            .await?
+        {
+            SyscallReply::AgentCreationReceipt { receipt } => Ok(receipt),
+            other => Err(unexpected("AgentCreationReceipt", &other)),
+        }
     }
 
     async fn create_agent_request(
@@ -759,7 +805,7 @@ impl KernelClient {
         provider: Option<String>,
         profile: Option<String>,
         priority: Option<u8>,
-    ) -> Result<String, SdkError> {
+    ) -> Result<(String, Option<AgentCreationReceipt>), SdkError> {
         let (agent_id, ownership_proof) = reservation
             .map(|reservation| {
                 (
@@ -778,7 +824,10 @@ impl KernelClient {
             priority: priority.unwrap_or(3),
         };
         match self.call(call).await? {
-            SyscallReply::AgentCreated { id } => Ok(id),
+            SyscallReply::AgentCreated {
+                id,
+                creation_receipt,
+            } => Ok((id, creation_receipt)),
             other => Err(unexpected("AgentCreated", &other)),
         }
     }
@@ -2059,6 +2108,7 @@ impl KernelClient {
                 llm_requests_in_flight,
                 llm_requests_waiting,
                 llm_core_capacity,
+                destination_authority,
             } => Ok(NodeLoad {
                 control,
                 agent_count,
@@ -2073,6 +2123,7 @@ impl KernelClient {
                 llm_requests_in_flight,
                 llm_requests_waiting,
                 llm_core_capacity,
+                destination_authority,
             }),
             other => Err(unexpected("NodeInfo", &other)),
         }
@@ -2112,6 +2163,7 @@ impl KernelClient {
     ) -> Result<NodeControlStatus, SdkError> {
         match self
             .call(Syscall::SetNodeAvailability {
+                operation_id: None,
                 availability,
                 expected_generation,
                 reason: reason.into(),
@@ -2131,6 +2183,7 @@ impl KernelClient {
     ) -> Result<NodeControlStatus, SdkError> {
         match self
             .call(Syscall::SetNodeProfile {
+                operation_id: None,
                 profile,
                 expected_generation,
                 reason: reason.into(),
@@ -2149,6 +2202,50 @@ impl KernelClient {
         match self.call(Syscall::ListNodeControlAudit { limit }).await? {
             SyscallReply::NodeControlAudit { entries } => Ok(entries),
             other => Err(unexpected("NodeControlAudit", &other)),
+        }
+    }
+
+    /// Replace availability with a caller-retained durable operation UUID.
+    pub async fn set_node_availability_with_operation_id(
+        &mut self,
+        operation_id: impl Into<String>,
+        availability: NodeAvailability,
+        expected_generation: u64,
+        reason: impl Into<String>,
+    ) -> Result<NodeControlStatus, SdkError> {
+        match self
+            .call(Syscall::SetNodeAvailability {
+                operation_id: Some(operation_id.into()),
+                availability,
+                expected_generation,
+                reason: reason.into(),
+            })
+            .await?
+        {
+            SyscallReply::NodeControlUpdated { control } => Ok(control),
+            other => Err(unexpected("NodeControlUpdated", &other)),
+        }
+    }
+
+    /// Replace placement metadata with a caller-retained durable operation UUID.
+    pub async fn set_node_profile_with_operation_id(
+        &mut self,
+        operation_id: impl Into<String>,
+        profile: NodeProfile,
+        expected_generation: u64,
+        reason: impl Into<String>,
+    ) -> Result<NodeControlStatus, SdkError> {
+        match self
+            .call(Syscall::SetNodeProfile {
+                operation_id: Some(operation_id.into()),
+                profile,
+                expected_generation,
+                reason: reason.into(),
+            })
+            .await?
+        {
+            SyscallReply::NodeControlUpdated { control } => Ok(control),
+            other => Err(unexpected("NodeControlUpdated", &other)),
         }
     }
 
@@ -2413,6 +2510,68 @@ impl KernelClient {
         }
     }
 
+    /// Submit a caller-signed command. The caller retains its own private key;
+    /// this method never creates a proof from a transport/API credential.
+    pub async fn submit_authority_command_with_signer(
+        &mut self,
+        command: AuthorityCommand,
+        cluster_id: &str,
+        principal_id: &str,
+        principal_generation: u64,
+        sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, PrincipalProofError>,
+    ) -> Result<AuthorityResponse, SdkError> {
+        let signed = sign_authority_principal(
+            command,
+            cluster_id,
+            principal_id,
+            principal_generation,
+            chrono::Utc::now(),
+            sign,
+        )
+        .map_err(|error| SdkError::Configuration(error.to_string()))?;
+        self.submit_signed_authority_command(signed).await
+    }
+
+    /// Submit an independently signed envelope without a token-only fallback.
+    pub async fn submit_signed_authority_command(
+        &mut self,
+        command: AuthorityCommand,
+    ) -> Result<AuthorityResponse, SdkError> {
+        if !matches!(command, AuthorityCommand::Authorized { .. }) {
+            return Err(SdkError::Configuration(
+                PrincipalProofError::Missing.to_string(),
+            ));
+        }
+        let protocol = self.hello().await?;
+        if !protocol
+            .features
+            .iter()
+            .any(|feature| feature == "cluster_principal_auth")
+        {
+            return Err(SdkError::Configuration(
+                "server does not support independent cluster principal proof".into(),
+            ));
+        }
+        match self
+            .call(Syscall::SubmitSignedAuthorityCommand {
+                command: Box::new(command),
+            })
+            .await?
+        {
+            SyscallReply::AuthorityCommandCommitted { response } => Ok(response),
+            other => Err(unexpected("AuthorityCommandCommitted", &other)),
+        }
+    }
+
+    pub async fn authority_principal_registry(
+        &mut self,
+    ) -> Result<Vec<AuthorityPrincipal>, SdkError> {
+        match self.call(Syscall::GetAuthorityPrincipalRegistry).await? {
+            SyscallReply::AuthorityPrincipalRegistry { principals } => Ok(principals),
+            other => Err(unexpected("AuthorityPrincipalRegistry", &other)),
+        }
+    }
+
     pub async fn cluster_membership_audit(
         &mut self,
         limit: usize,
@@ -2660,6 +2819,8 @@ impl KernelClient {
     ) -> Result<AgentMutationFence, SdkError> {
         match self
             .call(Syscall::InstallAgentMutationFence {
+                operation_id: None,
+                authority_mode: None,
                 agent_id: agent_id.into(),
                 cluster_id: cluster_id.into(),
                 owner_node_id: owner_node_id.into(),
@@ -2690,6 +2851,8 @@ impl KernelClient {
     ) -> Result<AgentMutationFence, SdkError> {
         match self
             .call(Syscall::RetireAgentMutationFence {
+                operation_id: None,
+                authority_mode: None,
                 agent_id: agent_id.into(),
                 cluster_id: cluster_id.into(),
                 owner_node_id: owner_node_id.into(),
@@ -2717,6 +2880,102 @@ impl KernelClient {
             .await?
         {
             SyscallReply::AgentMutationFence { fence } => Ok(fence),
+            other => Err(unexpected("AgentMutationFence", &other)),
+        }
+    }
+
+    /// Install under the online quorum destination contract. A server that
+    /// does not advertise the contract is refused before the request, because
+    /// an older destination would ignore the mode and admit the fence locally.
+    pub async fn install_agent_mutation_fence_online(
+        &mut self,
+        agent_id: impl Into<String>,
+        proof: AgentMutationFenceProof,
+        reason: impl Into<String>,
+    ) -> Result<AgentMutationFence, SdkError> {
+        if !self
+            .hello()
+            .await?
+            .features
+            .iter()
+            .any(|feature| feature == "destination_authority_online_quorum")
+        {
+            return Err(SdkError::Configuration(
+                "destination does not support the online_quorum authority contract".into(),
+            ));
+        }
+        match self
+            .call(Syscall::InstallAgentMutationFence {
+                operation_id: None,
+                authority_mode: Some(kernel::config::DestinationAuthorityMode::OnlineQuorum),
+                agent_id: agent_id.into(),
+                cluster_id: proof.cluster_id,
+                owner_node_id: proof.owner_node_id,
+                authority_term: proof.authority_term,
+                authority_generation: proof.authority_generation,
+                fencing_token: proof.fencing_token,
+                proof_expires_at: proof.proof_expires_at,
+                reason: reason.into(),
+            })
+            .await?
+        {
+            SyscallReply::AgentMutationFence { fence: Some(fence) } => Ok(fence),
+            other => Err(unexpected("AgentMutationFence", &other)),
+        }
+    }
+
+    /// Install an exact destination proof with a durable local operation UUID.
+    pub async fn install_agent_mutation_fence_with_operation_id(
+        &mut self,
+        operation_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        proof: AgentMutationFenceProof,
+        reason: impl Into<String>,
+    ) -> Result<AgentMutationFence, SdkError> {
+        match self
+            .call(Syscall::InstallAgentMutationFence {
+                operation_id: Some(operation_id.into()),
+                authority_mode: None,
+                agent_id: agent_id.into(),
+                cluster_id: proof.cluster_id,
+                owner_node_id: proof.owner_node_id,
+                authority_term: proof.authority_term,
+                authority_generation: proof.authority_generation,
+                fencing_token: proof.fencing_token,
+                proof_expires_at: proof.proof_expires_at,
+                reason: reason.into(),
+            })
+            .await?
+        {
+            SyscallReply::AgentMutationFence { fence: Some(fence) } => Ok(fence),
+            other => Err(unexpected("AgentMutationFence", &other)),
+        }
+    }
+
+    /// Retire an exact destination proof with a durable local operation UUID.
+    pub async fn retire_agent_mutation_fence_with_operation_id(
+        &mut self,
+        operation_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        proof: AgentMutationFenceProof,
+        reason: impl Into<String>,
+    ) -> Result<AgentMutationFence, SdkError> {
+        match self
+            .call(Syscall::RetireAgentMutationFence {
+                operation_id: Some(operation_id.into()),
+                authority_mode: None,
+                agent_id: agent_id.into(),
+                cluster_id: proof.cluster_id,
+                owner_node_id: proof.owner_node_id,
+                authority_term: proof.authority_term,
+                authority_generation: proof.authority_generation,
+                fencing_token: proof.fencing_token,
+                proof_expires_at: proof.proof_expires_at,
+                reason: reason.into(),
+            })
+            .await?
+        {
+            SyscallReply::AgentMutationFence { fence: Some(fence) } => Ok(fence),
             other => Err(unexpected("AgentMutationFence", &other)),
         }
     }
@@ -3724,7 +3983,7 @@ impl KernelClient {
             manifest_toml: manifest_toml.into(),
         };
         match self.call(call).await? {
-            SyscallReply::AgentCreated { id } => Ok(id),
+            SyscallReply::AgentCreated { id, .. } => Ok(id),
             other => Err(unexpected("AgentCreated", &other)),
         }
     }
@@ -3937,7 +4196,7 @@ impl KernelClient {
             .call(Syscall::RunInstalledPackage { name: name.into() })
             .await?
         {
-            SyscallReply::AgentCreated { id } => Ok(id),
+            SyscallReply::AgentCreated { id, .. } => Ok(id),
             other => Err(unexpected("AgentCreated", &other)),
         }
     }

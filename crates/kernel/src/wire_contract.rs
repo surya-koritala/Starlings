@@ -22,6 +22,9 @@ pub const WIRE_FEATURES: &[&str] = &[
     "agent_gate_statistics",
     "provider_model_discovery",
     "authorized_cluster_membership",
+    "cluster_principal_auth",
+    "destination_authority_online_quorum",
+    crate::cluster_operation_receipts::FEATURE,
     "bounded_certificate_rollout",
     "cluster_ownership_leases",
     "backup_retention",
@@ -702,6 +705,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "set_node_availability",
         fields: &[
+            Field::optional("operation_id", S),
             Field::required("availability", S),
             Field::required("expected_generation", I),
             Field::required("reason", S),
@@ -710,6 +714,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "set_node_profile",
         fields: &[
+            Field::optional("operation_id", S),
             Field::required("profile", O),
             Field::required("expected_generation", I),
             Field::required("reason", S),
@@ -725,6 +730,14 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::optional("operation_id", S),
             Field::required("ttl_seconds", I),
         ],
+    },
+    Variant {
+        tag: "submit_signed_authority_command",
+        fields: &[Field::required("command", O)],
+    },
+    Variant {
+        tag: "get_authority_principal_registry",
+        fields: &[],
     },
     Variant {
         tag: "register_cluster_member",
@@ -843,6 +856,8 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "install_agent_mutation_fence",
         fields: &[
+            Field::optional("operation_id", S),
+            Field::optional("authority_mode", S),
             Field::required("agent_id", S),
             Field::required("cluster_id", S),
             Field::required("owner_node_id", S),
@@ -856,6 +871,8 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "retire_agent_mutation_fence",
         fields: &[
+            Field::optional("operation_id", S),
+            Field::optional("authority_mode", S),
             Field::required("agent_id", S),
             Field::required("cluster_id", S),
             Field::required("owner_node_id", S),
@@ -865,6 +882,10 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::required("proof_expires_at", S),
             Field::required("reason", S),
         ],
+    },
+    Variant {
+        tag: "get_agent_creation_receipt",
+        fields: &[Field::required("agent_id", S)],
     },
     Variant {
         tag: "get_agent_mutation_fence",
@@ -1176,6 +1197,8 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                     variant.tag,
                     "send_message_stream"
                         | "list_provider_models"
+                        | "submit_signed_authority_command"
+                        | "get_authority_principal_registry"
                         | "cancel_request"
                         | "enforce_storage_backup_retention"
                         | "storage_backup_status"
@@ -1207,6 +1230,7 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                         | "install_agent_mutation_fence"
                         | "retire_agent_mutation_fence"
                         | "get_agent_mutation_fence"
+                        | "get_agent_creation_receipt"
                         | "list_agent_mutation_fence_audit"
                         | "fenced_agent_mutation"
                         | "qualification_probe"
@@ -1264,8 +1288,19 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                     ("signature_hex", JsonKind::String) => Value::String("00".into()),
                     ("availability", JsonKind::String) => Value::String("active".into()),
                     ("state", JsonKind::String) => Value::String("left".into()),
+                    ("authority_mode", JsonKind::String) => Value::String("online_quorum".into()),
                     ("kind", JsonKind::String) => Value::String("tools".into()),
                     ("request", JsonKind::Object) => serde_json::json!({"path":if variant.tag == "vfs_open_at" { "file.bin" } else { "/workspace/file.bin" },"kind":"file","rights":["read","stat"],"allow_missing":false}),
+                    ("command", JsonKind::Object) => serde_json::json!({"Authorized": {
+                        "command": {"IssueJoinChallenge": {
+                            "operation_id":"00000000-0000-0000-0000-000000000006", "challenge_hex":"00", "ttl_seconds":5,
+                            "proposed_at":"2026-01-01T00:00:00Z"
+                        }},
+                        "principal_proof": {"version":1,"cluster_id":"00000000-0000-0000-0000-000000000005",
+                            "principal_id":"00000000-0000-0000-0000-000000000007", "principal_generation":1,
+                            "operation_id":"00000000-0000-0000-0000-000000000006", "command_sha256":"00".repeat(32),
+                            "issued_at":"2026-01-01T00:00:00Z", "expires_at":"2026-01-01T00:00:30Z", "signature_hex":"00".repeat(64)}
+                    }}),
                     ("registration", JsonKind::Object) => serde_json::json!({
                         "node_id": "00000000-0000-0000-0000-000000000004",
                         "fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1381,7 +1416,14 @@ const REPLY_VARIANTS: &[Variant] = &[
     },
     Variant {
         tag: "agent_created",
-        fields: &[Field::required("id", S)],
+        fields: &[
+            Field::required("id", S),
+            Field::optional("creation_receipt", O),
+        ],
+    },
+    Variant {
+        tag: "agent_creation_receipt",
+        fields: &[Field::required("receipt", O)],
     },
     Variant {
         tag: "agent_cloned",
@@ -1650,6 +1692,14 @@ const REPLY_VARIANTS: &[Variant] = &[
     Variant {
         tag: "cluster_join_challenge",
         fields: &[Field::required("challenge", O)],
+    },
+    Variant {
+        tag: "authority_command_committed",
+        fields: &[Field::required("response", O)],
+    },
+    Variant {
+        tag: "authority_principal_registry",
+        fields: &[Field::required("principals", A)],
     },
     Variant {
         tag: "cluster_member_updated",
@@ -2390,7 +2440,7 @@ mod tests {
             }
         }
         assert_eq!(conformance_request_fixtures(1).unwrap().len(), 100);
-        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 154);
+        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 158);
         assert!(conformance_request_fixtures(0).is_err());
         assert!(conformance_request_fixtures(PROTOCOL_VERSION + 1).is_err());
     }

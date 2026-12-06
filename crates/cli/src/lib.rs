@@ -10,6 +10,8 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 
 /// `starlings acp`: an Agent Client Protocol agent over stdio.
 pub mod acp;
+/// `starlingsctl cluster ...`: kernel-backed cluster administration.
+pub mod cluster;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
 /// Model and capability listing for the configured provider.
@@ -59,6 +61,11 @@ impl OperatorClient {
     /// Rotate the authenticated credential without rebuilding the client.
     pub async fn rotate_auth(&mut self, token: impl Into<String>) -> Result<(), SdkError> {
         self.inner.authenticate(token).await
+    }
+
+    /// Close the owned SDK connection through its bounded graceful handshake.
+    pub async fn close(self) -> Result<(), SdkError> {
+        self.inner.close().await
     }
 }
 

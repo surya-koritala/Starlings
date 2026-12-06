@@ -120,6 +120,29 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   protocol-2 `qualification_probe` operation, which a server refuses unless
   started with `STARLINGS_SERVER_QUALIFICATION_PROBES=1`; a probed `call_tool`
   is decided by the gate's dry run and never executes.
+- Cluster authority (default-off `[cluster_raft]`): external membership and
+  ownership writes now need an enrolled operator or tenant principal's
+  Ed25519 signature in addition to the node delegation
+  (`submit_signed_authority_command`, `get_authority_principal_registry`);
+  principals are enrolled and revoked by quorum and seeded by
+  `authority_genesis_principals`. Token-only quorum mutations fail closed.
+  Operator cluster writes accept a caller-stable `operation_id` with a durable
+  local receipt (schema 16); schema 17 records minimum reader 17.
+- `starlingsctl cluster`: join, members, member-state, node availability and
+  profile, certificate prepare/activate/abort/finalize, ownerships and fence
+  install/retire/show; reconfiguration, drain/upgrade/remove and migration
+  verbs exit non-zero until their backends exist (#306, #310, #314).
+- Managed agent identity is quorum-allocated in replicated mode: a signed
+  reservation binds UUID, tenant, principal and creation digest; the
+  destination verifies it before creating and returns a signed creation
+  receipt (`agent_created.creation_receipt`, `get_agent_creation_receipt`);
+  aborted and retired identities are tombstones. SDK `AuthoritySigner`,
+  `ClusterClient::reconcile_agent_identity`.
+- Destination authority is an explicit online-only contract:
+  `[cluster_raft] destination_authority = "online_quorum"` is required,
+  reported by `node_info`, and fence requests carrying
+  `authority_mode = "online_quorum"` are refused by standalone nodes. Fence
+  installation also binds identity, tenant and the authorizing principal.
 
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead

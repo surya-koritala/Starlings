@@ -20,10 +20,12 @@ use std::{
 };
 
 use crate::{
-    AgentMutationFence, AgentMutationFenceProof, AgentMutationFenceState, AgentSummary,
-    ClusterAgentOwnership, ClusterMember, ClusterMemberRegistration, ClusterMemberState,
-    ClusterMembershipSnapshot, ClusterOwnershipState, KernelClient, MessageResult,
-    MessageStreamEvent, NodeAvailability, NodeLoad, ReservedAgentIdentity, SdkError, WireErrorCode,
+    agent_creation_sha256, AgentIdentityState, AgentMutationFence, AgentMutationFenceProof,
+    AgentMutationFenceState, AgentSummary, AuthorityCommand, AuthorityResponse,
+    ClusterAgentIdentity, ClusterAgentOwnership, ClusterMember, ClusterMemberRegistration,
+    ClusterMemberState, ClusterMembershipSnapshot, ClusterOwnershipState, KernelClient,
+    MessageResult, MessageStreamEvent, NodeAvailability, NodeLoad, ReservedAgentIdentity, SdkError,
+    WireErrorCode,
 };
 
 /// Initial authority lease used when a discovered cluster places an agent.
@@ -32,6 +34,37 @@ use crate::{
 /// explicitly or through an opt-in maintenance constructor.
 pub const DEFAULT_OWNERSHIP_LEASE_SECONDS: u64 = 30;
 pub const DEFAULT_OWNERSHIP_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Caller-retained operation identities for challenged membership mutations.
+/// A configured replicated authority records receipts for these UUIDs. Legacy
+/// local authority mode does not provide replicated receipt replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterAdmissionOperationIds {
+    pub challenge: uuid::Uuid,
+    pub mutation: uuid::Uuid,
+}
+
+impl Default for ClusterAdmissionOperationIds {
+    fn default() -> Self {
+        Self {
+            challenge: uuid::Uuid::new_v4(),
+            mutation: uuid::Uuid::new_v4(),
+        }
+    }
+}
+
+impl ClusterAdmissionOperationIds {
+    fn validate(self) -> Result<(), SdkError> {
+        if self.challenge == self.mutation {
+            return Err(SdkError::Wire {
+                code: WireErrorCode::InvalidArgument,
+                message: "cluster challenge and mutation require distinct operation UUIDs".into(),
+                retryable: false,
+            });
+        }
+        Ok(())
+    }
+}
 
 /// One kernel node in the cluster: its stable id, transport address, and client.
 pub struct NodeHandle {
@@ -152,6 +185,91 @@ struct ClusterAuthority {
     cluster_id: String,
     lease_ttl_seconds: u64,
     maintenance: Option<AutomaticMaintenance>,
+    signer: Option<AuthoritySigner>,
+    actor: Option<String>,
+}
+
+type SignFn = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+/// Caller-owned principal key for replicated identity and lease commands.
+/// The SDK never derives it from an API credential or a node identity.
+#[derive(Clone)]
+pub struct AuthoritySigner {
+    principal_id: String,
+    generation: u64,
+    tenant_id: Option<String>,
+    sign: SignFn,
+}
+
+impl AuthoritySigner {
+    /// `tenant_id` is the identity scope new agents are reserved into; it
+    /// must be the destination connection's tenant (`None` for system).
+    pub fn new(
+        principal_id: impl Into<String>,
+        generation: u64,
+        tenant_id: Option<String>,
+        sign: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            principal_id: principal_id.into(),
+            generation,
+            tenant_id,
+            sign: Arc::new(sign),
+        }
+    }
+}
+
+const IDENTITY_RESERVATION_REASON: &str = "cluster client identity reservation";
+
+impl ClusterAuthority {
+    async fn submit(&mut self, command: AuthorityCommand) -> Result<AuthorityResponse, SdkError> {
+        let signer = self.signer.clone().ok_or_else(|| {
+            SdkError::Configuration("replicated authority commands require a signer".into())
+        })?;
+        self.client
+            .submit_authority_command_with_signer(
+                command,
+                &self.cluster_id,
+                &signer.principal_id,
+                signer.generation,
+                |payload| Ok((signer.sign)(payload)),
+            )
+            .await
+    }
+
+    /// The forwarding node's system actor, bound by its delegation.
+    async fn actor(&mut self) -> Result<String, SdkError> {
+        if self.actor.is_none() {
+            let identity = self
+                .client
+                .node_info()
+                .await?
+                .control
+                .ok_or_else(|| {
+                    SdkError::Configuration("authority lacks a durable node identity".into())
+                })?
+                .identity;
+            self.actor = Some(format!("system-node:{}", identity.node_id));
+        }
+        Ok(self.actor.clone().expect("cached authority actor"))
+    }
+
+    async fn identity_command(
+        &mut self,
+        agent_id: &str,
+        command: AuthorityCommand,
+    ) -> Result<(ClusterAgentIdentity, Option<ClusterAgentOwnership>), SdkError> {
+        match self.submit(command).await? {
+            AuthorityResponse::AgentIdentityUpdated {
+                identity,
+                ownership,
+                ..
+            } if identity.agent_id == agent_id => Ok((identity, ownership)),
+            other => Err(route_conflict(format!(
+                "unexpected identity response for {agent_id}: {other:?}"
+            ))),
+        }
+    }
 }
 
 struct AutomaticMaintenance {
@@ -195,8 +313,32 @@ impl ClusterClient {
         expected_generation: Option<u64>,
         reason: impl Into<String>,
     ) -> Result<ClusterMember, SdkError> {
+        Self::admit_node_with_operation_ids(
+            authority,
+            node,
+            endpoint,
+            expected_generation,
+            reason,
+            ClusterAdmissionOperationIds::default(),
+        )
+        .await
+    }
+
+    /// Admit a node with explicit, distinct challenge and mutation operation IDs.
+    /// The challenged identity check is identical to [`Self::admit_node`].
+    pub async fn admit_node_with_operation_ids(
+        authority: &mut KernelClient,
+        node: &mut KernelClient,
+        endpoint: impl Into<String>,
+        expected_generation: Option<u64>,
+        reason: impl Into<String>,
+        operation_ids: ClusterAdmissionOperationIds,
+    ) -> Result<ClusterMember, SdkError> {
+        operation_ids.validate()?;
         let endpoint = endpoint.into();
-        let challenge = authority.issue_cluster_join_challenge(30).await?;
+        let challenge = authority
+            .issue_cluster_join_challenge_with_operation_id(operation_ids.challenge.to_string(), 30)
+            .await?;
         let load = node.node_info().await?;
         let control = load.control.ok_or_else(|| {
             SdkError::Kernel("cluster membership requires durable node identity support".into())
@@ -232,7 +374,8 @@ impl ClusterClient {
             });
         }
         authority
-            .register_cluster_member(
+            .register_cluster_member_with_operation_id(
+                operation_ids.mutation.to_string(),
                 registration,
                 challenge.challenge_hex,
                 proof.signature_hex,
@@ -258,7 +401,37 @@ impl ClusterClient {
         minimum_overlap_seconds: u64,
         reason: impl Into<String>,
     ) -> Result<(ClusterMember, crate::ClusterCertificateRollout), SdkError> {
-        let challenge = authority.issue_cluster_join_challenge(30).await?;
+        Self::prepare_node_certificate_rollout_with_operation_ids(
+            authority,
+            node,
+            endpoint,
+            next_tls_server_certificate_fingerprint,
+            expected_generation,
+            prepare_ttl_seconds,
+            minimum_overlap_seconds,
+            reason,
+            ClusterAdmissionOperationIds::default(),
+        )
+        .await
+    }
+
+    /// Stage a certificate with caller-retained challenge and mutation IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_node_certificate_rollout_with_operation_ids(
+        authority: &mut KernelClient,
+        node: &mut KernelClient,
+        endpoint: impl Into<String>,
+        next_tls_server_certificate_fingerprint: impl Into<String>,
+        expected_generation: u64,
+        prepare_ttl_seconds: u64,
+        minimum_overlap_seconds: u64,
+        reason: impl Into<String>,
+        operation_ids: ClusterAdmissionOperationIds,
+    ) -> Result<(ClusterMember, crate::ClusterCertificateRollout), SdkError> {
+        operation_ids.validate()?;
+        let challenge = authority
+            .issue_cluster_join_challenge_with_operation_id(operation_ids.challenge.to_string(), 30)
+            .await?;
         let load = node.node_info().await?;
         let control = load.control.ok_or_else(|| {
             SdkError::Kernel("certificate rollout requires durable node identity support".into())
@@ -294,7 +467,8 @@ impl ClusterClient {
             });
         }
         authority
-            .prepare_cluster_member_certificate_rollout(
+            .prepare_cluster_member_certificate_rollout_with_operation_id(
+                operation_ids.mutation.to_string(),
                 registration,
                 challenge.challenge_hex,
                 proof.signature_hex,
@@ -373,6 +547,8 @@ impl ClusterClient {
             cluster_id: confirmed.cluster_id,
             lease_ttl_seconds: DEFAULT_OWNERSHIP_LEASE_SECONDS,
             maintenance: None,
+            signer: None,
+            actor: None,
         });
         cluster.rebuild_owners().await?;
         Ok(cluster)
@@ -428,6 +604,8 @@ impl ClusterClient {
             cluster_id: confirmed.cluster_id,
             lease_ttl_seconds: DEFAULT_OWNERSHIP_LEASE_SECONDS,
             maintenance: None,
+            signer: None,
+            actor: None,
         });
         cluster.rebuild_owners().await?;
         Ok(cluster)
@@ -795,6 +973,277 @@ impl ClusterClient {
         }
     }
 
+    /// Use a caller-owned principal for replicated authority writes. With a
+    /// signer, managed creation allocates a quorum-committed immutable
+    /// identity and publishes the destination's signed creation receipt.
+    pub fn set_authority_signer(&mut self, signer: AuthoritySigner) -> Result<(), SdkError> {
+        let authority = self.authority.as_mut().ok_or_else(|| {
+            SdkError::Configuration("an authority signer requires a discovered cluster".into())
+        })?;
+        authority.signer = Some(signer);
+        Ok(())
+    }
+
+    /// Reserve, create and publish one agent identity. A failure after the
+    /// reservation leaves a reconcilable identity, never a reused UUID.
+    async fn create_identity_agent(
+        &mut self,
+        idx: usize,
+        name: String,
+        task: String,
+        provider: String,
+        profile: String,
+        priority: u8,
+    ) -> Result<(String, AgentMutationFenceProof), SdkError> {
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let node_id = self.nodes[idx].id.clone();
+        let authority = self
+            .authority
+            .as_mut()
+            .expect("signed creation retains authority");
+        let tenant = authority
+            .signer
+            .as_ref()
+            .and_then(|signer| signer.tenant_id.clone());
+        let actor = authority.actor().await?;
+        let reservation = AuthorityCommand::ReserveAgentIdentity {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            agent_id: agent_id.clone(),
+            tenant_id: tenant.clone(),
+            creation_sha256: agent_creation_sha256(
+                tenant.as_deref(),
+                &name,
+                &task,
+                &provider,
+                &profile,
+                priority,
+            ),
+            owner_node_id: node_id.clone(),
+            ttl_seconds: authority.lease_ttl_seconds,
+            actor: actor.clone(),
+            reason: IDENTITY_RESERVATION_REASON.into(),
+            proposed_at: chrono::Utc::now(),
+        };
+        let (_, ownership) = authority
+            .identity_command(&agent_id, reservation)
+            .await
+            .map_err(|source| {
+                route_publication_error(&agent_id, "authority identity reservation", source)
+            })?;
+        let ownership = ownership
+            .ok_or_else(|| route_conflict(format!("reservation {agent_id} returned no lease")))?;
+        let proof = ownership_proof(&authority.cluster_id, &ownership);
+        let fence = self.nodes[idx]
+            .client
+            .install_agent_mutation_fence_online(
+                &agent_id,
+                proof.clone(),
+                IDENTITY_RESERVATION_REASON,
+            )
+            .await
+            .map_err(|source| {
+                route_publication_error(
+                    &agent_id,
+                    "destination reservation fence installation",
+                    source,
+                )
+            })?;
+        validate_destination_fence(&agent_id, &proof, &fence).map_err(|source| {
+            route_publication_error(
+                &agent_id,
+                "destination reservation fence verification",
+                source,
+            )
+        })?;
+        let (created, receipt) = self.nodes[idx]
+            .client
+            .create_reserved_agent(
+                ReservedAgentIdentity {
+                    agent_id: agent_id.clone(),
+                    ownership_proof: proof.clone(),
+                },
+                name,
+                task,
+                Some(provider),
+                Some(profile),
+                Some(priority),
+            )
+            .await
+            .map_err(|source| {
+                route_publication_error(&agent_id, "destination agent creation", source)
+            })?;
+        let receipt = match receipt {
+            Some(receipt) if created == agent_id => receipt,
+            _ => {
+                return Err(route_publication_error(
+                    &agent_id,
+                    "destination creation receipt",
+                    route_conflict(format!(
+                        "destination {node_id} did not return a receipt for the reserved identity"
+                    )),
+                ))
+            }
+        };
+        self.publish_identity(&agent_id, receipt).await?;
+        Ok((agent_id, proof))
+    }
+
+    async fn publish_identity(
+        &mut self,
+        agent_id: &str,
+        receipt: crate::AgentCreationReceipt,
+    ) -> Result<(), SdkError> {
+        let authority = self
+            .authority
+            .as_mut()
+            .expect("identity publication retains authority");
+        let actor = authority.actor().await?;
+        let (identity, _) = authority
+            .identity_command(
+                agent_id,
+                AuthorityCommand::PublishAgentIdentity {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    agent_id: agent_id.into(),
+                    receipt,
+                    actor,
+                    reason: "cluster client identity publication".into(),
+                    proposed_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .map_err(|source| {
+                route_publication_error(agent_id, "authority identity publication", source)
+            })?;
+        if identity.state != AgentIdentityState::Active {
+            return Err(route_conflict(format!(
+                "identity {agent_id} was not published"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reconcile one reserved identity from destination evidence: publish a
+    /// local row that exactly matches its committed tenant and digest, leave
+    /// an unexpired reservation pending, or abort an expired reservation that
+    /// no destination created. A mismatched local row fails closed.
+    pub async fn reconcile_agent_identity(
+        &mut self,
+        agent_id: &str,
+    ) -> Result<AgentIdentityState, SdkError> {
+        let authority = self
+            .authority
+            .as_mut()
+            .filter(|authority| authority.signer.is_some())
+            .ok_or_else(|| {
+                SdkError::Configuration("identity reconciliation requires a signer".into())
+            })?;
+        let current = authority
+            .client
+            .cluster_agent_ownership(agent_id)
+            .await?
+            .ok_or_else(|| route_conflict(format!("identity {agent_id} has no lease")))?;
+        let idx = self
+            .nodes
+            .iter()
+            .position(|node| node.id == current.owner_node_id)
+            .ok_or_else(|| {
+                route_conflict(format!(
+                    "identity {agent_id} names an unavailable destination {}",
+                    current.owner_node_id
+                ))
+            })?;
+        let present = |agents: &[AgentSummary]| agents.iter().any(|agent| agent.id == agent_id);
+        if present(&self.nodes[idx].client.list_agents().await?) {
+            let receipt = self.nodes[idx]
+                .client
+                .agent_creation_receipt(agent_id)
+                .await?;
+            self.publish_identity(agent_id, receipt).await?;
+            self.owners.insert(agent_id.to_string(), idx);
+            return Ok(AgentIdentityState::Active);
+        }
+        let authority = self.authority.as_mut().expect("checked authority");
+        match authority
+            .client
+            .active_cluster_agent_ownership(agent_id)
+            .await
+        {
+            Ok(_) => return Ok(AgentIdentityState::Reserved),
+            Err(error) if error.wire_code() == Some(WireErrorCode::Conflict) => {}
+            Err(error) => return Err(error),
+        }
+        let actor = authority.actor().await?;
+        let recovered = match authority
+            .submit(AuthorityCommand::ClaimOwnership {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                agent_id: agent_id.into(),
+                owner_node_id: current.owner_node_id.clone(),
+                ttl_seconds: authority.lease_ttl_seconds,
+                expected_fencing_token: Some(current.fencing_token),
+                actor: actor.clone(),
+                reason: "fence expired identity reservation".into(),
+                proposed_at: chrono::Utc::now(),
+            })
+            .await?
+        {
+            AuthorityResponse::OwnershipUpdated { ownership, .. } => ownership,
+            other => {
+                return Err(route_conflict(format!(
+                    "unexpected claim response {other:?}"
+                )))
+            }
+        };
+        let proof = ownership_proof(&authority.cluster_id, &recovered);
+        let fence = self.nodes[idx]
+            .client
+            .install_agent_mutation_fence_online(
+                agent_id,
+                proof.clone(),
+                "fence expired identity reservation",
+            )
+            .await?;
+        validate_destination_fence(agent_id, &proof, &fence)?;
+        if present(&self.nodes[idx].client.list_agents().await?) {
+            let receipt = self.nodes[idx]
+                .client
+                .agent_creation_receipt(agent_id)
+                .await?;
+            self.publish_identity(agent_id, receipt).await?;
+            self.owners.insert(agent_id.to_string(), idx);
+            self.ownership_proofs.insert(agent_id.to_string(), proof);
+            return Ok(AgentIdentityState::Active);
+        }
+        self.nodes[idx]
+            .client
+            .retire_agent_mutation_fence(
+                agent_id,
+                &proof.cluster_id,
+                &proof.owner_node_id,
+                proof.authority_term,
+                proof.authority_generation,
+                proof.fencing_token,
+                proof.proof_expires_at,
+                "retire abandoned identity reservation",
+            )
+            .await?;
+        let authority = self.authority.as_mut().expect("checked authority");
+        let (identity, _) = authority
+            .identity_command(
+                agent_id,
+                AuthorityCommand::AbortAgentIdentity {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    agent_id: agent_id.into(),
+                    owner_node_id: recovered.owner_node_id,
+                    fencing_token: recovered.fencing_token,
+                    actor,
+                    reason: "abort abandoned identity reservation".into(),
+                    proposed_at: chrono::Utc::now(),
+                },
+            )
+            .await?;
+        Ok(identity.state)
+    }
+
     /// Create an agent on the cluster, placed per `placement`. Records the
     /// owning node so later [`send_message`](Self::send_message) /
     /// [`call_tool`](Self::call_tool) route back to it.
@@ -809,7 +1258,24 @@ impl ClusterClient {
     ) -> Result<PlacedAgent, SdkError> {
         let idx = self.pick_node(placement).await?;
         let node_id = self.nodes[idx].id.clone();
-        let agent_id = if let Some(authority) = self.authority.as_mut() {
+        let signed = self
+            .authority
+            .as_ref()
+            .is_some_and(|authority| authority.signer.is_some());
+        let agent_id = if signed {
+            let (agent_id, proof) = self
+                .create_identity_agent(
+                    idx,
+                    name.into(),
+                    task.into(),
+                    provider.unwrap_or_else(|| "stub".into()),
+                    profile.unwrap_or_else(|| "standard".into()),
+                    priority.unwrap_or(3),
+                )
+                .await?;
+            self.ownership_proofs.insert(agent_id.clone(), proof);
+            agent_id
+        } else if let Some(authority) = self.authority.as_mut() {
             let agent_id = uuid::Uuid::new_v4().to_string();
             let ownership = authority
                 .client
@@ -1317,19 +1783,42 @@ impl ClusterClient {
             .authority
             .as_mut()
             .expect("managed proof requires retained authority");
-        let ownership = authority
-            .client
-            .renew_cluster_agent_ownership(
-                agent_id,
-                &self.nodes[idx].id,
-                existing.fencing_token,
-                ttl_seconds,
-                "cluster client lease renewal",
-            )
-            .await
-            .map_err(|source| {
-                route_publication_error(agent_id, "authority ownership renewal", source)
-            })?;
+        let renewed = if authority.signer.is_some() {
+            let actor = authority.actor().await?;
+            match authority
+                .submit(AuthorityCommand::RenewOwnership {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    agent_id: agent_id.into(),
+                    owner_node_id: self.nodes[idx].id.clone(),
+                    fencing_token: existing.fencing_token,
+                    ttl_seconds,
+                    actor,
+                    reason: "cluster client lease renewal".into(),
+                    proposed_at: chrono::Utc::now(),
+                })
+                .await
+            {
+                Ok(AuthorityResponse::OwnershipUpdated { ownership, .. }) => Ok(ownership),
+                Ok(other) => Err(route_conflict(format!(
+                    "unexpected renewal response {other:?}"
+                ))),
+                Err(error) => Err(error),
+            }
+        } else {
+            authority
+                .client
+                .renew_cluster_agent_ownership(
+                    agent_id,
+                    &self.nodes[idx].id,
+                    existing.fencing_token,
+                    ttl_seconds,
+                    "cluster client lease renewal",
+                )
+                .await
+        };
+        let ownership = renewed.map_err(|source| {
+            route_publication_error(agent_id, "authority ownership renewal", source)
+        })?;
         validate_active_ownership(agent_id, &self.nodes[idx].id, &ownership)?;
         let proof = ownership_proof(&authority.cluster_id, &ownership);
         let fence = self.nodes[idx]

@@ -764,12 +764,16 @@ pub enum Syscall {
     },
     /// Generation-fenced active/draining/quarantined transition.
     SetNodeAvailability {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
         availability: crate::cluster_control::NodeAvailability,
         expected_generation: u64,
         reason: String,
     },
     /// Generation-fenced replacement of placement constraint metadata.
     SetNodeProfile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
         profile: crate::cluster_control::NodeProfile,
         expected_generation: u64,
         reason: String,
@@ -780,6 +784,11 @@ pub enum Syscall {
         limit: usize,
     },
     /// Create a one-time authority challenge for admitting a durable node.
+    SubmitSignedAuthorityCommand {
+        command: Box<crate::cluster_consensus::AuthorityCommand>,
+    },
+    /// Public-key registry is global operator metadata, never tenant discovery.
+    GetAuthorityPrincipalRegistry,
     IssueClusterJoinChallenge {
         /// Stable UUID for safe replay after an ambiguous response. Omitted by
         /// legacy clients; the server then creates one for this attempt.
@@ -904,6 +913,12 @@ pub enum Syscall {
     /// Install the highest authority-issued token accepted by this workload
     /// node for one local agent.
     InstallAgentMutationFence {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
+        /// Required destination contract. A destination that does not run it
+        /// refuses instead of admitting under its local authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authority_mode: Option<crate::config::DestinationAuthorityMode>,
         agent_id: String,
         cluster_id: String,
         owner_node_id: String,
@@ -915,6 +930,12 @@ pub enum Syscall {
     },
     /// Retire the exact active destination token while retaining its tombstone.
     RetireAgentMutationFence {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
+        /// Required destination contract. A destination that does not run it
+        /// refuses instead of admitting under its local authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authority_mode: Option<crate::config::DestinationAuthorityMode>,
         agent_id: String,
         cluster_id: String,
         owner_node_id: String,
@@ -923,6 +944,12 @@ pub enum Syscall {
         fencing_token: u64,
         proof_expires_at: DateTime<Utc>,
         reason: String,
+    },
+    /// Re-sign this destination's creation receipt for a reserved or
+    /// published identity after verifying that the local row reproduces the
+    /// committed tenant and creation digest. A mismatch is never adopted.
+    GetAgentCreationReceipt {
+        agent_id: String,
     },
     /// Inspect one destination's highest accepted mutation fence.
     GetAgentMutationFence {
@@ -1666,6 +1693,12 @@ pub enum SyscallReply {
     },
     AgentCreated {
         id: String,
+        /// Destination-signed receipt for an authority-reserved identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creation_receipt: Option<crate::cluster_identity::AgentCreationReceipt>,
+    },
+    AgentCreationReceipt {
+        receipt: crate::cluster_identity::AgentCreationReceipt,
     },
     Agents {
         agents: Vec<AgentSummary>,
@@ -1908,6 +1941,10 @@ pub enum SyscallReply {
         llm_requests_in_flight: usize,
         llm_requests_waiting: usize,
         llm_core_capacity: usize,
+        /// Destination authority contract this node enforces; absent for the
+        /// standalone single-node authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_authority: Option<crate::config::DestinationAuthorityMode>,
     },
     /// Signed proof that the server possesses the durable node private key.
     NodeIdentityProof {
@@ -1925,6 +1962,12 @@ pub enum SyscallReply {
         entries: Vec<crate::cluster_control::NodeControlAudit>,
     },
     /// One-time authority challenge for a node join.
+    AuthorityCommandCommitted {
+        response: crate::cluster_consensus::AuthorityResponse,
+    },
+    AuthorityPrincipalRegistry {
+        principals: Vec<crate::cluster_principal::AuthorityPrincipal>,
+    },
     ClusterJoinChallenge {
         challenge: crate::cluster_control::ClusterJoinChallenge,
     },
@@ -2163,6 +2206,7 @@ impl std::fmt::Debug for Syscall {
             Self::TurnSteer { .. } => &["text"],
             Self::ServerRequestAnswer { .. } => &["answer"],
             Self::ThreadDryRunTool { .. } => &["arguments"],
+            Self::SubmitSignedAuthorityCommand { .. } => &["command"],
             _ => &[],
         };
         redact_debug_fields(&mut value, fields);
@@ -2235,6 +2279,12 @@ fn role_allows(role: Role, required: AccessLevel) -> bool {
 
 fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
     match call {
+        Syscall::SubmitSignedAuthorityCommand { .. } => {
+            (AccessLevel::User, "cluster.principal.submit", None)
+        }
+        Syscall::GetAuthorityPrincipalRegistry => {
+            (AccessLevel::System, "cluster.principal.registry", None)
+        }
         Syscall::CreateTenant { .. } => (AccessLevel::System, "auth.tenant.create", None),
         Syscall::ListTenants => (AccessLevel::System, "auth.tenant.list", None),
         Syscall::RevokeTenant { .. } => (AccessLevel::System, "auth.tenant.revoke", None),
@@ -2456,6 +2506,9 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
         ),
         Syscall::GetAgentMutationFence { .. } => {
             (AccessLevel::System, "cluster.destination_fence.get", None)
+        }
+        Syscall::GetAgentCreationReceipt { .. } => {
+            (AccessLevel::System, "cluster.identity.receipt", None)
         }
         Syscall::ListAgentMutationFenceAudit { .. } => {
             (AccessLevel::System, "cluster.destination_fence.audit", None)
@@ -2765,6 +2818,42 @@ async fn authorize(
     principal: Option<&Principal>,
     call: &Syscall,
 ) -> Result<(), SyscallReply> {
+    // This precedes trusted-system shortcuts and local operation-receipt
+    // lookup. A cached response never substitutes for current key authority.
+    if let Syscall::SubmitSignedAuthorityCommand { command } = call {
+        let authority = configured_cluster_authority(kernel)
+            .map_err(authority_io_error)?
+            .ok_or_else(|| {
+                principal_proof_error(crate::cluster_principal::PrincipalProofError::Missing)
+            })?;
+        let view = authority
+            .linearizable_view()
+            .await
+            .map_err(authority_io_error)?;
+        let verified = crate::cluster_principal::verify_authority_principal_view(
+            command,
+            &view,
+            chrono::Utc::now(),
+        )
+        .map_err(principal_proof_error)?;
+        if verified.kind == crate::cluster_principal::AuthorityPrincipalKind::Tenant
+            && principal.is_none_or(|caller| {
+                Some(caller.tenant_id.as_str()) != verified.tenant_id.as_deref()
+            })
+        {
+            return Err(principal_proof_error(
+                crate::cluster_principal::PrincipalProofError::TenantScope,
+            ));
+        }
+    } else if legacy_authority_mutation(call)
+        && configured_cluster_authority(kernel)
+            .map_err(authority_io_error)?
+            .is_some()
+    {
+        return Err(principal_proof_error(
+            crate::cluster_principal::PrincipalProofError::Missing,
+        ));
+    }
     // Open and shared-secret connections are explicit trusted-system callers.
     // Tenant credentials always take the fail-closed path below.
     let Some(principal) = principal else {
@@ -3144,6 +3233,8 @@ fn quarantine_recovery_call(call: &Syscall) -> bool {
             | Syscall::SetNodeAvailability { .. }
             | Syscall::SetNodeProfile { .. }
             | Syscall::ListNodeControlAudit { .. }
+            | Syscall::SubmitSignedAuthorityCommand { .. }
+            | Syscall::GetAuthorityPrincipalRegistry
             | Syscall::IssueClusterJoinChallenge { .. }
             | Syscall::RegisterClusterMember { .. }
             | Syscall::PrepareClusterMemberCertificateRollout { .. }
@@ -3162,6 +3253,7 @@ fn quarantine_recovery_call(call: &Syscall) -> bool {
             | Syscall::InstallAgentMutationFence { .. }
             | Syscall::RetireAgentMutationFence { .. }
             | Syscall::GetAgentMutationFence { .. }
+            | Syscall::GetAgentCreationReceipt { .. }
             | Syscall::ListAgentMutationFenceAudit { .. }
             | Syscall::Metrics
             | Syscall::OperatorSnapshot
@@ -3554,64 +3646,227 @@ async fn commit_delegated_authority(
     authority.commit(command, delegation).await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Resolve the destination contract for one fence request. A standalone node
+/// refuses a request that requires the online quorum contract instead of
+/// silently admitting it under its local single-node authority.
+fn destination_authority(
+    kernel: &AgentKernelImpl,
+    required: Option<crate::config::DestinationAuthorityMode>,
+) -> Result<Option<ClusterAuthorityHandle>, Box<SyscallReply>> {
+    let authority = configured_cluster_authority(kernel)
+        .map_err(|error| Box::new(authority_io_error(error)))?;
+    if required.is_some() && authority.is_none() {
+        return Err(Box::new(SyscallReply::TypedError {
+            code: WireErrorCode::IncompatibleVersion,
+            message: "destination does not run the online_quorum authority contract".into(),
+            retryable: false,
+        }));
+    }
+    Ok(authority)
+}
+
+/// The online-only destination contract: a linearizable quorum read on every
+/// install/retire. There is no offline certificate; without a quorum the read
+/// fails and nothing is installed or retired.
 async fn verify_quorum_destination_authority(
+    kernel: &AgentKernelImpl,
     authority: &ClusterAuthorityHandle,
     agent_id: &str,
-    cluster_id: &str,
-    owner_node_id: &str,
-    authority_term: u64,
-    authority_generation: u64,
-    fencing_token: u64,
-    proof_expires_at: DateTime<Utc>,
+    proof: &AgentMutationFenceProof,
+    admission: bool,
 ) -> std::io::Result<()> {
     let view = authority.linearizable_view().await?;
+    let local_tenant = uuid::Uuid::parse_str(agent_id)
+        .ok()
+        .and_then(|agent| kernel.context_manager.agent_tenant(agent).ok().flatten());
     verify_quorum_destination_authority_view(
         &view,
         agent_id,
-        cluster_id,
-        owner_node_id,
-        authority_term,
-        authority_generation,
-        fencing_token,
-        proof_expires_at,
+        proof,
+        local_tenant.as_deref(),
+        admission,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Bind a destination fence to the exact cluster, immutable identity/tenant,
+/// authorizing principal, owner, committing term, generation, token and
+/// expiry. `admission` is false for retirement, which may always stop work
+/// under the exact revision even after its principal was revoked.
 fn verify_quorum_destination_authority_view(
     view: &crate::cluster_consensus::ReplicatedAuthorityView,
     agent_id: &str,
-    cluster_id: &str,
-    owner_node_id: &str,
-    authority_term: u64,
-    authority_generation: u64,
-    fencing_token: u64,
-    proof_expires_at: DateTime<Utc>,
+    proof: &AgentMutationFenceProof,
+    local_tenant: Option<&str>,
+    admission: bool,
 ) -> std::io::Result<()> {
+    let denied = |message: &str| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, message.to_owned())
+    };
     let ownership = view
         .ownerships
         .iter()
         .find(|ownership| ownership.agent_id == agent_id)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "destination authority rejected an unknown ownership record",
-            )
-        })?;
-    if view.membership.cluster_id != cluster_id
-        || ownership.owner_node_id != owner_node_id
-        || ownership.authority_term != authority_term
-        || ownership.generation != authority_generation
-        || ownership.fencing_token != fencing_token
-        || ownership.lease_expires_at != proof_expires_at
+        .ok_or_else(|| denied("destination authority rejected an unknown ownership record"))?;
+    if view.membership.cluster_id != proof.cluster_id
+        || ownership.owner_node_id != proof.owner_node_id
+        || ownership.authority_term != proof.authority_term
+        || ownership.generation != proof.authority_generation
+        || ownership.fencing_token != proof.fencing_token
+        || ownership.lease_expires_at != proof.proof_expires_at
         || ownership.state != crate::cluster_control::ClusterOwnershipState::Active
-        || view.logical_time >= proof_expires_at
+        || view.logical_time >= proof.proof_expires_at
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
+        return Err(denied(
             "destination authority rejected ownership evidence that is not the exact active quorum revision",
         ));
+    }
+    let identity = view.agent_identities.get(agent_id);
+    if identity.is_some_and(|identity| {
+        !matches!(
+            identity.state,
+            crate::cluster_identity::AgentIdentityState::Reserved
+                | crate::cluster_identity::AgentIdentityState::Active
+        )
+    }) {
+        return Err(denied(
+            "destination authority rejected a tombstoned agent identity",
+        ));
+    }
+    let bound_tenant = identity
+        .map(|identity| identity.tenant_id.as_deref())
+        .or_else(|| {
+            view.ownership_tenant_scopes
+                .get(agent_id)
+                .map(|tenant| Some(tenant.as_str()))
+        });
+    if let (Some(bound), Some(local)) = (bound_tenant, local_tenant) {
+        if crate::cluster_identity::local_tenant(bound) != local {
+            return Err(denied(
+                "destination authority rejected ownership bound to a foreign tenant",
+            ));
+        }
+    }
+    if admission && !view.genesis.operator_principals.is_empty() {
+        let principal = view
+            .ownership_audit
+            .iter()
+            .rev()
+            .find(|audit| audit.agent_id == agent_id && audit.generation == ownership.generation)
+            .and_then(|audit| audit.actor.strip_prefix("principal:"))
+            .and_then(|id| view.principals.get(id));
+        if !principal.is_some_and(|principal| {
+            !principal.revoked
+                && principal
+                    .expires_at
+                    .is_none_or(|expiry| expiry > view.logical_time)
+        }) {
+            return Err(denied(
+                "destination authority rejected a revision whose authorizing principal is not currently enrolled",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Local row's identity scope and creation digest, if the row exists.
+fn local_creation_digest(
+    kernel: &AgentKernelImpl,
+    agent: crate::AgentId,
+) -> Result<Option<(Option<String>, String)>, String> {
+    let agents = kernel
+        .context_manager
+        .load_all_agents()
+        .map_err(|error| error.to_string())?;
+    Ok(agents.into_iter().find(|row| row.id == agent).map(|row| {
+        let tenant =
+            (row.tenant_id != crate::context::DEFAULT_TENANT).then_some(row.tenant_id.clone());
+        let digest = crate::cluster_identity::agent_creation_sha256(
+            tenant.as_deref(),
+            &row.name,
+            &row.task,
+            &row.llm_provider,
+            &row.permission_profile,
+            row.priority,
+        );
+        (tenant, digest)
+    }))
+}
+
+/// Verify the committed identity with a linearizable read and sign this
+/// destination's creation receipt for it.
+async fn reserved_identity_receipt(
+    kernel: &AgentKernelImpl,
+    authority: &ClusterAuthorityHandle,
+    agent_id: &str,
+    tenant: Option<&str>,
+    creation_sha256: &str,
+    allow_published: bool,
+) -> Result<crate::cluster_identity::AgentCreationReceipt, Box<SyscallReply>> {
+    let view = authority
+        .linearizable_view()
+        .await
+        .map_err(|error| Box::new(authority_io_error(error)))?;
+    let node_id = &kernel.cluster_control.identity().node_id;
+    verify_reserved_identity_view(
+        &view,
+        agent_id,
+        node_id,
+        tenant,
+        creation_sha256,
+        allow_published,
+    )
+    .map_err(|message| {
+        Box::new(SyscallReply::Error {
+            message: format!("replicated authority conflict: {message}"),
+        })
+    })?;
+    let payload = crate::cluster_identity::agent_creation_receipt_payload(
+        &view.membership.cluster_id,
+        agent_id,
+        tenant,
+        creation_sha256,
+        node_id,
+    );
+    let signature = kernel
+        .cluster_control
+        .sign_challenge(&payload)
+        .map_err(|error| {
+            Box::new(SyscallReply::Error {
+                message: error.to_string(),
+            })
+        })?;
+    Ok(crate::cluster_identity::AgentCreationReceipt {
+        node_id: node_id.clone(),
+        signature_hex: crate::cluster_control::hex_encode(&signature),
+    })
+}
+
+fn verify_reserved_identity_view(
+    view: &crate::cluster_consensus::ReplicatedAuthorityView,
+    agent_id: &str,
+    node_id: &str,
+    tenant: Option<&str>,
+    creation_sha256: &str,
+    allow_published: bool,
+) -> Result<(), String> {
+    use crate::cluster_identity::AgentIdentityState;
+    let identity = view
+        .agent_identities
+        .get(agent_id)
+        .ok_or("agent identity is not reserved by the replicated authority")?;
+    if !(identity.state == AgentIdentityState::Reserved
+        || allow_published && identity.state == AgentIdentityState::Active)
+    {
+        return Err(format!("agent identity is {:?}", identity.state));
+    }
+    if identity.owner_node_id != node_id {
+        return Err("agent identity is reserved for another destination".into());
+    }
+    if identity.tenant_id.as_deref() != tenant {
+        return Err("agent identity belongs to another tenant".into());
+    }
+    if identity.creation_sha256 != creation_sha256 {
+        return Err("creation request does not match the committed identity digest".into());
     }
     Ok(())
 }
@@ -3622,6 +3877,9 @@ fn authority_command_error(response: AuthorityResponse) -> SyscallReply {
             reason, message, ..
         } => {
             let category = match reason {
+                AuthorityRejection::PrincipalAuthentication(error) => {
+                    return principal_proof_error(error)
+                }
                 AuthorityRejection::InvalidOperationId | AuthorityRejection::InvalidCommand => {
                     "invalid replicated authority command"
                 }
@@ -3644,6 +3902,12 @@ fn authority_command_error(response: AuthorityResponse) -> SyscallReply {
 }
 
 fn authority_io_error(error: std::io::Error) -> SyscallReply {
+    if let Some(proof) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<crate::cluster_principal::PrincipalProofError>())
+    {
+        return principal_proof_error(*proof);
+    }
     let category = match error.kind() {
         std::io::ErrorKind::InvalidData
         | std::io::ErrorKind::InvalidInput
@@ -3653,6 +3917,29 @@ fn authority_io_error(error: std::io::Error) -> SyscallReply {
     SyscallReply::Error {
         message: format!("{category}: {error}"),
     }
+}
+
+fn principal_proof_error(error: crate::cluster_principal::PrincipalProofError) -> SyscallReply {
+    SyscallReply::TypedError {
+        code: WireErrorCode::AuthorizationDenied,
+        message: error.to_string(),
+        retryable: false,
+    }
+}
+
+fn legacy_authority_mutation(call: &Syscall) -> bool {
+    matches!(
+        call,
+        Syscall::IssueClusterJoinChallenge { .. }
+            | Syscall::RegisterClusterMember { .. }
+            | Syscall::PrepareClusterMemberCertificateRollout { .. }
+            | Syscall::AbortClusterMemberCertificateRollout { .. }
+            | Syscall::FinalizeClusterMemberCertificateRollout { .. }
+            | Syscall::SetClusterMemberState { .. }
+            | Syscall::ClaimClusterAgentOwnership { .. }
+            | Syscall::RenewClusterAgentOwnership { .. }
+            | Syscall::ReleaseClusterAgentOwnership { .. }
+    )
 }
 
 async fn dispatch_scoped_inner_with_fence(
@@ -3783,6 +4070,33 @@ async fn dispatch_scoped_inner_with_fence(
     } else {
         None
     };
+    let receipt = match crate::cluster_operation_receipts::prepare(
+        &kernel.context_manager,
+        &kernel.cluster_control.identity().node_id,
+        &call,
+        principal,
+    ) {
+        Ok(crate::cluster_operation_receipts::Admission::Legacy) => None,
+        Ok(crate::cluster_operation_receipts::Admission::Prepared(receipt)) => Some(receipt),
+        Ok(crate::cluster_operation_receipts::Admission::Replay(reply)) => return *reply,
+        Err(reply) => return *reply,
+    };
+    let reply = dispatch_call(kernel, call, principal).await;
+    if let Some(receipt) = receipt {
+        if let Err(error) =
+            crate::cluster_operation_receipts::complete(&kernel.context_manager, receipt, &reply)
+        {
+            return *error;
+        }
+    }
+    reply
+}
+
+async fn dispatch_call(
+    kernel: &AgentKernelImpl,
+    call: Syscall,
+    principal: Option<&Principal>,
+) -> SyscallReply {
     let tenant = principal.map(|principal| principal.tenant_id.as_str());
     let package_scope = tenant.unwrap_or(crate::context::DEFAULT_TENANT);
     let package_actor = principal
@@ -3965,7 +4279,55 @@ async fn dispatch_scoped_inner_with_fence(
                 }
                 (None, None) => (None, None),
             };
+            let priority = if Priority::new(priority).is_some() {
+                priority
+            } else {
+                3
+            };
             let prio = Priority::new(priority).unwrap_or_else(|| Priority::new(3).unwrap());
+            let mut creation_receipt = None;
+            if let Some(agent) = requested_agent_id {
+                let authority = match configured_cluster_authority(kernel) {
+                    Ok(authority) => authority,
+                    Err(error) => return authority_io_error(error),
+                };
+                if let Some(authority) = authority {
+                    let digest = crate::cluster_identity::agent_creation_sha256(
+                        tenant, &name, &task, &provider, &profile, priority,
+                    );
+                    let local = match local_creation_digest(kernel, agent) {
+                        Ok(local) => local,
+                        Err(message) => return SyscallReply::Error { message },
+                    };
+                    let receipt = match reserved_identity_receipt(
+                        kernel,
+                        &authority,
+                        &agent.to_string(),
+                        tenant,
+                        &digest,
+                        local.is_some(),
+                    )
+                    .await
+                    {
+                        Ok(receipt) => receipt,
+                        Err(reply) => return *reply,
+                    };
+                    // An exact retry after a lost reply returns the same
+                    // receipt; a different existing row is never overwritten.
+                    if let Some((local_tenant, local_digest)) = local {
+                        if local_tenant.as_deref() != tenant || local_digest != digest {
+                            return SyscallReply::Error {
+                                message: "replicated authority conflict: local agent does not match its committed identity".into(),
+                            };
+                        }
+                        return SyscallReply::AgentCreated {
+                            id: agent.to_string(),
+                            creation_receipt: Some(receipt),
+                        };
+                    }
+                    creation_receipt = Some(receipt);
+                }
+            }
             let config = AgentConfig {
                 name,
                 task,
@@ -3989,6 +4351,7 @@ async fn dispatch_scoped_inner_with_fence(
             match created {
                 Ok(handle) => SyscallReply::AgentCreated {
                     id: handle.id.to_string(),
+                    creation_receipt,
                 },
                 Err(e) => SyscallReply::Error {
                     message: e.to_string(),
@@ -4911,6 +5274,7 @@ async fn dispatch_scoped_inner_with_fence(
                     match loaded {
                         Ok(handle) => SyscallReply::AgentCreated {
                             id: handle.id.to_string(),
+                            creation_receipt: None,
                         },
                         Err(e) => SyscallReply::Error {
                             message: format!("load package failed: {e}"),
@@ -5182,6 +5546,7 @@ async fn dispatch_scoped_inner_with_fence(
             {
                 Ok(handle) => SyscallReply::AgentCreated {
                     id: handle.id.to_string(),
+                    creation_receipt: None,
                 },
                 Err(error) => SyscallReply::Error {
                     message: format!("run installed package failed: {error}"),
@@ -5212,6 +5577,10 @@ async fn dispatch_scoped_inner_with_fence(
                 llm_requests_in_flight: snapshot.llm_requests_in_flight as usize,
                 llm_requests_waiting: snapshot.llm_requests_waiting as usize,
                 llm_core_capacity: snapshot.llm_core_capacity as usize,
+                destination_authority: match configured_cluster_authority(kernel) {
+                    Ok(Some(_)) => Some(crate::config::DestinationAuthorityMode::OnlineQuorum),
+                    _ => None,
+                },
             }
         }
         Syscall::ProveNodeIdentity { challenge_hex } => {
@@ -5231,6 +5600,7 @@ async fn dispatch_scoped_inner_with_fence(
             }
         }
         Syscall::SetNodeAvailability {
+            operation_id: _,
             availability,
             expected_generation,
             reason,
@@ -5251,6 +5621,7 @@ async fn dispatch_scoped_inner_with_fence(
             }
         }
         Syscall::SetNodeProfile {
+            operation_id: _,
             profile,
             expected_generation,
             reason,
@@ -5274,6 +5645,41 @@ async fn dispatch_scoped_inner_with_fence(
                 message: error.to_string(),
             },
         },
+        Syscall::SubmitSignedAuthorityCommand { command } => {
+            let authority = match configured_cluster_authority(kernel) {
+                Ok(Some(authority)) => authority,
+                Ok(None) => {
+                    return principal_proof_error(
+                        crate::cluster_principal::PrincipalProofError::Missing,
+                    )
+                }
+                Err(error) => return authority_io_error(error),
+            };
+            match commit_delegated_authority(kernel, &authority, *command).await {
+                Ok(response @ AuthorityResponse::Rejected { .. }) => {
+                    authority_command_error(response)
+                }
+                Ok(response) => SyscallReply::AuthorityCommandCommitted { response },
+                Err(error) => authority_io_error(error),
+            }
+        }
+        Syscall::GetAuthorityPrincipalRegistry => {
+            let authority = match configured_cluster_authority(kernel) {
+                Ok(Some(authority)) => authority,
+                Ok(None) => {
+                    return principal_proof_error(
+                        crate::cluster_principal::PrincipalProofError::Missing,
+                    )
+                }
+                Err(error) => return authority_io_error(error),
+            };
+            match authority.linearizable_view().await {
+                Ok(view) => SyscallReply::AuthorityPrincipalRegistry {
+                    principals: view.principals.into_values().collect(),
+                },
+                Err(error) => authority_io_error(error),
+            }
+        }
         Syscall::IssueClusterJoinChallenge {
             operation_id,
             ttl_seconds,
@@ -5929,6 +6335,8 @@ async fn dispatch_scoped_inner_with_fence(
             }
         }
         Syscall::InstallAgentMutationFence {
+            operation_id: _,
+            authority_mode,
             agent_id,
             cluster_id,
             owner_node_id,
@@ -5938,22 +6346,22 @@ async fn dispatch_scoped_inner_with_fence(
             proof_expires_at,
             reason,
         } => {
-            let authority = match configured_cluster_authority(kernel) {
+            let authority = match destination_authority(kernel, authority_mode) {
                 Ok(authority) => authority,
-                Err(error) => return authority_io_error(error),
+                Err(reply) => return *reply,
             };
             if let Some(authority) = authority {
-                if let Err(error) = verify_quorum_destination_authority(
-                    &authority,
-                    &agent_id,
-                    &cluster_id,
-                    &owner_node_id,
+                let proof = AgentMutationFenceProof {
+                    cluster_id: cluster_id.clone(),
+                    owner_node_id: owner_node_id.clone(),
                     authority_term,
                     authority_generation,
                     fencing_token,
                     proof_expires_at,
-                )
-                .await
+                };
+                if let Err(error) =
+                    verify_quorum_destination_authority(kernel, &authority, &agent_id, &proof, true)
+                        .await
                 {
                     return SyscallReply::Error {
                         message: format!(
@@ -5985,6 +6393,8 @@ async fn dispatch_scoped_inner_with_fence(
             }
         }
         Syscall::RetireAgentMutationFence {
+            operation_id: _,
+            authority_mode,
             agent_id,
             cluster_id,
             owner_node_id,
@@ -5994,20 +6404,21 @@ async fn dispatch_scoped_inner_with_fence(
             proof_expires_at,
             reason,
         } => {
-            let authority = match configured_cluster_authority(kernel) {
+            let authority = match destination_authority(kernel, authority_mode) {
                 Ok(authority) => authority,
-                Err(error) => return authority_io_error(error),
+                Err(reply) => return *reply,
             };
             if let Some(authority) = authority {
-                if let Err(error) = verify_quorum_destination_authority(
-                    &authority,
-                    &agent_id,
-                    &cluster_id,
-                    &owner_node_id,
+                let proof = AgentMutationFenceProof {
+                    cluster_id: cluster_id.clone(),
+                    owner_node_id: owner_node_id.clone(),
                     authority_term,
                     authority_generation,
                     fencing_token,
                     proof_expires_at,
+                };
+                if let Err(error) = verify_quorum_destination_authority(
+                    kernel, &authority, &agent_id, &proof, false,
                 )
                 .await
                 {
@@ -6038,6 +6449,45 @@ async fn dispatch_scoped_inner_with_fence(
                 Err(error) => SyscallReply::Error {
                     message: error.to_string(),
                 },
+            }
+        }
+        Syscall::GetAgentCreationReceipt { agent_id } => {
+            let authority =
+                match configured_cluster_authority(kernel) {
+                    Ok(Some(authority)) => authority,
+                    Ok(None) => return SyscallReply::Error {
+                        message:
+                            "agent creation receipts require the replicated cluster_raft authority"
+                                .into(),
+                    },
+                    Err(error) => return authority_io_error(error),
+                };
+            let Ok(agent) = uuid::Uuid::parse_str(&agent_id) else {
+                return SyscallReply::Error {
+                    message: format!("invalid agent id: {agent_id}"),
+                };
+            };
+            let (local_tenant, digest) = match local_creation_digest(kernel, agent) {
+                Ok(Some(local)) => local,
+                Ok(None) => {
+                    return SyscallReply::Error {
+                        message: "replicated authority conflict: destination has no local agent for this identity".into(),
+                    }
+                }
+                Err(message) => return SyscallReply::Error { message },
+            };
+            match reserved_identity_receipt(
+                kernel,
+                &authority,
+                &agent.to_string(),
+                local_tenant.as_deref(),
+                &digest,
+                true,
+            )
+            .await
+            {
+                Ok(receipt) => SyscallReply::AgentCreationReceipt { receipt },
+                Err(reply) => *reply,
             }
         }
         Syscall::GetAgentMutationFence { agent_id } => {
@@ -8748,6 +9198,8 @@ impl SyscallServer {
                         && matches!(
                             &call,
                             Syscall::SendMessageStream { .. }
+                                | Syscall::SubmitSignedAuthorityCommand { .. }
+                                | Syscall::GetAuthorityPrincipalRegistry
                                 | Syscall::CancelRequest { .. }
                                 | Syscall::CreateAgent {
                                     agent_id: Some(_),
@@ -9107,12 +9559,22 @@ mod tests {
     }
 
     #[test]
-    fn quorum_destination_verification_accepts_only_exact_active_revision() {
+    fn quorum_destination_verification_binds_revision_identity_tenant_and_principal() {
+        use crate::cluster_identity::{AgentIdentityState, ClusterAgentIdentity};
         let now = chrono::Utc::now();
         let cluster_id = uuid::Uuid::new_v4().to_string();
         let agent_id = uuid::Uuid::new_v4().to_string();
         let owner_node_id = uuid::Uuid::new_v4().to_string();
-        let proof_expires_at = now + chrono::Duration::seconds(60);
+        let tenant = uuid::Uuid::new_v4().to_string();
+        let operator = crate::cluster_principal::fixture_operator();
+        let proof = AgentMutationFenceProof {
+            cluster_id: cluster_id.clone(),
+            owner_node_id: owner_node_id.clone(),
+            authority_term: 7,
+            authority_generation: 13,
+            fencing_token: 11,
+            proof_expires_at: now + chrono::Duration::seconds(60),
+        };
         let ownership = crate::cluster_control::ClusterAgentOwnership {
             agent_id: agent_id.clone(),
             owner_node_id: owner_node_id.clone(),
@@ -9120,12 +9582,42 @@ mod tests {
             fencing_token: 11,
             generation: 13,
             state: crate::cluster_control::ClusterOwnershipState::Active,
-            lease_expires_at: proof_expires_at,
+            lease_expires_at: proof.proof_expires_at,
             updated_at: now,
             reason: "destination verification regression".into(),
         };
-        let mut view = crate::cluster_consensus::ReplicatedAuthorityView {
+        let audit = crate::cluster_control::ClusterAgentOwnershipAudit {
+            agent_id: agent_id.clone(),
+            generation: 13,
+            previous_owner_node_id: None,
+            owner_node_id: owner_node_id.clone(),
+            authority_term: 7,
+            fencing_token: 11,
+            operation: "claim".into(),
+            actor: format!("principal:{}", operator.principal_id),
+            reason: "destination verification regression".into(),
+            changed_at: now,
+        };
+        let identity = ClusterAgentIdentity {
+            agent_id: agent_id.clone(),
+            tenant_id: Some(tenant.clone()),
+            creator_principal_id: operator.principal_id.clone(),
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            creation_sha256: "0".repeat(64),
+            owner_node_id: owner_node_id.clone(),
+            reservation_fencing_token: 11,
+            state: AgentIdentityState::Active,
+            reserved_at: now,
+            updated_at: now,
+            creation_receipt: None,
+        };
+        let view = crate::cluster_consensus::ReplicatedAuthorityView {
+            principals: crate::cluster_principal::fixture_registry(),
+            principal_audit: Vec::new(),
+            ownership_tenant_scopes: std::collections::BTreeMap::new(),
+            agent_identities: std::collections::BTreeMap::from([(agent_id.clone(), identity)]),
             genesis: crate::cluster_consensus::AuthorityGenesis {
+                operator_principals: vec![operator.clone()],
                 cluster_id: cluster_id.clone(),
                 members: Vec::new(),
             },
@@ -9140,84 +9632,108 @@ mod tests {
             membership_audit: Vec::new(),
             certificate_rollout_audit: Vec::new(),
             ownerships: vec![ownership],
-            ownership_audit: Vec::new(),
+            ownership_audit: vec![audit],
             logical_time: now,
         };
-        verify_quorum_destination_authority_view(
-            &view,
-            &agent_id,
-            &cluster_id,
-            &owner_node_id,
-            7,
-            13,
-            11,
-            proof_expires_at,
-        )
-        .expect("exact active quorum ownership revision");
+        let verify = |view: &crate::cluster_consensus::ReplicatedAuthorityView,
+                      proof: &AgentMutationFenceProof,
+                      local: Option<&str>,
+                      admission: bool| {
+            verify_quorum_destination_authority_view(view, &agent_id, proof, local, admission)
+        };
+        verify(&view, &proof, Some(&tenant), true).expect("exact active quorum revision");
+        verify(&view, &proof, None, true).expect("not yet created locally");
 
-        assert_eq!(
-            verify_quorum_destination_authority_view(
-                &view,
-                &uuid::Uuid::new_v4().to_string(),
-                &cluster_id,
-                &owner_node_id,
-                7,
-                13,
-                11,
-                proof_expires_at,
-            )
-            .unwrap_err()
-            .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert!(verify_quorum_destination_authority_view(
+        // Stale, conflicting, wrong-cluster, rollback and future proofs.
+        for change in 0..5 {
+            let mut stale = proof.clone();
+            match change {
+                0 => stale.authority_generation -= 1,
+                1 => stale.fencing_token += 1,
+                2 => stale.cluster_id = uuid::Uuid::new_v4().to_string(),
+                3 => stale.authority_term -= 1,
+                _ => stale.proof_expires_at += chrono::Duration::seconds(300),
+            }
+            assert_eq!(
+                verify(&view, &stale, Some(&tenant), true)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        // A foreign tenant cannot install or use another agent's proof.
+        assert!(verify(&view, &proof, Some("default"), true).is_err());
+        assert!(verify(
             &view,
-            &agent_id,
-            &cluster_id,
-            &owner_node_id,
-            7,
-            12,
-            11,
-            proof_expires_at,
-        )
-        .is_err());
-        assert!(verify_quorum_destination_authority_view(
-            &view,
-            &agent_id,
-            &uuid::Uuid::new_v4().to_string(),
-            &owner_node_id,
-            7,
-            13,
-            11,
-            proof_expires_at,
+            &proof,
+            Some(&uuid::Uuid::new_v4().to_string()),
+            false
         )
         .is_err());
 
-        view.ownerships[0].state = crate::cluster_control::ClusterOwnershipState::Released;
-        assert!(verify_quorum_destination_authority_view(
-            &view,
-            &agent_id,
-            &cluster_id,
-            &owner_node_id,
-            7,
-            13,
-            11,
-            proof_expires_at,
-        )
-        .is_err());
-        view.ownerships[0].state = crate::cluster_control::ClusterOwnershipState::Active;
-        view.logical_time = proof_expires_at;
-        assert!(verify_quorum_destination_authority_view(
-            &view,
-            &agent_id,
-            &cluster_id,
-            &owner_node_id,
-            7,
-            13,
-            11,
-            proof_expires_at,
-        )
-        .is_err());
+        let mut expired = view.clone();
+        expired.logical_time = proof.proof_expires_at;
+        assert!(verify(&expired, &proof, Some(&tenant), true).is_err());
+        let mut released = view.clone();
+        released.ownerships[0].state = crate::cluster_control::ClusterOwnershipState::Released;
+        assert!(verify(&released, &proof, Some(&tenant), true).is_err());
+        for tombstone in [AgentIdentityState::Aborted, AgentIdentityState::Retired] {
+            let mut retired = view.clone();
+            retired.agent_identities.get_mut(&agent_id).unwrap().state = tombstone;
+            assert!(verify(&retired, &proof, Some(&tenant), false).is_err());
+        }
+        // Revoking the authorizing principal stops new admission, never
+        // retirement of the exact revision.
+        let mut revoked = view.clone();
+        revoked
+            .principals
+            .get_mut(&operator.principal_id)
+            .unwrap()
+            .revoked = true;
+        assert!(verify(&revoked, &proof, Some(&tenant), true).is_err());
+        verify(&revoked, &proof, Some(&tenant), false).expect("retirement still allowed");
+        let mut unattributed = view.clone();
+        unattributed.ownership_audit[0].actor = format!("system-node:{owner_node_id}");
+        assert!(verify(&unattributed, &proof, Some(&tenant), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn standalone_destination_refuses_the_online_quorum_contract_instead_of_admitting_locally(
+    ) {
+        let kernel = AgentKernelImpl::new().unwrap();
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let install = Syscall::InstallAgentMutationFence {
+            operation_id: None,
+            authority_mode: Some(crate::config::DestinationAuthorityMode::OnlineQuorum),
+            agent_id: agent_id.clone(),
+            cluster_id: uuid::Uuid::new_v4().to_string(),
+            owner_node_id: kernel.cluster_control.identity().node_id.clone(),
+            authority_term: 1,
+            authority_generation: 1,
+            fencing_token: 1,
+            proof_expires_at: Utc::now() + chrono::Duration::seconds(60),
+            reason: "online contract required".into(),
+        };
+        assert!(matches!(
+            dispatch(&kernel, install).await,
+            SyscallReply::TypedError {
+                code: WireErrorCode::IncompatibleVersion,
+                retryable: false,
+                ..
+            }
+        ));
+        assert!(kernel
+            .cluster_control
+            .agent_mutation_fence(&agent_id)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            dispatch(&kernel, Syscall::NodeInfo).await,
+            SyscallReply::NodeInfo {
+                destination_authority: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -9661,7 +10177,7 @@ mod tests {
             .await
             .unwrap();
         let id = match reply {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -9707,7 +10223,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -9764,7 +10280,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -9853,7 +10369,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -9962,7 +10478,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -10078,7 +10594,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -10263,6 +10779,7 @@ mod tests {
         let drained = match dispatch(
             &kernel,
             Syscall::SetNodeAvailability {
+                operation_id: None,
                 availability: NodeAvailability::Draining,
                 expected_generation: 0,
                 reason: "rolling maintenance".into(),
@@ -10299,6 +10816,7 @@ mod tests {
             dispatch(
                 &kernel,
                 Syscall::SetNodeAvailability {
+                    operation_id: None,
                     availability: NodeAvailability::Active,
                     expected_generation: 0,
                     reason: "stale operator".into(),
@@ -10311,6 +10829,7 @@ mod tests {
         let quarantined = match dispatch(
             &kernel,
             Syscall::SetNodeAvailability {
+                operation_id: None,
                 availability: NodeAvailability::Quarantined,
                 expected_generation: drained.generation,
                 reason: "security response".into(),
@@ -10333,6 +10852,7 @@ mod tests {
         let restored = match dispatch(
             &kernel,
             Syscall::SetNodeAvailability {
+                operation_id: None,
                 availability: NodeAvailability::Active,
                 expected_generation: quarantined.generation,
                 reason: "incident cleared".into(),
@@ -10552,6 +11072,8 @@ mod tests {
             dispatch(
                 &kernel,
                 Syscall::InstallAgentMutationFence {
+                    operation_id: None,
+                    authority_mode: None,
                     agent_id: agent_id.clone(),
                     cluster_id: cluster_id.clone(),
                     owner_node_id: owner_node_id.clone(),
@@ -10571,6 +11093,8 @@ mod tests {
             }
         ));
         let handoff_call = Syscall::InstallAgentMutationFence {
+            operation_id: None,
+            authority_mode: None,
             agent_id: agent_id.clone(),
             cluster_id: cluster_id.clone(),
             owner_node_id: owner_node_id.clone(),
@@ -10712,6 +11236,8 @@ mod tests {
             dispatch(
                 &kernel,
                 Syscall::InstallAgentMutationFence {
+                    operation_id: None,
+                    authority_mode: None,
                     agent_id: agent_id.clone(),
                     cluster_id: cluster_id.clone(),
                     owner_node_id: owner_node_id.clone(),
@@ -10754,6 +11280,8 @@ mod tests {
             dispatch(
                 &handoff_kernel,
                 Syscall::InstallAgentMutationFence {
+                    operation_id: None,
+                    authority_mode: None,
                     agent_id: handoff_agent_id,
                     cluster_id: handoff_cluster_id,
                     owner_node_id: handoff_owner_node_id,
@@ -10872,6 +11400,8 @@ mod tests {
         let owner_node_id = kernel.cluster_control.identity().node_id.clone();
         let proof_expires_at = Utc::now() + chrono::Duration::seconds(60);
         let install_call = Syscall::InstallAgentMutationFence {
+            operation_id: None,
+            authority_mode: None,
             agent_id: agent_id.clone(),
             cluster_id,
             owner_node_id,
@@ -11306,7 +11836,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -11381,7 +11911,7 @@ memory = ["remember this"]
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated from LoadPackage, got {other:?}"),
         };
 
@@ -11729,7 +12259,7 @@ memory = ["remember this"]
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated over TLS, got {other:?}"),
         };
 
@@ -11826,7 +12356,7 @@ memory = ["remember this"]
             .await
             .expect("create drain fixture")
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
         old.send(&Syscall::WaitAgent {
@@ -12585,6 +13115,7 @@ memory = ["remember this"]
             ),
             (
                 Syscall::SetNodeAvailability {
+                    operation_id: None,
                     availability: crate::cluster_control::NodeAvailability::Draining,
                     expected_generation: 0,
                     reason: "test".into(),
@@ -12593,6 +13124,7 @@ memory = ["remember this"]
             ),
             (
                 Syscall::SetNodeProfile {
+                    operation_id: None,
                     profile: crate::cluster_control::NodeProfile::default(),
                     expected_generation: 0,
                     reason: "test".into(),
@@ -12744,6 +13276,8 @@ memory = ["remember this"]
             ),
             (
                 Syscall::InstallAgentMutationFence {
+                    operation_id: None,
+                    authority_mode: None,
                     agent_id: "00000000-0000-0000-0000-000000000001".into(),
                     cluster_id: "00000000-0000-0000-0000-000000000005".into(),
                     owner_node_id: "00000000-0000-0000-0000-000000000004".into(),
@@ -12757,6 +13291,8 @@ memory = ["remember this"]
             ),
             (
                 Syscall::RetireAgentMutationFence {
+                    operation_id: None,
+                    authority_mode: None,
                     agent_id: "00000000-0000-0000-0000-000000000001".into(),
                     cluster_id: "00000000-0000-0000-0000-000000000005".into(),
                     owner_node_id: "00000000-0000-0000-0000-000000000004".into(),
@@ -12770,6 +13306,12 @@ memory = ["remember this"]
             ),
             (
                 Syscall::GetAgentMutationFence {
+                    agent_id: "00000000-0000-0000-0000-000000000001".into(),
+                },
+                AccessLevel::System,
+            ),
+            (
+                Syscall::GetAgentCreationReceipt {
                     agent_id: "00000000-0000-0000-0000-000000000001".into(),
                 },
                 AccessLevel::System,
@@ -12882,13 +13424,35 @@ memory = ["remember this"]
                 AccessLevel::System,
             ),
         ];
+        let unscoped_calls = unscoped_calls
+            .into_iter()
+            .chain([
+                (Syscall::GetAuthorityPrincipalRegistry, AccessLevel::System),
+                (
+                    Syscall::SubmitSignedAuthorityCommand {
+                        command: Box::new(crate::cluster_principal::fixture_signed(
+                            AuthorityCommand::IssueJoinChallenge {
+                                operation_id: uuid::Uuid::new_v4().to_string(),
+                                challenge_hex: "00".repeat(32),
+                                ttl_seconds: 5,
+                                proposed_at: chrono::Utc::now(),
+                            },
+                            crate::cluster_principal::FIXTURE_CLUSTER_ID,
+                        )),
+                    },
+                    AccessLevel::User,
+                ),
+            ])
+            .collect::<Vec<_>>();
         for (call, expected) in &unscoped_calls {
+            let requires_live_principal =
+                matches!(call, Syscall::SubmitSignedAuthorityCommand { .. });
             let (required, action, target) = syscall_policy(call);
             assert_eq!(required, *expected, "wrong access level for {action}");
             assert!(target.is_none(), "unexpected agent target for {action}");
             assert_eq!(
                 authorize(&kernel, Some(&admin), call).await.is_ok(),
-                *expected != AccessLevel::System,
+                *expected != AccessLevel::System && !requires_live_principal,
                 "unexpected admin classification for {action}"
             );
             assert_eq!(
@@ -12896,8 +13460,9 @@ memory = ["remember this"]
                 *expected == AccessLevel::ReadOnly,
                 "unexpected reader classification for {action}"
             );
-            assert!(
+            assert_eq!(
                 authorize(&kernel, None, call).await.is_ok(),
+                !requires_live_principal,
                 "trusted-system path must remain explicit for {action}"
             );
         }
@@ -12932,7 +13497,7 @@ memory = ["remember this"]
                     .to_string()
             })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(calls.len(), 154);
+        assert_eq!(calls.len(), 158);
         assert_eq!(fixture_tags, schema_tags);
     }
 
@@ -13846,7 +14411,7 @@ profile = "standard"
         )
         .await;
         let id = match created {
-            SyscallReply::AgentCreated { id } => uuid::Uuid::parse_str(&id).unwrap(),
+            SyscallReply::AgentCreated { id, .. } => uuid::Uuid::parse_str(&id).unwrap(),
             other => panic!("expected tenant package creation, got {other:?}"),
         };
         assert_eq!(

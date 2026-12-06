@@ -12,11 +12,14 @@ use crate::ContextError;
 /// ASCII `AIOS`, registered on every database owned by this kernel.
 pub(crate) const APPLICATION_ID: i64 = 0x4149_4f53;
 /// Latest schema this binary can read and write.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 15;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 17;
 const MIN_READABLE_SCHEMA_VERSION: i64 = 1;
 // Older adapters flatten streamed native Content boundaries even when they
-// retain opaque metadata. Refuse them before they can mutate this history.
-pub(crate) const MIN_READER_SCHEMA_VERSION: i64 = 12;
+// retain opaque metadata, and older cluster readers cannot retain durable
+// operation receipts or independent principal genesis/proofs and their
+// committed clock evidence. Refuse them before mutation or snapshot replay
+// can discard required authorization.
+pub(crate) const MIN_READER_SCHEMA_VERSION: i64 = 17;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, "adopt-versioned-kernel-schema"),
@@ -34,6 +37,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (13, "add-signed-run-receipts"),
     (14, "add-memory-provenance-history-and-consolidation"),
     (15, "add-session-approval-rules"),
+    (16, "retain-actor-bound-cluster-operation-receipts"),
+    (17, "require-independent-principal-authority-history"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +98,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "cluster_node_identity",
     "cluster_node_control",
     "cluster_node_control_audit",
+    "cluster_operation_receipts",
     "cluster_membership_authority",
     "cluster_join_challenges",
     "cluster_members",

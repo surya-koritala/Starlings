@@ -957,6 +957,43 @@ Raft peer leaves/CA roots through a bounded continuity-preserving overlap.
 Immutable application genesis, complete challenged application membership, and
 the current transport subset remain exact separate startup inputs.
 
+### Independent principal authorization
+
+Protocol v2 advertises `cluster_principal_auth` for independently signed
+quorum commands. `submit_signed_authority_command` carries one `Authorized`
+authority envelope; `get_authority_principal_registry` is trusted-system-only.
+Both operations are absent from v1. The caller owns the signing callback/key;
+API credentials and the node transport key cannot create a principal proof.
+Principal failures retain distinct redacted reasons and non-retryable
+`authorization_denied` classification through follower forwarding. The
+[distributed authority contract](DISTRIBUTED_CONTROL_PLANE.md) defines digest,
+generation, class, scope, expiration, replay and genesis rules. Old token-only
+quorum mutation methods fail closed; the separately disabled single-node
+authority retains its legacy behavior.
+
+### Destination authority contract
+
+The destination contract is online-only: `destination_authority_online_quorum`
+is advertised, `node_info` returns `destination_authority: "online_quorum"` on
+a replicated node, and fence install/retire accept
+`authority_mode: "online_quorum"`, which a standalone node refuses with
+`incompatible_version`. Field-by-field rules, renewal/revocation, partition and
+mixed-version behavior are normative in
+[Destination authority contract: online quorum](DISTRIBUTED_CONTROL_PLANE.md#destination-authority-contract-online-quorum).
+
+### Quorum-allocated agent identity
+
+Signed `ReserveAgentIdentity`, `PublishAgentIdentity`, `AbortAgentIdentity`
+and `RetireAgentIdentity` authority commands (ownership class, submitted with
+`submit_signed_authority_command`) allocate and transition one immutable
+identity; they answer `AgentIdentityUpdated`. On a replicated destination,
+`create_agent` with a reserved `agent_id` verifies the committed identity with
+a linearizable read and its `agent_created` reply carries an optional
+`creation_receipt` (`node_id`, `signature_hex`). The trusted-system,
+v2-only `get_agent_creation_receipt` re-signs it for a local row that exactly
+matches the committed tenant and digest. Older clients ignore the additive
+field. See [Quorum-allocated agent identity](DISTRIBUTED_CONTROL_PLANE.md#quorum-allocated-agent-identity).
+
 ### Authority ownership lease registry
 
 Protocol-v2 trusted-system callers can claim, renew, release, inspect, page, and
@@ -1041,8 +1078,10 @@ delegation; the leader binds it to the authenticated Raft source, active
 replicated membership, stable operation UUID, semantic command digest, and
 canonical system-node actor. A quorum-enabled destination independently
 performs a linearizable ownership read before installing or retiring a fence.
-That online verification is not an offline quorum certificate, and
-creation/claim/fence publication is not one atomic cross-database transaction.
+That online verification is the chosen online-only contract, not an offline
+quorum certificate. Quorum-allocated identity makes creation verifiable and
+reconcilable, but the destination row and the replicated record are still not
+one atomic cross-database transaction.
 There is no automatic migration, cluster-wide quota transaction,
 policy/package convergence, rolling-upgrade coordinator, or
 disaster-recovery controller.
