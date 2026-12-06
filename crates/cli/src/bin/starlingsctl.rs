@@ -94,7 +94,10 @@ const USAGE: &str = "usage: starlingsctl [--addr HOST:PORT] [--token TOKEN] [--t
            starlingsctl policy-explain POLICY_FILE --subject SUBJECT --action ACTION --object OBJECT\n\
          \n\
          system audit commands:\n\
-           starlingsctl [SERVER OPTIONS] gate-stats\n\
+           starlingsctl [SERVER OPTIONS] gate-stats [AGENT_ID]\n\
+             Without AGENT_ID: process-wide counters (system token). With AGENT_ID: that\n\
+             agent's counters (read access to an owned agent is enough). Counters are\n\
+             process-local and reset on restart.\n\
            starlingsctl [SERVER OPTIONS] node-control-audit [LIMIT]\n\
            starlingsctl [SERVER OPTIONS] cluster-membership-audit [LIMIT]\n\
            starlingsctl [SERVER OPTIONS] cluster-certificate-rollout-audit [LIMIT]\n\
@@ -1875,13 +1878,15 @@ async fn run_online(
             return;
         }
         "gate-stats" => {
+            let agent_id = args.next();
             if args.next().is_some() {
                 usage();
             }
-            let stats = client
-                .gate_stats()
-                .await
-                .unwrap_or_else(|error| fail(error));
+            let stats = match agent_id {
+                Some(agent_id) => client.agent_gate_stats(agent_id).await,
+                None => client.gate_stats().await,
+            }
+            .unwrap_or_else(|error| fail(error));
             print_json(&stats, "gate enforcement counters");
             return;
         }

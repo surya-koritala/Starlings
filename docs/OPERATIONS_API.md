@@ -55,6 +55,32 @@ as unavailable with `probe_timed_out = true`. `captured_at` is written after
 all samples. Prometheus/gate counters are process-local and reset on restart;
 durable tunables and package-instance metadata do not.
 
+## One agent's gate decisions
+
+`AgentInfo` carries `gate_decisions`: `allowed`, `denied_capability`,
+`denied_mac`, `denied_approval`, `denied_cgroup`, `denied_namespace`,
+`denied_unknown` and `audited` for that agent alone.
+`KernelClient::agent_gate_stats(id)` returns just these counters.
+
+```bash
+starlingsctl --addr 127.0.0.1:7777 --token "$TENANT_API_KEY" gate-stats AGENT_ID
+```
+
+`AgentInfo` is a read-only call bound to the agent's tenant, so a tenant
+read-only key reads its own agents' counters; another tenant's or an unknown
+agent id gets `AuthorizationDenied` and no counters. Without an agent id,
+`starlingsctl gate-stats` prints the process-wide counters and still needs the
+system token. The read does not depend on the bounded operator snapshot.
+
+A missing, namespace-hidden or invalidly declared tool counts as
+`denied_unknown`; hidden and missing names give the same error and the same
+counter change, so the counters do not reveal a hidden tool. Reading the
+counters is not itself a decision. Like the process-wide counters they are
+process-local and reset on restart; they are not durable history and have no
+per-tool breakdown. The field is additive: protocol version 2 (minimum 1) is
+unchanged, replies from older servers read as zeros, and servers that send it
+list `agent_gate_statistics` in their protocol features.
+
 ## Durable tunables
 
 The public settings are intentionally small. Every value drives a live path:

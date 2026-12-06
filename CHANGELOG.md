@@ -10,6 +10,15 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Per-agent gate counters: `AgentInfo` replies carry `gate_decisions`, the
+  agent's own allowed/denied/audited counts, so a tenant read-only key can
+  see why its agent's calls are denied without the system-wide snapshot.
+  `starlingsctl gate-stats AGENT_ID` prints them (no argument keeps the
+  process-wide output) and `KernelClient::agent_gate_stats` returns them.
+  Missing, namespace-hidden and invalidly declared tools now count as
+  `denied_unknown` for the calling agent, the same for hidden and missing
+  names. The counters are process-local and reset on restart. Additive:
+  protocol 2 is unchanged and older replies read as zeros (#339).
 - Removed the kernel `planning` (`generate_plan`, `PlanExecutor`) and
   `learning` (`RuleStore`, `AgentExecutor::set_rule_store`) modules. They
   had no production caller after the CLI dropped `/plan` and `/learn`;

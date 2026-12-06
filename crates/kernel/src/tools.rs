@@ -1524,8 +1524,9 @@ impl ToolRegistry {
         binding_id: Option<uuid::Uuid>,
     ) -> Result<(PreparedToolExecution, crate::cgroups::ToolCallGuard), ToolAuthorizationError>
     {
-        let (mut prepared, request_identity) =
-            self.prepare_gated_call(gate, agent_id, name, arguments, binding_id)?;
+        let (mut prepared, request_identity) = self
+            .prepare_gated_call(gate, agent_id, name, arguments, binding_id)
+            .inspect_err(|_| gate.record_declaration_denial(agent_id))?;
         let rule_subject = self.approval_rule_subject(name, &prepared);
         self.run_pre_tool_hooks(
             gate,

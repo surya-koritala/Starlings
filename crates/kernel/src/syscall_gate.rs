@@ -722,6 +722,7 @@ impl SyscallGate {
             .map(|record| (record.cgroup, record.pid, record.accepting_tool_calls))
             .ok_or(GateDenial::UnknownAgent)?;
         self.acquire_tool_call_for_record(cgroup, pid, accepting_tool_calls)
+            .inspect_err(|error| self.record_agent_denial(kid, error))
     }
     /// Create a gate with the production baseline: enforcing MAC, profile-based
     /// allow rules, and a default-deny fallthrough. Tests that intentionally
@@ -2173,6 +2174,14 @@ impl SyscallGate {
         )
         .await
         .map(|_| ())
+    }
+
+    /// Count a call the registry rejected before the gate saw it: a missing,
+    /// namespace-hidden or invalidly declared tool. Hidden and missing names
+    /// share this class so the counters cannot reveal a hidden tool.
+    pub(crate) fn record_declaration_denial(&self, kid: uuid::Uuid) {
+        self.denied_unknown.fetch_add(1, Ordering::Relaxed);
+        self.record_agent_denial(kid, &GateDenial::UnknownTool(String::new()));
     }
 
     /// Count a `pre_tool_use` hook denial with the security-module (MAC)
