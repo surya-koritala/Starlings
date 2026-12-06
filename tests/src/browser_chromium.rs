@@ -10,7 +10,7 @@
 //! (`no_sandbox`) because these tests run as root in a container, where
 //! Chromium refuses to start otherwise; production settings leave it on.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kernel::browser::BrowserSettings;
@@ -49,10 +49,11 @@ fn chromium() -> Option<PathBuf> {
 /// Set to make a missing browser a test failure.
 const REQUIRE_BROWSER_ENV: &str = "STARLINGS_REQUIRE_BROWSER";
 
-/// Chromium processes of `agent`'s session: every process whose command
-/// line names its profile directory, and their descendants.
-fn chromium_processes(agent: uuid::Uuid) -> usize {
-    let marker = format!("starlings-browser/{agent}");
+/// Chromium processes of `agent`'s sessions under the kernel's profile
+/// `root`: every process whose command line names a profile there, and
+/// their descendants.
+fn chromium_processes(root: &Path, agent: uuid::Uuid) -> usize {
+    let marker = root.join(agent.to_string()).display().to_string();
     let listing = std::process::Command::new("ps")
         .args(["-axww", "-o", "pid=,ppid=,command="])
         .output()
@@ -84,17 +85,11 @@ fn chromium_processes(agent: uuid::Uuid) -> usize {
     found.len()
 }
 
-fn profile_root(agent: uuid::Uuid) -> PathBuf {
-    std::env::temp_dir()
-        .join("starlings-browser")
-        .join(agent.to_string())
-}
-
 /// Wait up to `seconds` for `agent` to have no Chromium process and no
-/// profile directory left.
-async fn gone(agent: uuid::Uuid, seconds: u64) -> bool {
+/// profile directory left under `root`.
+async fn gone(root: &Path, agent: uuid::Uuid, seconds: u64) -> bool {
     for _ in 0..seconds * 4 {
-        if chromium_processes(agent) == 0 && !profile_root(agent).exists() {
+        if chromium_processes(root, agent) == 0 && !root.join(agent.to_string()).exists() {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -794,7 +789,7 @@ async fn each_agent_gets_its_own_profile_and_the_session_dies_with_it() {
         .as_str()
         .unwrap()
         .contains("Agents are processes."));
-    let root = std::env::temp_dir().join("starlings-browser");
+    let root = rig.kernel.browser().profile_root().to_path_buf();
     for agent in [rig.agent, other] {
         assert!(root.join(agent.to_string()).is_dir());
     }
@@ -910,7 +905,8 @@ async fn sessions_are_isolated_downloads_denied_and_processes_reaped() {
     navigate(b, rig.url("/whoami")).await.unwrap();
     let seen_by_b = read(b).await;
     assert!(seen_by_b.contains("cookie: none"), "{seen_by_b}");
-    assert!(chromium_processes(rig.agent) > 0 && chromium_processes(b) > 0);
+    let root = rig.kernel.browser().profile_root().to_path_buf();
+    assert!(chromium_processes(&root, rig.agent) > 0 && chromium_processes(&root, b) > 0);
 
     // Downloads: neither a page script nor an attachment navigation writes
     // the file anywhere a browser would put it.
@@ -929,7 +925,10 @@ async fn sessions_are_isolated_downloads_denied_and_processes_reaped() {
 
     // Kill: B's Chromium and profile are gone.
     rig.kernel.kill_agent(b).await.unwrap();
-    assert!(gone(b, 10).await, "kill left a process or profile of {b}");
+    assert!(
+        gone(&root, b, 10).await,
+        "kill left a process or profile of {b}"
+    );
 
     // Cancellation: a navigation cancelled while its browser starts and
     // loads closes the session.
@@ -948,19 +947,76 @@ async fn sessions_are_isolated_downloads_denied_and_processes_reaped() {
         })
     };
     for _ in 0..80 {
-        if chromium_processes(c) > 0 {
+        if chromium_processes(&root, c) > 0 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert!(chromium_processes(c) > 0, "the browser did not start");
+    assert!(
+        chromium_processes(&root, c) > 0,
+        "the browser did not start"
+    );
     pending.abort();
     assert!(
-        gone(c, 30).await,
+        gone(&root, c, 30).await,
         "cancellation left a process or profile of {c}"
     );
 
     // Stop: the same for a graceful stop.
     rig.kernel.stop_agent(rig.agent).await.unwrap();
-    assert!(gone(rig.agent, 10).await, "stop left a process or profile");
+    assert!(
+        gone(&root, rig.agent, 10).await,
+        "stop left a process or profile"
+    );
+}
+
+/// A Chromium a crashed run left running (its kernel never closed it) is
+/// killed, with every helper process it started, and its profile removed
+/// when the same store starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_reaps_the_chromium_a_crashed_run_left() {
+    let Some(executable) = chromium() else { return };
+    let data = std::env::temp_dir().join(format!("starlings-crash-{}", uuid::Uuid::new_v4()));
+    let database = data.join("starlings.db");
+    let root = AgentKernelImpl::with_db_path(&database)
+        .unwrap()
+        .browser()
+        .profile_root()
+        .to_path_buf();
+    let agent = uuid::Uuid::new_v4();
+    let profile = root
+        .join(agent.to_string())
+        .join(uuid::Uuid::new_v4().to_string())
+        .join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let mut browser = std::process::Command::new(&executable)
+        .args(["--headless=new", "--no-sandbox", "--no-first-run"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("about:blank")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..60 {
+        if chromium_processes(&root, agent) > 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let started = chromium_processes(&root, agent);
+    assert!(started > 1, "Chromium and its helpers run: {started}");
+
+    let restarted = AgentKernelImpl::with_db_path(&database).unwrap();
+    let status = browser.wait().unwrap();
+    assert!(
+        !status.success(),
+        "the orphaned Chromium was killed: {status}"
+    );
+    assert!(
+        gone(&root, agent, 10).await,
+        "a process or the profile of the crashed run is left"
+    );
+    eprintln!("browser_chromium: restart reaped {started} Chromium process(es)");
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&data);
 }

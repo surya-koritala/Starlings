@@ -83,10 +83,19 @@ page (`click`, `type`, `select`, `press`) also need `CAP_EXEC`, so a
   `idle_timeout_secs` without a call. Closing kills the process and deletes
   the profile.
 - **Private profile.** Each session gets an empty profile directory under the
-  system temporary directory (`starlings-browser/<agent>/<session>/profile`).
-  It is deliberately outside the agent's workspace, so cookies and stored
-  logins cannot be read back with the file tools. Nothing is shared between
-  agents or between sessions of one agent.
+  system temporary directory
+  (`starlings-browser/<store>/<agent>/<session>/profile`). It is
+  deliberately outside the agent's workspace, so cookies and stored logins
+  cannot be read back with the file tools. Nothing is shared between agents
+  or between sessions of one agent.
+- **Crash recovery.** `<store>` is the kernel's own directory name, the same
+  one its managed workspaces use: the store identity for a persistent
+  database, `instance-<uuid>` for an in-memory kernel. A crash skips the
+  orderly close, so when the same store starts again
+  (`rehydrate_agents`) the kernel kills every process whose command line
+  names a profile under its own directory, with their descendants, and
+  removes those profiles. Browsers of another store or another in-memory
+  kernel are never touched, nor are this kernel's live sessions.
 - **Downloads are refused** by the driver. There is no upload tool.
 - **A cancelled call closes the session.** The operation runs to its end in
   its own task, so a browser that is starting is never orphaned; the session
