@@ -12730,6 +12730,13 @@ memory = ["remember this"]
                 },
                 AccessLevel::System,
             ),
+            (
+                Syscall::QualificationProbe {
+                    probe: crate::syscall_gate::ProbeTarget::AuthSandbox,
+                    call: Box::new(Syscall::NodeInfo),
+                },
+                AccessLevel::ReadOnly,
+            ),
             (Syscall::Metrics, AccessLevel::System),
             (Syscall::OperatorSnapshot, AccessLevel::ReadOnly),
             (Syscall::ListOperatorTunables, AccessLevel::System),
@@ -12857,7 +12864,7 @@ memory = ["remember this"]
                     .to_string()
             })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(calls.len(), 153);
+        assert_eq!(calls.len(), 154);
         assert_eq!(fixture_tags, schema_tags);
     }
 
