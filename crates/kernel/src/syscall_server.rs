@@ -926,6 +926,12 @@ pub enum Syscall {
         proof_expires_at: DateTime<Utc>,
         reason: String,
     },
+    /// Re-sign this destination's creation receipt for a reserved or
+    /// published identity after verifying that the local row reproduces the
+    /// committed tenant and creation digest. A mismatch is never adopted.
+    GetAgentCreationReceipt {
+        agent_id: String,
+    },
     /// Inspect one destination's highest accepted mutation fence.
     GetAgentMutationFence {
         agent_id: String,
@@ -1658,6 +1664,12 @@ pub enum SyscallReply {
     },
     AgentCreated {
         id: String,
+        /// Destination-signed receipt for an authority-reserved identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creation_receipt: Option<crate::cluster_identity::AgentCreationReceipt>,
+    },
+    AgentCreationReceipt {
+        receipt: crate::cluster_identity::AgentCreationReceipt,
     },
     Agents {
         agents: Vec<AgentSummary>,
@@ -2444,6 +2456,9 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
         Syscall::GetAgentMutationFence { .. } => {
             (AccessLevel::System, "cluster.destination_fence.get", None)
         }
+        Syscall::GetAgentCreationReceipt { .. } => {
+            (AccessLevel::System, "cluster.identity.receipt", None)
+        }
         Syscall::ListAgentMutationFenceAudit { .. } => {
             (AccessLevel::System, "cluster.destination_fence.audit", None)
         }
@@ -3164,6 +3179,7 @@ fn quarantine_recovery_call(call: &Syscall) -> bool {
             | Syscall::InstallAgentMutationFence { .. }
             | Syscall::RetireAgentMutationFence { .. }
             | Syscall::GetAgentMutationFence { .. }
+            | Syscall::GetAgentCreationReceipt { .. }
             | Syscall::ListAgentMutationFenceAudit { .. }
             | Syscall::Metrics
             | Syscall::OperatorSnapshot
@@ -3549,6 +3565,105 @@ fn verify_quorum_destination_authority_view(
             std::io::ErrorKind::PermissionDenied,
             "destination authority rejected ownership evidence that is not the exact active quorum revision",
         ));
+    }
+    Ok(())
+}
+
+/// Local row's identity scope and creation digest, if the row exists.
+fn local_creation_digest(
+    kernel: &AgentKernelImpl,
+    agent: crate::AgentId,
+) -> Result<Option<(Option<String>, String)>, String> {
+    let agents = kernel
+        .context_manager
+        .load_all_agents()
+        .map_err(|error| error.to_string())?;
+    Ok(agents.into_iter().find(|row| row.id == agent).map(|row| {
+        let tenant =
+            (row.tenant_id != crate::context::DEFAULT_TENANT).then_some(row.tenant_id.clone());
+        let digest = crate::cluster_identity::agent_creation_sha256(
+            tenant.as_deref(),
+            &row.name,
+            &row.task,
+            &row.llm_provider,
+            &row.permission_profile,
+            row.priority,
+        );
+        (tenant, digest)
+    }))
+}
+
+/// Verify the committed identity with a linearizable read and sign this
+/// destination's creation receipt for it.
+async fn reserved_identity_receipt(
+    kernel: &AgentKernelImpl,
+    authority: &ClusterAuthorityHandle,
+    agent_id: &str,
+    tenant: Option<&str>,
+    creation_sha256: &str,
+    allow_published: bool,
+) -> Result<crate::cluster_identity::AgentCreationReceipt, SyscallReply> {
+    let view = authority
+        .linearizable_view()
+        .await
+        .map_err(authority_io_error)?;
+    let node_id = &kernel.cluster_control.identity().node_id;
+    verify_reserved_identity_view(
+        &view,
+        agent_id,
+        node_id,
+        tenant,
+        creation_sha256,
+        allow_published,
+    )
+    .map_err(|message| SyscallReply::Error {
+        message: format!("replicated authority conflict: {message}"),
+    })?;
+    let payload = crate::cluster_identity::agent_creation_receipt_payload(
+        &view.membership.cluster_id,
+        agent_id,
+        tenant,
+        creation_sha256,
+        node_id,
+    );
+    let signature = kernel
+        .cluster_control
+        .sign_challenge(&payload)
+        .map_err(|error| SyscallReply::Error {
+            message: error.to_string(),
+        })?;
+    Ok(crate::cluster_identity::AgentCreationReceipt {
+        node_id: node_id.clone(),
+        signature_hex: crate::cluster_control::hex_encode(&signature),
+    })
+}
+
+fn verify_reserved_identity_view(
+    view: &crate::cluster_consensus::ReplicatedAuthorityView,
+    agent_id: &str,
+    node_id: &str,
+    tenant: Option<&str>,
+    creation_sha256: &str,
+    allow_published: bool,
+) -> Result<(), String> {
+    use crate::cluster_identity::AgentIdentityState;
+    let identity = view
+        .agent_identities
+        .get(agent_id)
+        .ok_or("agent identity is not reserved by the replicated authority")?;
+    if !(identity.state == AgentIdentityState::Reserved
+        || allow_published && identity.state == AgentIdentityState::Active)
+    {
+        return Err(format!("agent identity is {:?}", identity.state));
+    }
+    if identity.owner_node_id != node_id {
+        return Err("agent identity is reserved for another destination".into());
+    }
+    if identity.tenant_id.as_deref() != tenant {
+        return Err("agent identity belongs to another tenant".into());
+    }
+    if identity.creation_sha256 != creation_sha256 {
+        return Err("creation request does not match the committed identity digest".into());
     }
     Ok(())
 }
@@ -3961,7 +4076,55 @@ async fn dispatch_call(
                 }
                 (None, None) => (None, None),
             };
+            let priority = if Priority::new(priority).is_some() {
+                priority
+            } else {
+                3
+            };
             let prio = Priority::new(priority).unwrap_or_else(|| Priority::new(3).unwrap());
+            let mut creation_receipt = None;
+            if let Some(agent) = requested_agent_id {
+                let authority = match configured_cluster_authority(kernel) {
+                    Ok(authority) => authority,
+                    Err(error) => return authority_io_error(error),
+                };
+                if let Some(authority) = authority {
+                    let digest = crate::cluster_identity::agent_creation_sha256(
+                        tenant, &name, &task, &provider, &profile, priority,
+                    );
+                    let local = match local_creation_digest(kernel, agent) {
+                        Ok(local) => local,
+                        Err(message) => return SyscallReply::Error { message },
+                    };
+                    let receipt = match reserved_identity_receipt(
+                        kernel,
+                        &authority,
+                        &agent.to_string(),
+                        tenant,
+                        &digest,
+                        local.is_some(),
+                    )
+                    .await
+                    {
+                        Ok(receipt) => receipt,
+                        Err(reply) => return reply,
+                    };
+                    // An exact retry after a lost reply returns the same
+                    // receipt; a different existing row is never overwritten.
+                    if let Some((local_tenant, local_digest)) = local {
+                        if local_tenant.as_deref() != tenant || local_digest != digest {
+                            return SyscallReply::Error {
+                                message: "replicated authority conflict: local agent does not match its committed identity".into(),
+                            };
+                        }
+                        return SyscallReply::AgentCreated {
+                            id: agent.to_string(),
+                            creation_receipt: Some(receipt),
+                        };
+                    }
+                    creation_receipt = Some(receipt);
+                }
+            }
             let config = AgentConfig {
                 name,
                 task,
@@ -3985,6 +4148,7 @@ async fn dispatch_call(
             match created {
                 Ok(handle) => SyscallReply::AgentCreated {
                     id: handle.id.to_string(),
+                    creation_receipt,
                 },
                 Err(e) => SyscallReply::Error {
                     message: e.to_string(),
@@ -4894,6 +5058,7 @@ async fn dispatch_call(
                     match loaded {
                         Ok(handle) => SyscallReply::AgentCreated {
                             id: handle.id.to_string(),
+                            creation_receipt: None,
                         },
                         Err(e) => SyscallReply::Error {
                             message: format!("load package failed: {e}"),
@@ -5165,6 +5330,7 @@ async fn dispatch_call(
             {
                 Ok(handle) => SyscallReply::AgentCreated {
                     id: handle.id.to_string(),
+                    creation_receipt: None,
                 },
                 Err(error) => SyscallReply::Error {
                     message: format!("run installed package failed: {error}"),
@@ -6060,6 +6226,45 @@ async fn dispatch_call(
                 Err(error) => SyscallReply::Error {
                     message: error.to_string(),
                 },
+            }
+        }
+        Syscall::GetAgentCreationReceipt { agent_id } => {
+            let authority =
+                match configured_cluster_authority(kernel) {
+                    Ok(Some(authority)) => authority,
+                    Ok(None) => return SyscallReply::Error {
+                        message:
+                            "agent creation receipts require the replicated cluster_raft authority"
+                                .into(),
+                    },
+                    Err(error) => return authority_io_error(error),
+                };
+            let Ok(agent) = uuid::Uuid::parse_str(&agent_id) else {
+                return SyscallReply::Error {
+                    message: format!("invalid agent id: {agent_id}"),
+                };
+            };
+            let (local_tenant, digest) = match local_creation_digest(kernel, agent) {
+                Ok(Some(local)) => local,
+                Ok(None) => {
+                    return SyscallReply::Error {
+                        message: "replicated authority conflict: destination has no local agent for this identity".into(),
+                    }
+                }
+                Err(message) => return SyscallReply::Error { message },
+            };
+            match reserved_identity_receipt(
+                kernel,
+                &authority,
+                &agent.to_string(),
+                local_tenant.as_deref(),
+                &digest,
+                true,
+            )
+            .await
+            {
+                Ok(receipt) => SyscallReply::AgentCreationReceipt { receipt },
+                Err(reply) => reply,
             }
         }
         Syscall::GetAgentMutationFence { agent_id } => {
@@ -9138,6 +9343,7 @@ mod tests {
             principals: crate::cluster_principal::fixture_registry(),
             principal_audit: Vec::new(),
             ownership_tenant_scopes: std::collections::BTreeMap::new(),
+            agent_identities: std::collections::BTreeMap::new(),
             genesis: crate::cluster_consensus::AuthorityGenesis {
                 operator_principals: vec![crate::cluster_principal::fixture_operator()],
                 cluster_id: cluster_id.clone(),
@@ -9675,7 +9881,7 @@ mod tests {
             .await
             .unwrap();
         let id = match reply {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -9721,7 +9927,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -9778,7 +9984,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -9867,7 +10073,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -9976,7 +10182,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -10092,7 +10298,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -11329,7 +11535,7 @@ mod tests {
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
 
@@ -11404,7 +11610,7 @@ memory = ["remember this"]
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated from LoadPackage, got {other:?}"),
         };
 
@@ -11752,7 +11958,7 @@ memory = ["remember this"]
             .await
             .unwrap()
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated over TLS, got {other:?}"),
         };
 
@@ -11849,7 +12055,7 @@ memory = ["remember this"]
             .await
             .expect("create drain fixture")
         {
-            SyscallReply::AgentCreated { id } => id,
+            SyscallReply::AgentCreated { id, .. } => id,
             other => panic!("expected AgentCreated, got {other:?}"),
         };
         old.send(&Syscall::WaitAgent {
@@ -12969,7 +13175,7 @@ memory = ["remember this"]
                     .to_string()
             })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(calls.len(), 155);
+        assert_eq!(calls.len(), 156);
         assert_eq!(fixture_tags, schema_tags);
     }
 
@@ -13883,7 +14089,7 @@ profile = "standard"
         )
         .await;
         let id = match created {
-            SyscallReply::AgentCreated { id } => uuid::Uuid::parse_str(&id).unwrap(),
+            SyscallReply::AgentCreated { id, .. } => uuid::Uuid::parse_str(&id).unwrap(),
             other => panic!("expected tenant package creation, got {other:?}"),
         };
         assert_eq!(

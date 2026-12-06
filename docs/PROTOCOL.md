@@ -971,6 +971,19 @@ generation, class, scope, expiration, replay and genesis rules. Old token-only
 quorum mutation methods fail closed; the separately disabled single-node
 authority retains its legacy behavior.
 
+### Quorum-allocated agent identity
+
+Signed `ReserveAgentIdentity`, `PublishAgentIdentity`, `AbortAgentIdentity`
+and `RetireAgentIdentity` authority commands (ownership class, submitted with
+`submit_signed_authority_command`) allocate and transition one immutable
+identity; they answer `AgentIdentityUpdated`. On a replicated destination,
+`create_agent` with a reserved `agent_id` verifies the committed identity with
+a linearizable read and its `agent_created` reply carries an optional
+`creation_receipt` (`node_id`, `signature_hex`). The trusted-system,
+v2-only `get_agent_creation_receipt` re-signs it for a local row that exactly
+matches the committed tenant and digest. Older clients ignore the additive
+field. See [Quorum-allocated agent identity](DISTRIBUTED_CONTROL_PLANE.md#quorum-allocated-agent-identity).
+
 ### Authority ownership lease registry
 
 Protocol-v2 trusted-system callers can claim, renew, release, inspect, page, and

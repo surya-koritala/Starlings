@@ -182,7 +182,11 @@ pub fn authority_command_class(
         | AuthorityCommand::SetMemberState { .. } => Ok(AuthorityCommandClass::Membership),
         AuthorityCommand::ClaimOwnership { .. }
         | AuthorityCommand::RenewOwnership { .. }
-        | AuthorityCommand::ReleaseOwnership { .. } => Ok(AuthorityCommandClass::Ownership),
+        | AuthorityCommand::ReleaseOwnership { .. }
+        | AuthorityCommand::ReserveAgentIdentity { .. }
+        | AuthorityCommand::PublishAgentIdentity { .. }
+        | AuthorityCommand::AbortAgentIdentity { .. }
+        | AuthorityCommand::RetireAgentIdentity { .. } => Ok(AuthorityCommandClass::Ownership),
         AuthorityCommand::EnrollPrincipal { .. } | AuthorityCommand::RevokePrincipal { .. } => {
             Ok(AuthorityCommandClass::PrincipalAdmin)
         }
@@ -392,7 +396,11 @@ pub(crate) fn ownership_agent(command: &AuthorityCommand) -> Option<&str> {
     match command {
         AuthorityCommand::ClaimOwnership { agent_id, .. }
         | AuthorityCommand::RenewOwnership { agent_id, .. }
-        | AuthorityCommand::ReleaseOwnership { agent_id, .. } => Some(agent_id),
+        | AuthorityCommand::ReleaseOwnership { agent_id, .. }
+        | AuthorityCommand::ReserveAgentIdentity { agent_id, .. }
+        | AuthorityCommand::PublishAgentIdentity { agent_id, .. }
+        | AuthorityCommand::AbortAgentIdentity { agent_id, .. }
+        | AuthorityCommand::RetireAgentIdentity { agent_id, .. } => Some(agent_id),
         _ => None,
     }
 }
@@ -409,7 +417,11 @@ pub(crate) fn command_proposed_at(command: &AuthorityCommand) -> Option<DateTime
         | AuthorityCommand::RenewOwnership { proposed_at, .. }
         | AuthorityCommand::ReleaseOwnership { proposed_at, .. }
         | AuthorityCommand::EnrollPrincipal { proposed_at, .. }
-        | AuthorityCommand::RevokePrincipal { proposed_at, .. } => Some(*proposed_at),
+        | AuthorityCommand::RevokePrincipal { proposed_at, .. }
+        | AuthorityCommand::ReserveAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::PublishAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::AbortAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::RetireAgentIdentity { proposed_at, .. } => Some(*proposed_at),
         _ => None,
     }
 }
@@ -430,7 +442,11 @@ pub(crate) fn set_committed_command_time(command: &mut AuthorityCommand, at: Dat
         | AuthorityCommand::RenewOwnership { proposed_at, .. }
         | AuthorityCommand::ReleaseOwnership { proposed_at, .. }
         | AuthorityCommand::EnrollPrincipal { proposed_at, .. }
-        | AuthorityCommand::RevokePrincipal { proposed_at, .. } => *proposed_at = at,
+        | AuthorityCommand::RevokePrincipal { proposed_at, .. }
+        | AuthorityCommand::ReserveAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::PublishAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::AbortAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::RetireAgentIdentity { proposed_at, .. } => *proposed_at = at,
         _ => {}
     }
 }
@@ -446,7 +462,11 @@ pub(crate) fn set_verified_audit_actor(command: &mut AuthorityCommand, principal
         | AuthorityCommand::RenewOwnership { actor, .. }
         | AuthorityCommand::ReleaseOwnership { actor, .. }
         | AuthorityCommand::EnrollPrincipal { actor, .. }
-        | AuthorityCommand::RevokePrincipal { actor, .. } => {
+        | AuthorityCommand::RevokePrincipal { actor, .. }
+        | AuthorityCommand::ReserveAgentIdentity { actor, .. }
+        | AuthorityCommand::PublishAgentIdentity { actor, .. }
+        | AuthorityCommand::AbortAgentIdentity { actor, .. }
+        | AuthorityCommand::RetireAgentIdentity { actor, .. } => {
             *actor = format!("principal:{principal_id}")
         }
         _ => {}
@@ -509,10 +529,19 @@ pub(crate) fn verify_tenant_ownership_scope(
         .tenant_id
         .as_deref()
         .ok_or(PrincipalProofError::TenantScope)?;
+    if let AuthorityCommand::ReserveAgentIdentity { tenant_id, .. } = command {
+        if tenant_id.as_deref() != Some(tenant) {
+            return Err(PrincipalProofError::TenantScope);
+        }
+    }
     match tenant_scopes.get(agent) {
         Some(owner) if owner == tenant => Ok(()),
         None if !existing_ownership
-            && matches!(command, AuthorityCommand::ClaimOwnership { .. }) =>
+            && matches!(
+                command,
+                AuthorityCommand::ClaimOwnership { .. }
+                    | AuthorityCommand::ReserveAgentIdentity { .. }
+            ) =>
         {
             Ok(())
         }

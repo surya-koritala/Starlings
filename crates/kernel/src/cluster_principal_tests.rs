@@ -456,3 +456,348 @@ async fn tenant_principal_ownership_scope_survives_release_and_rejects_foreign_a
         Err(PrincipalProofError::TenantScope)
     );
 }
+
+fn identity_reserve(peer: &TestPeer, agent: &str, tenant: Option<&str>) -> AuthorityCommand {
+    AuthorityCommand::ReserveAgentIdentity {
+        operation_id: Uuid::new_v4().to_string(),
+        agent_id: agent.into(),
+        tenant_id: tenant.map(Into::into),
+        creation_sha256: crate::cluster_identity::agent_creation_sha256(
+            tenant, "identity", "task", "stub", "standard", 3,
+        ),
+        owner_node_id: peer.application_node_id.clone(),
+        ttl_seconds: 60,
+        actor: authority_system_actor(&peer.application_node_id),
+        reason: "identity fixture".into(),
+        proposed_at: chrono::Utc::now(),
+    }
+}
+
+fn identity_receipt(
+    peer: &TestPeer,
+    agent: &str,
+    tenant: Option<&str>,
+) -> crate::cluster_identity::AgentCreationReceipt {
+    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(&peer.application_identity_pkcs8).unwrap();
+    let payload = crate::cluster_identity::agent_creation_receipt_payload(
+        FIXTURE_CLUSTER_ID,
+        agent,
+        tenant,
+        &crate::cluster_identity::agent_creation_sha256(
+            tenant, "identity", "task", "stub", "standard", 3,
+        ),
+        &peer.application_node_id,
+    );
+    crate::cluster_identity::AgentCreationReceipt {
+        node_id: peer.application_node_id.clone(),
+        signature_hex: crate::cluster_control::hex_encode(pair.sign(&payload).as_ref()),
+    }
+}
+
+fn identity_transition(
+    peer: &TestPeer,
+    agent: &str,
+    abort: bool,
+    fencing_token: u64,
+) -> AuthorityCommand {
+    let (operation_id, agent_id, owner_node_id) = (
+        Uuid::new_v4().to_string(),
+        agent.to_owned(),
+        peer.application_node_id.clone(),
+    );
+    let (actor, reason, proposed_at) = (
+        authority_system_actor(&peer.application_node_id),
+        "identity transition fixture".to_owned(),
+        chrono::Utc::now(),
+    );
+    if abort {
+        AuthorityCommand::AbortAgentIdentity {
+            operation_id,
+            agent_id,
+            owner_node_id,
+            fencing_token,
+            actor,
+            reason,
+            proposed_at,
+        }
+    } else {
+        AuthorityCommand::RetireAgentIdentity {
+            operation_id,
+            agent_id,
+            owner_node_id,
+            fencing_token,
+            actor,
+            reason,
+            proposed_at,
+        }
+    }
+}
+
+fn identity_state(
+    response: &AuthorityResponse,
+) -> Option<(crate::cluster_identity::AgentIdentityState, bool)> {
+    match response {
+        AuthorityResponse::AgentIdentityUpdated {
+            identity, replayed, ..
+        } => Some((identity.state, *replayed)),
+        _ => None,
+    }
+}
+
+fn conflict_rejection(response: &AuthorityResponse) -> bool {
+    matches!(
+        response,
+        AuthorityResponse::Rejected {
+            reason: crate::cluster_consensus::AuthorityRejection::Conflict,
+            ..
+        }
+    )
+}
+
+#[tokio::test]
+async fn quorum_identity_is_allocated_once_and_stays_immutable_through_publish_and_retire() {
+    use crate::cluster_identity::AgentIdentityState::{Active, Reserved, Retired};
+    let (peer, _, context, mut state) = principal_fixture().await;
+    let agent = Uuid::new_v4().to_string();
+    let reserve = fixture_signed(identity_reserve(&peer, &agent, None), FIXTURE_CLUSTER_ID);
+    let responses = state
+        .apply([
+            principal_entry(2, reserve.clone()),
+            principal_entry(3, reserve),
+            principal_entry(
+                4,
+                fixture_signed(identity_reserve(&peer, &agent, None), FIXTURE_CLUSTER_ID),
+            ),
+            principal_entry(
+                5,
+                fixture_signed(
+                    identity_reserve(&peer, &agent, Some(&Uuid::new_v4().to_string())),
+                    FIXTURE_CLUSTER_ID,
+                ),
+            ),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(identity_state(&responses[0]), Some((Reserved, false)));
+    assert_eq!(identity_state(&responses[1]), Some((Reserved, true)));
+    assert!(conflict_rejection(&responses[2]), "{:?}", responses[2]);
+    assert!(conflict_rejection(&responses[3]), "{:?}", responses[3]);
+    let reserved = read_initialized_authority_view(&context).unwrap();
+    let identity = reserved.agent_identities[&agent].clone();
+    assert_eq!(identity.creator_principal_id, fixture_operator().principal_id);
+    assert_eq!(identity.tenant_id, None);
+    assert_eq!(identity.reservation_fencing_token, 1);
+
+    let renew = fixture_signed(
+        AuthorityCommand::RenewOwnership {
+            operation_id: Uuid::new_v4().to_string(),
+            agent_id: agent.clone(),
+            owner_node_id: peer.application_node_id.clone(),
+            fencing_token: 1,
+            ttl_seconds: 60,
+            actor: authority_system_actor(&peer.application_node_id),
+            reason: "unpublished reservation cannot extend".into(),
+            proposed_at: chrono::Utc::now(),
+        },
+        FIXTURE_CLUSTER_ID,
+    );
+    let mut forged = identity_receipt(&peer, &agent, None);
+    forged.signature_hex = "00".repeat(64);
+    let publish = |receipt| {
+        fixture_signed(
+            AuthorityCommand::PublishAgentIdentity {
+                operation_id: Uuid::new_v4().to_string(),
+                agent_id: agent.clone(),
+                receipt,
+                actor: authority_system_actor(&peer.application_node_id),
+                reason: "identity publication fixture".into(),
+                proposed_at: chrono::Utc::now(),
+            },
+            FIXTURE_CLUSTER_ID,
+        )
+    };
+    let foreign_tenant = identity_receipt(&peer, &agent, Some(&Uuid::new_v4().to_string()));
+    let responses = state
+        .apply([
+            principal_entry(6, renew),
+            principal_entry(7, publish(forged)),
+            principal_entry(8, publish(foreign_tenant)),
+            principal_entry(9, publish(identity_receipt(&peer, &agent, None))),
+            principal_entry(10, publish(identity_receipt(&peer, &agent, None))),
+        ])
+        .await
+        .unwrap();
+    assert!(conflict_rejection(&responses[0]), "{:?}", responses[0]);
+    assert!(matches!(responses[1], AuthorityResponse::Rejected { .. }));
+    assert!(matches!(responses[2], AuthorityResponse::Rejected { .. }));
+    assert_eq!(identity_state(&responses[3]), Some((Active, false)));
+    assert_eq!(
+        identity_state(&responses[4]),
+        Some((Active, false)),
+        "identical receipt republication is idempotent"
+    );
+
+    let responses = state
+        .apply([
+            principal_entry(
+                11,
+                fixture_signed(identity_transition(&peer, &agent, true, 1), FIXTURE_CLUSTER_ID),
+            ),
+            principal_entry(
+                12,
+                fixture_signed(identity_transition(&peer, &agent, false, 2), FIXTURE_CLUSTER_ID),
+            ),
+            principal_entry(
+                13,
+                fixture_signed(identity_transition(&peer, &agent, false, 1), FIXTURE_CLUSTER_ID),
+            ),
+            principal_entry(
+                14,
+                fixture_signed(
+                    AuthorityCommand::ClaimOwnership {
+                        operation_id: Uuid::new_v4().to_string(),
+                        agent_id: agent.clone(),
+                        owner_node_id: peer.application_node_id.clone(),
+                        ttl_seconds: 60,
+                        expected_fencing_token: Some(1),
+                        actor: authority_system_actor(&peer.application_node_id),
+                        reason: "retired identity cannot be reclaimed".into(),
+                        proposed_at: chrono::Utc::now(),
+                    },
+                    FIXTURE_CLUSTER_ID,
+                ),
+            ),
+            principal_entry(
+                15,
+                fixture_signed(identity_reserve(&peer, &agent, None), FIXTURE_CLUSTER_ID),
+            ),
+        ])
+        .await
+        .unwrap();
+    assert!(conflict_rejection(&responses[0]), "published identity cannot abort");
+    assert!(conflict_rejection(&responses[1]), "retire requires the exact token");
+    assert_eq!(identity_state(&responses[2]), Some((Retired, false)));
+    assert!(conflict_rejection(&responses[3]), "tombstone cannot be reclaimed");
+    assert!(conflict_rejection(&responses[4]), "tombstone cannot be reallocated");
+    let retired = read_initialized_authority_view(&context).unwrap();
+    let tombstone = &retired.agent_identities[&agent];
+    assert_eq!(tombstone.state, Retired);
+    assert_eq!(
+        (
+            &tombstone.tenant_id,
+            &tombstone.creation_sha256,
+            &tombstone.creator_principal_id
+        ),
+        (
+            &identity.tenant_id,
+            &identity.creation_sha256,
+            &identity.creator_principal_id
+        )
+    );
+    assert_eq!(
+        retired
+            .ownerships
+            .iter()
+            .find(|row| row.agent_id == agent)
+            .unwrap()
+            .state,
+        crate::cluster_control::ClusterOwnershipState::Released
+    );
+}
+
+#[tokio::test]
+async fn unpublished_reservation_aborts_to_a_tombstone_and_tenant_scope_is_enforced() {
+    let (peer, _, context, mut state) = principal_fixture().await;
+    let agent = Uuid::new_v4().to_string();
+    let responses = state
+        .apply([
+            principal_entry(
+                2,
+                fixture_signed(identity_reserve(&peer, &agent, None), FIXTURE_CLUSTER_ID),
+            ),
+            principal_entry(
+                3,
+                fixture_signed(identity_transition(&peer, &agent, true, 1), FIXTURE_CLUSTER_ID),
+            ),
+            principal_entry(
+                4,
+                fixture_signed(identity_reserve(&peer, &agent, None), FIXTURE_CLUSTER_ID),
+            ),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        identity_state(&responses[1]),
+        Some((crate::cluster_identity::AgentIdentityState::Aborted, false))
+    );
+    assert!(conflict_rejection(&responses[2]));
+
+    let document =
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap();
+    let mut tenant = fixture_operator();
+    tenant.principal_id = Uuid::new_v4().to_string();
+    tenant.public_key = crate::cluster_control::hex_encode(key.public_key().as_ref());
+    tenant.kind = AuthorityPrincipalKind::Tenant;
+    tenant.tenant_id = Some(Uuid::new_v4().to_string());
+    tenant.allowed_command_classes = BTreeSet::from([AuthorityCommandClass::Ownership]);
+    let enrollment = fixture_signed(
+        AuthorityCommand::EnrollPrincipal {
+            operation_id: Uuid::new_v4().to_string(),
+            principal: tenant.clone(),
+            expected_generation: None,
+            actor: authority_system_actor(&peer.application_node_id),
+            reason: "tenant identity fixture".into(),
+            proposed_at: chrono::Utc::now(),
+        },
+        FIXTURE_CLUSTER_ID,
+    );
+    let tenant_signed = |command| {
+        crate::cluster_principal::sign_authority_principal(
+            command,
+            FIXTURE_CLUSTER_ID,
+            &tenant.principal_id,
+            1,
+            chrono::Utc::now(),
+            |payload| Ok(key.sign(payload).as_ref().to_vec()),
+        )
+        .unwrap()
+    };
+    let own = Uuid::new_v4().to_string();
+    let responses = state
+        .apply([
+            principal_entry(5, enrollment),
+            principal_entry(
+                6,
+                tenant_signed(identity_reserve(
+                    &peer,
+                    &Uuid::new_v4().to_string(),
+                    Some(&Uuid::new_v4().to_string()),
+                )),
+            ),
+            principal_entry(
+                7,
+                tenant_signed(identity_reserve(&peer, &Uuid::new_v4().to_string(), None)),
+            ),
+            principal_entry(
+                8,
+                tenant_signed(identity_reserve(&peer, &own, tenant.tenant_id.as_deref())),
+            ),
+        ])
+        .await
+        .unwrap();
+    proof_rejection(&responses[1], PrincipalProofError::TenantScope);
+    proof_rejection(&responses[2], PrincipalProofError::TenantScope);
+    assert!(identity_state(&responses[3]).is_some(), "{:?}", responses[3]);
+    let view = read_initialized_authority_view(&context).unwrap();
+    assert_eq!(view.agent_identities[&own].tenant_id, tenant.tenant_id);
+    assert_eq!(
+        view.agent_identities[&own].creator_principal_id,
+        tenant.principal_id
+    );
+    assert_eq!(view.ownership_tenant_scopes.get(&own), tenant.tenant_id.as_ref());
+    assert_eq!(
+        view.agent_identities[&agent].state,
+        crate::cluster_identity::AgentIdentityState::Aborted
+    );
+}

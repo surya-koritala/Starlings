@@ -663,6 +663,10 @@
   },
   {
     "agent_id": "00000000-0000-0000-0000-000000000001",
+    "op": "get_agent_creation_receipt"
+  },
+  {
+    "agent_id": "00000000-0000-0000-0000-000000000001",
     "op": "get_agent_mutation_fence"
   },
   {

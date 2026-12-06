@@ -442,6 +442,7 @@ async fn replicated_authority(
         tenant_id: None,
         allowed_command_classes: [
             kernel::cluster_principal::AuthorityCommandClass::Membership,
+            kernel::cluster_principal::AuthorityCommandClass::Ownership,
             kernel::cluster_principal::AuthorityCommandClass::PrincipalAdmin,
         ]
         .into_iter()
@@ -1212,4 +1213,322 @@ async fn actual_cli_forms_three_signed_tls_members_and_replays_durable_node_memb
     );
     restarted.close().await;
     root.close().unwrap();
+}
+
+async fn signed(
+    client: &mut starlings_sdk::KernelClient,
+    server: &Server,
+    command: starlings_sdk::AuthorityCommand,
+) -> Result<starlings_sdk::AuthorityResponse, starlings_sdk::SdkError> {
+    let (cluster_id, principal_id, path) = server.principal.as_ref().unwrap();
+    let document = kernel::config::read_private_principal_key(path).unwrap();
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8(&document).unwrap();
+    client
+        .submit_authority_command_with_signer(command, cluster_id, principal_id, 1, |payload| {
+            Ok(key.sign(payload).as_ref().to_vec())
+        })
+        .await
+}
+
+fn reservation(node_id: &str, agent_id: &str, name: &str) -> starlings_sdk::AuthorityCommand {
+    starlings_sdk::AuthorityCommand::ReserveAgentIdentity {
+        operation_id: Uuid::new_v4().to_string(),
+        agent_id: agent_id.into(),
+        tenant_id: None,
+        creation_sha256: starlings_sdk::agent_creation_sha256(
+            None, name, "task", "stub", "standard", 3,
+        ),
+        owner_node_id: node_id.into(),
+        ttl_seconds: 60,
+        actor: format!("system-node:{node_id}"),
+        reason: "replicated identity fixture".into(),
+        proposed_at: Utc::now(),
+    }
+}
+
+fn reserved_proof(
+    cluster_id: &str,
+    response: starlings_sdk::AuthorityResponse,
+) -> starlings_sdk::AgentMutationFenceProof {
+    let starlings_sdk::AuthorityResponse::AgentIdentityUpdated {
+        ownership: Some(ownership),
+        ..
+    } = response
+    else {
+        panic!("reservation did not commit a lease: {response:?}")
+    };
+    starlings_sdk::AgentMutationFenceProof {
+        cluster_id: cluster_id.into(),
+        owner_node_id: ownership.owner_node_id,
+        authority_term: ownership.authority_term,
+        authority_generation: ownership.generation,
+        fencing_token: ownership.fencing_token,
+        proof_expires_at: ownership.lease_expires_at,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicated_identity_is_reserved_verified_published_and_never_adopted_twice() {
+    use starlings_sdk::{AgentIdentityState, AuthorityCommand, AuthorityResponse};
+    let root = tempfile::tempdir().unwrap();
+    let issuer = ca();
+    let ca_path = root.path().join("ca.pem");
+    std::fs::write(&ca_path, issuer.pem()).unwrap();
+    let mut server = Server::start(
+        &root.path().join("authority.db"),
+        "authority.starlings.test",
+        &issuer,
+    )
+    .await;
+    let runtime = replicated_authority(root.path(), &mut server, &issuer).await;
+    let cluster_id = server.principal.as_ref().unwrap().0.clone();
+    let node_id = server.kernel.cluster_control.identity().node_id.clone();
+    let mut profile = starlings_sdk::ConnectionProfile::plaintext(&server.address);
+    profile.transport = starlings_sdk::ConnectionTransport::Tls {
+        ca_certificates: ca_path.clone(),
+        server_name: server.hostname.clone(),
+    };
+    let mut client = profile.connect(Some(TOKEN)).await.unwrap();
+    let reservation_for = |agent: &starlings_sdk::AgentMutationFenceProof, id: &str| {
+        starlings_sdk::ReservedAgentIdentity {
+            agent_id: id.into(),
+            ownership_proof: agent.clone(),
+        }
+    };
+
+    // Reserve, pre-fence, verify the exact request, create once, publish.
+    let agent = Uuid::new_v4().to_string();
+    let reserve = reservation(&node_id, &agent, "identity");
+    let first = signed(&mut client, &server, reserve.clone()).await.unwrap();
+    let replay = signed(&mut client, &server, reserve).await.unwrap();
+    assert!(matches!(
+        replay,
+        AuthorityResponse::AgentIdentityUpdated { replayed: true, .. }
+    ));
+    let proof = reserved_proof(&cluster_id, first);
+    client
+        .install_agent_mutation_fence_with_operation_id(
+            Uuid::new_v4().to_string(),
+            &agent,
+            proof.clone(),
+            "identity fence",
+        )
+        .await
+        .unwrap();
+    let mismatched = client
+        .create_reserved_agent(
+            reservation_for(&proof, &agent),
+            "different",
+            "task",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(mismatched
+        .to_string()
+        .contains("does not match the committed identity digest"));
+    assert!(client.list_agents().await.unwrap().is_empty());
+    let (created, receipt) = client
+        .create_reserved_agent(
+            reservation_for(&proof, &agent),
+            "identity",
+            "task",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created, agent);
+    let receipt = receipt.expect("replicated destination signs its creation receipt");
+    let (_, retried) = client
+        .create_reserved_agent(
+            reservation_for(&proof, &agent),
+            "identity",
+            "task",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retried.as_ref(),
+        Some(&receipt),
+        "exact retry is idempotent"
+    );
+    assert_eq!(client.list_agents().await.unwrap().len(), 1);
+    let published = signed(
+        &mut client,
+        &server,
+        AuthorityCommand::PublishAgentIdentity {
+            operation_id: Uuid::new_v4().to_string(),
+            agent_id: agent.clone(),
+            receipt: receipt.clone(),
+            actor: format!("system-node:{node_id}"),
+            reason: "publish verified creation".into(),
+            proposed_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        published,
+        AuthorityResponse::AgentIdentityUpdated { ref identity, .. }
+            if identity.state == AgentIdentityState::Active
+                && identity.creation_receipt.as_ref() == Some(&receipt)
+    ));
+    assert_eq!(
+        client.agent_creation_receipt(&agent).await.unwrap(),
+        receipt
+    );
+
+    // An abandoned reservation becomes a permanent tombstone.
+    let abandoned = Uuid::new_v4().to_string();
+    let abandoned_proof = reserved_proof(
+        &cluster_id,
+        signed(
+            &mut client,
+            &server,
+            reservation(&node_id, &abandoned, "identity"),
+        )
+        .await
+        .unwrap(),
+    );
+    let aborted = signed(
+        &mut client,
+        &server,
+        AuthorityCommand::AbortAgentIdentity {
+            operation_id: Uuid::new_v4().to_string(),
+            agent_id: abandoned.clone(),
+            owner_node_id: node_id.clone(),
+            fencing_token: abandoned_proof.fencing_token,
+            actor: format!("system-node:{node_id}"),
+            reason: "abandon reservation".into(),
+            proposed_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        aborted,
+        AuthorityResponse::AgentIdentityUpdated { ref identity, .. }
+            if identity.state == AgentIdentityState::Aborted
+    ));
+    assert!(signed(
+        &mut client,
+        &server,
+        reservation(&node_id, &abandoned, "identity")
+    )
+    .await
+    .is_err());
+    assert!(client
+        .install_agent_mutation_fence(
+            &abandoned,
+            &abandoned_proof.cluster_id,
+            &abandoned_proof.owner_node_id,
+            abandoned_proof.authority_term,
+            abandoned_proof.authority_generation,
+            abandoned_proof.fencing_token,
+            abandoned_proof.proof_expires_at,
+            "tombstone fence",
+        )
+        .await
+        .is_err());
+
+    // A pre-existing local row with the reserved UUID is never adopted.
+    let local = client
+        .create_agent("local", "unrelated", None, None, None)
+        .await
+        .unwrap();
+    let local_proof = reserved_proof(
+        &cluster_id,
+        signed(
+            &mut client,
+            &server,
+            reservation(&node_id, &local, "identity"),
+        )
+        .await
+        .unwrap(),
+    );
+    client
+        .install_agent_mutation_fence_with_operation_id(
+            Uuid::new_v4().to_string(),
+            &local,
+            local_proof.clone(),
+            "foreign row fence",
+        )
+        .await
+        .unwrap();
+    let refused = client
+        .create_reserved_agent(
+            reservation_for(&local_proof, &local),
+            "identity",
+            "task",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("does not match"), "{refused}");
+    assert!(client.agent_creation_receipt(&local).await.is_err());
+
+    // The managed SDK client drives the same contract with its own signer.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(issuer.der().clone()).unwrap();
+    let mut cluster = starlings_sdk::ClusterClient::connect_discovered_tls_authenticated(
+        &server.address,
+        &server.hostname,
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        TOKEN,
+    )
+    .await
+    .unwrap();
+    let (_, principal_id, path) = server.principal.clone().unwrap();
+    let document = kernel::config::read_private_principal_key(&path).unwrap();
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8(&document).unwrap();
+    cluster
+        .set_authority_signer(starlings_sdk::AuthoritySigner::new(
+            principal_id,
+            1,
+            None,
+            move |payload| key.sign(payload).as_ref().to_vec(),
+        ))
+        .unwrap();
+    let placed = cluster
+        .create_agent(
+            "managed",
+            "task",
+            None,
+            None,
+            None,
+            starlings_sdk::Placement::LeastLoaded,
+        )
+        .await
+        .unwrap();
+    let view = runtime
+        .authority_handle()
+        .linearizable_view()
+        .await
+        .unwrap();
+    let identity = &view.agent_identities[&placed.agent_id];
+    assert_eq!(identity.state, AgentIdentityState::Active);
+    assert_eq!(identity.owner_node_id, node_id);
+    assert_eq!(
+        cluster
+            .reconcile_agent_identity(&placed.agent_id)
+            .await
+            .unwrap(),
+        AgentIdentityState::Active,
+        "reconciliation republishes the same receipt idempotently"
+    );
+    drop(cluster);
+    client.close().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    server.close().await;
 }

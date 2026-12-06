@@ -875,6 +875,10 @@ const REQUEST_VARIANTS: &[Variant] = &[
         ],
     },
     Variant {
+        tag: "get_agent_creation_receipt",
+        fields: &[Field::required("agent_id", S)],
+    },
+    Variant {
         tag: "get_agent_mutation_fence",
         fields: &[Field::required("agent_id", S)],
     },
@@ -1212,6 +1216,7 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                         | "install_agent_mutation_fence"
                         | "retire_agent_mutation_fence"
                         | "get_agent_mutation_fence"
+                        | "get_agent_creation_receipt"
                         | "list_agent_mutation_fence_audit"
                         | "fenced_agent_mutation"
                 )
@@ -1393,7 +1398,14 @@ const REPLY_VARIANTS: &[Variant] = &[
     },
     Variant {
         tag: "agent_created",
-        fields: &[Field::required("id", S)],
+        fields: &[
+            Field::required("id", S),
+            Field::optional("creation_receipt", O),
+        ],
+    },
+    Variant {
+        tag: "agent_creation_receipt",
+        fields: &[Field::required("receipt", O)],
     },
     Variant {
         tag: "agent_cloned",
@@ -2358,7 +2370,7 @@ mod tests {
             }
         }
         assert_eq!(conformance_request_fixtures(1).unwrap().len(), 100);
-        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 155);
+        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 156);
         assert!(conformance_request_fixtures(0).is_err());
         assert!(conformance_request_fixtures(PROTOCOL_VERSION + 1).is_err());
     }

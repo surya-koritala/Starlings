@@ -262,6 +262,49 @@ pub enum AuthorityCommand {
         reason: String,
         proposed_at: DateTime<Utc>,
     },
+    /// Allocate a never-used agent UUID, bind its tenant and exact creation
+    /// digest, and lease it to one destination in one majority commit.
+    ReserveAgentIdentity {
+        operation_id: String,
+        agent_id: String,
+        tenant_id: Option<String>,
+        creation_sha256: String,
+        owner_node_id: String,
+        ttl_seconds: u64,
+        actor: String,
+        reason: String,
+        proposed_at: DateTime<Utc>,
+    },
+    /// Activate a reserved identity with the destination's signed receipt.
+    PublishAgentIdentity {
+        operation_id: String,
+        agent_id: String,
+        receipt: crate::cluster_identity::AgentCreationReceipt,
+        actor: String,
+        reason: String,
+        proposed_at: DateTime<Utc>,
+    },
+    /// Abandon an unpublished reservation and release its lease. The identity
+    /// stays as a permanent tombstone.
+    AbortAgentIdentity {
+        operation_id: String,
+        agent_id: String,
+        owner_node_id: String,
+        fencing_token: u64,
+        actor: String,
+        reason: String,
+        proposed_at: DateTime<Utc>,
+    },
+    /// Retire a published identity after deletion. Permanent tombstone.
+    RetireAgentIdentity {
+        operation_id: String,
+        agent_id: String,
+        owner_node_id: String,
+        fencing_token: u64,
+        actor: String,
+        reason: String,
+        proposed_at: DateTime<Utc>,
+    },
 }
 
 impl AuthorityCommand {
@@ -281,7 +324,11 @@ impl AuthorityCommand {
             | Self::SetMemberState { operation_id, .. }
             | Self::ClaimOwnership { operation_id, .. }
             | Self::RenewOwnership { operation_id, .. }
-            | Self::ReleaseOwnership { operation_id, .. } => operation_id,
+            | Self::ReleaseOwnership { operation_id, .. }
+            | Self::ReserveAgentIdentity { operation_id, .. }
+            | Self::PublishAgentIdentity { operation_id, .. }
+            | Self::AbortAgentIdentity { operation_id, .. }
+            | Self::RetireAgentIdentity { operation_id, .. } => operation_id,
         }
     }
 }
@@ -366,6 +413,15 @@ pub enum AuthorityResponse {
         log_id: LogId<ClusterRaftNodeId>,
         replayed: bool,
     },
+    AgentIdentityUpdated {
+        operation_id: String,
+        identity: crate::cluster_identity::ClusterAgentIdentity,
+        /// The lease written by the same commit, if any.
+        ownership: Option<ClusterAgentOwnership>,
+        sequence: u64,
+        log_id: LogId<ClusterRaftNodeId>,
+        replayed: bool,
+    },
     /// The command was committed by Raft but rejected by deterministic
     /// application validation.
     Rejected {
@@ -423,6 +479,8 @@ struct ReplicatedControlPlaneState {
     principal_audit: Vec<AuthorityPrincipalAudit>,
     #[serde(default)]
     ownership_tenant_scopes: BTreeMap<String, String>,
+    #[serde(default)]
+    agent_identities: BTreeMap<String, crate::cluster_identity::ClusterAgentIdentity>,
     membership_generation: u64,
     members: BTreeMap<String, ClusterMember>,
     membership_audit: Vec<ClusterMembershipAudit>,
@@ -456,6 +514,8 @@ pub struct ReplicatedAuthorityView {
     pub principals: BTreeMap<String, crate::cluster_principal::AuthorityPrincipal>,
     pub principal_audit: Vec<AuthorityPrincipalAudit>,
     pub ownership_tenant_scopes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub agent_identities: BTreeMap<String, crate::cluster_identity::ClusterAgentIdentity>,
     pub membership: ClusterMembershipSnapshot,
     pub membership_audit: Vec<ClusterMembershipAudit>,
     pub certificate_rollout_audit: Vec<ClusterCertificateRolloutAudit>,
@@ -616,6 +676,7 @@ pub fn read_replicated_authority_view(
         principals: control.principals,
         principal_audit: control.principal_audit,
         ownership_tenant_scopes: control.ownership_tenant_scopes,
+        agent_identities: control.agent_identities,
         membership: ClusterMembershipSnapshot {
             cluster_id: control.cluster_id,
             generation: control.membership_generation,
@@ -870,6 +931,15 @@ fn validate_authority_state(state: &AuthorityState) -> Result<(), AnyError> {
                             && audit.actor == expected_actor
                     })
                 }
+                AuthorityResponse::AgentIdentityUpdated { ownership, .. } => {
+                    ownership.as_ref().is_none_or(|ownership| {
+                        control.ownership_audit.iter().any(|audit| {
+                            audit.agent_id == ownership.agent_id
+                                && audit.generation == ownership.generation
+                                && audit.actor == expected_actor
+                        })
+                    })
+                }
                 AuthorityResponse::JoinChallengeIssued { .. } => true,
                 _ => false,
             };
@@ -973,6 +1043,13 @@ fn successful_response_metadata(
             log_id,
             replayed,
             ..
+        }
+        | AuthorityResponse::AgentIdentityUpdated {
+            operation_id,
+            sequence,
+            log_id,
+            replayed,
+            ..
         } => Some((operation_id, *sequence, *log_id, *replayed)),
         AuthorityResponse::MetadataApplied { .. }
         | AuthorityResponse::AuthorityTimeAdvanced { .. }
@@ -1014,6 +1091,12 @@ fn response_matches_command(command: &AuthorityCommand, response: &AuthorityResp
                 | AuthorityCommand::RenewOwnership { .. }
                 | AuthorityCommand::ReleaseOwnership { .. },
             AuthorityResponse::OwnershipUpdated { .. }
+        ) | (
+            AuthorityCommand::ReserveAgentIdentity { .. }
+                | AuthorityCommand::PublishAgentIdentity { .. }
+                | AuthorityCommand::AbortAgentIdentity { .. }
+                | AuthorityCommand::RetireAgentIdentity { .. },
+            AuthorityResponse::AgentIdentityUpdated { .. }
         )
     )
 }
@@ -1121,6 +1204,21 @@ fn validate_control_plane_state(control: &ReplicatedControlPlaneState) -> Result
                 .any(|principal| principal.tenant_id.as_deref() == Some(tenant.as_str()))
         {
             return Err(read_io("immutable ownership tenant scope is invalid"));
+        }
+    }
+    for (agent, identity) in &control.agent_identities {
+        use crate::cluster_identity::AgentIdentityState;
+        if agent != &identity.agent_id
+            || !control.ownerships.contains_key(agent)
+            || identity.reserved_at > identity.updated_at
+            || identity.updated_at > control.logical_time
+            || identity.creation_receipt.is_some()
+                != matches!(
+                    identity.state,
+                    AgentIdentityState::Active | AgentIdentityState::Retired
+                )
+        {
+            return Err(read_io("replicated agent identity is invalid"));
         }
     }
     let cluster_id = Uuid::parse_str(&control.cluster_id)
@@ -2533,6 +2631,21 @@ fn replay_response(response: &AuthorityResponse) -> AuthorityResponse {
             log_id: *log_id,
             replayed: true,
         },
+        AuthorityResponse::AgentIdentityUpdated {
+            operation_id,
+            identity,
+            ownership,
+            sequence,
+            log_id,
+            ..
+        } => AuthorityResponse::AgentIdentityUpdated {
+            operation_id: operation_id.clone(),
+            identity: identity.clone(),
+            ownership: ownership.clone(),
+            sequence: *sequence,
+            log_id: *log_id,
+            replayed: true,
+        },
         AuthorityResponse::MetadataApplied { .. }
         | AuthorityResponse::AuthorityTimeAdvanced { .. }
         | AuthorityResponse::Rejected { .. } => {
@@ -2951,6 +3064,21 @@ fn apply_new_authority_command(
             ..
         } => {
             let control = control_plane_mut(state)?;
+            if control
+                .agent_identities
+                .get(agent_id)
+                .is_some_and(|identity| {
+                    matches!(
+                        identity.state,
+                        crate::cluster_identity::AgentIdentityState::Aborted
+                            | crate::cluster_identity::AgentIdentityState::Retired
+                    )
+                })
+            {
+                return Err(conflict(
+                    "agent identity is a permanent tombstone and cannot be reused",
+                ));
+            }
             let mut next = control.clone();
             let ownership = apply_claim_ownership(
                 &mut next,
@@ -2983,6 +3111,17 @@ fn apply_new_authority_command(
             ..
         } => {
             let control = control_plane_mut(state)?;
+            if control
+                .agent_identities
+                .get(agent_id)
+                .is_some_and(|identity| {
+                    identity.state != crate::cluster_identity::AgentIdentityState::Active
+                })
+            {
+                return Err(conflict(
+                    "only a published agent identity can extend its lease",
+                ));
+            }
             let mut next = control.clone();
             let ownership = apply_renew_ownership(
                 &mut next,
@@ -3034,7 +3173,245 @@ fn apply_new_authority_command(
                 replayed: false,
             })
         }
+        AuthorityCommand::ReserveAgentIdentity {
+            agent_id,
+            tenant_id,
+            creation_sha256,
+            owner_node_id,
+            ttl_seconds,
+            actor,
+            reason,
+            proposed_at,
+            ..
+        } => {
+            if !is_sha256_hex(creation_sha256)
+                || tenant_id.as_deref().is_some_and(|tenant| {
+                    !Uuid::parse_str(tenant).is_ok_and(|id| id.to_string() == tenant)
+                })
+            {
+                return Err((
+                    AuthorityRejection::InvalidCommand,
+                    "agent identity requires a canonical tenant and creation digest".into(),
+                ));
+            }
+            let control = control_plane_mut(state)?;
+            if control.agent_identities.contains_key(agent_id)
+                || control.ownerships.contains_key(agent_id)
+            {
+                return Err(conflict("agent identity is already allocated"));
+            }
+            let mut next = control.clone();
+            let ownership = apply_claim_ownership(
+                &mut next,
+                agent_id,
+                owner_node_id,
+                *ttl_seconds,
+                None,
+                actor,
+                reason,
+                *proposed_at,
+                authority_term,
+            )?;
+            let identity = crate::cluster_identity::ClusterAgentIdentity {
+                agent_id: agent_id.clone(),
+                tenant_id: tenant_id.clone(),
+                creator_principal_id: actor.strip_prefix("principal:").unwrap_or(actor).into(),
+                operation_id: operation_id.clone(),
+                creation_sha256: creation_sha256.clone(),
+                owner_node_id: owner_node_id.clone(),
+                reservation_fencing_token: ownership.fencing_token,
+                state: crate::cluster_identity::AgentIdentityState::Reserved,
+                reserved_at: ownership.updated_at,
+                updated_at: ownership.updated_at,
+                creation_receipt: None,
+            };
+            next.agent_identities
+                .insert(agent_id.clone(), identity.clone());
+            *control = next;
+            Ok(AuthorityResponse::AgentIdentityUpdated {
+                operation_id,
+                identity,
+                ownership: Some(ownership),
+                sequence,
+                log_id,
+                replayed: false,
+            })
+        }
+        AuthorityCommand::PublishAgentIdentity {
+            agent_id,
+            receipt,
+            actor,
+            reason,
+            proposed_at,
+            ..
+        } => {
+            validate_text(actor, "agent identity actor").map_err(invalid_command)?;
+            validate_reason(reason).map_err(invalid_command)?;
+            let control = control_plane_mut(state)?;
+            let mut identity = control
+                .agent_identities
+                .get(agent_id)
+                .cloned()
+                .ok_or_else(|| conflict("agent identity is not reserved"))?;
+            // Republishing the identical receipt is idempotent reconciliation.
+            if identity.state == crate::cluster_identity::AgentIdentityState::Active
+                && identity.creation_receipt.as_ref() == Some(receipt)
+            {
+                return Ok(AuthorityResponse::AgentIdentityUpdated {
+                    operation_id,
+                    identity,
+                    ownership: None,
+                    sequence,
+                    log_id,
+                    replayed: false,
+                });
+            }
+            if identity.state != crate::cluster_identity::AgentIdentityState::Reserved
+                || receipt.node_id != identity.owner_node_id
+            {
+                return Err(conflict(
+                    "agent identity is not a reservation for the receipt's destination",
+                ));
+            }
+            let member_key = control
+                .members
+                .get(&receipt.node_id)
+                .filter(|member| member.state == ClusterMemberState::Active)
+                .map(|member| member.public_key.clone())
+                .ok_or_else(|| conflict("agent creation receipt names an inactive member"))?;
+            let payload = crate::cluster_identity::agent_creation_receipt_payload(
+                &control.cluster_id,
+                agent_id,
+                identity.tenant_id.as_deref(),
+                &identity.creation_sha256,
+                &receipt.node_id,
+            );
+            if !crate::cluster_control::hex_decode(&receipt.signature_hex).is_some_and(
+                |signature| {
+                    crate::cluster_control::ClusterControl::verify_challenge(
+                        &member_key,
+                        &payload,
+                        &signature,
+                    )
+                },
+            ) {
+                return Err((
+                    AuthorityRejection::InvalidCommand,
+                    "agent creation receipt signature is invalid".into(),
+                ));
+            }
+            let mut next = control.clone();
+            let now = advance_authority_time(&mut next, *proposed_at)?;
+            let ownership = next
+                .ownerships
+                .get(agent_id)
+                .ok_or_else(|| conflict("agent identity lease is missing"))?;
+            if ownership.state != ClusterOwnershipState::Active
+                || ownership.owner_node_id != identity.owner_node_id
+                || ownership.lease_expires_at <= now
+            {
+                return Err(conflict(
+                    "agent identity publication requires the reserved destination's active lease",
+                ));
+            }
+            identity.state = crate::cluster_identity::AgentIdentityState::Active;
+            identity.creation_receipt = Some(receipt.clone());
+            identity.updated_at = now;
+            next.agent_identities
+                .insert(agent_id.clone(), identity.clone());
+            *control = next;
+            Ok(AuthorityResponse::AgentIdentityUpdated {
+                operation_id,
+                identity,
+                ownership: None,
+                sequence,
+                log_id,
+                replayed: false,
+            })
+        }
+        AuthorityCommand::AbortAgentIdentity {
+            agent_id,
+            owner_node_id,
+            fencing_token,
+            actor,
+            reason,
+            proposed_at,
+            ..
+        }
+        | AuthorityCommand::RetireAgentIdentity {
+            agent_id,
+            owner_node_id,
+            fencing_token,
+            actor,
+            reason,
+            proposed_at,
+            ..
+        } => {
+            use crate::cluster_identity::AgentIdentityState;
+            let (from, to) = if matches!(command, AuthorityCommand::AbortAgentIdentity { .. }) {
+                (AgentIdentityState::Reserved, AgentIdentityState::Aborted)
+            } else {
+                (AgentIdentityState::Active, AgentIdentityState::Retired)
+            };
+            let control = control_plane_mut(state)?;
+            let mut identity = control
+                .agent_identities
+                .get(agent_id)
+                .cloned()
+                .ok_or_else(|| conflict("agent identity not found"))?;
+            if identity.state != from {
+                return Err(conflict(format!(
+                    "agent identity must be {from:?} for this transition"
+                )));
+            }
+            let mut next = control.clone();
+            let current = next
+                .ownerships
+                .get(agent_id)
+                .cloned()
+                .ok_or_else(|| conflict("agent identity lease is missing"))?;
+            if current.owner_node_id != *owner_node_id || current.fencing_token != *fencing_token {
+                return Err(conflict("agent ownership fencing conflict"));
+            }
+            let ownership = if current.state == ClusterOwnershipState::Active {
+                Some(apply_release_ownership(
+                    &mut next,
+                    agent_id,
+                    owner_node_id,
+                    *fencing_token,
+                    actor,
+                    reason,
+                    *proposed_at,
+                    authority_term,
+                )?)
+            } else {
+                validate_text(actor, "agent identity actor").map_err(invalid_command)?;
+                validate_reason(reason).map_err(invalid_command)?;
+                advance_authority_time(&mut next, *proposed_at)?;
+                None
+            };
+            identity.state = to;
+            identity.updated_at = next.logical_time;
+            next.agent_identities
+                .insert(agent_id.clone(), identity.clone());
+            *control = next;
+            Ok(AuthorityResponse::AgentIdentityUpdated {
+                operation_id,
+                identity,
+                ownership,
+                sequence,
+                log_id,
+                replayed: false,
+            })
+        }
     }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn control_plane_mut(
@@ -3177,6 +3554,7 @@ fn validate_and_build_genesis(
         principals,
         principal_audit: Vec::new(),
         ownership_tenant_scopes: BTreeMap::new(),
+        agent_identities: BTreeMap::new(),
         membership_generation,
         members,
         membership_audit,

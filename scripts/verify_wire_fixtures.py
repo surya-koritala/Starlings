@@ -36,6 +36,7 @@ V2_ONLY_OPERATIONS = {
     "get_cluster_agent_ownership",
     "get_cluster_membership",
     "get_agent_mutation_fence",
+    "get_agent_creation_receipt",
     "install_agent_mutation_fence",
     "issue_cluster_join_challenge",
     "list_cluster_agent_ownerships",

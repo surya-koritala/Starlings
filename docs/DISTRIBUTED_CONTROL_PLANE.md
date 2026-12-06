@@ -284,8 +284,11 @@ it. Managed routes can be renewed explicitly or by an opt-in maintenance worker
 that uses fresh authenticated connections, republishes exact fences, and
 exposes bounded health.
 
-In enabled mode the authority directory is quorum-replicated, but agent
-creation plus authority/fence publication is not atomic across databases. It
+In enabled mode the authority directory is quorum-replicated. A client with an
+enrolled principal signer allocates a quorum-committed immutable identity
+before creation (see [Quorum-allocated agent identity](#quorum-allocated-agent-identity)).
+The destination row and the replicated record remain two databases, so
+creation plus publication is not atomic across databases. It
 is durably reconcilable: the
 authority exposes a stable paginated ownership directory, reserved-ID creation
 cannot cross a retired fence, and discovery or `reconcile_routes` repairs an
@@ -451,7 +454,7 @@ paths are rejected.
 | Cluster identity and membership | Replicated authority state when `[cluster_raft]` is enabled; designated SQLite authority otherwise | Enabled mode commits mutations through a majority, requires independent principal key proof plus short-lived application-node delegation, binds the machine to the authenticated Raft source and active membership, and uses linearizable reads; principal enroll/revoke is quorum-backed; application leaves use bounded prepare/activate/finalize trust generations; voter changes use learner catch-up and joint consensus; separate digest-pinned transport-trust generations add/remove learners and rotate exact peer leaves/CA roots | Live administration, independently qualified compromised-host isolation, and external partition/clock qualification |
 | Node identity | Node-local Ed25519 key plus authority membership certificate fingerprint | Stable across restart; fresh challenges sign application-listener prepare and activation; candidate and previous leaf acceptance expire against replicated time; Raft peer leaves and roots use separately bounded trust epochs | Independent compromised-node and multi-host partition/clock qualification |
 | Node availability and placement profile | Node-local SQLite database | Generation-fenced on one node; discovery reads a point-in-time value | Signed or quorum-observed liveness/capacity with staleness bounds |
-| Agent identity | Authority reservation plus owning-node SQLite database | Managed creation reserves one UUID before exact destination creation; duplicates cannot overwrite a local agent | Quorum-allocated immutable identity and migration-aware placement record |
+| Agent identity | Replicated identity record when `[cluster_raft]` is enabled, plus the owning-node SQLite row | A majority allocates each UUID once and binds tenant, creating principal, operation and creation digest immutably; the destination verifies the exact reservation online before creating and returns a signed receipt that publication verifies; aborted/retired identities are permanent tombstones; exact retries return the same receipt and a mismatched local row is never adopted | Migration-aware placement record (#310) and external multi-host backup/restore and partition qualification (#315/#316) |
 | Agent ownership and routing | Quorum authority lease registry in enabled mode, destination fence tombstones, plus `ClusterClient` in-memory routes | Ownership mutations and reads are quorum-backed in enabled mode; a destination linearly confirms the exact active revision before fence install/retire; authority-discovered clients reserve, pre-fence, create, and publish exact routes; paginated reconciliation repairs or safely retires partial creation; every mutation revalidates exact term/generation/token/expiry agreement; expiry stops new destination admission; opt-in maintenance renews idle routes; a per-agent admission barrier prevents fence changes or expiry checks from crossing admitted work | Offline quorum certificate or explicitly online-only production contract, externally qualified partition/clock bounds, and migration admission |
 | Agent state and checkpoints | Owning node SQLite database | Transactional on one node; no cross-node replica or migration transaction | Checkpoint/handoff protocol with one committed owner, rollback point, and side-effect boundary |
 | Package metadata and trust roots | Node-local package registry and policy | Transactional per node; no cluster convergence guarantee | Versioned trust epoch distributed atomically or by a documented monotonic convergence protocol |
@@ -536,6 +539,58 @@ Independent principal proof does not complete these requirements or epic #122.
 Unknown outcomes are not successes. A timeout, broken connection, or authority
 change must be surfaced as an explicit retryable or terminal error according to
 whether replay can duplicate visible work.
+
+## Quorum-allocated agent identity
+
+In replicated mode a managed agent's identity is allocated by the quorum, not
+by the client or the destination. `ReserveAgentIdentity` commits, in one
+majority entry, a never-used UUID, its tenant scope (`None` for the system
+scope), the verified creating principal, the operation id, the SHA-256 of the
+exact creation request (tenant, name, task, provider, profile and priority),
+and the destination's first ownership lease. A UUID that already has an
+identity or ownership record is refused, so a UUID is allocated once and its
+tenant, creator and digest never change. A tenant principal can reserve only
+in its own tenant; the tenant scope also binds later lease commands.
+
+The record moves `reserved -> active -> retired` or `reserved -> aborted`.
+Aborted and retired identities are permanent tombstones: a later reservation
+or `ClaimOwnership` of that UUID fails closed. A reserved identity cannot renew
+its lease; only publication allows renewal, so a destination admits work for
+an unpublished row for at most the reservation lease.
+
+Creation and publication:
+
+1. An enrolled principal reserves the identity; the client installs the exact
+   destination fence.
+2. `create_agent` with the reserved UUID and fence makes the destination run
+   its own linearizable read and require a `reserved` identity owned by this
+   node whose tenant equals the connection's tenant and whose digest equals the
+   request. Only then is the local row created. The reply carries
+   `creation_receipt`: an Ed25519 signature by the destination's node identity
+   over cluster, agent, tenant, digest and node.
+3. `PublishAgentIdentity` verifies that signature against the replicated
+   member key and requires the reserved destination's active lease before the
+   identity becomes `active`. Republishing the identical receipt is idempotent.
+
+Retries and recovery: an exact creation retry returns the same receipt and
+writes no second row. A local row that does not reproduce the committed tenant
+and digest is refused and never adopted. `get_agent_creation_receipt` re-signs
+only for a local row that matches exactly. `ClusterClient::reconcile_agent_identity`
+publishes such a row, leaves an unexpired reservation pending, or recovers an
+expired reservation to a newer token, checks the destination again, retires
+the fence and aborts the identity. Each crash point leaves one recoverable
+identity: before the reservation commits nothing is allocated; after it, the
+identity is reserved with no row and is aborted after expiry; after local
+creation, the matching row is published by reconciliation; after publication
+it is active.
+
+The transaction boundary is honest: the replicated identity and the
+destination SQLite row are two databases, and publication is a verified,
+reconcilable step after local creation, not a distributed atomic transaction.
+The identity record is part of the replicated authority state, so it survives
+restart, leader failover and snapshot installation under the existing
+snapshot continuity checks. Migration (#310) and multi-host backup/restore,
+partition and side-effect qualification (#315/#316) are not covered by CI.
 
 ## Production ownership invariant
 

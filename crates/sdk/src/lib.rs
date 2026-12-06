@@ -56,6 +56,9 @@ pub use kernel::cluster_control::{
     ClusterMemberState, ClusterMembershipAudit, ClusterMembershipSnapshot, ClusterOwnershipState,
     NodeAvailability, NodeControlAudit, NodeControlStatus, NodeIdentity, NodeProfile,
 };
+pub use kernel::cluster_identity::{
+    agent_creation_sha256, AgentCreationReceipt, AgentIdentityState, ClusterAgentIdentity,
+};
 pub use kernel::cluster_principal::{
     sign_authority_principal, AuthorityCommandClass, AuthorityPrincipal, AuthorityPrincipalKind,
     AuthorityPrincipalProof, PrincipalProofError,
@@ -160,7 +163,7 @@ pub mod parity;
 pub mod patterns;
 
 pub use cluster::{
-    ClusterAdmissionOperationIds, ClusterClient, ClusterMaintenanceConfig,
+    AuthoritySigner, ClusterAdmissionOperationIds, ClusterClient, ClusterMaintenanceConfig,
     ClusterMaintenanceStatus, ClusterReconciliationReport, NodeHandle, PlacedAgent, Placement,
     PlacementConstraints, DEFAULT_OWNERSHIP_LEASE_SECONDS, DEFAULT_OWNERSHIP_RENEW_INTERVAL,
 };
@@ -719,6 +722,7 @@ impl KernelClient {
     ) -> Result<String, SdkError> {
         self.create_agent_request(None, name, task, provider, profile, priority)
             .await
+            .map(|(id, _)| id)
     }
 
     /// Create an agent using an authority-reserved UUID and its exact
@@ -734,6 +738,40 @@ impl KernelClient {
     ) -> Result<String, SdkError> {
         self.create_agent_request(Some(reservation), name, task, provider, profile, priority)
             .await
+            .map(|(id, _)| id)
+    }
+
+    /// Create an authority-reserved agent and return the destination-signed
+    /// creation receipt a replicated destination issues after verifying the
+    /// committed identity. An exact retry returns the same receipt.
+    pub async fn create_reserved_agent(
+        &mut self,
+        reservation: ReservedAgentIdentity,
+        name: impl Into<String>,
+        task: impl Into<String>,
+        provider: Option<String>,
+        profile: Option<String>,
+        priority: Option<u8>,
+    ) -> Result<(String, Option<AgentCreationReceipt>), SdkError> {
+        self.create_agent_request(Some(reservation), name, task, provider, profile, priority)
+            .await
+    }
+
+    /// Ask a destination to re-sign the creation receipt of a local agent
+    /// that exactly matches its committed identity.
+    pub async fn agent_creation_receipt(
+        &mut self,
+        agent_id: impl Into<String>,
+    ) -> Result<AgentCreationReceipt, SdkError> {
+        match self
+            .call(Syscall::GetAgentCreationReceipt {
+                agent_id: agent_id.into(),
+            })
+            .await?
+        {
+            SyscallReply::AgentCreationReceipt { receipt } => Ok(receipt),
+            other => Err(unexpected("AgentCreationReceipt", &other)),
+        }
     }
 
     async fn create_agent_request(
@@ -744,7 +782,7 @@ impl KernelClient {
         provider: Option<String>,
         profile: Option<String>,
         priority: Option<u8>,
-    ) -> Result<String, SdkError> {
+    ) -> Result<(String, Option<AgentCreationReceipt>), SdkError> {
         let (agent_id, ownership_proof) = reservation
             .map(|reservation| {
                 (
@@ -763,7 +801,10 @@ impl KernelClient {
             priority: priority.unwrap_or(3),
         };
         match self.call(call).await? {
-            SyscallReply::AgentCreated { id } => Ok(id),
+            SyscallReply::AgentCreated {
+                id,
+                creation_receipt,
+            } => Ok((id, creation_receipt)),
             other => Err(unexpected("AgentCreated", &other)),
         }
     }
@@ -3843,7 +3884,7 @@ impl KernelClient {
             manifest_toml: manifest_toml.into(),
         };
         match self.call(call).await? {
-            SyscallReply::AgentCreated { id } => Ok(id),
+            SyscallReply::AgentCreated { id, .. } => Ok(id),
             other => Err(unexpected("AgentCreated", &other)),
         }
     }
@@ -4056,7 +4097,7 @@ impl KernelClient {
             .call(Syscall::RunInstalledPackage { name: name.into() })
             .await?
         {
-            SyscallReply::AgentCreated { id } => Ok(id),
+            SyscallReply::AgentCreated { id, .. } => Ok(id),
             other => Err(unexpected("AgentCreated", &other)),
         }
     }
