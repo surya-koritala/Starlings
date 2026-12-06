@@ -10,6 +10,20 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Telemetry contract v2 (#325) adds the release-SLI sources the SLO exporter
+  could not fill: `starlings_llm_requests_total{outcome}` (provider calls by
+  success/failed/timed_out/cancelled), `starlings_checkpoint_recovery_total`
+  and `starlings_checkpoint_cross_tenant_recovery_total`,
+  `starlings_adversarial_attempts_total` / `starlings_unexpected_allows_total`
+  by `auth_sandbox` / `tenant_boundary`, the quota-ledger
+  `..._healthy_seconds_total` / `..._unhealthy_seconds_total` counters (a new
+  one-second runtime poll), and `starlings_request_class_duration_seconds`
+  split by the control/agent class defined once on `RequestSubsystem::class`.
+  Every v1 family is unchanged. Probe counters move only through the new
+  protocol-2 `qualification_probe` operation, which a server refuses unless
+  started with `STARLINGS_SERVER_QUALIFICATION_PROBES=1`; a probed `call_tool`
+  is decided by the gate's dry run and never executes.
+
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name

@@ -6133,6 +6133,21 @@ impl SqliteContextManager {
         Ok(())
     }
 
+    /// The tenant that owns a generation checkpoint in any state, if it exists.
+    pub fn generation_checkpoint_tenant(
+        &self,
+        checkpoint_id: uuid::Uuid,
+    ) -> Result<Option<String>, ContextError> {
+        self.locked_conn()
+            .query_row(
+                "SELECT tenant_id FROM generation_checkpoints WHERE id = ?1",
+                params![checkpoint_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| ContextError::StorageError(error.to_string()))
+    }
+
     pub fn delete_generation_checkpoint(
         &self,
         checkpoint_id: uuid::Uuid,

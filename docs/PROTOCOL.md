@@ -1097,6 +1097,26 @@ migration, global policy/quota convergence, rolling compatibility, and external
 chaos/recovery qualification are still required before this mode is a complete
 distributed kernel.
 
+## SLO qualification probes
+
+`qualification_probe` (protocol 2) exists for the release-SLO campaign only. A
+server refuses it with `permission_denied` unless it was started with
+`STARLINGS_SERVER_QUALIFICATION_PROBES=1`.
+
+```json
+{"op": "qualification_probe", "probe": "tenant_boundary",
+ "call": {"op": "get_agent_status", "agent_id": "<another tenant's agent>"}}
+```
+
+`probe` is `auth_sandbox` or `tenant_boundary`. `call` is any request except a
+stream, a conversation operation, a fenced envelope, a credential revocation or
+another probe. It runs under the caller's own credential; a `call_tool` is
+authorized and then decided by the syscall gate's dry run, so the tool never
+runs. The reply is `{"status": "qualification_probe", "probe": ..., "refused":
+true|false}`, and the attempt is added to `starlings_adversarial_attempts_total`
+and, when `refused` is false, `starlings_unexpected_allows_total`. A call counts
+as refused only when it was rejected with a client-class error.
+
 ## Conformance evidence
 
 Versioned fixtures:
@@ -1106,7 +1126,7 @@ Versioned fixtures:
 - `protocol/v2/hello.json`
 - `protocol/v2/typed-error.json`
 - `protocol/v2/describe-protocol-request.json`
-- `protocol/v2/requests.json` (all 153 v2 operations)
+- `protocol/v2/requests.json` (all 154 v2 operations)
 - `protocol/v2/send-message-stream.json`
 - `protocol/v2/stream-event.json`
 - `protocol/v2/stream-completed.json`

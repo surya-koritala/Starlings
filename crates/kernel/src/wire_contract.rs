@@ -877,6 +877,10 @@ const REQUEST_VARIANTS: &[Variant] = &[
         ],
     },
     Variant {
+        tag: "qualification_probe",
+        fields: &[Field::required("probe", S), Field::required("call", O)],
+    },
+    Variant {
         tag: "metrics",
         fields: &[],
     },
@@ -1198,6 +1202,7 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                         | "get_agent_mutation_fence"
                         | "list_agent_mutation_fence_audit"
                         | "fenced_agent_mutation"
+                        | "qualification_probe"
                 )
         })
         .map(|variant| {
@@ -1275,6 +1280,8 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                         "fencing_token": 1,
                         "proof_expires_at": "2026-01-01T00:00:00Z"
                     }),
+                    ("probe", JsonKind::String) => Value::String("auth_sandbox".into()),
+                    ("call", JsonKind::Object) => serde_json::json!({"op": "node_info"}),
                     ("mutation", JsonKind::Object) => serde_json::json!({
                         "op": "pause_agent",
                         "agent_id": "00000000-0000-0000-0000-000000000001"
@@ -1671,6 +1678,10 @@ const REPLY_VARIANTS: &[Variant] = &[
     Variant {
         tag: "agent_mutation_fence_audit",
         fields: &[Field::required("entries", A)],
+    },
+    Variant {
+        tag: "qualification_probe",
+        fields: &[Field::required("probe", S), Field::required("refused", B)],
     },
     Variant {
         tag: "metrics",
@@ -2324,7 +2335,7 @@ mod tests {
             }
         }
         assert_eq!(conformance_request_fixtures(1).unwrap().len(), 100);
-        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 153);
+        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 154);
         assert!(conformance_request_fixtures(0).is_err());
         assert!(conformance_request_fixtures(PROTOCOL_VERSION + 1).is_err());
     }

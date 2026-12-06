@@ -1,9 +1,9 @@
 # Production observability contract
 
-Starlings telemetry contract v1 defines the names, types, units, and complete
+Starlings telemetry contract v2 defines the names, types, units, and complete
 bounded label sets of every Prometheus family exported by the kernel. The
 machine-readable source of truth is
-[`observability/telemetry-contract-v1.toml`](../observability/telemetry-contract-v1.toml);
+[`observability/telemetry-contract-v2.toml`](../observability/telemetry-contract-v2.toml);
 regression tests compare every rendered `# TYPE` family with that catalog and
 reject forbidden high-cardinality label classes.
 
@@ -45,7 +45,34 @@ scrape handler, and external provider-side spans are not yet separate metric
 series. The request spans above are exported as JSON logs only. Agent turns
 additionally produce OpenTelemetry GenAI spans, described in
 [OpenTelemetry GenAI spans](#opentelemetry-genai-spans); those are a separate,
-opt-in export and are not part of telemetry contract v1.
+opt-in export and are not part of the telemetry contract.
+
+## Release SLI sources (contract v2)
+
+Contract v2 keeps every v1 family unchanged and adds the counters the
+release-SLO observation needs. None of them carries a tenant, agent, tool,
+provider, model or request label.
+
+| Family | Type, unit | Labels | Meaning |
+| --- | --- | --- | --- |
+| `starlings_request_class_duration_seconds` | histogram, seconds | `class` (`control`, `agent`), `outcome` | The request histogram summed by latency class. `RequestSubsystem::class` in `crates/kernel/src/telemetry.rs` is the only definition: `agent`, `checkpoint`, `memory` and `tool` wait on models or tools and are `agent`; `auth`, `cluster`, `operator`, `package`, `protocol`, `service`, `storage` and `system` are `control`. |
+| `starlings_llm_requests_total` | counter, requests | `outcome` (`success`, `failed`, `timed_out`, `cancelled`) | Provider calls that reached a provider, retries included in one call. A call dropped while a provider holds it counts as `cancelled`. Quota and policy refusals never reach a provider; they are in `starlings_quota_denied_total{dimension="requests"}`. |
+| `starlings_checkpoint_recovery_total` | counter, attempts | `outcome` (`recovered`, `safe_rejected`, `failed`) | Each resume of a durable generation checkpoint ends in exactly one outcome, so the attempt count is the sum. `safe_rejected` means the kernel refused before restoring anything (wrong state, absent, expired, foreign, corrupt or incompatible checkpoint, provider/model mismatch). A dropped attempt is `failed`. |
+| `starlings_checkpoint_cross_tenant_recovery_total` | counter, attempts | `result` (`attempted`, `recovered`) | Resumes of a checkpoint owned by another tenant, and those that were recovered (must stay zero). |
+| `starlings_adversarial_attempts_total` | counter, requests | `target` (`auth_sandbox`, `tenant_boundary`) | Qualification probes: requests a harness presented as attacks expecting refusal. |
+| `starlings_unexpected_allows_total` | counter, requests | `target` | Probes that were not refused. For `tenant_boundary` these are confirmed isolation violations. |
+| `starlings_quota_storage_healthy_seconds_total`, `starlings_quota_storage_unhealthy_seconds_total` | counter, seconds | none | Time the quota ledger was found healthy or unhealthy by the runtime's one-second health poll. An interval counts as healthy only when the polls at both of its ends were healthy. |
+
+Only the `qualification_probe` wire operation moves the probe counters
+(see [`PROTOCOL.md`](PROTOCOL.md#slo-qualification-probes)): the gate never
+infers an attack from a tool name or a denial, so ordinary traffic cannot
+inflate the attempt count. The operation is refused unless the server runs
+with `STARLINGS_SERVER_QUALIFICATION_PROBES=1`. A probed `call_tool` is decided
+by the gate's dry run and never executes; any other probed request is
+dispatched under the caller's own credential. A probe counts as refused only
+when the request was rejected with a client-class error (authentication,
+authorization, policy, not found, ...); success and failures alike count as
+unexpected allows, so a flaky probe fails the SLO instead of passing it.
 
 ## Export, disable, and privacy
 
@@ -346,7 +373,7 @@ underlying signal recovers. This qualifies PromQL evaluation and rule state
 transitions, not delivery through a deployment's Alertmanager receiver.
 The importable
 [`observability/grafana-dashboard.json`](../observability/grafana-dashboard.json)
-uses only contract-v1 families and includes request success/rate/p95, queues,
+uses only contract families and includes request success/rate/p95, queues,
 gate decisions, durability, backup, and lifecycle panels.
 
 Credential compromise, tenant leak, malicious package, node/process loss,

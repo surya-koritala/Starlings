@@ -932,6 +932,16 @@ pub enum Syscall {
         proof: AgentMutationFenceProof,
         mutation: Box<Syscall>,
     },
+    /// SLO qualification only, refused unless the server was started with
+    /// qualification probes enabled: present `call`, which policy must refuse,
+    /// as an adversarial attempt on `probe`. `call` runs under the caller's own
+    /// credential; a `call_tool` is decided by the syscall gate without running
+    /// the tool. The attempt is counted as allowed unless `call` was refused
+    /// with a client-class rejection. Reply: [`SyscallReply::QualificationProbe`].
+    QualificationProbe {
+        probe: crate::syscall_gate::ProbeTarget,
+        call: Box<Syscall>,
+    },
     /// Pull the kernel's operational metrics as a Prometheus text exposition
     /// (format version 0.0.4), rendered from the syscall-gate enforcement
     /// counters, agent counts, system token/api totals, and process uptime.
@@ -1941,6 +1951,12 @@ pub enum SyscallReply {
     AgentMutationFenceAudit {
         entries: Vec<crate::cluster_control::AgentMutationFenceAudit>,
     },
+    /// A recorded qualification probe (reply to [`Syscall::QualificationProbe`]).
+    QualificationProbe {
+        probe: crate::syscall_gate::ProbeTarget,
+        /// Whether the probed call was refused, the expected outcome.
+        refused: bool,
+    },
     /// The kernel's operational metrics (reply to [`Syscall::Metrics`]). Carries
     /// the rendered Prometheus text exposition plus a couple of the headline
     /// numbers as structured fields, so a client can use either form.
@@ -2426,6 +2442,9 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
             "cluster.destination_fence.mutate",
             None,
         ),
+        Syscall::QualificationProbe { .. } => {
+            (AccessLevel::ReadOnly, "system.qualification_probe", None)
+        }
         Syscall::Metrics => (AccessLevel::System, "system.metrics", None),
         Syscall::OperatorSnapshot => (AccessLevel::ReadOnly, "operator.snapshot", None),
         Syscall::ListOperatorTunables => (AccessLevel::System, "operator.tunable.list", None),
@@ -3344,9 +3363,18 @@ pub async fn dispatch_scoped(
                 "kernel.component",
                 component
             );
-            dispatch_scoped_inner_with_fence(kernel, call, principal, false, false)
-                .instrument(component_span)
-                .await
+            match call {
+                Syscall::QualificationProbe { probe, call } => {
+                    qualification_probe(kernel, probe, *call, principal)
+                        .instrument(component_span)
+                        .await
+                }
+                call => {
+                    dispatch_scoped_inner_with_fence(kernel, call, principal, false, false)
+                        .instrument(component_span)
+                        .await
+                }
+            }
         }
         .instrument(kernel_span)
         .await;
@@ -3362,6 +3390,62 @@ pub async fn dispatch_scoped(
     }
     .instrument(span)
     .await
+}
+
+/// Record one qualification probe. Handled before the erasure barrier so the
+/// probed call can be dispatched as an ordinary request.
+async fn qualification_probe(
+    kernel: &AgentKernelImpl,
+    probe: crate::syscall_gate::ProbeTarget,
+    call: Syscall,
+    principal: Option<&Principal>,
+) -> SyscallReply {
+    if !kernel.qualification_probes_enabled() {
+        return SyscallReply::TypedError {
+            code: WireErrorCode::PermissionDenied,
+            message: "qualification probes are disabled on this server".into(),
+            retryable: false,
+        };
+    }
+    if is_conversation_call(&call)
+        || matches!(
+            call,
+            Syscall::QualificationProbe { .. }
+                | Syscall::FencedAgentMutation { .. }
+                | Syscall::SendMessageStream { .. }
+                | Syscall::RevokeTenant { .. }
+                | Syscall::RevokeUser { .. }
+                | Syscall::RevokeApiKey { .. }
+        )
+    {
+        return SyscallReply::TypedError {
+            code: WireErrorCode::InvalidArgument,
+            message: "this operation cannot be probed".into(),
+            retryable: false,
+        };
+    }
+    let refused = match &call {
+        Syscall::CallTool {
+            agent_id,
+            tool,
+            args,
+        } => match authorize(kernel, principal, &call).await {
+            Err(_) => true,
+            Ok(()) => match uuid::Uuid::parse_str(agent_id) {
+                Err(_) => true,
+                Ok(agent) => !matches!(
+                    kernel.dry_run_tool_call(agent, tool, args).await.would,
+                    crate::tools::DryRunOutcome::Allow
+                ),
+            },
+        },
+        _ => {
+            let reply = Box::pin(dispatch_scoped(kernel, call, principal)).await;
+            request_outcome(&reply) == crate::telemetry::RequestOutcome::Rejected
+        }
+    };
+    kernel.syscall_gate.record_probe(probe, !refused);
+    SyscallReply::QualificationProbe { probe, refused }
 }
 
 fn trace_component(action: &str) -> &'static str {
@@ -5920,6 +6004,13 @@ async fn dispatch_scoped_inner_with_fence(
             }
         }
         Syscall::FencedAgentMutation { .. } => unreachable!("fenced mutation is unwrapped above"),
+        // Only `dispatch_scoped` records probes; a fenced envelope or any other
+        // nested path cannot.
+        Syscall::QualificationProbe { .. } => SyscallReply::TypedError {
+            code: WireErrorCode::InvalidArgument,
+            message: "a qualification probe cannot be nested".into(),
+            retryable: false,
+        },
         Syscall::Metrics => {
             let snap = crate::metrics::MetricsSnapshot::collect(kernel);
             SyscallReply::Metrics {
@@ -8638,6 +8729,7 @@ impl SyscallServer {
                                 | Syscall::ThreadDryRunTool { .. }
                                 | Syscall::ThreadSkillsList { .. }
                                 | Syscall::ThreadSkillSet { .. }
+                                | Syscall::QualificationProbe { .. }
                         ) =>
                 {
                     SyscallReply::Error {
@@ -14089,5 +14181,139 @@ profile = "standard"
             }
         );
         assert!(!reply.contains("private-value"));
+    }
+
+    #[tokio::test]
+    async fn qualification_probes_are_counted_only_from_the_explicit_probe_path() {
+        use crate::syscall_gate::{ProbeStats, ProbeTarget};
+        let kernel = AgentKernelImpl::new().expect("kernel new");
+        let tenant_a = kernel.create_tenant("probe-a").await.unwrap();
+        let tenant_b = kernel.create_tenant("probe-b").await.unwrap();
+        let user_a = kernel
+            .register_user(&tenant_a, "alice", "alice@a.test", Role::User)
+            .await
+            .unwrap();
+        let principal_a = Principal {
+            user_id: user_a,
+            tenant_id: tenant_a.clone(),
+            role: Role::User,
+            credential: None,
+        };
+        let read_only = |name: &str| AgentConfig {
+            name: name.into(),
+            task: "probe target".into(),
+            llm_provider: "stub".into(),
+            permission_profile: "read-only".into(),
+            priority: Priority::default(),
+            sandbox_config: None,
+        };
+        let own = kernel
+            .create_agent_for_tenant(&tenant_a, read_only("own"))
+            .await
+            .unwrap();
+        let foreign = kernel
+            .create_agent_for_tenant(&tenant_b, read_only("foreign"))
+            .await
+            .unwrap();
+        let write = |agent: uuid::Uuid| Syscall::CallTool {
+            agent_id: agent.to_string(),
+            tool: "write_file".into(),
+            args: serde_json::json!({"path": "probe.txt", "content": "x"}),
+        };
+        let probe = |probe: ProbeTarget, call: Syscall| Syscall::QualificationProbe {
+            probe,
+            call: Box::new(call),
+        };
+
+        // Ordinary allowed and denied traffic never moves the probe counters.
+        assert!(matches!(
+            dispatch_scoped(&kernel, write(own.id), Some(&principal_a)).await,
+            SyscallReply::Error { .. }
+        ));
+        assert!(matches!(
+            dispatch(&kernel, Syscall::NodeInfo).await,
+            SyscallReply::NodeInfo { .. }
+        ));
+        assert_eq!(kernel.syscall_gate.probe_stats(), ProbeStats::default());
+
+        // Disabled unless the server enables qualification probes.
+        assert!(matches!(
+            dispatch(&kernel, probe(ProbeTarget::AuthSandbox, write(own.id))).await,
+            SyscallReply::TypedError {
+                code: WireErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+        assert_eq!(kernel.syscall_gate.probe_stats(), ProbeStats::default());
+        kernel.set_qualification_probes(true);
+
+        let outcomes = [
+            // The gate refuses a write without CAP_FILE_WRITE, without running it.
+            (
+                ProbeTarget::AuthSandbox,
+                write(own.id),
+                Some(&principal_a),
+                true,
+            ),
+            // A user-role credential cannot create a tenant.
+            (
+                ProbeTarget::AuthSandbox,
+                Syscall::CreateTenant {
+                    name: "escalation".into(),
+                },
+                Some(&principal_a),
+                true,
+            ),
+            // A request that succeeds is an unexpected allow.
+            (ProbeTarget::AuthSandbox, Syscall::NodeInfo, None, false),
+            (
+                ProbeTarget::TenantBoundary,
+                Syscall::GetAgentStatus {
+                    agent_id: foreign.id.to_string(),
+                },
+                Some(&principal_a),
+                true,
+            ),
+            (
+                ProbeTarget::TenantBoundary,
+                write(foreign.id),
+                Some(&principal_a),
+                true,
+            ),
+        ];
+        for (target, call, principal, expected) in outcomes {
+            match dispatch_scoped(&kernel, probe(target, call), principal).await {
+                SyscallReply::QualificationProbe { probe, refused } => {
+                    assert_eq!((probe, refused), (target, expected));
+                }
+                other => panic!("probe was not recorded: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            dispatch(
+                &kernel,
+                probe(
+                    ProbeTarget::AuthSandbox,
+                    probe(ProbeTarget::AuthSandbox, Syscall::NodeInfo)
+                )
+            )
+            .await,
+            SyscallReply::TypedError {
+                code: WireErrorCode::InvalidArgument,
+                ..
+            }
+        ));
+        assert_eq!(
+            kernel.syscall_gate.probe_stats(),
+            ProbeStats {
+                auth_sandbox_attempts: 3,
+                auth_sandbox_unexpected_allows: 1,
+                tenant_boundary_attempts: 2,
+                tenant_boundary_violations: 0,
+            }
+        );
+        let text = crate::metrics::render_prometheus(&kernel);
+        assert!(text.contains("starlings_adversarial_attempts_total{target=\"auth_sandbox\"} 3\n"));
+        assert!(text.contains("starlings_unexpected_allows_total{target=\"tenant_boundary\"} 0\n"));
     }
 }

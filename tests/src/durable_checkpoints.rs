@@ -1130,3 +1130,84 @@ async fn foreign_tenant_cannot_list_resume_or_delete_public_checkpoint() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_recovery_counters_account_every_attempt() {
+    let kernel = Arc::new(AgentKernelImpl::new().unwrap());
+    let started = Arc::new(tokio::sync::Notify::new());
+    kernel
+        .register_provider(Arc::new(BoundaryAdapter {
+            id: "checkpoint-provider".into(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            started: Arc::clone(&started),
+            block_first: true,
+        }))
+        .unwrap();
+    let id = kernel
+        .create_agent_full(config("checkpoint-provider"))
+        .await
+        .unwrap()
+        .id;
+
+    // Recovered: a turn paused mid-request resumes from its checkpoint.
+    let started_wait = started.notified();
+    let sending = {
+        let kernel = Arc::clone(&kernel);
+        tokio::spawn(async move { kernel.send_message(id, "begin long request").await })
+    };
+    started_wait.await;
+    kernel.pause_agent(id).await.unwrap();
+    sending.await.unwrap().unwrap();
+    let checkpoint = kernel.latest_generation_checkpoint(id).unwrap().unwrap().id;
+    kernel
+        .resume_agent_from_checkpoint(id, Some(checkpoint))
+        .await
+        .unwrap();
+
+    // Safe rejections: a consumed checkpoint on a running agent, then an
+    // unknown checkpoint, then another tenant's checkpoint on a paused agent.
+    assert!(kernel
+        .resume_agent_from_checkpoint(id, Some(checkpoint))
+        .await
+        .is_err());
+    kernel.pause_agent(id).await.unwrap();
+    assert!(kernel
+        .resume_agent_from_checkpoint(id, Some(uuid::Uuid::new_v4()))
+        .await
+        .is_err());
+    let foreign = kernel
+        .context_manager
+        .save_generation_checkpoint(
+            "tenant-b",
+            "checkpoint-provider",
+            "checkpoint-model-v1",
+            &sample_checkpoint(id),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(kernel
+        .resume_agent_from_checkpoint(id, Some(foreign))
+        .await
+        .is_err());
+
+    // A plain lifecycle resume with nothing to restore is not an attempt.
+    kernel.resume_agent(id).await.unwrap();
+
+    let metrics = kernel::metrics::MetricsSnapshot::collect(&kernel);
+    let recovery = metrics.checkpoint_recovery;
+    assert_eq!(recovery.recovered, 1);
+    assert_eq!(recovery.safe_rejected, 3);
+    assert_eq!(recovery.failed, 0);
+    assert_eq!(
+        recovery.recovered + recovery.safe_rejected,
+        recovery.attempted()
+    );
+    assert_eq!(recovery.cross_tenant_attempts, 1);
+    assert_eq!(recovery.cross_tenant_recoveries, 0);
+    let text = metrics.render_prometheus();
+    assert!(text.contains("starlings_checkpoint_recovery_total{outcome=\"recovered\"} 1\n"));
+    assert!(text.contains("starlings_checkpoint_recovery_total{outcome=\"safe_rejected\"} 3\n"));
+    assert!(
+        text.contains("starlings_checkpoint_cross_tenant_recovery_total{result=\"attempted\"} 1\n")
+    );
+}

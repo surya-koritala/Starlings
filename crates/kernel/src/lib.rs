@@ -1344,6 +1344,13 @@ pub struct AgentKernelImpl {
     /// Stable, bounded-cardinality request outcomes and latency. Correlation
     /// identifiers remain in trace spans and never become metric labels.
     pub(crate) request_telemetry: crate::telemetry::RequestTelemetry,
+    /// Checkpoint recovery attempts by outcome.
+    pub(crate) checkpoint_recovery: crate::telemetry::CheckpointRecoveryTelemetry,
+    /// Quota-ledger healthy/unhealthy time, accumulated by the runtime poll.
+    pub(crate) ledger_health: crate::telemetry::LedgerHealthTelemetry,
+    /// Whether the `qualification_probe` wire operation is accepted. Off
+    /// unless the server is started for qualification.
+    qualification_probes: std::sync::atomic::AtomicBool,
     /// Kernel background loops ended by a panic in this process. Non-zero means
     /// restart policy, the turn watchdog, procfs publication, or scheduled
     /// backup has stopped running and will not resume without a restart.
@@ -2053,6 +2060,9 @@ impl AgentKernelImpl {
             conversation_host: std::sync::OnceLock::new(),
             lifecycle_counters: crate::metrics::LifecycleCounters::default(),
             request_telemetry: crate::telemetry::RequestTelemetry::default(),
+            checkpoint_recovery: Default::default(),
+            ledger_health: Default::default(),
+            qualification_probes: std::sync::atomic::AtomicBool::new(false),
             background_task_panics: std::sync::atomic::AtomicU64::new(0),
             turn_audit: crate::receipt::TurnAuditState::default(),
             rewind,
@@ -5715,36 +5725,72 @@ impl AgentKernelImpl {
             LifecycleOperation::Resume,
             LifecycleOutcome::Requested,
         );
+        // An explicit checkpoint is a recovery attempt from the start; the
+        // latest one becomes an attempt once it is found.
+        let mut recovery = checkpoint_id.map(|checkpoint| {
+            self.checkpoint_recovery
+                .start(self.checkpoint_is_foreign(agent_id, checkpoint))
+        });
         let result = self
-            .resume_agent_from_checkpoint_inner(agent_id, checkpoint_id)
+            .resume_agent_from_checkpoint_inner(agent_id, checkpoint_id, &mut recovery)
             .await;
+        if let (Some(recovery), Ok(_)) = (recovery.as_mut(), &result) {
+            recovery.finish(crate::telemetry::CheckpointRecoveryOutcome::Recovered);
+        }
         self.record_lifecycle_result(agent_id, LifecycleOperation::Resume, &result, started);
         result
     }
 
-    async fn resume_agent_from_checkpoint_inner(
-        &self,
+    /// Whether `checkpoint` belongs to a tenant other than `agent_id`'s.
+    fn checkpoint_is_foreign(&self, agent_id: AgentId, checkpoint: uuid::Uuid) -> bool {
+        match (
+            self.context_manager.agent_tenant(agent_id),
+            self.context_manager
+                .generation_checkpoint_tenant(checkpoint),
+        ) {
+            (Ok(Some(agent)), Ok(Some(owner))) => agent != owner,
+            _ => false,
+        }
+    }
+
+    async fn resume_agent_from_checkpoint_inner<'a>(
+        &'a self,
         agent_id: AgentId,
         checkpoint_id: Option<uuid::Uuid>,
+        recovery: &mut Option<crate::telemetry::CheckpointRecoveryObservation<'a>>,
     ) -> Result<(AgentState, Option<AgentOutput>, Option<uuid::Uuid>), KernelError> {
+        // Refusals before any state is restored are safe rejections.
+        fn refuse<E: Into<KernelError>>(
+            recovery: &mut Option<crate::telemetry::CheckpointRecoveryObservation<'_>>,
+            error: E,
+        ) -> KernelError {
+            if let Some(recovery) = recovery {
+                recovery.finish(crate::telemetry::CheckpointRecoveryOutcome::SafeRejected);
+            }
+            error.into()
+        }
         let _operator_mutation = self.operator_control.mutation_guard().await;
         let lifecycle_lock = self.lifecycle_lock(agent_id);
         let lifecycle_guard = lifecycle_lock.lock().await;
-        let state = self.get_agent_status(agent_id)?;
+        let state = self
+            .get_agent_status(agent_id)
+            .map_err(|error| refuse(recovery, error))?;
         if state == AgentState::Running && checkpoint_id.is_none() {
             return Ok((state, None, None));
         }
         if state != AgentState::Paused {
-            return Err(AgentError::InvalidTransition {
-                from: state,
-                to: AgentState::Running,
-            }
-            .into());
+            return Err(refuse(
+                recovery,
+                AgentError::InvalidTransition {
+                    from: state,
+                    to: AgentState::Running,
+                },
+            ));
         }
         let tenant = self
             .context_manager
             .agent_tenant(agent_id)?
-            .ok_or(AgentError::NotFound(agent_id))?;
+            .ok_or_else(|| refuse(recovery, AgentError::NotFound(agent_id)))?;
         let checkpoint_id = match checkpoint_id {
             Some(id) => Some(id),
             None => self
@@ -5765,9 +5811,16 @@ impl AgentKernelImpl {
             return Ok((AgentState::Running, None, None));
         };
 
-        let stored =
-            self.context_manager
-                .claim_generation_checkpoint(checkpoint_id, agent_id, &tenant)?;
+        if recovery.is_none() {
+            *recovery = Some(self.checkpoint_recovery.start(false));
+        }
+        let stored = self
+            .context_manager
+            .claim_generation_checkpoint(checkpoint_id, agent_id, &tenant)
+            .map_err(|error| match error {
+                ContextError::RestoreFailed(_) => refuse(recovery, error),
+                error => error.into(),
+            })?;
         let executor = match self.ensure_executor(agent_id).await {
             Ok(executor) => executor,
             Err(error) => {
@@ -5788,9 +5841,12 @@ impl AgentKernelImpl {
             drop(executor);
             self.context_manager
                 .release_generation_checkpoint(checkpoint_id)?;
-            return Err(KernelError::Policy(format!(
-                "checkpoint provider/model mismatch: expected {expected}, current {actual}; restore the original config or delete the checkpoint"
-            )));
+            return Err(refuse(
+                recovery,
+                KernelError::Policy(format!(
+                    "checkpoint provider/model mismatch: expected {expected}, current {actual}; restore the original config or delete the checkpoint"
+                )),
+            ));
         }
 
         self.agent_manager.resume_agent(agent_id).await?;
@@ -7100,6 +7156,26 @@ impl AgentKernelImpl {
     /// [`KernelRuntime`](crate::runtime::KernelRuntime) so the caller can
     /// `stop()` it on shutdown. Starting the returned runtime more than once is
     /// idempotent and does not create duplicate background loops.
+    /// Accept or refuse the `qualification_probe` wire operation. Only a
+    /// server started for SLO qualification enables it.
+    pub fn set_qualification_probes(&self, enabled: bool) {
+        self.qualification_probes
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn qualification_probes_enabled(&self) -> bool {
+        self.qualification_probes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One quota-ledger health poll: probe durable quota storage and add the
+    /// time since the previous poll to the healthy or unhealthy total.
+    pub(crate) fn observe_ledger_health(&self) {
+        let healthy = self.rate_limiter.try_stats().is_ok();
+        self.ledger_health
+            .observe(healthy, std::time::Instant::now());
+    }
+
     pub fn start_runtime(self: &Arc<Self>) -> crate::runtime::KernelRuntime {
         // Approvals never survive a restart: session rules recorded by an
         // earlier process are marked revoked, and the gate starts with none.

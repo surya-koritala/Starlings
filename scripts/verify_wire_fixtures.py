@@ -46,6 +46,7 @@ V2_ONLY_OPERATIONS = {
     "ping",
     "prove_node_identity",
     "prepare_cluster_member_certificate_rollout",
+    "qualification_probe",
     "register_cluster_member",
     "release_cluster_agent_ownership",
     "retire_agent_mutation_fence",

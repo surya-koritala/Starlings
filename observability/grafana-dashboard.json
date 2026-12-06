@@ -2,7 +2,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Starlings telemetry contract v1 operational dashboard. Request, queue, enforcement, durability, and backup views use bounded public metrics only.",
+  "description": "Starlings telemetry contract v2 operational dashboard. Request, queue, enforcement, durability, and backup views use bounded public metrics only.",
   "editable": false,
   "graphTooltip": 1,
   "panels": [
@@ -193,7 +193,7 @@
   ],
   "refresh": "30s",
   "schemaVersion": 39,
-  "tags": ["starlings", "telemetry-contract-v1"],
+  "tags": ["starlings", "telemetry-contract-v2"],
   "templating": { "list": [] },
   "time": { "from": "now-6h", "to": "now" },
   "timezone": "browser",
