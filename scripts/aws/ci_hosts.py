@@ -122,7 +122,7 @@ def base_setup():
     return r"""#!/bin/bash
 set -euxo pipefail
 exec > /var/log/starlings-ci-setup.log 2>&1
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive HOME=/root
 apt-get update -q
 apt-get install -y -q build-essential pkg-config libssl-dev git jq curl unzip python3 python3-venv \
   bubblewrap uidmap libdbus-1-dev ca-certificates gnupg
