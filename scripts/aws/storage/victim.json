@@ -1,0 +1,15 @@
+{
+  "role": "storage-victim",
+  "type": "c7i.xlarge",
+  "disk": 40,
+  "data_disk": 20,
+  "data_device": "/dev/sdf",
+  "ami_ssm_parameter": "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
+  "instance_profile": "starlings-ci-storage-victim",
+  "security_group": "starlings-ci-storage-victim",
+  "ssh_ingress_from_security_group": "starlings-ci",
+  "data_volume_tags": {"StarlingsStorage": "data"},
+  "user_data": "victim-cloud-init.sh",
+  "controller_instance_profile": "starlings-ci-storage-controller",
+  "controller_user_data_extra": "controller-extra.sh"
+}
