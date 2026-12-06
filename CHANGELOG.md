@@ -10,6 +10,27 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- `starlings acp` is checked against a real ACP client:
+  `scripts/acp_client_check.py` drives it with acpx 0.23.0 (official
+  TypeScript SDK) and a scripted local model, once allowing and once
+  rejecting a `session/request_permission`, and checks the JSON-RPC wire; the
+  CI job `acp-client` runs it. The agent's messages passed the SDK's schema
+  unchanged. Sub-agents of an orchestrated ACP prompt are now sent as tool
+  calls of kind `think` that end with their status and summary.
+- The desktop chat view runs conversation turns (`start_turn`: direct, auto
+  or plan first), shows tool calls, sub-agents, reports and the receipt id,
+  answers tool approvals (allow once, allow for this session, deny), plan
+  approvals (approve, request changes, reject) and questions, steers direct
+  turns, interrupts, and lists session files. Covered by node and rendered
+  Playwright tests against a scripted backend and by
+  `crates/harness-server/tests/desktop.rs`; `docs/PARITY.md` regenerated.
+- Vision fallback: a canvas-style GTK task completed with `ui_locate` and an
+  approved unresolved `ui_click_at` on a real X session
+  (`tests/src/desktop_atspi.rs`, scripted vision endpoint that reads the real
+  screenshot); the grounding call quota is shown to be separate from the
+  action limit. The CI job `desktop-atspi` runs the AT-SPI tests under Xvfb
+  and fails, instead of skipping, when a prerequisite is missing.
+
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name
