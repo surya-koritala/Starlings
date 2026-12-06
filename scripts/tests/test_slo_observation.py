@@ -332,6 +332,16 @@ class SloObservationTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("restarts the window", stderr)
 
+    def test_trial_export_is_written_but_never_evidence(self):
+        argv = self.workspace.argv("--trial")
+        argv[argv.index("--window-end") + 1] = "2026-01-02T00:00:00Z"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(slo_observation.main(argv, source=FakeSource()), 0)
+        trial = json.loads(self.workspace.output.read_text(encoding="utf-8"))
+        self.assertEqual(trial["slis"]["availability"]["window_seconds"], 86_400)
+        with self.assertRaisesRegex(evaluator.QualificationError, "30 days"):
+            evaluator._validate_observation(trial, COMMIT, ENVIRONMENT, RELEASE_CANDIDATE)
+
     def test_day_window_must_fit_inside_the_envelope(self):
         code, stderr = self.workspace.run(FakeSource(), "--day-end", "2026-02-01T00:00:00Z")
         self.assertEqual(code, 1)

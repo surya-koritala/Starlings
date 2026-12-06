@@ -10,6 +10,17 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Release-SLO observation and target deployment (#324, #326):
+  `scripts/slo_observation.py` exports `slo-observation.json` from the target
+  deployment's Prometheus and Alertmanager (window increases, ALERTS history,
+  hashed frozen config and workload, evidence digests, optional RC pin log;
+  `--validate` and a unit test lock it to the evaluator's schema).
+  `slo-load-driver` (os-benchmark, shipped in the image) sustains the 24-hour
+  SLO volumes from the frozen `benchmarks/slo-workload.toml` and runs the
+  per-release probe and checkpoint campaign; `deploy/slo/` pins the stack to
+  one RC tag with 40-day Prometheus retention, an hourly pin check and a
+  restore drill.
+
 - Telemetry contract v2 (#325) adds the release-SLI sources the SLO exporter
   could not fill: `starlings_llm_requests_total{outcome}` (provider calls by
   success/failed/timed_out/cancelled), `starlings_checkpoint_recovery_total`

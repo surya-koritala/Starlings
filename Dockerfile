@@ -95,6 +95,7 @@ COPY --from=builder /build/target/release/starlingsctl       /usr/local/bin/star
 COPY --from=builder /build/target/release/os-demo       /usr/local/bin/os-demo
 COPY --from=builder /build/target/release/os-benchmark  /usr/local/bin/os-benchmark
 COPY --from=builder /build/target/release/stress-test   /usr/local/bin/stress-test
+COPY --from=builder /build/target/release/slo-load-driver /usr/local/bin/slo-load-driver
 
 # Entrypoint generates the config.toml that the CLI needs. The provider URL and
 # model can ONLY come from config.toml (no env var selects them), so the

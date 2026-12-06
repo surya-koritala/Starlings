@@ -561,6 +561,11 @@ def main(argv: Sequence[str] | None = None, source: Source | None = None) -> int
     parser.add_argument("--restore-drill", type=Path)
     parser.add_argument("--pin-log", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--trial",
+        action="store_true",
+        help="export a window shorter than 30 days for inspection; never evidence",
+    )
     args = parser.parse_args(argv)
     try:
         if args.validate:
@@ -631,7 +636,10 @@ def main(argv: Sequence[str] | None = None, source: Source | None = None) -> int
                 ),
             ),
         )
-        validate_against_evaluator(observation)
+        if args.trial:
+            print("trial export: the evaluator rejects it as evidence", file=sys.stderr)
+        else:
+            validate_against_evaluator(observation)
         write_json(args.output, observation)
         print(args.output)
         unresolved = [

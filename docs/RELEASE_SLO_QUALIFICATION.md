@@ -73,6 +73,101 @@ denominators. Every alert firing must be listed with its bounded name, severity,
 UTC firing time, and UTC resolution time. An unresolved alert blocks
 eligibility.
 
+## Target deployment and synthetic load
+
+The observation comes from one long-lived deployment, identified by a stable
+`environment_id` such as `target-linux-rootless-1`, that runs the **exact RC
+commit for the whole window**. The evaluator requires `source.commit` to equal
+the RC commit with `source.dirty: false`, so cut the signed RC tag before the
+window opens and never redeploy during it: a code, image, config or workload
+change restarts the 30 days.
+
+[`deploy/slo/`](../deploy/slo) holds the deployment:
+
+| File | Role |
+| --- | --- |
+| `compose.yml` | `starlings-server` built from the checkout with the `org.opencontainers.image.revision` label, Ollama, Prometheus (`--storage.tsdb.retention.time=40d`; at least 35 days are required), Alertmanager and the load driver, all `restart: unless-stopped`. Prometheus, Alertmanager and the driver share the server's network namespace, so the wire server and its metrics listen on loopback only. |
+| `server.toml` | The frozen server config, installed as `$SLO_ROOT/frozen/config.toml`: Ollama provider, hourly verified backups, required SQLCipher storage. Its SHA-256 is `environment.configuration_sha256`. |
+| `prometheus.yml`, `alertmanager.yml` | Scrape of `127.0.0.1:9464`, the checked-in `observability/prometheus-rules.yml` (the rules `scripts/run_promtool_tests.sh` exercises), and an operator webhook receiver with resolution notices. |
+| `deploy.sh RC_TAG ENVIRONMENT_ID` | Refuses anything but a clean checkout of the annotated RC tag on Linux, freezes the config and workload manifest under `$SLO_ROOT/frozen`, resolves and pins the third-party images by digest, builds and checks the revision label, generates the server token, pulls the model, starts the stack and writes `$SLO_ROOT/deployment.json` (commit, image IDs and digests, both input digests). |
+| `pin-check.sh` | Run hourly (cron or a systemd timer). Appends `{checked_at, commit, image, ok}` to `$SLO_ROOT/evidence/pin-log.jsonl` and exits non-zero on any drift; `slo_observation.py --pin-log` rejects a window the log does not cover with the RC commit. |
+| `restore-drill.sh` | Verifies the newest scheduled backup with the deployment's storage key and restores it into a scratch database. Run it at least once inside the window; it writes `evidence/restore-drill.json`. |
+
+The load driver is `slo-load-driver` (`benchmarks/src/slo_driver.rs`, shipped in
+the image). Its frozen workload is
+[`benchmarks/slo-workload.toml`](../benchmarks/slo-workload.toml); the digest of
+that file is `environment.dataset_sha256`, and `--validate` refuses a manifest
+below any SLO volume.
+
+```bash
+# On the target host, from a clean clone:
+git checkout v0.4.0-rc.1
+SLO_ALERT_WEBHOOK=https://alerts.example/hook \
+  deploy/slo/deploy.sh v0.4.0-rc.1 target-linux-rootless-1
+# hourly: deploy/slo/pin-check.sh
+# once the steady load has run for a while, the per-release campaign:
+docker compose --project-directory deploy/slo run --rm load-driver \
+  campaign --manifest /etc/starlings/slo-workload.toml \
+  --report /evidence/campaign.json
+deploy/slo/restore-drill.sh
+```
+
+`steady` runs until stopped under the compose restart policy and reuses its
+`slo-load-*` agents after a restart. `campaign` runs once: 120
+authorization/sandbox probes (gate dry runs of tools a read-only agent lacks
+the capability for, and administrator or system operations under a user-role
+tenant key), 120 tenant-boundary probes (tenant A's key against tenant B's
+agent, non-destructive operations only), 100 real pause/resume checkpoint
+recoveries and 20 resumes of unknown or tenant-B checkpoints on a paused
+tenant-A agent. Every probe goes through `qualification_probe`, which the
+compose file enables with `STARLINGS_SERVER_QUALIFICATION_PROBES=1`. The
+campaign report records the driver's own counts and the server-side counter
+increases, and exits non-zero on any unexpected allow.
+
+### Volume arithmetic
+
+| SLI | Evaluator minimum | Workload rate | 24 hours | 30 days |
+| --- | --- | --- | --- | --- |
+| `syscall_latency` control | 10,000 in 24 h | 12 control requests/min | 17,280 | 518,400 |
+| `queue_wait` admissions | 10,000 in 24 h | 9 agent turns/min | 12,960 | 388,800 |
+| `syscall_latency` agent | 1,000 in 24 h | 9 turns + 2 tool calls/min | 15,840 | 475,200 |
+| `llm_success` | 1,000 in 24 h | at least one provider call per turn | >= 12,960 | >= 388,800 |
+| `tool_success` | 1,000 in 24 h | 2 tool calls/min | 2,880 | 86,400 |
+| `availability` | 100,000 in 30 days | 23 requests/min in total | 33,120 | 993,600 |
+| `auth_sandbox_denial`, `tenant_isolation` | 100 each per release | campaign | 120 each | |
+| `checkpoint_recovery` | 100 per release | campaign | 120 | |
+| `data_durability` | 30 healthy days, backup <= 25 h | hourly backups, one-second ledger poll | | |
+
+The binding constraint is the 24-hour block (about 7 control requests and 7
+turn admissions a minute), not availability's 2.3 requests a minute. The
+24-hour sub-windows must lie inside the 30-day envelope.
+
+### Provider spend
+
+The checked-in workload sends every turn to Ollama on the deployment host, so
+the provider spend of the window is zero and the cost is the host itself.
+About 12,960 provider calls a day (388,800 in 30 days) is the volume a hosted
+provider would have to absorb. Measure the real tokens per call in the 24-hour
+trial (`increase(starlings_tokens_consumed_total[24h])` divided by
+`increase(starlings_llm_requests_total[24h])`) before routing any share to a
+hosted provider: its daily cost is calls per day x tokens per call x the
+provider's price per token. The live-provider evidence bound into
+`llm_success` comes from the separate live-provider workflow, not from this
+load.
+
+### 24-hour trial
+
+Before opening the window, run the stack for 24 hours and export with the
+trial bounds; every 24-hour minimum must already hold (only availability's
+100,000 requests and durability's 30 days need the full window). The trial
+needs a live host and model; it has not been run.
+
+```bash
+python3 scripts/slo_observation.py --trial --window-start <T0> --window-end <T0+24h> ... \
+  --output /tmp/trial.json   # --trial skips the 30-day check; never evidence
+jq '.slis | {availability, syscall_latency, queue_wait, llm_success, tool_success}' /tmp/trial.json
+```
+
 ## Produce the observation
 
 [`scripts/slo_observation.py`](../scripts/slo_observation.py) writes
