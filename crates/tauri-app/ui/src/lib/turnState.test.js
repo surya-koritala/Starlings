@@ -84,12 +84,12 @@ test('orchestrator items show sub-agents, the report and the final answer', () =
   const turn = run([
     { item: 'turn_started', mode: 'orchestrate' },
     { item: 'subagent_started', step_id: 's1', role: 'explorer', agent_id: 'a2', read_only: true },
-    { item: 'subagent_finished', step_id: 's1', role: 'explorer', status: 'completed', summary: 'found it', tool_calls: 2, tokens: 10 },
+    { item: 'subagent_finished', step_id: 's1', role: 'explorer', status: 'done', summary: 'found it', tool_calls: 2, tokens: 10 },
     { item: 'report', report },
     { item: 'turn_completed', stop_reason: 'completed', content: '== Final report ==', usage: { tool_calls: 2, total_tokens: 10 } },
   ], createTurn('t2', 'orchestrate', 'add a note'));
   const subagent = turn.entries.find(entry => entry.kind === 'subagent');
-  assert.deepEqual([subagent.role, subagent.status, subagent.summary], ['explorer', 'completed', 'found it']);
+  assert.deepEqual([subagent.role, subagent.status, subagent.summary], ['explorer', 'done', 'found it']);
   assert.ok(turn.entries.some(entry => entry.kind === 'report'));
   assert.equal(turn.entries.at(-1).text, '== Final report ==');
 });

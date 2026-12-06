@@ -215,7 +215,7 @@ async function installTauriFixture(page, { setupComplete = true } = {}) {
             [
               { item: 'turn_started', mode: 'orchestrate' },
               { item: 'subagent_started', step_id: 'r1', role: 'explorer', agent_id: 'agent-2', read_only: true },
-              { item: 'subagent_finished', step_id: 'r1', role: 'explorer', status: 'completed', summary: 'no notes yet', tool_calls: 1, tokens: 10 },
+              { item: 'subagent_finished', step_id: 'r1', role: 'explorer', status: 'done', summary: 'no notes yet', tool_calls: 1, tokens: 10 },
               { item: 'server_request', request: plan('req-2', 1) },
             ],
             [
@@ -677,7 +677,7 @@ test('a turn asks for tool approval, plan approval and a question in the chat vi
   await page.getByRole('combobox', { name: 'Turn mode' }).selectOption('orchestrate');
   await message.fill('add a note');
   await message.press('Enter');
-  await expect(page.getByText(/Sub-agent explorer on step r1 \(read-only\):\s+completed · no notes yet/)).toBeVisible();
+  await expect(page.getByText(/Sub-agent explorer on step r1 \(read-only\):\s+done · no notes yet/)).toBeVisible();
   const first = page.getByRole('group', { name: 'Plan version 1 needs a decision' });
   await expect(first).toContainText('s1 write the note (changes state)');
   const requestChanges = first.getByRole('button', { name: 'Request changes' });
