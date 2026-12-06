@@ -7,8 +7,9 @@ model qualification requirements.
 
 ## Published artifacts
 
-Releases `v0.1.0` to `v0.3.0` carry **no binary assets**; each has only a
-backfilled `RELEASE-EVIDENCE.md` stating what was and was not proven at the time.
+Releases `v0.1.0` to `v0.3.0` carry **no binary assets**.
+`scripts/backfill_release_evidence.sh --upload` attaches to each a backfilled
+`RELEASE-EVIDENCE.md` stating what was and was not proven at the time.
 Every stable `vX.Y.Z` tag cut after 2026-12-06 publishes the rows below through
 `release.yml`, together with `SHA256SUMS`, a `.sigstore.json` bundle per asset,
 GitHub build provenance, the SBOMs, and `RELEASE-EVIDENCE.md`. The restricted
