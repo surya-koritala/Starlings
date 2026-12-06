@@ -511,6 +511,27 @@ async fn an_orchestrated_prompt_sends_the_plan_and_waits_for_permission() {
     assert_eq!(entries[1]["content"], "write the note (changes state)");
     assert_eq!(entries[1]["status"], "pending");
     assert!(text_of(&seen, "agent_thought_chunk").contains("Plan version 1 approved."));
+    // Each sub-agent is a `think` tool call that ends with its status.
+    let subagents: Vec<&Value> = updates(&seen, "tool_call")
+        .into_iter()
+        .filter(|call| call["kind"] == "think")
+        .collect();
+    assert!(!subagents.is_empty(), "{seen:#?}");
+    for subagent in &subagents {
+        assert!(
+            subagent["title"]
+                .as_str()
+                .unwrap()
+                .contains("sub-agent on step s"),
+            "{subagent}"
+        );
+        let id = &subagent["toolCallId"];
+        let ended = updates(&seen, "tool_call_update")
+            .into_iter()
+            .find(|update| update["toolCallId"] == *id)
+            .unwrap_or_else(|| panic!("{id} never ended: {seen:#?}"));
+        assert_eq!(ended["status"], "completed", "{ended}");
+    }
     assert!(text_of(&seen, "agent_message_chunk").contains("== Final report =="));
     assert_eq!(std::fs::read_to_string(&note).unwrap(), "hello");
 

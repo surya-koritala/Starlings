@@ -560,6 +560,8 @@ impl Shared {
             session.turn = Some(turn.turn_id().to_string());
         }
         let mut streamed = false;
+        // Sub-agent tool call id by plan step, while the sub-agent runs.
+        let mut subagents: HashMap<String, String> = HashMap::new();
         let mut report: Option<Report> = None;
         let mut failure: Option<String> = None;
         while let Some(event) = turn.next().await {
@@ -656,6 +658,52 @@ impl Shared {
                     report = serde_json::from_value(value).ok();
                     if !entries.is_empty() {
                         self.update(&session_id, SessionUpdate::Plan { entries });
+                    }
+                }
+                // A sub-agent is shown as a tool call of kind `think` that
+                // lasts as long as it runs.
+                TurnItem::SubagentStarted {
+                    step_id,
+                    role,
+                    agent_id,
+                    read_only,
+                } => {
+                    let tool_call_id = format!("subagent-{agent_id}");
+                    subagents.insert(step_id.clone(), tool_call_id.clone());
+                    self.update(
+                        &session_id,
+                        SessionUpdate::ToolCall {
+                            tool_call_id,
+                            title: format!("{role} sub-agent on step {step_id}"),
+                            kind: ToolKind::Think,
+                            status: ToolCallStatus::InProgress,
+                            raw_input: Some(json!({
+                                "step": step_id, "role": role, "read_only": read_only,
+                            })),
+                        },
+                    );
+                }
+                TurnItem::SubagentFinished {
+                    step_id,
+                    status,
+                    summary,
+                    ..
+                } => {
+                    if let Some(tool_call_id) = subagents.remove(&step_id) {
+                        self.update(
+                            &session_id,
+                            SessionUpdate::ToolCallUpdate {
+                                tool_call_id,
+                                status: if status == "done" {
+                                    ToolCallStatus::Completed
+                                } else {
+                                    ToolCallStatus::Failed
+                                },
+                                content: vec![ToolCallContent::Content {
+                                    content: ContentBlock::text(format!("{status}: {summary}")),
+                                }],
+                            },
+                        );
                     }
                 }
                 TurnItem::Error { message, .. } => failure = Some(message),

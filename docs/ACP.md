@@ -31,7 +31,7 @@ Logs go to stderr; stdout carries only protocol messages.
 | `session/load` | Attaches to a stored thread and replays its conversation as `session/update` notifications. |
 | `session/prompt` | One turn. Text and resource-link blocks become the turn input. Ends with a stop reason. |
 | `session/cancel` | `turn_interrupt`; the prompt ends with stop reason `cancelled`. |
-| `session/update` | Agent message chunks, tool calls and tool call updates, and the orchestrator's plan. |
+| `session/update` | Agent message chunks, tool calls and tool call updates, and the orchestrator's plan. Each sub-agent of an orchestrated run is a tool call of kind `think` ("explorer sub-agent on step s1") that ends `completed` or `failed` with its summary. |
 | `session/request_permission` | A `tool_approval` or `plan_approval` server request. |
 
 The agent runs on the same conversation hub as the CLI and the server, so
@@ -112,7 +112,6 @@ which the agent does not use.
 - No user questions: ACP version 1 has no free-text question to the user, so
   the agent declares it cannot ask and `ask_user` proceeds unanswered.
 - No steering while a prompt runs.
-- Sub-agent activity is not mapped to session updates.
 - No authentication methods, no file-system or terminal client capabilities
   are used: tools run in the Starlings sandbox, not through the client.
 - Image and audio content blocks are dropped; the prompt records that one was

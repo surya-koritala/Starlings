@@ -160,10 +160,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
         Feature::PlanMode,
         Support::Partial("a plan can be allowed or rejected through a permission request; asking for changes cannot be expressed"),
     )
-    .with(
-        Feature::SubagentVisibility,
-        Support::Pending("sub-agent items are not mapped to session updates yet"),
-    )
+    .with(Feature::SubagentVisibility, Support::Supported)
     .with(
         Feature::MemoryCommands,
         Support::Unsupported("ACP has no memory operations; use `starlingsctl memory`"),
