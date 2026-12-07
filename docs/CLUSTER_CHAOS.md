@@ -58,9 +58,13 @@ Node `n` listens for Raft on `127.0.0.(10+n)` and binds its outbound peer
 connections to that address (`bind_outbound_to_listen_ip = true`). Peers reach
 it through an in-test fault proxy that identifies the caller by source address,
 so faults apply per directed link. SIGKILL and restart act on the real process.
+Ports come from below the kernel's ephemeral range, and a node counts as
+started only when its own application identity answers on its address.
 Clock faults need libfaketime (`apt install faketime`, or set
 `STARLINGS_LIBFAKETIME`); without it the clock part of that scenario prints a
-skip notice. The harness uses `STARLINGS_SERVER_BIN`, else
+skip notice. Every node rereads its timestamp file on each clock call, so the
+harness replaces the file atomically: libfaketime 0.9.10+2024 exits a process
+that reads a half-written file. The harness uses `STARLINGS_SERVER_BIN`, else
 `target/<profile>/starlings-server`, building it when missing.
 
 ## Hosts mode
