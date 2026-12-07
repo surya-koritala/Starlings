@@ -1,5 +1,5 @@
-//! Native process sandbox: operator settings, per-call escalation, and the
-//! Linux bubblewrap launcher.
+//! Native process sandbox: operator settings, per-call escalation, and one
+//! launcher per platform.
 //!
 //! Linux analogue: `kernel/nsproxy.c` + `fs/namespace.c` — a command runs in
 //! its own user, PID, IPC, UTS, cgroup, mount, and network namespaces, sees a
@@ -7,8 +7,14 @@
 //! [`crate::seccomp`]. Confinement comes from the operating system, never
 //! from inspecting the command string.
 //!
-//! The launcher is Linux-only. On other platforms `IsolationLevel::Process`
-//! is refused when the sandbox is created.
+//! - Linux: bubblewrap namespaces and seccomp (this file).
+//! - macOS: a Seatbelt profile applied and policed by
+//!   `starlings-sandbox-supervisor` (`seatbelt.rs`).
+//! - Windows: an AppContainer per agent sandbox and a Job Object per command
+//!   (`appcontainer.rs`).
+//!
+//! On any other platform `IsolationLevel::Process` is refused when the
+//! sandbox is created.
 
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -61,7 +67,7 @@ pub enum DefaultIsolation {
     #[default]
     Filesystem,
     /// Filesystem confinement plus the native process sandbox for commands
-    /// (Linux with bubblewrap).
+    /// (Linux bubblewrap, macOS Seatbelt, Windows AppContainer).
     Process,
 }
 
@@ -103,6 +109,10 @@ pub struct ProcessSandboxSettings {
     /// `STARLINGS_SANDBOX_FORWARDER` variable and the directory of the
     /// running executable are searched.
     pub forwarder_path: Option<PathBuf>,
+    /// Absolute path of `starlings-sandbox-supervisor` (macOS); when unset,
+    /// the `STARLINGS_SANDBOX_SUPERVISOR` variable and the directory of the
+    /// running executable are searched.
+    pub supervisor_path: Option<PathBuf>,
     /// Escalations granted without approval.
     pub escalation: EscalationPolicy,
     /// Directory that holds managed agent workspaces. Unset means
@@ -410,6 +420,9 @@ pub struct ProcessLimits {
     pub memory_bytes: u64,
     /// Largest file a command may write (`RLIMIT_FSIZE`), when set.
     pub max_file_bytes: Option<u64>,
+    /// Most processes the command may have at once. Enforced on macOS (the
+    /// supervisor) and Windows (the job); not on Linux.
+    pub max_processes: u32,
 }
 
 /// `RLIMIT_AS` counts reserved virtual memory, which runtimes over-allocate
@@ -418,6 +431,8 @@ pub struct ProcessLimits {
 pub const ADDRESS_SPACE_HEADROOM: u64 = 4;
 const DEFAULT_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
+/// The Docker backend's `--pids-limit`.
+pub const DEFAULT_MAX_PROCESSES: u32 = 64;
 
 impl Default for ProcessLimits {
     fn default() -> Self {
@@ -426,6 +441,7 @@ impl Default for ProcessLimits {
             max_output_bytes: 1024 * 1024,
             memory_bytes: DEFAULT_MEMORY_BYTES,
             max_file_bytes: None,
+            max_processes: DEFAULT_MAX_PROCESSES,
         }
     }
 }
@@ -449,6 +465,88 @@ pub use launcher::{
     LaunchSpec, NetworkBinding,
 };
 
+#[cfg(any(target_os = "macos", test))]
+pub mod seatbelt;
+#[cfg(target_os = "macos")]
+pub use seatbelt::{availability, execute, reconcile_orphans, LaunchSpec};
+
+#[cfg(windows)]
+mod appcontainer;
+#[cfg(windows)]
+pub use appcontainer::{availability, execute, reconcile_orphans, AppContainer, LaunchSpec};
+
+/// An executable helper: the configured path, then `variable`, then `name`
+/// next to the running executable (or one directory up, where Cargo places
+/// it for tests).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn locate_helper(configured: Option<&Path>, variable: &str, name: &str) -> Option<PathBuf> {
+    let beside_executable = std::env::current_exe().ok().into_iter().flat_map(|exe| {
+        exe.ancestors()
+            .skip(1)
+            .take(2)
+            .map(|directory| directory.join(name))
+            .collect::<Vec<_>>()
+    });
+    configured
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(std::env::var_os(variable).map(PathBuf::from))
+        .chain(beside_executable)
+        .find(|candidate| absolute_executable(candidate))
+}
+
+/// Whether `path` is an absolute path to an executable regular file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn absolute_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_absolute()
+        && std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Read a whole output stream, failing once it holds more than `cap` bytes.
+/// The reader must already be limited to `cap + 1` bytes or end on its own.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn read_capped(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    cap: u64,
+    stream: &str,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    reader
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| format!("sandbox {stream} could not be read"))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("sandbox {stream} exceeded the {cap}-byte limit"));
+    }
+    Ok(bytes)
+}
+
+/// Command output as text; anything but valid UTF-8 is refused.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn decode(bytes: Vec<u8>, stream: &str) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|_| format!("sandbox {stream} must be valid UTF-8"))
+}
+
+/// Existing top-level protected workspace entries that are a real directory
+/// or regular file (never a symbolic link), by their path.
+#[cfg(any(target_os = "macos", windows))]
+fn protected_entries(workspace: &Path) -> Vec<PathBuf> {
+    PROTECTED_WORKSPACE_PATHS
+        .iter()
+        .map(|name| workspace.join(name))
+        .filter(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+                let kind = metadata.file_type();
+                !kind.is_symlink() && (kind.is_dir() || kind.is_file())
+            })
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 mod launcher {
     use std::collections::HashMap;
@@ -463,7 +561,9 @@ mod launcher {
 
     use tokio::io::AsyncReadExt;
 
-    use super::{ProcessLimits, ProcessSandboxSettings, ADDRESS_SPACE_HEADROOM};
+    use super::{
+        decode, read_capped, ProcessLimits, ProcessSandboxSettings, ADDRESS_SPACE_HEADROOM,
+    };
 
     /// Where the workspace appears inside the sandbox.
     const WORKSPACE_MOUNT: &str = "/workspace";
@@ -620,20 +720,11 @@ mod launcher {
     /// `STARLINGS_SANDBOX_FORWARDER` variable, then next to the running
     /// executable (or one directory up, where Cargo places it for tests).
     pub fn forwarder_path(settings: &ProcessSandboxSettings) -> Option<PathBuf> {
-        let beside_executable = std::env::current_exe().ok().into_iter().flat_map(|exe| {
-            exe.ancestors()
-                .skip(1)
-                .take(2)
-                .map(|directory| directory.join(FORWARDER_NAME))
-                .collect::<Vec<_>>()
-        });
-        settings
-            .forwarder_path
-            .clone()
-            .into_iter()
-            .chain(std::env::var_os("STARLINGS_SANDBOX_FORWARDER").map(PathBuf::from))
-            .chain(beside_executable)
-            .find(|candidate| candidate.is_absolute() && is_executable(candidate))
+        super::locate_helper(
+            settings.forwarder_path.as_deref(),
+            "STARLINGS_SANDBOX_FORWARDER",
+            FORWARDER_NAME,
+        )
     }
 
     fn os(value: impl Into<OsString>) -> OsString {
@@ -790,22 +881,6 @@ mod launcher {
             .collect()
     }
 
-    async fn read_capped(
-        reader: &mut (impl tokio::io::AsyncRead + Unpin),
-        cap: u64,
-        stream: &str,
-    ) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| format!("sandbox {stream} could not be read"))?;
-        if bytes.len() as u64 > cap {
-            return Err(format!("sandbox {stream} exceeded the {cap}-byte limit"));
-        }
-        Ok(bytes)
-    }
-
     fn set_limit(resource: libc::c_int, value: u64) -> std::io::Result<()> {
         let limit = libc::rlimit {
             rlim_cur: value,
@@ -818,10 +893,6 @@ mod launcher {
         } else {
             Err(std::io::Error::last_os_error())
         }
-    }
-
-    fn decode(bytes: Vec<u8>, stream: &str) -> Result<String, String> {
-        String::from_utf8(bytes).map_err(|_| format!("sandbox {stream} must be valid UTF-8"))
     }
 
     /// A bubblewrap command ready to spawn, with the descriptors it must
