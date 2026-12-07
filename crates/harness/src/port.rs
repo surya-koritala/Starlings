@@ -242,7 +242,7 @@ pub enum ToolOutcome {
 }
 
 /// What to start a sub-agent with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChildSpec {
     /// Agent name.
     pub name: String,
@@ -259,6 +259,10 @@ pub struct ChildSpec {
     /// Tools offered to the sub-agent's model; `None` offers everything the
     /// gate could admit. This trims the prompt only.
     pub tools: Option<Vec<String>>,
+    /// Give a write-capable sub-agent its own copy of the parent's workspace.
+    pub private_workspace: bool,
+    /// Provider the sub-agent runs on; `None` uses the parent's.
+    pub provider: Option<String>,
 }
 
 /// The kernel surface the orchestrator runs against.
@@ -463,6 +467,101 @@ pub trait KernelPort: Send + Sync {
         let _ = agent;
         Ok(Vec::new())
     }
+    /// Set or clear the memory project `agent` works in. Project-scoped
+    /// memory and a flock's skills are shared by the agents of one project.
+    fn set_memory_project(&self, agent: AgentId, project: Option<&str>) -> Result<(), PortError> {
+        let _ = (agent, project);
+        Err(PortError::new("this kernel port has no memory projects"))
+    }
+    /// Store a memory entry as `agent`.
+    async fn remember(
+        &self,
+        agent: AgentId,
+        entry: kernel::context::NewMemory,
+    ) -> Result<kernel::context::Fact, PortError> {
+        let _ = (agent, entry);
+        Err(PortError::new("this kernel port has no memory store"))
+    }
+    /// Search the memory `agent` can see (vector and keyword ranking).
+    async fn recall(
+        &self,
+        agent: AgentId,
+        query: kernel::context::MemoryQuery,
+    ) -> Result<Vec<kernel::context::MemoryHit>, PortError> {
+        let _ = (agent, query);
+        Err(PortError::new("this kernel port has no memory store"))
+    }
+    /// One memory entry `agent` can see.
+    fn memory_entry(
+        &self,
+        agent: AgentId,
+        id: uuid::Uuid,
+    ) -> Result<Option<kernel::context::Fact>, PortError> {
+        let _ = (agent, id);
+        Ok(None)
+    }
+    /// Store a version of a skill written by `author`'s flock (the memory
+    /// project `author` works in). It starts disabled, on probation.
+    fn write_flock_skill(
+        &self,
+        author: AgentId,
+        skill_md: &str,
+        provenance: kernel::skills::SkillProvenance,
+        required_passes: u32,
+    ) -> Result<kernel::skills::SkillRecord, PortError> {
+        let _ = (author, skill_md, provenance, required_passes);
+        Err(PortError::new("this kernel port cannot store skills"))
+    }
+    /// The skill `name` written by flock `flock`, if there is one.
+    fn flock_skill(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+    ) -> Result<Option<kernel::skills::SkillRecord>, PortError> {
+        let _ = (agent, flock, name);
+        Ok(None)
+    }
+    /// Count `agent`'s run as a trial of flock skill `name` from its signed
+    /// verification record. The kernel checks the signature and reads the
+    /// run's policy denials from the agent's own receipts.
+    fn record_flock_trial(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+        record: &SignedRecord,
+    ) -> Result<kernel::skills::SkillRecord, PortError> {
+        let _ = (agent, flock, name, record);
+        Err(PortError::new("this kernel port cannot count skill trials"))
+    }
+    /// Retire flock skill `name`: disabled and never loaded again.
+    fn retire_flock_skill(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+        reason: &str,
+    ) -> Result<kernel::skills::SkillRecord, PortError> {
+        let _ = (agent, flock, name, reason);
+        Err(PortError::new("this kernel port cannot retire skills"))
+    }
+    /// Load flock skill `name` into every turn of `agent`, narrowing its
+    /// state-changing tools to the ones the skill declares.
+    fn pin_flock_skill(&self, agent: AgentId, name: &str) -> Result<(), PortError> {
+        let _ = (agent, name);
+        Err(PortError::new("this kernel port cannot load skills"))
+    }
+    /// Paths sub-agent `child` changed in its private workspace. Call it
+    /// before the child is retired.
+    async fn workspace_changes(
+        &self,
+        parent: AgentId,
+        child: AgentId,
+    ) -> Result<Vec<String>, PortError> {
+        let _ = (parent, child);
+        Ok(Vec::new())
+    }
     /// Sign a verification record for `agent`'s run with the installation
     /// receipt key.
     fn sign_verification(
@@ -520,6 +619,10 @@ impl InProcessKernel {
     /// The wrapped kernel.
     pub fn kernel(&self) -> &Arc<AgentKernelImpl> {
         &self.kernel
+    }
+
+    fn skills(&self) -> kernel::skills::SkillStore {
+        kernel::skills::SkillStore::from_store(self.kernel.context_manager.clone())
     }
 
     async fn collect(
@@ -838,6 +941,119 @@ impl KernelPort for InProcessKernel {
         })
     }
 
+    fn set_memory_project(&self, agent: AgentId, project: Option<&str>) -> Result<(), PortError> {
+        self.kernel
+            .context_manager
+            .set_memory_project(agent, project)
+            .map_err(PortError::from_display)
+    }
+
+    async fn remember(
+        &self,
+        agent: AgentId,
+        entry: kernel::context::NewMemory,
+    ) -> Result<kernel::context::Fact, PortError> {
+        self.kernel
+            .context_manager
+            .remember(agent, entry)
+            .await
+            .map_err(PortError::from_display)
+    }
+
+    async fn recall(
+        &self,
+        agent: AgentId,
+        query: kernel::context::MemoryQuery,
+    ) -> Result<Vec<kernel::context::MemoryHit>, PortError> {
+        self.kernel
+            .context_manager
+            .recall_memory(agent, &query)
+            .await
+            .map_err(PortError::from_display)
+    }
+
+    fn memory_entry(
+        &self,
+        agent: AgentId,
+        id: uuid::Uuid,
+    ) -> Result<Option<kernel::context::Fact>, PortError> {
+        self.kernel
+            .context_manager
+            .get_memory(agent, id)
+            .map_err(PortError::from_display)
+    }
+
+    fn write_flock_skill(
+        &self,
+        author: AgentId,
+        skill_md: &str,
+        provenance: kernel::skills::SkillProvenance,
+        required_passes: u32,
+    ) -> Result<kernel::skills::SkillRecord, PortError> {
+        let bundle = kernel::skills::SkillBundle::from_parts(skill_md, None, Vec::new())
+            .map_err(PortError::from_display)?;
+        self.skills()
+            .write_flock_version(author, &bundle, provenance, required_passes)
+            .map_err(PortError::from_display)
+    }
+
+    fn flock_skill(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+    ) -> Result<Option<kernel::skills::SkillRecord>, PortError> {
+        match self.skills().flock_skill(agent, flock, name) {
+            Ok(record) => Ok(Some(record)),
+            Err(kernel::skills::SkillError::NotFound) => Ok(None),
+            Err(error) => Err(PortError::from_display(error)),
+        }
+    }
+
+    fn record_flock_trial(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+        record: &SignedRecord,
+    ) -> Result<kernel::skills::SkillRecord, PortError> {
+        self.kernel
+            .record_flock_trial(agent, flock, name, &record.bytes)
+            .map_err(PortError::from_display)
+    }
+
+    fn retire_flock_skill(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+        reason: &str,
+    ) -> Result<kernel::skills::SkillRecord, PortError> {
+        self.skills()
+            .retire_flock_skill(agent, flock, name, reason)
+            .map_err(PortError::from_display)
+    }
+
+    fn pin_flock_skill(&self, agent: AgentId, name: &str) -> Result<(), PortError> {
+        self.kernel
+            .pin_flock_skill(agent, name)
+            .map(|_| ())
+            .map_err(PortError::from_display)
+    }
+
+    async fn workspace_changes(
+        &self,
+        parent: AgentId,
+        child: AgentId,
+    ) -> Result<Vec<String>, PortError> {
+        let changes = self
+            .kernel
+            .subagent_workspace_changes(parent, child)
+            .await
+            .map_err(PortError::from_display)?;
+        Ok(changes.files.into_iter().map(|file| file.path).collect())
+    }
+
     async fn answer(
         &self,
         agent: AgentId,
@@ -1033,7 +1249,8 @@ impl KernelPort for InProcessKernel {
                     task: spec.task,
                     read_only: spec.read_only,
                     drop_capabilities: Vec::new(),
-                    private_workspace: false,
+                    private_workspace: spec.private_workspace,
+                    llm_provider: spec.provider,
                 },
             )
             .await

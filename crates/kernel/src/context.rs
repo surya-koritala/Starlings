@@ -46,7 +46,7 @@ pub use consolidation::{
 pub use memory_store::{
     render_memory_block, MemoryActor, MemoryConfig, MemoryHistoryEntry, MemoryHit, MemoryKind,
     MemoryListFilter, MemoryQuery, MemoryRevision, MemoryScope, MemorySource, MemoryStatus,
-    MemoryTrust, MemoryTurnContext, NewMemory,
+    MemoryTrust, MemoryTurnContext, NewMemory, MEMORY_PROJECT_KV_KEY,
 };
 
 /// A message in the agent's conversation history.
@@ -94,6 +94,12 @@ pub enum FactCategory {
     ProjectNote,
     /// Something learned from a mistake or a correction.
     Lesson,
+    /// A research finding about a kind of task, with the source it came from.
+    Finding,
+    /// A document, or an extract of one, kept as reference for a kind of task.
+    Document,
+    /// The verified outcome of one run of a task.
+    RunResult,
 }
 
 fn default_fact_confidence() -> u8 {

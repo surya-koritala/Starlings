@@ -550,6 +550,8 @@ fn the_prompt_listing_is_bounded_and_separates_untrusted_skills() {
         files: Vec::new(),
         installed_at: String::new(),
         updated_at: String::new(),
+        probation: None,
+        provenance: None,
     };
     let config = SkillConfig::default();
     let mut disabled = record("hidden", SkillTrust::Trusted, "never listed");

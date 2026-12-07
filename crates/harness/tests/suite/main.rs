@@ -2,6 +2,7 @@
 
 mod approvals;
 mod common;
+mod flock;
 mod flow;
 mod phases;
 mod session_files;

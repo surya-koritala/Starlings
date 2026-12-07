@@ -2064,6 +2064,9 @@ impl AgentExecutor {
         {
             self.messages.push(StandardMessage::system(block));
         }
+        if let Some(message) = self.apply_pinned_skill() {
+            self.messages.push(StandardMessage::system(message));
+        }
 
         let mut message = StandardMessage::user(user_message);
         message.attachments = images;
@@ -2135,10 +2138,43 @@ impl AgentExecutor {
         }
     }
 
+    /// Narrow the turn to the skill a flock pinned to this agent, and return
+    /// the message that gives the model its text. A pin that can no longer
+    /// be loaded leaves the turn to read-only tools.
+    fn apply_pinned_skill(&self) -> Option<String> {
+        let store = crate::skills::SkillStore::from_store(self.context_manager.clone());
+        match store.pinned(self.agent_id)? {
+            Ok((record, bundle)) => {
+                let restricted = store.config().restricts(&record);
+                if restricted {
+                    self.syscall_gate.restrict_to_skill_tools(
+                        self.agent_id,
+                        &record.name,
+                        record.effective_tools(),
+                    );
+                }
+                Some(crate::skills::SkillStore::pinned_message(
+                    &record, &bundle, restricted,
+                ))
+            }
+            Err(error) => {
+                self.syscall_gate.restrict_to_skill_tools(
+                    self.agent_id,
+                    "pinned-skill",
+                    Vec::<String>::new(),
+                );
+                Some(format!(
+                    "The skill pinned to this run could not be loaded ({error}); tools that change state are refused for this turn."
+                ))
+            }
+        }
+    }
+
     /// Re-install the skill restriction of a resumed turn from its messages:
     /// every `skill` call the model made since the last user message.
     fn restore_skill_scope(&self) {
         self.syscall_gate.clear_skill_scope(self.agent_id);
+        let _ = self.apply_pinned_skill();
         let start = self
             .messages
             .iter()

@@ -25,6 +25,12 @@ pub const REPAIR_STEP: &str = include_str!("../prompts/repair_step.md");
 pub const REPAIR: &str = include_str!("../prompts/repair.md");
 /// The orchestrator agent's system prompt.
 pub const SYSTEM: &str = include_str!("../prompts/system.md");
+/// A flock lead's read-only research.
+pub const FLOCK_RESEARCH: &str = include_str!("../prompts/flock_research.md");
+/// A flock lead writing or refining the family's skill.
+pub const FLOCK_SKILL: &str = include_str!("../prompts/flock_skill.md");
+/// A flock follower's task.
+pub const FLOCK_FOLLOW: &str = include_str!("../prompts/flock_follow.md");
 
 /// The message that asks for an unusable reply again, saying what was wrong
 /// with it. `fenced` asks for the object in a fenced block (the form the
@@ -112,6 +118,9 @@ mod tests {
             REPORT,
             VERIFY,
             REPAIR_STEP,
+            FLOCK_RESEARCH,
+            FLOCK_SKILL,
+            FLOCK_FOLLOW,
         ] {
             assert!(prompt.starts_with("[orchestrator phase: "), "{prompt}");
             assert!(prompt.contains("```json"), "{prompt}");

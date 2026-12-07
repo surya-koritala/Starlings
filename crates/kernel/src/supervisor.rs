@@ -43,6 +43,8 @@ pub struct SubagentSpec {
     /// the kernel. Ignored for read-only children, which share the parent's
     /// workspace (read-only by their profile).
     pub private_workspace: bool,
+    /// Provider the child runs on; `None` uses the parent's.
+    pub llm_provider: Option<String>,
 }
 
 /// What to start an independent verifier with.
@@ -140,6 +142,7 @@ impl AgentKernelImpl {
                     read_only: true,
                     drop_capabilities: Vec::new(),
                     private_workspace: false,
+                    llm_provider: None,
                 },
                 Some((spec.llm_provider, conversation)),
             )
@@ -229,6 +232,7 @@ impl AgentKernelImpl {
             llm_provider: verifier
                 .as_ref()
                 .and_then(|(provider, _)| provider.clone())
+                .or(spec.llm_provider)
                 .unwrap_or_else(|| parent_config.llm_provider.clone()),
             permission_profile: if spec.read_only {
                 "read-only".to_string()

@@ -39,6 +39,53 @@ pub fn register_providers(kernel: &AgentKernelImpl, config: &Config) {
     }
 }
 
+/// Register the provider for one role of a flock (`id`, for example
+/// `flock-lead`): `provider` serving `model` at `base_url`, each defaulting to
+/// the configured one. Returns the provider id agents of that role run on:
+/// the configured provider's own when nothing differs.
+pub fn register_role_provider(
+    kernel: &AgentKernelImpl,
+    config: &Config,
+    id: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    base_url: Option<&str>,
+) -> Result<String, String> {
+    if provider.is_none() && model.is_none() && base_url.is_none() {
+        return Ok(config.llm_provider.clone());
+    }
+    let mut role = config.clone();
+    if let Some(provider) = provider.filter(|provider| *provider != config.llm_provider) {
+        role.llm_provider = provider.to_string();
+        // The configured provider's overrides describe its own model.
+        role.provider.capabilities = kernel::connector::CapabilityOverrides::default();
+        role.provider.base_url = None;
+    }
+    if let Some(model) = model {
+        role.default_model = model.to_string();
+    }
+    if let Some(base_url) = base_url {
+        role.provider.base_url = Some(base_url.to_string());
+    }
+    let adapter = provider_from_config(&role).ok_or_else(|| {
+        format!(
+            "provider '{}' for {id} could not be set up: check its API key or endpoint (docs/PROVIDERS.md)",
+            role.llm_provider
+        )
+    })?;
+    let id: kernel::ProviderId = id.to_string();
+    kernel
+        .connector
+        .set_tool_settings(&id, role.provider.tool_settings());
+    kernel
+        .register_provider(Arc::new(RenamedAdapter {
+            id: id.clone(),
+            inner: adapter,
+        }))
+        .map_err(|error| error.to_string())?;
+    Ok(id)
+}
+
 /// Register the smaller model named by `[models] auxiliary` as provider
 /// [`AUXILIARY_PROVIDER_ID`](kernel::config::AUXILIARY_PROVIDER_ID): the
 /// configured provider, its endpoint and key, serving that model. The
@@ -65,7 +112,7 @@ pub fn register_auxiliary_model(kernel: &AgentKernelImpl, config: &Config) {
         .connector
         .set_tool_settings(&id, config.provider.tool_settings());
     if kernel
-        .register_provider(Arc::new(AuxiliaryAdapter {
+        .register_provider(Arc::new(RenamedAdapter {
             id: id.clone(),
             inner: adapter,
         }))
@@ -75,15 +122,15 @@ pub fn register_auxiliary_model(kernel: &AgentKernelImpl, config: &Config) {
     }
 }
 
-/// The configured provider registered under another id, so a second model
-/// of it can be selected by provider id.
-struct AuxiliaryAdapter {
+/// A provider registered under another id, so a second model (or a second
+/// provider) can be selected by provider id.
+struct RenamedAdapter {
     id: kernel::ProviderId,
     inner: Arc<dyn LlmProviderAdapter>,
 }
 
 #[async_trait::async_trait]
-impl LlmProviderAdapter for AuxiliaryAdapter {
+impl LlmProviderAdapter for RenamedAdapter {
     fn id(&self) -> &kernel::ProviderId {
         &self.id
     }

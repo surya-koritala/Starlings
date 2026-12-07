@@ -91,6 +91,7 @@ runs_scripts = true
 | `capabilities` | capabilities those tools need; shown to the user, never granted |
 | `network_hosts` | hosts the procedure talks to; shown to the user |
 | `runs_scripts` | whether the bundled scripts are meant to be run |
+| `done_checks` | checks, by id, that say when a run of the procedure is done: `file_exists`, `file_absent`, `file_contains`, `command_succeeds`, `tests_pass` (see [FLOCK.md](FLOCK.md#done-checks)) |
 
 A skill with no declaration is **instructions-only**: it declares no tools and
 no scripts. `allowed-tools` alone is not a declaration. When a skill has both,
@@ -197,6 +198,17 @@ most 32 pending proposals.
 A memory entry of kind `Procedure` (see `docs/MEMORY.md`) can be turned into a
 proposal with `SkillStore::propose_from_memory`; the result is the same
 disabled, untrusted proposal.
+
+## Skills a flock writes
+
+A flock (`docs/FLOCK.md`) stores each version of a family's skill with
+`SkillStore::write_flock_version`: in the family's project scope,
+`agent_authored`, `unsigned`, `untrusted`, disabled and **on probation**,
+with its done-checks and the knowledge-base entries and runs it came from.
+It is loaded only into trial runs of that flock, by pinning, until the kernel
+has counted the required verified passes with no policy denial; the kernel
+then enables it in that scope and nowhere else. Exporting it or enabling it
+anywhere wider stays a person's decision.
 
 ## Commands
 

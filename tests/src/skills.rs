@@ -877,6 +877,7 @@ fn arb_manifest() -> impl Strategy<Value = SkillManifest> {
                         capabilities: capabilities.into_iter().collect(),
                         network_hosts: hosts.into_iter().collect(),
                         runs_scripts,
+                        done_checks: Default::default(),
                     }
                 }),
                 ignored_keys: Vec::new(),

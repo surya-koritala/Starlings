@@ -341,6 +341,7 @@ async fn an_approval_for_one_sub_agent_cannot_be_used_by_a_sibling_or_the_parent
                                 max_tool_calls: 4,
                                 turn_deadline: std::time::Duration::from_secs(30),
                                 tools: None,
+                                ..ChildSpec::default()
                             },
                         )
                         .await

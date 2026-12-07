@@ -37,6 +37,7 @@ fn spec(name: &str, read_only: bool, private_workspace: bool) -> SubagentSpec {
         read_only,
         drop_capabilities: Vec::new(),
         private_workspace,
+        llm_provider: None,
     }
 }
 
