@@ -21,16 +21,18 @@ use windows_sys::Win32::Foundation::{
     HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE, DENY_ACCESS,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SDDL_REVISION_1,
     SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, GetAppContainerFolderPath,
 };
 use windows_sys::Win32::Security::{
-    CopySid, FreeSid, GetLengthSid, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY, NO_INHERITANCE,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    CopySid, FreeSid, GetLengthSid, GetSecurityDescriptorSacl, ACL, DACL_SECURITY_INFORMATION,
+    INHERIT_ONLY, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
@@ -81,6 +83,12 @@ const STOP_DEADLINE: Duration = Duration::from_secs(15);
 const ROOT_RIGHTS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE;
 /// Everything below the workspace directory.
 const TREE_RIGHTS: u32 = ROOT_RIGHTS | DELETE | FILE_DELETE_CHILD;
+/// AppContainer processes run at low integrity, and mandatory integrity
+/// control forbids writing up to the default medium label: the workspace
+/// tree is labelled low while the container exists.
+const LOW_LABEL: &str = "S:(ML;OICI;NW;;;LW)";
+/// The default label, restored when the container is deleted.
+const MEDIUM_LABEL: &str = "S:(ML;OICI;NW;;;ME)";
 /// What a protected workspace entry denies the container.
 const PROTECTED_DENIED: u32 = FILE_WRITE_DATA
     | FILE_APPEND_DATA
@@ -212,6 +220,7 @@ impl AppContainer {
                 ),
             ],
         )?;
+        set_label(&container.workspace, LOW_LABEL)?;
         Ok(container)
     }
 
@@ -343,7 +352,10 @@ impl Drop for AppContainer {
     fn drop(&mut self) {
         let revoke = [self.entry(REVOKE_ACCESS, 0, NO_INHERITANCE)];
         if self.workspace.exists() {
-            if let Err(error) = self.update_access(&self.workspace, &revoke) {
+            let restored = self
+                .update_access(&self.workspace, &revoke)
+                .and_then(|()| set_label(&self.workspace, MEDIUM_LABEL));
+            if let Err(error) = restored {
                 tracing::warn!("{error}");
             }
         }
@@ -357,6 +369,54 @@ impl Drop for AppContainer {
             );
         }
     }
+}
+
+/// Replace the integrity label of `path` with the one in `sddl`; an
+/// inheritable label reaches everything below it.
+fn set_label(path: &Path, sddl: &str) -> Result<(), String> {
+    let name = wide(path);
+    let text = wide(sddl);
+    let failed = || format!("the integrity label of {} could not be set", path.display());
+    // SAFETY: NUL-terminated strings; the descriptor (which owns `label`)
+    // is released with LocalFree.
+    unsafe {
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(os_error(&failed()));
+        }
+        let (mut present, mut defaulted) = (0, 0);
+        let mut label: *mut ACL = null_mut();
+        let status =
+            if GetSecurityDescriptorSacl(descriptor, &mut present, &mut label, &mut defaulted) == 0
+            {
+                u32::MAX
+            } else {
+                SetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    LABEL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                    label,
+                )
+            };
+        LocalFree(descriptor as HLOCAL);
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "{}: {}",
+                failed(),
+                std::io::Error::from_raw_os_error(status as i32)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One command's job: limits, UI restrictions, and the kill switch for
