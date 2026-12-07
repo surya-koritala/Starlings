@@ -41,7 +41,7 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   pull request templates, an ADR process in `docs/adr/`, and response targets,
   supported versions, an embargo, advisories and safe harbour in `SECURITY.md`
   (#369); `docs/SUPPORT_POLICY.md` with the support window, SLO targets and
-  deprecation notice as proposed owner decisions, checked by
+  deprecation notice as proposed maintainer decisions, checked by
   `scripts/verify_support_policy.py` (#370). `docs/HARNESS.md`,
   `docs/PARITY.md` and the rig README now point to the live runs in
   `docs/LIVE_ACCEPTANCE.md` instead of saying nothing ran live.

@@ -97,12 +97,12 @@ key-management and hosting commitment, and nothing here publishes one.
   the documented one, verifies every `.asc`, and checks that a tampered copy of
   each package fails. A stable tag that publishes desktop packages without
   signatures fails.
-- **Rotation (owner decision, pending).** Proposed: an offline certify-only
+- **Rotation (maintainer decision, pending).** Proposed: an offline certify-only
   primary key with a signing subkey that expires after two years; a new key is
   announced in the release notes of the last release signed by the old one and
   replaces the checked-in public key, variable and documented fingerprint in one
   change.
-- **Revocation certificate custody (owner decision, pending).** Proposed: the
+- **Revocation certificate custody (maintainer decision, pending).** Proposed: the
   certificate generated with the key is held offline by the maintainers named
   in [GOVERNANCE.md](../GOVERNANCE.md), never in GitHub.
 

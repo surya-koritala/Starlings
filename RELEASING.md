@@ -159,7 +159,7 @@ prerelease gate above. See [desktop distribution](docs/DESKTOP_DISTRIBUTION.md).
 
 From `1.0.0` on, the rules in [docs/SUPPORT_POLICY.md](docs/SUPPORT_POLICY.md)
 replace the pre-1.0 rules in this file wherever they differ (the values are
-owner decisions still marked as proposed there):
+maintainer decisions still marked as proposed there):
 
 - **Versioning.** A wire-breaking, CLI-breaking or config-breaking change needs
   a major version. A minor release may add and deprecate, never remove.
