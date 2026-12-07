@@ -974,6 +974,9 @@ pub struct AgentExecutor {
     /// Accounting of the latest turn that ended in an error (tool calls,
     /// tokens, usage), until the kernel records it.
     failed_turn: Option<(usize, u32, UsageTelemetry)>,
+    /// Next number for a tool call recovered from reply text
+    /// (`shim_call_<n>`).
+    next_shim_call: u64,
 }
 
 /// How often a turn waiting on a provider call reports itself alive.
@@ -1081,6 +1084,7 @@ impl AgentExecutor {
             prompt_cache: true,
             auxiliary_session: None,
             failed_turn: None,
+            next_shim_call: 0,
         }
     }
 
@@ -2558,6 +2562,7 @@ impl AgentExecutor {
                 tool_calls = crate::function_calling::parse_tool_calls(
                     &crate::function_calling::strip_thinking(&response.content),
                 );
+                self.number_recovered_calls(&mut tool_calls);
                 turn.usage.shim_recovered_tool_calls = turn
                     .usage
                     .shim_recovered_tool_calls
@@ -2642,6 +2647,26 @@ impl AgentExecutor {
         }
 
         self.finish_at_budget(BudgetStop::Steps, turn).await
+    }
+
+    /// Calls recovered from reply text are numbered from 0 in every reply;
+    /// number them on from the highest such id this executor has given or
+    /// the conversation holds, so every call of a turn has its own id.
+    fn number_recovered_calls(&mut self, calls: &mut [crate::connector::ToolCall]) {
+        use crate::function_calling::SHIM_CALL_PREFIX;
+        let held = self
+            .messages
+            .iter()
+            .flat_map(|message| message.tool_calls.iter().flatten())
+            .filter_map(|call| call.id.strip_prefix(SHIM_CALL_PREFIX)?.parse::<u64>().ok())
+            .max()
+            .map_or(0, |highest| highest + 1);
+        let mut next = self.next_shim_call.max(held);
+        for call in calls {
+            call.id = format!("{SHIM_CALL_PREFIX}{next}");
+            next += 1;
+        }
+        self.next_shim_call = next;
     }
 
     /// Offer `kv_get`, which reads context spills, unless it is offered
@@ -5623,6 +5648,52 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
         // The plaintext call was recovered and executed (one tool call made).
         assert_eq!(output.tool_calls_made, 1);
         assert_eq!(output.content, "The file contains: hello world");
+    }
+
+    #[tokio::test]
+    async fn calls_recovered_from_text_get_ids_unique_within_the_turn() {
+        let reply = |path: &str| LlmResponse {
+            provider_metadata: None,
+            content: format!(
+                "```json\n{{\"tool\": \"read_file\", \"arguments\": {{\"path\": \"{path}\"}}}}\n```"
+            ),
+            finish_reason: Some("stop".into()),
+            tokens_used: 5,
+            usage: Default::default(),
+            tool_calls: vec![],
+        };
+        let (session, _) = RecordingSession::new(vec![
+            reply("/tmp/a.txt"),
+            reply("/tmp/b.txt"),
+            content_response("done"),
+            reply("/tmp/c.txt"),
+            content_response("done again"),
+        ]);
+        let mut executor = AgentExecutor::new_unconfined(
+            uuid::Uuid::new_v4(),
+            Box::new(session),
+            mock_broker(),
+            Arc::new(ToolRegistry::new()),
+            mock_context_manager(),
+            "test".into(),
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        executor.set_event_channel(event_tx);
+        executor.run("read both").await.unwrap();
+        executor.run("and the third").await.unwrap();
+        let mut started = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let StreamEvent::ToolCallStarted { call_id, .. } = event {
+                started.push(call_id);
+            }
+        }
+        assert_eq!(started, ["shim_call_0", "shim_call_1", "shim_call_2"]);
+        let results: Vec<_> = executor
+            .messages
+            .iter()
+            .filter_map(|message| message.tool_call_id.clone())
+            .collect();
+        assert_eq!(results, started);
     }
 
     /// A session that takes `delay` to answer and finishes with `finish`.
