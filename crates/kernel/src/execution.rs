@@ -27,6 +27,10 @@ pub const DEFAULT_MAX_STEPS: u32 = 10;
 /// [`AgentExecutor::set_max_malformed_tool_calls`].
 pub const DEFAULT_MAX_MALFORMED_TOOL_CALLS: u32 = 3;
 
+/// Tool calls run from one model reply. Calls past it are answered with a
+/// tool error the model sees, and the turn goes on.
+pub const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
+
 /// Characters of a tool result carried in [`StreamEvent::ToolCallResult`] for
 /// display. The digest in the accompanying receipt covers the full result.
 const TOOL_RESULT_PREVIEW_CHARS: usize = 200;
@@ -2519,13 +2523,23 @@ impl AgentExecutor {
     /// limit, and the wall-clock budget. A budget stop gives every remaining
     /// call an explicit "not executed" result so none can be mistaken for
     /// unfinished checkpoint work. A malformed call is answered with an
-    /// explanatory tool result and never reaches the gate.
+    /// explanatory tool result and never reaches the gate. Calls past
+    /// [`MAX_TOOL_CALLS_PER_REPLY`] are answered with a tool error.
     async fn run_tool_batch(
         &mut self,
         tool_calls: &[crate::connector::ToolCall],
         turn: &mut TurnState,
     ) -> Result<BatchOutcome, KernelError> {
         for (index, tool_call) in tool_calls.iter().enumerate() {
+            if index == MAX_TOOL_CALLS_PER_REPLY {
+                self.skip_tool_calls(
+                    &tool_calls[index..],
+                    &format!(
+                        "one reply may make at most {MAX_TOOL_CALLS_PER_REPLY} tool calls; make this call again in a later reply if it is still needed"
+                    ),
+                );
+                break;
+            }
             // Pause boundary: between tool iterations. The assistant turn is
             // already committed to `messages`; the as-yet-unexecuted call is
             // re-issued on resume (its result simply isn't in `messages`
@@ -7747,6 +7761,35 @@ content: "This is a very long response that exceeds one hundred characters in le
             failure.contains("Permission denied") || failure.contains("sandbox refused"),
             "{failure}"
         );
+    }
+
+    #[tokio::test]
+    async fn calls_past_the_per_reply_limit_are_answered_and_the_turn_goes_on() {
+        let ids: Vec<String> = (0..MAX_TOOL_CALLS_PER_REPLY + 6)
+            .map(|index| format!("call-{index}"))
+            .collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (session, seen) =
+            RecordingSession::new(vec![tool_response(&ids), content_response("finished")]);
+        let mut executor = recording_executor(session);
+
+        let output = executor.run("read many files").await.unwrap();
+
+        assert_eq!(output.content, "finished");
+        assert_eq!(output.tool_calls_made, MAX_TOOL_CALLS_PER_REPLY);
+        let seen = seen.lock().unwrap();
+        let answered: Vec<&StandardMessage> = seen[1]
+            .0
+            .iter()
+            .filter(|message| message.role == "tool")
+            .collect();
+        assert_eq!(answered.len(), ids.len(), "every call has a result");
+        let excess = answered
+            .iter()
+            .filter(|message| message.content.contains("at most 64 tool calls"))
+            .count();
+        assert_eq!(excess, 6);
+        assert!(executor.pending_tool_calls().is_empty());
     }
 
     #[tokio::test]
