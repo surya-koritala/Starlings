@@ -22,9 +22,9 @@ all have defaults, so entries serialized before they existed still decode.
 |---|---|
 | `id` | Stable identifier. An update keeps the id. |
 | `content` | The text. |
-| `category` (kind) | `fact`, `preference`, `procedure`, `project_note`, `lesson`, `instruction`, or the older `learned_pattern`. |
+| `category` (kind) | `fact`, `preference`, `procedure`, `project_note`, `lesson`, `instruction`, `finding`, `document`, `run_result`, or the older `learned_pattern`. The last three are a flock's knowledge base ([FLOCK.md](FLOCK.md)), written by the kernel API, not by the memory tools. |
 | `scope` | `agent` (only the owning agent), `project` with a key (agents of the tenant whose current project is that key), or `global` (every agent of the tenant). |
-| `source` | `user`, `agent_inference`, `tool_result {tool}`, `file {path, digest}`, `web {url}`, `consolidation {from}`, `import {origin}`, or `legacy`. |
+| `source` | `user`, `agent_inference`, `tool_result {tool}`, `file {path, digest}`, `web {url}`, `run {id}` (a flock run's evidence record), `consolidation {from}`, `import {origin}`, or `legacy`. |
 | `source_session`, `source_agent` | The conversation and the agent that wrote the current version. |
 | `created_at`, `updated_at` | When the entry was first written and when its current version was written. |
 | `confidence` | An integer from 0 to 100. |
@@ -38,7 +38,8 @@ all have defaults, so entries serialized before they existed still decode.
 An agent's current project is set with
 `SqliteContextManager::set_memory_project(agent, Some(key))`. The CLI and the
 desktop app do not set it yet, so project scope is available through the kernel
-API only.
+API only; a flock sets it for its own agents. The `kv_put` tool cannot write
+the key that holds it.
 
 ### History
 

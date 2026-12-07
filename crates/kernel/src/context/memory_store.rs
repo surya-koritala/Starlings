@@ -144,6 +144,11 @@ pub enum MemorySource {
         /// Entries the result was built from.
         from: Vec<uuid::Uuid>,
     },
+    /// The verified outcome of a run, by the id of its evidence record.
+    Run {
+        /// Evidence record id.
+        id: String,
+    },
     /// Loaded from an export file or another system.
     Import {
         /// Short label of the source the entry had before it was exported.
@@ -166,6 +171,7 @@ impl MemorySource {
             Self::File { path, .. } => format!("file {path}"),
             Self::Web { url } => format!("web {url}"),
             Self::Consolidation { from } => format!("consolidation of {}", from.len()),
+            Self::Run { id } => format!("run {id}"),
             Self::Import {
                 origin: Some(origin),
             } => format!("import ({origin})"),
@@ -918,6 +924,9 @@ impl FactCategory {
             Self::Procedure => "procedure",
             Self::ProjectNote => "project_note",
             Self::Lesson => "lesson",
+            Self::Finding => "finding",
+            Self::Document => "document",
+            Self::RunResult => "run_result",
         }
     }
 
@@ -938,6 +947,9 @@ impl FactCategory {
             "procedure" => Some(Self::Procedure),
             "projectnote" => Some(Self::ProjectNote),
             "lesson" => Some(Self::Lesson),
+            "finding" => Some(Self::Finding),
+            "document" => Some(Self::Document),
+            "runresult" => Some(Self::RunResult),
             _ => None,
         }
     }

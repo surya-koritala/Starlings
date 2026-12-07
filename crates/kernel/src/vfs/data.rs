@@ -513,9 +513,10 @@ impl ResourceProvider for MemoryResourceProvider {
             "kv_put" => {
                 // Session documents and orchestration state are written by the
                 // orchestrator through the kernel, never by an agent tool.
-                if key
-                    .expect("validated key")
-                    .starts_with(crate::supervisor::SESSION_KV_PREFIX)
+                let key_text = key.expect("validated key");
+                if key_text.starts_with(crate::supervisor::SESSION_KV_PREFIX)
+                    || key_text == crate::context::MEMORY_PROJECT_KV_KEY
+                    || key_text == crate::skills::PINNED_SKILL_KV_KEY
                 {
                     return Err(failed("invalid or reserved KV key"));
                 }

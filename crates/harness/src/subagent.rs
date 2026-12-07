@@ -962,6 +962,7 @@ impl Shared {
                 max_tool_calls: budget.max_tool_calls,
                 turn_deadline: budget.wall_time,
                 tools: task.tools.clone(),
+                ..ChildSpec::default()
             };
             let child = match self.port.spawn_child(parent, spec).await {
                 Ok(child) => child,

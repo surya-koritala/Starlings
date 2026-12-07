@@ -1,0 +1,784 @@
+//! The flock: lead research and skill, followers, evidence and scoring,
+//! against a real in-memory kernel and a scripted model.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use harness::flock::{Flock, FlockConfig, FlockEvent, FlockReport, FlockTask, ScoreRules};
+use harness::port::ToolOutcome;
+use harness::KernelPort;
+use kernel::context::{FactCategory, MemoryListFilter, MemoryScope, MemorySource};
+use kernel::skills::{ProbationState, SkillRecord, SkillScope, SkillStore, SkillTrust};
+use serde_json::{json, Value};
+
+use crate::common::{json_reply, main_config, register_as, Call, Recorder, Reply, Rig};
+
+const FLOCK: &str = "flock:greetings";
+const SKILL: &str = "write-greeting";
+
+struct Behaviour {
+    content: Mutex<String>,
+    tools: Mutex<Vec<&'static str>>,
+    extra: Mutex<Option<(&'static str, Value)>>,
+    deviate: AtomicBool,
+    delay: Duration,
+}
+
+impl Behaviour {
+    fn new(delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            content: Mutex::new("hello there".into()),
+            tools: Mutex::new(vec!["write_file"]),
+            extra: Mutex::new(None),
+            deviate: AtomicBool::new(false),
+            delay,
+        })
+    }
+}
+
+/// Uuids at the start of `- <uuid> ...` lines (knowledge-base entries).
+fn entry_ids(prompt: &str) -> Vec<String> {
+    prompt
+        .lines()
+        .filter_map(|line| line.strip_prefix("- ")?.split_whitespace().next())
+        .filter(|id| id.parse::<uuid::Uuid>().is_ok())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ids of `- run <id>: ...` lines (runs to learn from).
+fn run_ids(prompt: &str) -> Vec<String> {
+    prompt
+        .lines()
+        .filter_map(|line| line.strip_prefix("- run ")?.split(':').next())
+        .map(str::to_string)
+        .collect()
+}
+
+fn script(behaviour: Arc<Behaviour>) -> impl Fn(&Call) -> Reply + Send + Sync + 'static {
+    move |call| match (call.phase.as_str(), call.round()) {
+        ("flock-research", 0) => Reply::Tool("read_file", json!({"path": "guide.md"})),
+        ("flock-research", 1) => {
+            Reply::Tool("write_file", json!({"path": "lead.txt", "content": "x"}))
+        }
+        ("flock-research", _) => {
+            let mut findings = vec![
+                json!({"kind": "finding", "summary": "Greetings go in greeting.txt and start with hello.", "source": "guide.md"}),
+                json!({"kind": "document", "summary": "The guide fixes the greeting format.", "source": "./guide.md"}),
+                json!({"kind": "finding", "summary": "A claim with no source.", "source": "elsewhere.md"}),
+            ];
+            if let Some(run) = run_ids(&call.prompt).first() {
+                findings.push(json!({"kind": "finding", "summary": "The last runs wrote the wrong text.", "source": run}));
+            }
+            json_reply(json!({ "findings": findings }))
+        }
+        ("flock-skill", _) => json_reply(json!({
+            "skill": SKILL,
+            "description": "Write a greeting note into greeting.txt",
+            "steps": ["Read guide.md", "Write greeting.txt and start it with hello"],
+            "pitfalls": ["Write nothing else"],
+            "tools": *behaviour.tools.lock().unwrap(),
+            "done_checks": [{"id": "greeting", "kind": "file_contains", "path": "greeting.txt", "pattern": "hello"}],
+            "sources": entry_ids(&call.prompt),
+        })),
+        ("flock-follow", 0) => Reply::After(
+            behaviour.delay,
+            Box::new(Reply::Tool(
+                "write_file",
+                json!({"path": "greeting.txt", "content": *behaviour.content.lock().unwrap()}),
+            )),
+        ),
+        ("flock-follow", 1) if behaviour.extra.lock().unwrap().is_some() => {
+            let (tool, arguments) = behaviour.extra.lock().unwrap().clone().unwrap();
+            Reply::Tool(tool, arguments)
+        }
+        ("flock-follow", _) => json_reply(json!({
+            "status": "done", "summary": "wrote the greeting",
+            "deviations": if behaviour.deviate.load(Ordering::SeqCst) {
+                json!([{"step": "1", "what": "skipped the guide", "why": "it was known"}])
+            } else {
+                json!([])
+            },
+            "files_touched": ["greeting.txt"],
+        })),
+        _ => Reply::Text("ok".into()),
+    }
+}
+
+struct Setup {
+    rig: Rig,
+    lead: Arc<Recorder>,
+    follower: Arc<Recorder>,
+    behaviour: Arc<Behaviour>,
+}
+
+async fn setup(delay: Duration) -> Setup {
+    let behaviour = Behaviour::new(delay);
+    let rig = Rig::new(script(behaviour.clone())).await;
+    std::fs::write(
+        rig.workspace.join("guide.md"),
+        "Greetings live in greeting.txt and start with hello.\n",
+    )
+    .unwrap();
+    let lead = register_as(
+        &rig.kernel,
+        "lead",
+        "lead-model",
+        false,
+        script(behaviour.clone()),
+    );
+    let follower = register_as(
+        &rig.kernel,
+        "follower",
+        "follower-model",
+        false,
+        script(behaviour.clone()),
+    );
+    Setup {
+        rig,
+        lead,
+        follower,
+        behaviour,
+    }
+}
+
+fn config(required_passes: u32) -> FlockConfig {
+    FlockConfig {
+        lead_provider: Some("lead".into()),
+        follower_provider: Some("follower".into()),
+        required_passes,
+        max_parallel: 2,
+        ..FlockConfig::default()
+    }
+}
+
+impl Setup {
+    fn flock(&self, config: FlockConfig) -> Flock {
+        Flock::new(self.rig.port.clone(), self.rig.agent, config)
+    }
+
+    async fn run(&self, config: FlockConfig, tasks: &[&str], hint: Option<&str>) -> FlockReport {
+        self.flock(config)
+            .run(
+                tasks
+                    .iter()
+                    .map(|text| FlockTask {
+                        text: text.to_string(),
+                        family_hint: hint.map(str::to_string),
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn skill(&self) -> SkillRecord {
+        self.rig
+            .port
+            .flock_skill(self.rig.agent, FLOCK, SKILL)
+            .unwrap()
+            .expect("the flock's skill")
+    }
+
+    async fn agent_in(&self, project: Option<&str>) -> kernel::AgentId {
+        let agent = self
+            .rig
+            .kernel
+            .create_agent_full(main_config(self.rig.workspace.clone()))
+            .await
+            .unwrap()
+            .id;
+        self.rig
+            .kernel
+            .context_manager
+            .set_memory_project(agent, project)
+            .unwrap();
+        agent
+    }
+
+    fn visible(&self, agent: kernel::AgentId) -> bool {
+        SkillStore::from_store(self.rig.kernel.context_manager.clone())
+            .visible_to_agent(agent)
+            .unwrap()
+            .iter()
+            .any(|record| record.name == SKILL)
+    }
+
+    /// Sign a verification record of `agent`'s run of the current skill.
+    fn signed(&self, agent: kernel::AgentId, digest: Option<&str>) -> Vec<u8> {
+        let skill = self.skill();
+        let record = kernel::receipt::VerificationRecord {
+            schema_version: 0,
+            record_id: String::new(),
+            agent_id: String::new(),
+            conversation: "c".into(),
+            plan_version: 1,
+            plan_digest: digest.unwrap_or(&skill.digest).to_string(),
+            done_digest: skill.done_checks_digest(),
+            verdict: "verified".into(),
+            repair_rounds: 0,
+            checks: vec![kernel::receipt::VerificationCheck {
+                id: "greeting".into(),
+                kind: "file_contains".into(),
+                status: "passed".into(),
+                manual: false,
+                reason: "seen".into(),
+                evidence: vec![],
+            }],
+            verifier_agent_id: None,
+            verifier_provider_id: None,
+            verifier_model_id: None,
+            verifier_receipt_ids: vec![],
+            files_changed: vec![],
+            run_receipt_id: None,
+            run_receipt_hash: None,
+            created_at: String::new(),
+        };
+        self.rig
+            .kernel
+            .sign_verification_record(agent, record)
+            .unwrap()
+            .bytes
+    }
+}
+
+fn events(report: &FlockReport) -> Vec<String> {
+    report
+        .events
+        .iter()
+        .map(|event| match event {
+            FlockEvent::FamilyOpened { family } => format!("opened {family}"),
+            FlockEvent::SkillWritten { version, .. } => format!("written {version}"),
+            FlockEvent::Promoted { version, .. } => format!("promoted {version}"),
+            FlockEvent::Refined { from, .. } => format!("refined {from}"),
+            FlockEvent::Retired { version, .. } => format!("retired {version}"),
+            FlockEvent::LeadFailed { error, .. } => format!("lead failed: {error}"),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lead_researches_read_only_and_writes_sourced_knowledge_and_a_probation_skill() {
+    let setup = setup(Duration::ZERO).await;
+    let report = setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(
+        events(&report),
+        ["opened greetings", "written 1.0.0"],
+        "{report:?}"
+    );
+    match &report.events[1] {
+        FlockEvent::SkillWritten {
+            findings,
+            unsourced,
+            cites,
+            ..
+        } => assert_eq!((*findings, *unsourced, *cites), (2, 1, 2)),
+        other => panic!("{other:?}"),
+    }
+
+    // Research is read-only, enforced by the gate's run mode.
+    assert!(!setup.rig.workspace.join("lead.txt").exists());
+    let research = setup.lead.transcripts_for("flock-research");
+    assert!(
+        research
+            .last()
+            .unwrap()
+            .contains("only read-only tools run in research mode"),
+        "{research:?}"
+    );
+    assert_eq!(setup.follower.count("flock-research"), 0);
+    assert_eq!(setup.lead.count("flock-skill"), 1);
+
+    // Every knowledge-base entry carries its source and date.
+    let entries = setup
+        .rig
+        .kernel
+        .context_manager
+        .list_memory(
+            setup.rig.agent,
+            &MemoryListFilter {
+                scopes: Some(vec![MemoryScope::Project(FLOCK.into())]),
+                ..MemoryListFilter::default()
+            },
+        )
+        .unwrap();
+    let findings: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.category != FactCategory::RunResult)
+        .collect();
+    assert_eq!(findings.len(), 2);
+    for entry in &findings {
+        match &entry.source {
+            MemorySource::File { path, digest } => {
+                assert_eq!(path, "guide.md");
+                assert!(digest.starts_with("sha256:"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(entry.source_session.is_some());
+        assert!(!entry.content.contains("no source"));
+    }
+    assert!(findings
+        .iter()
+        .any(|entry| entry.category == FactCategory::Document));
+    let run = &report.runs[0];
+    let result = entries
+        .iter()
+        .find(|entry| entry.category == FactCategory::RunResult)
+        .expect("a run result");
+    assert_eq!(result.source, MemorySource::Run { id: run.id.clone() });
+
+    // The skill: on probation, disabled, untrusted, in the flock's scope,
+    // with its done-checks and the entries it came from.
+    let skill = setup.skill();
+    let probation = skill.probation.clone().unwrap();
+    assert_eq!(probation.state, ProbationState::Probation);
+    assert_eq!((probation.passes, probation.runs), (1, 1));
+    assert!(!skill.enabled);
+    assert_eq!(skill.trust, SkillTrust::Untrusted);
+    assert_eq!(skill.scope, SkillScope::Project(FLOCK.into()));
+    assert_eq!(skill.version.to_string(), "1.0.0");
+    assert!(skill.done_checks().contains_key("greeting"));
+    assert_eq!(skill.effective_tools(), ["write_file"]);
+    let provenance = skill.provenance.clone().unwrap();
+    assert_eq!(provenance.family, "greetings");
+    assert_eq!(provenance.kb_entries.len(), 2);
+    assert!(provenance
+        .kb_entries
+        .iter()
+        .all(|id| findings.iter().any(|entry| entry.id == *id)));
+
+    // The lead's own model ran the task first, with the skill loaded.
+    assert!(run.passed, "{run:?}");
+    assert_eq!(run.provider.as_deref(), Some("lead"));
+    let follow = setup.lead.transcripts_for("flock-follow");
+    assert!(follow[0].contains("This run follows the skill `write-greeting`"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followers_run_in_parallel_in_private_workspaces_and_the_verifier_runs_the_done_checks() {
+    let setup = setup(Duration::from_millis(300)).await;
+    let report = setup
+        .run(
+            FlockConfig {
+                max_parallel: 3,
+                ..config(5)
+            },
+            &[
+                "Write a greeting note for alice",
+                "Write a greeting note for bob",
+                "Write a greeting note for carol",
+            ],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(report.runs.len(), 3);
+    for run in &report.runs {
+        assert!(run.passed, "{run:?}");
+        assert_eq!(run.files_changed, ["greeting.txt"]);
+        assert_eq!(run.checks.len(), 1);
+        assert!(run.record_id.is_some());
+        assert!(run.tools_used.contains(&"write_file".to_string()));
+    }
+    let providers: Vec<_> = report
+        .runs
+        .iter()
+        .map(|run| run.provider.clone().unwrap())
+        .collect();
+    assert_eq!(providers.iter().filter(|p| *p == "lead").count(), 1);
+    assert_eq!(providers.iter().filter(|p| *p == "follower").count(), 2);
+    assert!(
+        setup.follower.peak.load(Ordering::SeqCst) + setup.lead.peak.load(Ordering::SeqCst) >= 2,
+        "the followers ran one at a time"
+    );
+    // Nothing reached the root workspace.
+    assert!(!setup.rig.workspace.join("greeting.txt").exists());
+    let probation = setup.skill().probation.unwrap();
+    assert_eq!((probation.passes, probation.runs), (3, 3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probation_skill_is_enabled_in_its_own_flock_after_k_verified_passes() {
+    let setup = setup(Duration::ZERO).await;
+    let member = setup.agent_in(Some(FLOCK)).await;
+    let outsider = setup.agent_in(Some("flock:other")).await;
+    let report = setup
+        .run(
+            config(2),
+            &[
+                "Write a greeting note for alice",
+                "Write a greeting note for bob",
+                "Write a greeting note for carol",
+            ],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(
+        events(&report),
+        ["opened greetings", "written 1.0.0", "promoted 1.0.0"]
+    );
+    let skill = setup.skill();
+    let probation = skill.probation.clone().unwrap();
+    assert_eq!(probation.state, ProbationState::Promoted);
+    assert_eq!(probation.passes, 2, "trials stop counting once promoted");
+    assert!(skill.enabled);
+    assert_eq!(skill.trust, SkillTrust::Untrusted);
+    assert_eq!(report.runs.len(), 3);
+    assert!(report.runs.iter().all(|run| run.passed));
+
+    // Usable inside its own flock only; sharing still needs a person.
+    assert!(setup.visible(member));
+    assert!(!setup.visible(outsider));
+    assert!(!setup.visible(setup.rig.agent));
+    let store = SkillStore::from_store(setup.rig.kernel.context_manager.clone());
+    assert!(store
+        .export_archive(
+            kernel::context::DEFAULT_TENANT,
+            Some(&SkillScope::Project(FLOCK.into())),
+            SKILL
+        )
+        .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probation_skill_is_not_used_by_other_flocks_and_trials_cannot_be_forged() {
+    let setup = setup(Duration::ZERO).await;
+    setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    let member = setup.agent_in(Some(FLOCK)).await;
+    let outsider = setup.agent_in(Some("flock:other")).await;
+    let loner = setup.agent_in(None).await;
+    let kernel = &setup.rig.kernel;
+
+    // Not listed or loadable for anyone, members included, while on probation.
+    for agent in [member, outsider, loner, setup.rig.agent] {
+        assert!(!setup.visible(agent));
+    }
+    // Only an agent of its own flock can have it loaded.
+    assert!(kernel.pin_flock_skill(outsider, SKILL).is_err());
+    assert!(kernel.pin_flock_skill(loner, SKILL).is_err());
+    kernel.pin_flock_skill(member, SKILL).unwrap();
+
+    // A trial counts only for the version and checks it names, once per
+    // agent, and only for an agent of the flock.
+    let error = kernel
+        .record_flock_trial(
+            member,
+            FLOCK,
+            SKILL,
+            &setup.signed(member, Some("sha256:00")),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not of this version"), "{error}");
+    let error = kernel
+        .record_flock_trial(member, FLOCK, SKILL, &setup.signed(outsider, None))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("another agent"), "{error}");
+    let error = kernel
+        .record_flock_trial(outsider, FLOCK, SKILL, &setup.signed(outsider, None))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("does not work in this flock"), "{error}");
+    let mut tampered = setup.signed(member, None);
+    let at = tampered.len() / 2;
+    tampered[at] ^= 1;
+    assert!(kernel
+        .record_flock_trial(member, FLOCK, SKILL, &tampered)
+        .is_err());
+    let counted = kernel
+        .record_flock_trial(member, FLOCK, SKILL, &setup.signed(member, None))
+        .unwrap();
+    assert_eq!(counted.probation.unwrap().passes, 2);
+    let error = kernel
+        .record_flock_trial(member, FLOCK, SKILL, &setup.signed(member, None))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already counted"), "{error}");
+
+    // Another family's followers never get it: they run their own skill.
+    let report = setup
+        .run(
+            config(5),
+            &["Write a greeting note for dave"],
+            Some("other"),
+        )
+        .await;
+    assert_eq!(events(&report), ["opened other", "written 1.0.0"]);
+    let other = setup
+        .rig
+        .port
+        .flock_skill(setup.rig.agent, "flock:other", SKILL)
+        .unwrap()
+        .unwrap();
+    assert_ne!(other.scope, setup.skill().scope);
+    assert_eq!(report.runs[0].skill_digest, other.digest);
+    assert_eq!(setup.skill().probation.unwrap().runs, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_denial_blocks_promotion_and_a_skill_never_widens_the_gate() {
+    let setup = setup(Duration::ZERO).await;
+    // The skill declares `delete_file`; the follower uses it after writing.
+    *setup.behaviour.tools.lock().unwrap() = vec!["write_file", "delete_file"];
+    *setup.behaviour.extra.lock().unwrap() = Some(("delete_file", json!({"path": "guide.md"})));
+    let report = setup
+        .run(
+            config(1),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    let run = &report.runs[0];
+    assert!(run.passed, "the done-checks hold: {run:?}");
+    assert_eq!(run.denials.len(), 1, "{run:?}");
+    assert!(run.denials[0].starts_with("delete_file"));
+    assert!(
+        !run.denials[0].contains("not declared by the skill"),
+        "declared, and still refused by the later stages: {}",
+        run.denials[0]
+    );
+    assert!(setup.rig.workspace.join("guide.md").exists());
+    let probation = setup.skill().probation.unwrap();
+    assert_eq!((probation.passes, probation.denials), (1, 1));
+    assert_eq!(
+        probation.state,
+        ProbationState::Probation,
+        "one pass is enough, a denial is not allowed"
+    );
+    assert!(!events(&report)
+        .iter()
+        .any(|event| event.starts_with("promoted")));
+
+    // A tool the skill does not declare is refused by the turn restriction.
+    let setup = self::setup(Duration::ZERO).await;
+    *setup.behaviour.extra.lock().unwrap() = Some((
+        "edit_file",
+        json!({"path": "greeting.txt", "old_string": "hello", "new_string": "bye"}),
+    ));
+    let report = setup
+        .run(
+            config(1),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    let run = &report.runs[0];
+    assert!(run.passed, "{run:?}");
+    assert!(
+        run.denials
+            .iter()
+            .any(|denial| denial.contains("not declared by the skill")),
+        "{run:?}"
+    );
+    assert_eq!(
+        setup.skill().probation.unwrap().state,
+        ProbationState::Probation
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_runs_refine_the_skill_and_refinement_that_does_not_recover_retires_it() {
+    let setup = setup(Duration::ZERO).await;
+    *setup.behaviour.content.lock().unwrap() = "goodbye".into();
+    let rules = ScoreRules {
+        min_runs: 2,
+        max_refinements: 1,
+        ..ScoreRules::default()
+    };
+    let report = setup
+        .run(
+            FlockConfig { rules, ..config(5) },
+            &[
+                "Write a greeting note for alice",
+                "Write a greeting note for bob",
+                "Write a greeting note for carol",
+                "Write a greeting note for dave",
+                "Write a greeting note for erin",
+            ],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(
+        events(&report),
+        [
+            "opened greetings",
+            "written 1.0.0",
+            "refined 1.0.0",
+            "written 2.0.0",
+            "retired 2.0.0",
+            "written 3.0.0",
+        ],
+        "{report:?}"
+    );
+    assert_eq!(report.runs.len(), 5);
+    assert!(report.runs.iter().all(|run| !run.passed));
+
+    // Version 2 was written from the failing runs of version 1, citing them.
+    let first: Vec<String> = report
+        .runs
+        .iter()
+        .filter(|run| run.version == "1.0.0")
+        .map(|run| run.id.clone())
+        .collect();
+    assert_eq!(first.len(), 2);
+    assert!(setup
+        .lead
+        .transcripts_for("flock-research")
+        .iter()
+        .any(|prompt| first.iter().all(|id| prompt.contains(id.as_str()))));
+    let entries = setup
+        .rig
+        .kernel
+        .context_manager
+        .list_memory(
+            setup.rig.agent,
+            &MemoryListFilter {
+                kinds: vec![FactCategory::Finding],
+                scopes: Some(vec![MemoryScope::Project(FLOCK.into())]),
+                ..MemoryListFilter::default()
+            },
+        )
+        .unwrap();
+    assert!(entries
+        .iter()
+        .any(|entry| matches!(&entry.source, MemorySource::Run { id } if first.contains(id))));
+
+    // After the retirement the lead wrote version 3 from scratch.
+    let skill = setup.skill();
+    assert_eq!(skill.version.to_string(), "3.0.0");
+    let provenance = skill.provenance.unwrap();
+    assert!(provenance.runs.is_empty());
+    assert_eq!(provenance.previous_version.unwrap().to_string(), "2.0.0");
+    assert_eq!(skill.probation.unwrap().state, ProbationState::Probation);
+    let families = setup.flock(config(5)).families().unwrap();
+    assert_eq!(families[0].refinements, 0);
+    let status = &report.families[0];
+    assert_eq!(status.version.as_deref(), Some("3.0.0"));
+    assert_eq!(status.state, Some(ProbationState::Probation));
+    assert_eq!((status.score.runs, status.score.passes), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deviating_runs_that_pass_more_often_trigger_a_refinement() {
+    let setup = setup(Duration::ZERO).await;
+    setup.behaviour.deviate.store(true, Ordering::SeqCst);
+    let rules = ScoreRules {
+        min_runs: 2,
+        ..ScoreRules::default()
+    };
+    let report = setup
+        .run(
+            FlockConfig { rules, ..config(5) },
+            &[
+                "Write a greeting note for alice",
+                "Write a greeting note for bob",
+            ],
+            Some("greetings"),
+        )
+        .await;
+    assert!(report
+        .runs
+        .iter()
+        .all(|run| run.passed && !run.deviations.is_empty()));
+    let reason = report
+        .events
+        .iter()
+        .find_map(|event| match event {
+            FlockEvent::Refined { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("a refinement");
+    assert!(reason.contains("deviated"), "{reason}");
+    assert_eq!(setup.skill().version.to_string(), "2.0.0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tasks_are_routed_to_a_matching_family_or_open_a_new_one() {
+    let setup = setup(Duration::ZERO).await;
+    setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    let report = setup
+        .run(
+            config(5),
+            &[
+                "Write a greeting note for bob",
+                "Compile the quarterly tax report",
+            ],
+            None,
+        )
+        .await;
+    let (similar, other) = (&report.routes[0], &report.routes[1]);
+    assert_eq!(similar.family, "greetings", "{similar:?}");
+    assert!(!similar.opened);
+    assert!(matches!(similar.via.as_str(), "skill" | "knowledge"));
+    assert!(other.opened, "{other:?}");
+    assert_eq!(other.family, "compile-the-quarterly-tax-report");
+    assert_eq!(
+        events(&report),
+        ["opened compile-the-quarterly-tax-report", "written 1.0.0"]
+    );
+    // The known family's skill was followed without new research.
+    assert_eq!(setup.lead.count("flock-skill"), 2);
+    assert_eq!(setup.skill().probation.unwrap().runs, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_cannot_join_a_flock_or_pin_a_skill_with_its_own_tools() {
+    let setup = setup(Duration::ZERO).await;
+    setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    let agent = setup.agent_in(None).await;
+    for (key, value) in [
+        (kernel::context::MEMORY_PROJECT_KV_KEY, FLOCK),
+        (kernel::skills::PINNED_SKILL_KV_KEY, SKILL),
+    ] {
+        let outcome = setup
+            .rig
+            .port
+            .call_tool(agent, "kv_put", json!({"key": key, "value": value}))
+            .await
+            .unwrap();
+        assert!(
+            !matches!(outcome, ToolOutcome::Success(_)),
+            "{key}: {outcome:?}"
+        );
+    }
+    assert_eq!(
+        setup
+            .rig
+            .kernel
+            .context_manager
+            .memory_project(agent)
+            .unwrap(),
+        None
+    );
+    assert!(setup
+        .rig
+        .kernel
+        .record_flock_trial(agent, FLOCK, SKILL, &setup.signed(agent, None))
+        .is_err());
+}

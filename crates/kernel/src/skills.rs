@@ -45,8 +45,9 @@ use crate::AgentId;
 
 pub use format::{
     map_tool_alias, parse_front_matter, parse_skill_md, render_skill_md, validate_skill_name,
-    SkillDeclaration, SkillDocument, SkillFormatError, SkillManifest, SkillSidecar, Yaml,
-    MAX_SKILL_FILES, MAX_SKILL_FILE_BYTES, MAX_SKILL_MD_BYTES, MAX_SKILL_TOTAL_BYTES,
+    SkillCheck, SkillCheckKind, SkillDeclaration, SkillDocument, SkillFormatError, SkillManifest,
+    SkillSidecar, Yaml, MAX_DONE_CHECKS, MAX_SKILL_FILES, MAX_SKILL_FILE_BYTES, MAX_SKILL_MD_BYTES,
+    MAX_SKILL_TOTAL_BYTES,
 };
 
 /// File name of the skill document inside a skill directory.
@@ -66,6 +67,8 @@ pub const MAX_PENDING_PROPOSALS_PER_AGENT: usize = 32;
 pub const MAX_PROPOSED_BODY_BYTES: usize = 64 * 1024;
 /// Largest slice of a bundled file one `skill_read` call returns.
 pub const MAX_SKILL_READ_BYTES: usize = 64 * 1024;
+/// Durable per-agent KV key naming the flock skill loaded into its turns.
+pub const PINNED_SKILL_KV_KEY: &str = "skill:pinned";
 
 const UNVERIFIED_OPEN: &str = "<<<UNVERIFIED_SKILLS";
 const UNVERIFIED_CLOSE: &str = "UNVERIFIED_SKILLS>>>";
@@ -689,6 +692,71 @@ pub struct SkillRecord {
     pub installed_at: String,
     /// When the record last changed (RFC 3339).
     pub updated_at: String,
+    /// For a skill a flock wrote: its probation and the trials counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation: Option<SkillProbation>,
+    /// For a skill a flock wrote: what this version was written from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SkillProvenance>,
+}
+
+/// Where a flock's skill stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbationState {
+    /// Written, not yet proven: disabled, loaded only into trial runs of the
+    /// flock that wrote it.
+    Probation,
+    /// Enough verified passes and no policy denial: enabled in the flock's own
+    /// scope. Sharing it beyond that scope still needs a person.
+    Promoted,
+    /// Withdrawn: disabled and never loaded.
+    Retired,
+}
+
+/// The probation of a skill a flock wrote. Only the kernel changes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillProbation {
+    /// Where the skill stands.
+    pub state: ProbationState,
+    /// The flock: the memory project key of the agents that may run it.
+    pub flock: String,
+    /// Verified passes needed before it is enabled in the flock's scope.
+    pub required_passes: u32,
+    /// Verified passes counted for this version.
+    pub passes: u32,
+    /// Trial runs counted for this version.
+    pub runs: u32,
+    /// Tool calls the gate refused in those runs.
+    pub denials: u32,
+    /// Agents whose trial was counted (one trial per agent).
+    #[serde(default)]
+    pub trial_agents: Vec<AgentId>,
+    /// Verification records counted, by record id.
+    #[serde(default)]
+    pub records: Vec<String>,
+    /// Why it was retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What one version of a flock's skill was written from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillProvenance {
+    /// The task family.
+    pub family: String,
+    /// Memory entries the version cites.
+    #[serde(default)]
+    pub kb_entries: Vec<uuid::Uuid>,
+    /// Evidence records of runs the version was refined from.
+    #[serde(default)]
+    pub runs: Vec<String>,
+    /// The version it replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<Version>,
+    /// That version's digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_digest: Option<String>,
 }
 
 impl SkillRecord {
@@ -710,6 +778,27 @@ impl SkillRecord {
 
     fn storage_name(&self) -> String {
         record_name(&self.scope, &self.name)
+    }
+
+    /// The declared done-checks, by id.
+    pub fn done_checks(&self) -> BTreeMap<String, SkillCheck> {
+        self.declared
+            .as_ref()
+            .map(|declared| declared.done_checks.clone())
+            .unwrap_or_default()
+    }
+
+    /// `sha256:<hex>` over the declared done-checks: what a verification
+    /// record of a trial run must name as its done-contract digest.
+    pub fn done_checks_digest(&self) -> String {
+        format!(
+            "sha256:{}",
+            sha256_hex(
+                serde_json::to_string(&self.done_checks())
+                    .unwrap_or_default()
+                    .as_bytes()
+            )
+        )
     }
 }
 
@@ -999,6 +1088,8 @@ struct InstallInput<'a> {
     proposed_by: Option<AgentId>,
     archive: Option<&'a [u8]>,
     action: &'a str,
+    probation: Option<SkillProbation>,
+    provenance: Option<SkillProvenance>,
 }
 
 impl SkillStore {
@@ -1148,6 +1239,8 @@ impl SkillStore {
                 .collect(),
             installed_at: now.clone(),
             updated_at: now.clone(),
+            probation: input.probation,
+            provenance: input.provenance,
         };
         let mut connection = self.store.locked_conn();
         let transaction = connection
@@ -1155,8 +1248,21 @@ impl SkillStore {
             .map_err(storage)?;
         let previous = Self::read_record(&transaction, input.tenant, &record.scope, &record.name)?;
         if let Some(previous) = &previous {
+            let same_flock = match (&record.probation, &previous.probation) {
+                (Some(new), Some(old)) => new.flock == old.flock,
+                _ => false,
+            };
+            if same_flock && previous.version >= record.version {
+                return Err(refused(format!(
+                    "a new version of a flock's skill must be newer than {}",
+                    previous.version
+                )));
+            }
             if input.source == SkillSource::AgentAuthored
-                && (previous.enabled || previous.source != SkillSource::AgentAuthored)
+                && !same_flock
+                && (previous.enabled
+                    || previous.source != SkillSource::AgentAuthored
+                    || record.probation.is_some())
             {
                 return Err(refused(
                     "a skill of that name already exists and is in use; propose it under a new name",
@@ -1267,6 +1373,8 @@ impl SkillStore {
                     proposed_by: None,
                     archive: Some(archive),
                     action: "skill-install",
+                    probation: None,
+                    provenance: None,
                 })
             }
             None => {
@@ -1285,6 +1393,8 @@ impl SkillStore {
                     proposed_by: None,
                     archive: None,
                     action: "skill-install-unsigned",
+                    probation: None,
+                    provenance: None,
                 })
             }
         }
@@ -1312,6 +1422,8 @@ impl SkillStore {
             proposed_by: None,
             archive: None,
             action: "skill-install-unsigned",
+            probation: None,
+            provenance: None,
         })
     }
 
@@ -1367,6 +1479,8 @@ impl SkillStore {
             proposed_by: Some(agent),
             archive: None,
             action: "skill-propose",
+            probation: None,
+            provenance: None,
         })
     }
 
@@ -1385,6 +1499,265 @@ impl SkillStore {
             .ok_or(SkillError::NotFound)?;
         let draft = skill_draft_from_procedure(&entry, name)?;
         self.propose(agent, &draft.name, &draft.description, &draft.body)
+    }
+
+    /// Store a version of a skill written by a flock: `author` must work in
+    /// the flock (its memory project names it). The version is stored in the
+    /// flock's project scope as `AgentAuthored`, `unsigned`, `Untrusted`,
+    /// **disabled** and on probation: only trial runs of that flock load it,
+    /// until [`record_flock_trial`](crate::AgentKernelImpl::record_flock_trial)
+    /// has counted `required_passes` verified passes with no policy denial.
+    /// It must declare at least one done-check and bundles nothing else.
+    pub fn write_flock_version(
+        &self,
+        author: AgentId,
+        bundle: &SkillBundle,
+        provenance: SkillProvenance,
+        required_passes: u32,
+    ) -> Result<SkillRecord, SkillError> {
+        if !self.config().enabled {
+            return Err(refused("skills are switched off"));
+        }
+        let tenant = self.agent_tenant(author)?;
+        let flock = self.flock_of(author)?;
+        if bundle.runs_scripts() || !bundle.files.is_empty() {
+            return Err(refused(
+                "a flock's skill is a procedure and a declaration; it bundles no files or scripts",
+            ));
+        }
+        if bundle
+            .declaration
+            .as_ref()
+            .is_none_or(|declaration| declaration.done_checks.is_empty())
+        {
+            return Err(refused("a flock's skill must declare its done-checks"));
+        }
+        if required_passes == 0 {
+            return Err(refused("at least one verified pass must be required"));
+        }
+        self.install(InstallInput {
+            tenant: &tenant,
+            actor: "flock",
+            bundle,
+            scope: SkillScope::Project(flock.clone()),
+            signer: SkillSigner::Unsigned,
+            claimed_signer: None,
+            trust: SkillTrust::Untrusted,
+            source: SkillSource::AgentAuthored,
+            enabled: false,
+            proposed_by: Some(author),
+            archive: None,
+            action: "skill-flock-write",
+            probation: Some(SkillProbation {
+                state: ProbationState::Probation,
+                flock,
+                required_passes,
+                passes: 0,
+                runs: 0,
+                denials: 0,
+                trial_agents: Vec::new(),
+                records: Vec::new(),
+                reason: None,
+            }),
+            provenance: Some(provenance),
+        })
+    }
+
+    /// The flock `agent` works in: its memory project.
+    fn flock_of(&self, agent: AgentId) -> Result<String, SkillError> {
+        self.store
+            .memory_project(agent)
+            .map_err(storage)?
+            .ok_or_else(|| refused("the agent is not in a flock: it has no memory project"))
+    }
+
+    /// The skill `name` written by flock `flock`, as `agent`'s tenant holds it.
+    pub fn flock_skill(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+    ) -> Result<SkillRecord, SkillError> {
+        let tenant = self.agent_tenant(agent)?;
+        self.get(&tenant, Some(&SkillScope::Project(flock.to_string())), name)
+            .and_then(|record| match &record.probation {
+                Some(probation) if probation.flock == flock => Ok(record),
+                _ => Err(SkillError::NotFound),
+            })
+    }
+
+    /// Count one trial run of a flock's skill on probation, from a
+    /// verification record whose signature the caller has checked. The
+    /// record must be of `agent`'s run, name the skill's digest and its
+    /// done-checks, and be the first counted for that agent. When the skill
+    /// reaches its required passes and no trial had a policy denial, it is
+    /// enabled in the flock's own scope.
+    fn count_trial(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+        record: &crate::receipt::VerificationRecord,
+        denials: u32,
+    ) -> Result<SkillRecord, SkillError> {
+        let tenant = self.agent_tenant(agent)?;
+        if self.flock_of(agent)? != flock {
+            return Err(refused("the agent does not work in this flock"));
+        }
+        let scope = SkillScope::Project(flock.to_string());
+        let mut connection = self.store.locked_conn();
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let mut skill =
+            Self::read_record(&transaction, &tenant, &scope, name)?.ok_or(SkillError::NotFound)?;
+        let digest = skill.digest.clone();
+        let checks_digest = skill.done_checks_digest();
+        let check_ids: BTreeSet<String> = skill.done_checks().into_keys().collect();
+        let Some(probation) = skill.probation.as_mut().filter(|p| p.flock == flock) else {
+            return Err(refused("not a skill of this flock"));
+        };
+        if probation.state != ProbationState::Probation {
+            return Err(refused("only a skill on probation counts trials"));
+        }
+        if record.agent_id != agent.to_string() {
+            return Err(refused("the verification record is of another agent's run"));
+        }
+        if record.plan_digest != digest || record.done_digest != checks_digest {
+            return Err(refused(
+                "the verification record is not of this version of the skill and its done-checks",
+            ));
+        }
+        let recorded: BTreeSet<String> = record.checks.iter().map(|c| c.id.clone()).collect();
+        if recorded != check_ids || record.checks.len() != check_ids.len() {
+            return Err(refused(
+                "the verification record does not cover exactly the skill's done-checks",
+            ));
+        }
+        if probation.trial_agents.contains(&agent) {
+            return Err(refused("this agent's trial was already counted"));
+        }
+        probation.runs += 1;
+        probation.denials = probation.denials.saturating_add(denials);
+        if record.verdict == "verified" {
+            probation.passes += 1;
+        }
+        probation.trial_agents.push(agent);
+        probation.records.push(record.record_id.clone());
+        let promote = probation.passes >= probation.required_passes && probation.denials == 0;
+        let action = if promote {
+            probation.state = ProbationState::Promoted;
+            skill.enabled = true;
+            "skill-promote"
+        } else {
+            "skill-trial"
+        };
+        skill.updated_at = Utc::now().to_rfc3339();
+        Self::write_record(&transaction, &tenant, &skill, action)?;
+        Self::audit(
+            &transaction,
+            &tenant,
+            "flock",
+            action,
+            &skill,
+            &format!(
+                "record={} verdict={} denials={denials}",
+                record.record_id, record.verdict
+            ),
+        )?;
+        transaction.commit().map_err(storage)?;
+        Ok(skill)
+    }
+
+    /// Retire a flock's skill: disabled, never loaded again. Only takes away.
+    pub fn retire_flock_skill(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+        reason: &str,
+    ) -> Result<SkillRecord, SkillError> {
+        self.flock_skill(agent, flock, name)?;
+        let tenant = self.agent_tenant(agent)?;
+        let reason = single_line(reason, 300);
+        self.update(
+            &tenant,
+            "flock",
+            Some(&SkillScope::Project(flock.to_string())),
+            name,
+            "skill-retire",
+            |record| {
+                record.enabled = false;
+                if let Some(probation) = record.probation.as_mut() {
+                    probation.state = ProbationState::Retired;
+                    probation.reason = Some(reason);
+                }
+            },
+        )
+    }
+
+    /// Load flock skill `name` into every turn of `agent` (see
+    /// [`pinned`](Self::pinned)). Refused unless `agent` works in the flock
+    /// that wrote it and the skill is on probation or promoted.
+    pub fn pin(&self, agent: AgentId, name: &str) -> Result<SkillRecord, SkillError> {
+        let (_, record) = self.pinnable(agent, name)?;
+        self.store
+            .kv_put(agent, PINNED_SKILL_KV_KEY, name)
+            .map_err(storage)?;
+        Ok(record)
+    }
+
+    fn pinnable(&self, agent: AgentId, name: &str) -> Result<(String, SkillRecord), SkillError> {
+        if !self.config().enabled {
+            return Err(refused("skills are switched off"));
+        }
+        let flock = self.flock_of(agent)?;
+        let record = self.flock_skill(agent, &flock, name)?;
+        match record.probation.as_ref().map(|probation| probation.state) {
+            Some(ProbationState::Probation | ProbationState::Promoted) => {
+                Ok((self.agent_tenant(agent)?, record))
+            }
+            _ => Err(refused("the skill is retired")),
+        }
+    }
+
+    /// The skill pinned to `agent`, with its files: `None` when none is
+    /// pinned, `Some(Err)` when one is pinned but can no longer be loaded
+    /// (the caller then restricts the turn to read-only tools).
+    pub fn pinned(&self, agent: AgentId) -> Option<Result<(SkillRecord, SkillBundle), SkillError>> {
+        let name = match self.store.kv_get(agent, PINNED_SKILL_KV_KEY) {
+            Ok(Some(name)) => name,
+            Ok(None) => return None,
+            Err(error) => return Some(Err(storage(error))),
+        };
+        Some(self.pinnable(agent, &name).and_then(|(tenant, record)| {
+            let bundle = self.bundle(&tenant, &record)?;
+            Ok((record, bundle))
+        }))
+    }
+
+    /// The system message that gives a pinned skill to the model: its body as
+    /// data, with the same notices as the `skill` tool.
+    pub fn pinned_message(record: &SkillRecord, bundle: &SkillBundle, restricted: bool) -> String {
+        let tools = record.effective_tools();
+        let mut text = format!(
+            "This run follows the skill `{}` version {} ({}, trust {:?}). It is loaded for every turn; you do not need to call the `skill` tool. A skill is text: it grants nothing, and every tool call is still checked for capabilities, policy and approvals.",
+            record.name, record.version, record.digest, record.trust
+        );
+        if restricted {
+            text.push_str(&format!(
+                " Tools that change state are refused unless the skill declares them (declared: {}). Read-only tools are unaffected.",
+                if tools.is_empty() { "none".to_string() } else { tools.join(", ") }
+            ));
+        }
+        text.push_str(&format!(
+            "\n{CONTENT_OPEN}\n{}\n{CONTENT_CLOSE}",
+            bundle
+                .body
+                .replace(CONTENT_OPEN, "[marker removed]")
+                .replace(CONTENT_CLOSE, "[marker removed]")
+        ));
+        text
     }
 
     /// Every skill of the tenant, in name order.
@@ -2038,6 +2411,57 @@ fn make_writable(directory: &Path) {
     }
     #[cfg(not(unix))]
     let _ = directory;
+}
+
+impl crate::AgentKernelImpl {
+    /// Count a trial run of flock skill `name` from the signed verification
+    /// record of `agent`'s run. The signature is checked against the
+    /// installation key and the policy denials are read from `agent`'s own
+    /// signed receipts, so neither can be asserted by the caller. See
+    /// [`SkillStore::write_flock_version`].
+    pub fn record_flock_trial(
+        &self,
+        agent: AgentId,
+        flock: &str,
+        name: &str,
+        signed_record: &[u8],
+    ) -> Result<SkillRecord, SkillError> {
+        let key = self.receipt_public_key().map_err(storage)?;
+        let verified =
+            crate::receipt::verify_verification_record(signed_record, std::slice::from_ref(&key))
+                .map_err(|error| {
+                refused(format!("the verification record does not verify: {error}"))
+            })?;
+        let mut denials = 0u32;
+        for entry in self
+            .list_receipts(agent, &crate::receipt::ReceiptRange::default())
+            .map_err(storage)?
+        {
+            let bytes = self.export_receipt(&entry.receipt_id).map_err(storage)?;
+            let receipt = crate::receipt::verify_receipt(&bytes, std::slice::from_ref(&key))
+                .map_err(storage)?
+                .receipt;
+            let refused_calls = receipt
+                .tool_calls
+                .iter()
+                .filter(|call| call.decision == "denied")
+                .count();
+            denials = denials.saturating_add(u32::try_from(refused_calls).unwrap_or(u32::MAX));
+        }
+        SkillStore::from_store(self.context_manager.clone()).count_trial(
+            agent,
+            flock,
+            name,
+            &verified.record,
+            denials,
+        )
+    }
+
+    /// Load flock skill `name` into every turn of `agent`; see
+    /// [`SkillStore::pin`].
+    pub fn pin_flock_skill(&self, agent: AgentId, name: &str) -> Result<SkillRecord, SkillError> {
+        SkillStore::from_store(self.context_manager.clone()).pin(agent, name)
+    }
 }
 
 #[cfg(test)]

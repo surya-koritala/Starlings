@@ -10,6 +10,20 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Flock (`harness::flock`, `starlings flock run`, docs/FLOCK.md): tasks are
+  routed to task families by skill and knowledge-base match; a read-only lead
+  (research mode) stores sourced findings and writes a skill with steps,
+  pitfalls, declared tools and done-checks; followers run it in parallel in
+  private workspaces with the skill pinned into every turn, the independent
+  verifier runs the done-checks, and each run leaves an evidence record and a
+  run result. Skills are scored per version and refined or retired. The
+  kernel gains memory kinds `finding`, `document`, `run_result` and source
+  `run`; skill done-checks in the declaration; skill probation and
+  provenance; trials counted only from signed verification records, with the
+  skill enabled in its own flock after K verified passes and no policy
+  denial; a sub-agent's own provider. The lead and the followers can use
+  different providers.
+
 - Native process sandboxes for macOS (#335) and Windows (#336):
   `IsolationLevel::Process` (and `[sandbox] isolation = "process"`) now works
   on both. macOS runs each command under a deny-by-default Seatbelt profile

@@ -2058,6 +2058,7 @@ async fn supervised_sub_agents_are_attenuated() {
                 read_only,
                 drop_capabilities: drop,
                 private_workspace: false,
+                llm_provider: None,
             },
         )
     };
