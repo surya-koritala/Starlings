@@ -143,8 +143,12 @@ struct Setup {
 }
 
 async fn setup(delay: Duration) -> Setup {
+    setup_with(kernel::IsolationLevel::Filesystem, delay).await
+}
+
+async fn setup_with(isolation: kernel::IsolationLevel, delay: Duration) -> Setup {
     let behaviour = Behaviour::new(delay);
-    let rig = Rig::new(script(behaviour.clone())).await;
+    let rig = Rig::with_isolation(isolation, script(behaviour.clone())).await;
     std::fs::write(
         rig.workspace.join("guide.md"),
         "Greetings live in greeting.txt and start with hello.\n",
@@ -996,4 +1000,64 @@ async fn an_answer_given_as_an_object_keeps_the_reports_sources() {
             .all(|deviation| !deviation.contains("could not be read")),
         "{run:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_checks_are_run_on_the_workspace_before_the_skill_is_accepted() {
+    // Commands run only inside the native process sandbox, which exists on
+    // Linux alone; elsewhere nothing can be run, so nothing is refused.
+    let linux = cfg!(target_os = "linux");
+    let isolation = if linux {
+        kernel::IsolationLevel::Process
+    } else {
+        kernel::IsolationLevel::Filesystem
+    };
+    let setup = setup_with(isolation, Duration::ZERO).await;
+    let fixed = json!({"id": "fixed", "kind": "command_succeeds", "command": "test",
+                       "args": ["-f", "fixed.txt"], "fails_before": true});
+    *setup.behaviour.checks.lock().unwrap() = json!([
+        {"id": "tests", "kind": "tests_pass", "command": "no-such-test-runner", "args": ["-q"]},
+        {"id": "added", "kind": "command_succeeds", "command": "test", "args": ["-f", "notes/alice.txt"]},
+        fixed,
+    ]);
+    *setup.behaviour.repaired.lock().unwrap() = Some(json!([
+        {"id": "guide", "kind": "command_succeeds", "command": "test", "args": ["-f", "guide.md"]},
+        fixed,
+    ]));
+    let mut config = FlockConfig {
+        refine: false,
+        run_check_commands: true,
+        ..config(50)
+    };
+    config.harness.verifier.allow_commands = true;
+    let report = setup
+        .run(
+            config,
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(
+        events(&report),
+        ["opened greetings", "written 1.0.0"],
+        "{report:?}"
+    );
+    // The lead is told how to find the project's own test command.
+    let research = setup.lead.transcripts_for("flock-research");
+    assert!(research[0].contains("pyproject.toml"), "{}", research[0]);
+    let checks: Vec<String> = setup.skill().done_checks().into_keys().collect();
+    if !linux {
+        assert_eq!(checks, ["added", "fixed", "tests"]);
+        return;
+    }
+    let repair = setup.lead.transcripts_for("repair");
+    let asked = repair.last().expect("a repair request");
+    assert!(asked.contains("done-check tests cannot run"), "{asked}");
+    assert!(asked.contains("not installed"), "{asked}");
+    assert!(
+        asked.contains("done-check added fails on the task's workspace"),
+        "{asked}"
+    );
+    assert!(!asked.contains("done-check fixed"), "{asked}");
+    assert_eq!(checks, ["fixed", "guide"]);
 }

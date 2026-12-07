@@ -1,6 +1,6 @@
 //! The lead: read-only research into the knowledge base, then the skill.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kernel::context::{FactCategory, MemoryQuery, MemoryScope, MemorySource, NewMemory};
 use kernel::skills::{
@@ -12,9 +12,11 @@ use serde::Deserialize;
 use super::evidence::{one_line, Evidence};
 use super::route::{slug, Family};
 use super::{Flock, FlockError};
+use crate::docs::CheckStatus;
 use crate::port::{ChildSpec, TurnOutcome, TurnShape};
 use crate::prompts;
 use crate::structured::parse_reply;
+use crate::verify::{IndependentVerifier, Verifier, VerifyRequest};
 
 /// What the lead is asked to do.
 pub(super) struct LeadInput<'a> {
@@ -88,6 +90,17 @@ fn family_path(id: &str, path: &str, explained: bool) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether a command check's outcome says its program is not where the
+/// check ran.
+fn program_missing(evidence: &str) -> bool {
+    let evidence = evidence.to_ascii_lowercase();
+    evidence.contains("execvp")
+        || evidence.contains("command not found")
+        || evidence.contains("exited with code 126")
+        || evidence.contains("exited with code 127")
+        || (evidence.contains("could not be run") && evidence.contains("no such file"))
 }
 
 fn render_runs(runs: &[Evidence]) -> String {
@@ -300,7 +313,7 @@ impl Flock {
                 .retry(|| self.port.turn_shaped(lead, &message, TurnShape::no_tools()))
                 .await?;
             let written = match parse_reply::<SkillReply>(&outcome.content) {
-                Ok(reply) => self.write_skill(lead, input, reply, &tools),
+                Ok(reply) => self.write_skill(lead, input, reply, &tools).await,
                 Err(error) => Err(FlockError::Model {
                     what: "the lead's skill",
                     error: error.to_string(),
@@ -330,7 +343,7 @@ impl Flock {
         })
     }
 
-    fn write_skill(
+    async fn write_skill(
         &self,
         lead: crate::AgentId,
         input: &LeadInput<'_>,
@@ -355,8 +368,14 @@ impl Flock {
         }
         let mut done_checks = BTreeMap::new();
         let mut reasons = BTreeMap::new();
+        let mut failing_before = BTreeSet::new();
         for raw in reply.done_checks {
             let mut raw = raw;
+            let fails_before = raw
+                .as_object_mut()
+                .and_then(|object| object.remove("fails_before"))
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
             let mut take = |key: &str| {
                 raw.as_object_mut()
                     .and_then(|object| object.remove(key))
@@ -373,7 +392,16 @@ impl Flock {
             if let Some(why) = why {
                 reasons.insert(id.clone(), one_line(&why, 300));
             }
+            if fails_before {
+                failing_before.insert(id.clone());
+            }
             done_checks.insert(id, check);
+        }
+        let refused = self
+            .dry_run_checks(family, input.task, &done_checks, &failing_before)
+            .await?;
+        if !refused.is_empty() {
+            return Err(invalid(refused.join("; ")));
         }
         let mut declared: Vec<String> = reply
             .tools
@@ -479,5 +507,112 @@ impl Flock {
         self.port
             .kv_put(self.root, &skill_body_key(&family.name), &body)?;
         Ok(skill)
+    }
+
+    /// Run each command done-check once on the task's workspace as it is,
+    /// the way the verifier runs it after a follower: a follower that takes
+    /// no turn is started on a private copy of the workspace, its run is
+    /// approved by configuration for these checks alone, and its verifier
+    /// runs them contained on a copy of that. The lead stays read-only.
+    /// Returns why checks are refused: the program is not there, or the
+    /// check fails there although the lead did not say that every task of
+    /// the family starts with it failing. Nothing is refused when the flock
+    /// may not run check commands.
+    async fn dry_run_checks(
+        &self,
+        family: &Family,
+        task: &str,
+        checks: &BTreeMap<String, SkillCheck>,
+        failing_before: &BTreeSet<String>,
+    ) -> Result<Vec<String>, FlockError> {
+        let mut done = super::follow::contract_of(checks.clone());
+        done.checks.retain(|check| check.runs_command());
+        if done.checks.is_empty()
+            || !self.config.run_check_commands
+            || !self.config.harness.verifier.allow_commands
+        {
+            return Ok(Vec::new());
+        }
+        let budget = self.config.harness.child_budget;
+        let runner = self
+            .port
+            .spawn_child(
+                self.root,
+                ChildSpec {
+                    name: format!(
+                        "flock-checks-{}-{}",
+                        family.name,
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    ),
+                    task: format!("run the draft done-checks of the family {}", family.name),
+                    read_only: false,
+                    max_steps: budget.max_steps,
+                    max_tool_calls: budget.max_tool_calls,
+                    turn_deadline: budget.wall_time,
+                    tools: Some(Vec::new()),
+                    private_workspace: true,
+                    provider: self.config.lead_provider.clone(),
+                },
+            )
+            .await?;
+        let run = self.verify_checks(runner, task, &done).await;
+        self.port.retire(runner).await;
+        let run = run?;
+        Ok(run
+            .results
+            .iter()
+            .filter_map(|result| {
+                let id = &result.id;
+                let evidence = one_line(&result.evidence, 300);
+                if program_missing(&result.evidence) {
+                    return Some(format!(
+                        "done-check {id} cannot run where the verifier runs it ({evidence}): its program is not installed there. Use the command this project runs its own tests with, as its files define it"
+                    ));
+                }
+                match result.status {
+                    CheckStatus::Failed if !failing_before.contains(id) => Some(format!(
+                        "done-check {id} fails on the task's workspace before any work ({evidence}). A check must run on every task of the family, so it cannot name what one task adds; if every task of the family starts with it failing (the family fixes failing tests), keep it and add \"fails_before\": true"
+                    )),
+                    CheckStatus::NotVerified if result.evidence.contains("does not say what to run") => {
+                        Some(format!("done-check {id} names no command to run"))
+                    }
+                    _ => None,
+                }
+            })
+            .collect())
+    }
+
+    /// Approve `runner`'s run for `done` alone and have its verifier run it.
+    async fn verify_checks(
+        &self,
+        runner: crate::AgentId,
+        task: &str,
+        done: &crate::docs::DoneContract,
+    ) -> Result<crate::verify::VerificationRun, FlockError> {
+        let conversation = self.port.conversation_id(runner).await?;
+        let digest = crate::digest(
+            serde_json::to_string(&done.checks)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        self.port.enter_research(runner, &conversation)?;
+        self.port.record_plan(runner, &conversation, 1, &digest)?;
+        self.port.approve_plan(runner, &conversation, 1, &digest)?;
+        let request = VerifyRequest {
+            port: &self.port,
+            parent: runner,
+            config: &self.config.harness,
+            waiter: &self.waiter,
+            request: task,
+            brief: None,
+            plan: None,
+            done,
+            files_changed: &[],
+            files_source: "workspace",
+            commands_approved: true,
+            on_started: &|_| {},
+            answer: None,
+        };
+        Ok(IndependentVerifier.verify(&request).await)
     }
 }

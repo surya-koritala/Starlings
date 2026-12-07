@@ -28,7 +28,7 @@ Tools that change state, any of which the procedure may declare: {{tools}}. Read
 
 Done-checks are run by an independent verifier after each run, in the follower's workspace. Every check must hold for every task of the family, so it cannot name a file of this one task.
 
-- `tests_pass` and `command_succeeds` (`command` and `args`): the project's own test or build command. Prefer these.
+- `tests_pass` and `command_succeeds` (`command` and `args`): the project's own test or build command, exactly as the project's files define it (pyproject.toml, setup.cfg, tox.ini, pytest.ini, Makefile, package.json, Cargo.toml, go.mod, CONTRIBUTING, README); never a tool of another language. Prefer these. Before the skill is accepted, each one is run once on this task's workspace as it is, where the verifier runs it: a check whose program is not installed there is refused, and so is a check that fails there, because it names something only one task adds. If every task of the family starts with the check failing (the family fixes failing tests), keep it and add `"fails_before": true`.
 - `answer_cites` (no other fields): for tasks that ask a question. The follower's answer must not be empty, must cite workspace paths, and every cited path must exist and hold the value quoted from it.
 - `file_exists`, `file_absent` and `file_contains` (`path`, and `pattern` for `file_contains`): only for a path that every task of the family has (a changelog, a registry file every addition goes into). Give `why`: why every task of the family has this path. A file check without `why`, or with an absolute path, is refused.
 

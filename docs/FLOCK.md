@@ -165,6 +165,20 @@ isolation refuses every command): each follower's run is then recorded as a plan
 grant the verifier exactly those commands. Otherwise they are reported as not
 verified, and such a run is not a verified pass.
 
+With both settings on, the lead's command checks are also run once before its
+skill is accepted, on the task's workspace as it is, exactly as after a
+follower: a follower that takes no turn is started on a private copy of the
+workspace, its run is approved by configuration for those checks alone, and
+its verifier runs them contained, on a copy, without network. The lead stays
+read-only throughout. A check whose program is not
+installed where it runs is refused, and so is a check that fails there (it
+names something only one task adds), unless the lead marks it
+`"fails_before": true` because every task of the family starts with it
+failing (a family that fixes failing tests). The reasons go back to the lead,
+which is asked to take the command from the files that define how the
+project runs its tests (`pyproject.toml`, `setup.cfg`, `tox.ini`,
+`Makefile`, `package.json`, `CONTRIBUTING` and similar).
+
 ## Running it
 
 ```bash

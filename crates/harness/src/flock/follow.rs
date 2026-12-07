@@ -1,8 +1,10 @@
 //! A follower: the plain loop with the family's skill loaded, in a private
 //! workspace, checked by the independent verifier.
 
+use std::collections::BTreeMap;
+
 use kernel::context::{FactCategory, MemoryScope, MemorySource, NewMemory};
-use kernel::skills::{ProbationState, SkillCheckKind, SkillRecord};
+use kernel::skills::{ProbationState, SkillCheck, SkillCheckKind, SkillRecord};
 use serde::Deserialize;
 
 use super::evidence::{one_line, CheckOutcome, Evidence};
@@ -44,9 +46,13 @@ fn citation(value: &serde_json::Value) -> Option<Citation> {
 
 /// The skill's done-checks as a done-contract for the verifier.
 pub(super) fn contract(skill: &SkillRecord) -> DoneContract {
+    contract_of(skill.done_checks())
+}
+
+/// Done-checks as a done-contract for the verifier.
+pub(super) fn contract_of(checks: BTreeMap<String, SkillCheck>) -> DoneContract {
     DoneContract {
-        checks: skill
-            .done_checks()
+        checks: checks
             .into_iter()
             .map(|(id, check)| Check {
                 description: format!(
