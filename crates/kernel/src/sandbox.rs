@@ -3355,11 +3355,12 @@ mod tests {
             isolation_level: IsolationLevel::Process,
             ..test_config()
         };
-        // Linux has a native process backend (probed when a command runs);
-        // every other platform refuses the level at creation.
+        // Linux, macOS and Windows have a native process backend (probed
+        // when a command runs); every other platform refuses the level at
+        // creation.
         assert_eq!(
             mgr.create_sandbox(uuid::Uuid::new_v4(), &process).is_ok(),
-            cfg!(target_os = "linux")
+            cfg!(any(target_os = "linux", target_os = "macos", windows))
         );
 
         let container_without_image = SandboxConfig {
