@@ -258,13 +258,18 @@ fn raft_ip(raft_id: u64) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 0, 10 + raft_id as u8)
 }
 
-/// Reserve a free port; `held` keeps it bound so no later reservation of the
-/// same cluster can be handed the same port.
+/// Reserve a free port below the kernel's ephemeral range (32768 and up on
+/// Linux), so no outbound connection or `bind(0)` takes it while its node
+/// starts or restarts; `held` keeps it bound until the cluster's ports are
+/// all chosen.
 async fn free_port(ip: Ipv4Addr, held: &mut Vec<TcpListener>) -> u16 {
-    let listener = TcpListener::bind((ip, 0)).await.expect("reserve port");
-    let port = listener.local_addr().unwrap().port();
-    held.push(listener);
-    port
+    loop {
+        let port = 10_000 + (uuid::Uuid::new_v4().as_u128() % 22_000) as u16;
+        if let Ok(listener) = TcpListener::bind((ip, port)).await {
+            held.push(listener);
+            return port;
+        }
+    }
 }
 
 fn server_binary() -> PathBuf {
@@ -520,12 +525,20 @@ impl LocalCluster {
     /// Bootstrap is restart-safe: a node that exits while the others are
     /// still starting (startup deadline under load) is started again.
     async fn wait_ready(&mut self, raft_id: u64) {
-        let address = self.nodes[raft_id as usize - 1].address.clone();
+        let spec = self.nodes[raft_id as usize - 1].clone();
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut respawns = 0;
         loop {
-            if let Some(mut client) = connect(&address, TOKEN).await {
-                if client.cluster_raft_metrics().await.is_ok() {
+            if let Some(mut client) = connect(&spec.address, TOKEN).await {
+                // Only this node counts: when its bind fails, another process
+                // may be answering on the address.
+                let ours = client
+                    .node_info()
+                    .await
+                    .ok()
+                    .and_then(|info| info.control)
+                    .is_some_and(|control| control.identity.node_id == spec.application_node_id);
+                if ours && client.cluster_raft_metrics().await.is_ok() {
                     return;
                 }
             }
