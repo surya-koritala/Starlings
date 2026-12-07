@@ -41,6 +41,7 @@ PLATFORM_CHECKS = {
         "file_descriptor_limit": "file_descriptor_limit_is_enforced",
         "setuid_and_foreign_signals_denied": "setuid_programs_and_foreign_signals_are_refused",
         "missing_backend_fails_closed": "a_missing_supervisor_fails_closed",
+        "self_test_repeatable": "the_seatbelt_self_test_passes_every_time",
     },
     "windows": {
         "unique_appcontainer_without_capabilities": "each_sandbox_has_its_own_appcontainer_without_capabilities",

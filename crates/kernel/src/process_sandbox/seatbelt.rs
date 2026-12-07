@@ -179,7 +179,9 @@ impl Profile<'_> {
 }
 
 #[cfg(target_os = "macos")]
-pub use launcher::{availability, execute, reconcile_orphans, supervisor_main, LaunchSpec};
+pub use launcher::{
+    availability, execute, reconcile_orphans, self_test, supervisor_main, LaunchSpec,
+};
 
 #[cfg(target_os = "macos")]
 mod launcher {
@@ -313,9 +315,9 @@ mod launcher {
             .sum()
     }
 
-    /// Kill every member until none is left, reaping `child`. `false` when
-    /// the sandbox could not be emptied in time.
-    fn sweep(mut child: Option<&mut std::process::Child>) -> bool {
+    /// Kill every member until none is left, reaping `child`. When the
+    /// sandbox cannot be emptied in time, says what is left.
+    fn sweep(mut child: Option<&mut std::process::Child>) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(child) = child.as_mut() {
@@ -323,14 +325,35 @@ mod launcher {
             }
             let members = members();
             if members.is_empty() {
-                return true;
+                return Ok(());
+            }
+            let mut refusals = Vec::new();
+            for &pid in &members {
+                // SAFETY: `pid` is a member of this sandbox instance.
+                if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                    refusals.push(format!("{pid}: {}", std::io::Error::last_os_error()));
+                }
             }
             if Instant::now() >= deadline {
-                return false;
-            }
-            for pid in members {
-                // SAFETY: `pid` is a member of this sandbox instance.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                let left = members
+                    .iter()
+                    .map(|&pid| {
+                        let info = bsd_info(pid);
+                        format!(
+                            "{pid} {} status {:?} parent {:?}",
+                            executable_path(pid).unwrap_or_default().display(),
+                            info.map(|info| info.pbi_status),
+                            info.map(|info| info.pbi_ppid)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                return Err(format!(
+                    "left {left:?}, kill refused {refusals:?}, supervisor {}",
+                    // SAFETY: getpid has no preconditions.
+                    executable_path(unsafe { libc::getpid() })
+                        .unwrap_or_default()
+                        .display()
+                ));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -482,10 +505,9 @@ mod launcher {
                 break format!("limit memory {max_memory}");
             }
         };
-        if sweep(Some(&mut child)) {
-            outcome
-        } else {
-            "failed sandbox cleanup could not be confirmed".into()
+        match sweep(Some(&mut child)) {
+            Ok(()) => outcome,
+            Err(left) => format!("failed sandbox cleanup could not be confirmed: {left}"),
         }
     }
 
@@ -493,7 +515,7 @@ mod launcher {
     /// profile confines files and refuses network use, a command cannot signal the
     /// supervisor, and the supervisor finds and stops a command that left
     /// for launchd.
-    fn self_test(outside: &Path) -> String {
+    fn inside_self_test(outside: &Path) -> String {
         if !std::fs::File::create(outside.join("escape"))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
         {
@@ -527,10 +549,10 @@ mod launcher {
         if members().is_empty() {
             return "failed a detached command was not found".into();
         }
-        if !sweep(None) {
-            return "failed a detached command could not be stopped".into();
+        match sweep(None) {
+            Ok(()) => "ok".into(),
+            Err(left) => format!("failed a detached command could not be stopped: {left}"),
         }
-        "ok".into()
     }
 
     /// Entry point of `starlings-sandbox-supervisor`.
@@ -568,7 +590,7 @@ mod launcher {
                 match apply_profile(&profile) {
                     Err(error) => format!("failed sandbox_init: {error}"),
                     Ok(()) => match mode {
-                        Mode::SelfTest(outside) => self_test(&outside),
+                        Mode::SelfTest(outside) => inside_self_test(&outside),
                         Mode::Run {
                             max_processes,
                             max_memory,
@@ -713,7 +735,8 @@ mod launcher {
         }
     }
 
-    fn self_test_with(supervisor: &Path) -> Result<(), String> {
+    /// Run the supervisor's self-test once (what [`availability`] caches).
+    pub fn self_test(supervisor: &Path) -> Result<(), String> {
         let scratch = PrivateDirectory::create().map_err(|error| error.to_string())?;
         let root = std::fs::canonicalize(scratch.path()).map_err(|error| error.to_string())?;
         let [workspace, temporary, outside] =
@@ -786,7 +809,7 @@ mod launcher {
         probed
             .entry(supervisor.clone())
             .or_insert_with(|| {
-                self_test_with(&supervisor).map_err(|reason| {
+                self_test(&supervisor).map_err(|reason| {
                     format!("process sandbox unavailable: the Seatbelt self-test failed: {reason}")
                 })
             })

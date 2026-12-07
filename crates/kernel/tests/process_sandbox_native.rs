@@ -862,6 +862,23 @@ async fn a_missing_supervisor_fails_closed() {
     assert!(!workspace.join("ran").exists());
 }
 
+/// The start-up proof itself must not be flaky: every kernel process runs
+/// it once and refuses all commands when it fails.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_seatbelt_self_test_passes_every_time() {
+    if !backend("the_seatbelt_self_test_passes_every_time") {
+        return;
+    }
+    let supervisor =
+        std::fs::canonicalize(env!("CARGO_BIN_EXE_starlings-sandbox-supervisor")).unwrap();
+    for round in 0..5 {
+        if let Err(reason) = kernel::process_sandbox::seatbelt::self_test(&supervisor) {
+            panic!("round {round}: {reason}");
+        }
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn each_sandbox_has_its_own_appcontainer_without_capabilities() {
