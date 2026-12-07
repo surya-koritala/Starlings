@@ -1700,7 +1700,7 @@ async fn dry_run_turn_executes_no_changing_tool_but_runs_read_only_ones() {
     let bindings = registry.binding_catalog();
     let read_only_operations: std::collections::HashSet<(ResourceType, String)> = bindings
         .values()
-        .filter(|binding| binding.is_read_only())
+        .filter(|binding| registry.is_read_only(&binding.name) == Some(true))
         .map(|binding| (binding.resource_type.clone(), binding.operation.clone()))
         .collect();
     let executed = spy.executed.lock().unwrap().clone();

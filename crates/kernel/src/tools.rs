@@ -414,9 +414,11 @@ impl ToolBinding {
     /// `discover`, `delegation_status`, `ask_user`, `ask_parent` and
     /// `spawn_agent`. `receive` is not read-only because it drains the inbox.
     /// `spawn_agent` changes nothing itself: the agent it starts passes the
-    /// same gate, in the same run mode, for every call it makes.
+    /// same gate, in the same run mode, for every call it makes. `todo_write`
+    /// only replaces the calling agent's own working plan.
     pub fn is_read_only(&self) -> bool {
         match (&self.resource_type, self.operation.as_str()) {
+            (ResourceType::Memory, "todo_write") => true,
             (ResourceType::Network, operation) => {
                 matches!(operation, "get" | "browse" | "fetch" | "search")
             }
@@ -688,6 +690,10 @@ pub struct ToolRegistry {
     binding_ids: DashMap<String, uuid::Uuid>,
     /// Command templates for custom tools: name -> (command, args_template)
     command_templates: DashMap<String, (String, Vec<String>)>,
+    /// Built-in command tools whose fixed argv only inspects the workspace
+    /// (`git status`, `git diff`). They are read-only for the run-mode and
+    /// skill stages; their declaration (exec, `CAP_EXEC`, sandbox) is unchanged.
+    inspection_commands: dashmap::DashSet<String>,
     /// When set, models are offered every built-in tool, not only the core set.
     offer_all_builtin: std::sync::atomic::AtomicBool,
     /// When set, models are also offered [`BROWSER_TOOL_NAMES`].
@@ -768,6 +774,7 @@ impl ToolRegistry {
             tools: DashMap::new(),
             binding_ids: DashMap::new(),
             command_templates: DashMap::new(),
+            inspection_commands: dashmap::DashSet::new(),
             offer_all_builtin: std::sync::atomic::AtomicBool::new(false),
             offer_browser: std::sync::atomic::AtomicBool::new(false),
             offer_desktop: std::sync::atomic::AtomicU8::new(0),
@@ -1059,6 +1066,7 @@ impl ToolRegistry {
         self.tools.remove(name);
         self.binding_ids.remove(name);
         self.command_templates.remove(name);
+        self.inspection_commands.remove(name);
     }
 
     /// Register a command template for a custom tool.
@@ -1154,6 +1162,24 @@ impl ToolRegistry {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Register a built-in command tool whose fixed argv only inspects the
+    /// workspace, so it is classified read-only.
+    fn register_inspection_command_tool(
+        &self,
+        binding: ToolBinding,
+        command: &str,
+        args_template: &[String],
+    ) -> Result<(), ToolRegistrationError> {
+        let name = binding.name.clone();
+        self.register_command_tool(binding, command, args_template)?;
+        self.inspection_commands.insert(name);
+        Ok(())
+    }
+
+    fn binding_is_read_only(&self, binding: &ToolBinding) -> bool {
+        binding.is_read_only() || self.inspection_commands.contains(&binding.name)
     }
 
     /// Generate LLM-compatible tool definitions, ordered by name.
@@ -1496,7 +1522,7 @@ impl ToolRegistry {
         let read_only = self
             .tools
             .get(name)
-            .is_some_and(|binding| binding.is_read_only());
+            .is_some_and(|binding| self.binding_is_read_only(&binding));
         Ok(PreparedToolExecution {
             authorization,
             request,
@@ -2095,7 +2121,9 @@ impl ToolRegistry {
             .publication
             .read()
             .expect("tool registry publication lock poisoned");
-        self.tools.get(name).map(|binding| binding.is_read_only())
+        self.tools
+            .get(name)
+            .map(|binding| self.binding_is_read_only(&binding))
     }
 
     /// Whether `name` is bound to the skill-loading operation (`skill`).
@@ -2558,7 +2586,7 @@ impl ToolRegistry {
         )
         .expect("built-in search_files security declaration must be valid");
 
-        self.register_command_tool(
+        self.register_inspection_command_tool(
             ToolBinding {
                 name: "git_status".into(),
                 description: "Get the git status of a repository".into(),
@@ -4319,7 +4347,7 @@ impl ToolRegistry {
         )
         .expect("built-in git_commit security declaration must be valid");
 
-        self.register_command_tool(
+        self.register_inspection_command_tool(
             ToolBinding {
                 name: "git_diff".into(),
                 description: "Show the current git diff (unstaged changes)".into(),
@@ -4696,7 +4724,7 @@ impl ToolRegistry {
                 binding.security.action.as_str(),
                 capabilities,
                 approval,
-                yes_no(binding.is_read_only()),
+                yes_no(self.binding_is_read_only(&binding)),
                 yes_no(CORE_TOOL_NAMES.contains(&binding.name.as_str())),
             ));
         }
@@ -4754,6 +4782,9 @@ mod default_toolset_tests {
             "grep",
             "glob",
             "todo_read",
+            "todo_write",
+            "git_status",
+            "git_diff",
             "web_search",
             "web_fetch",
             "http_get",
@@ -4775,9 +4806,7 @@ mod default_toolset_tests {
             "apply_patch",
             "run_command",
             "git_commit",
-            "git_status",
             "search_files",
-            "todo_write",
             "memory_store",
             "kv_put",
             "send_agent_message",

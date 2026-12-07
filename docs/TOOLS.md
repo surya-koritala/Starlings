@@ -62,8 +62,8 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `discover_agents` | List the other agents you can address (name, id, state) so you can send_agent_message or delegate_task to them by name or id | ipc | none | none | yes | yes |
 | `edit_file` | Replace exact text in a file | write | CAP_FILE_WRITE | none | no | yes |
 | `git_commit` | Commit tracked changes with the given message (git commit -a -m) | exec | CAP_EXEC, CAP_FILE_WRITE | user | no | yes |
-| `git_diff` | Show the current git diff (unstaged changes) | exec | CAP_EXEC | none | no | yes |
-| `git_status` | Get the git status of a repository | exec | CAP_EXEC | none | no | yes |
+| `git_diff` | Show the current git diff (unstaged changes) | exec | CAP_EXEC | none | yes | yes |
+| `git_status` | Get the git status of a repository | exec | CAP_EXEC | none | yes | yes |
 | `glob` | Find files under `path` ("." = workspace) by glob, newest first | read | none | none | yes | yes |
 | `grep` | Search file contents under `path` ("." = workspace) with a regular expression | read | none | none | yes | yes |
 | `http_get` | Make an HTTP GET request to a URL | net | CAP_NET_ACCESS | none | yes | no |
@@ -94,7 +94,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `spawn_agent` | Delegate one self-contained task to a sub-agent and get its result | ipc | none | none | yes | no |
 | `stat_path` | Read bounded file or directory metadata inside your workspace | read | none | none | yes | no |
 | `todo_read` | Read your todo list | read | none | none | yes | yes |
-| `todo_write` | Replace your todo list (your working plan) | write | CAP_FILE_WRITE | none | no | yes |
+| `todo_write` | Replace your todo list (your working plan) | write | CAP_FILE_WRITE | none | yes | yes |
 | `tool_search` | Load more tools by `names` or keyword `query` (neither: list them); call them from your next step | read | none | none | yes | yes |
 | `ui_act` | Act on the element with the given ref: press (its default action), set_value (replace its text; needs value), select, focus, expand or scroll | desktop | CAP_EXEC | none | no | no |
 | `ui_apps` | List the application windows you may control: window id, application, title, focus and size | desktop | CAP_EXEC | none | yes | no |
