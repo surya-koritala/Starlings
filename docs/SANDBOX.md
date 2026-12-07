@@ -17,8 +17,8 @@ missing, the command is refused.
 |---|---|---|---|
 | Linux | Process sandbox: bubblewrap namespaces + seccomp + egress proxy | `Process` | Implemented, opt-in. Escape-tested in `crates/kernel/tests/process_sandbox.rs`. Not yet part of the qualified contract and not independently reviewed (#127). |
 | Linux | Rootless Docker, digest-pinned image | `Container` | Implemented and qualified (existing; see SANDBOX_QUALIFICATION.md). No network, no escalation. |
-| macOS | none | — | Not available. `Process` and `Container` are refused when the sandbox is created. Tracked in #335; see [MACOS_PROCESS_ISOLATION.md](MACOS_PROCESS_ISOLATION.md). |
-| Windows | none | — | Not available. `Process` and `Container` are refused when the sandbox is created. Tracked in #336. |
+| macOS | Process sandbox: deny-by-default Seatbelt profile applied by `starlings-sandbox-supervisor` | `Process` | Implemented, opt-in (#335). Escape-tested on hosted macOS runners in `crates/kernel/tests/process_sandbox_native.rs`. Why Seatbelt: [MACOS_PROCESS_ISOLATION.md](MACOS_PROCESS_ISOLATION.md). `Container` is refused. |
+| Windows | Process sandbox: AppContainer per agent sandbox + Job Object per command | `Process` | Implemented, opt-in (#336). Escape-tested on hosted Windows runners in the same test file. `Container` is refused. |
 
 With the default `Filesystem` isolation no command runs on any platform; only
 the workspace-confined file tools and allow-listed HTTP work.
@@ -63,6 +63,14 @@ is located and probed when a command runs; when it is absent, or the host
 forbids unprivileged user namespaces, the command fails with
 `process sandbox unavailable: …` and nothing is executed. `run_command` still
 requires its own exact, single-use approval at the syscall gate.
+
+The same setting selects the macOS and Windows backends below. On macOS the
+supervisor is found at `sandbox.supervisor_path` (used as given, with no
+fallback), else `STARLINGS_SANDBOX_SUPERVISOR`, else next to the running
+executable; it is built with the kernel (`cargo build -p starlings-kernel
+--bin starlings-sandbox-supervisor`). On both platforms the backend proves
+itself once per kernel process with a self-test, and refuses every command
+with `process sandbox unavailable: …` when it cannot.
 
 ## Where workspaces live
 
@@ -153,6 +161,64 @@ encryption. Put `workspace_root` on an encrypted volume if that matters.
   `ENOSYS`; a foreign-architecture syscall kills the process. Supported
   architectures: x86-64, aarch64, riscv64.
 
+## What a command sees (macOS)
+
+Details and the design decision are in
+[MACOS_PROCESS_ISOLATION.md](MACOS_PROCESS_ISOLATION.md).
+
+- **Profile:** `(deny default)`. Readable and executable: `/usr`, `/bin`,
+  `/sbin`, `/System`, `/Library/Apple`, Apple's developer tools, the time-zone
+  and TLS-certificate files, `readonly_paths`, the workspace, and a private
+  temporary directory. Writable: the workspace except existing protected
+  entries (`PROTECTED_WORKSPACE_PATHS`, same rule as Linux), the private
+  temporary directory, and `/dev/null`-style devices. Nothing in any user's
+  home, `/tmp`, `/var/folders`, or another agent's workspace.
+- **No network:** a socket descriptor can be created (Seatbelt does not
+  mediate that), but every bind, listen, connect, send and receive on it is
+  refused with `EPERM`, so name resolution fails too; Unix-domain connections
+  are refused. No Mach service lookups, POSIX or System V IPC, or
+  pseudo-terminals.
+- **Processes:** set-user-ID programs cannot be executed. A command may signal
+  itself and its own children only; it cannot see the host's processes, the
+  host name, or other processes' arguments and environments.
+- **Environment:** `PATH`, `HOME` and `TMPDIR` (the private directory), `LANG`.
+- **Tree ownership:** the supervisor shares the command's sandbox instance and
+  alone may signal its members, so it stops every process the command created,
+  including one that left its session, when the command ends, times out,
+  overflows its output, crosses a limit, is cancelled, or the kernel dies.
+
+## What a command sees (Windows)
+
+- **AppContainer:** each agent sandbox gets its own AppContainer profile
+  (`starlings.<kernel pid>.<random>`) with a unique SID and no capability SIDs,
+  created with its first command and deleted when the sandbox is destroyed.
+  Without capabilities there is no network (loopback included). The container
+  is granted the workspace and nothing else: inside it everything below the
+  workspace is usable, the workspace directory itself cannot have entries
+  deleted or renamed through it, and existing protected entries carry a deny
+  entry for the container (writes, deletes and access-list changes).
+- **Job Object:** each command runs in a fresh job created suspended: no
+  breakaway, at most `max_processes` (64) active processes, the memory budget
+  per process and for the whole job, one processor's worth of CPU rate (hard
+  cap), the timeout as a job CPU-time backstop, and UI restrictions (no
+  clipboard, desktop switching, global atoms, foreign window handles, system
+  parameters, display settings or logoff). The whole job is terminated when
+  the command exits, times out, overflows its output or is cancelled, and the
+  call returns once no process is left. If the kernel dies, the job dies with
+  it; start-up reconciliation deletes AppContainer profiles whose kernel is
+  gone.
+- **Launch:** `CreateProcessW` with the program resolved to a path in the
+  workspace or the system program directories (batch files are refused: they
+  would run through an implicit `cmd.exe`), arguments quoted for the standard
+  command-line parser, exactly the three standard handles inherited (standard
+  input is `NUL`), the workspace as working directory, and an environment of
+  `PATH`, `PATHEXT`, `SystemRoot`, `windir`, `SystemDrive`, and `TEMP`/`TMP` in
+  the AppContainer's own folder.
+
+macOS and Windows refuse per-call escalations and network allow lists, and do
+not run hooks or MCP stdio servers; those remain Linux-only. Windows also
+refuses verification commands, which need a private workspace copy.
+
 ## Running the process sandbox in a container
 
 The default container image has no command sandbox backend: agents get the
@@ -204,19 +270,19 @@ tested by the project; check `run_command` works (for example `git
 
 ## Limits compared with the Docker backend
 
-| Control | Docker backend | Linux process sandbox |
-|---|---|---|
-| No shell, literal argv | yes | yes |
-| Wall-clock timeout (30 s) | container removed | launcher process group killed; the PID namespace dies with it, including children that left the session |
-| Output cap (1 MiB per stream, strict UTF-8) | yes | yes; overflow kills the sandbox immediately |
-| Memory | cgroup limit (resident memory, whole container) | `RLIMIT_AS` = 4 × the sandbox memory budget, **per process, address space**. Not an aggregate resident-memory limit. |
-| Process count | `--pids-limit 64` | **Not enforced.** `RLIMIT_NPROC` is per user, not per sandbox, and is ignored for root. A fork bomb is bounded only by the timeout. |
-| CPU | 1 CPU | **Not enforced.** |
-| Open files | 1024 | 1024 (`RLIMIT_NOFILE`) |
-| Core dumps | n/a | disabled (`RLIMIT_CORE` = 0) |
-| Disk | image is read-only, tmpfs 64 MiB | `RLIMIT_FSIZE` = the sandbox disk budget, **per file**. `/tmp` is a tmpfs without a size cap of its own. No aggregate quota. |
-| Root filesystem | pinned image | the host's `/usr` (read-only) |
-| Network | none | none, or the policy proxy below |
+| Control | Docker backend | Linux process sandbox | macOS process sandbox | Windows process sandbox |
+|---|---|---|---|---|
+| No shell, literal argv | yes | yes | yes | yes (quoted for the standard parser; batch files refused) |
+| Wall-clock timeout (30 s) | container removed | launcher process group killed; the PID namespace dies with it, including children that left the session | supervisor stops every member of the sandbox instance, including children that left the session | job terminated |
+| Output cap (1 MiB per stream, strict UTF-8) | yes | yes; overflow kills the sandbox immediately | yes; overflow stops the sandbox | yes; overflow terminates the job |
+| Memory | cgroup limit (resident memory, whole container) | `RLIMIT_AS` = 4 × the sandbox memory budget, **per process, address space**. Not an aggregate resident-memory limit. | aggregate physical footprint of all members = the budget, **checked every 25 ms**; crossing it stops the command | job and per-process committed memory = the budget; allocations beyond it fail |
+| Process count | `--pids-limit 64` | **Not enforced.** `RLIMIT_NPROC` is per user, not per sandbox, and is ignored for root. A fork bomb is bounded only by the timeout. | 64 members, **checked every 25 ms**; crossing it stops the command. Per-user `RLIMIT_NPROC` backstop. | 64 active processes in the job; further creation fails |
+| CPU | 1 CPU | **Not enforced.** | **Not enforced.** | one processor's worth (hard rate cap) |
+| Open files | 1024 | 1024 (`RLIMIT_NOFILE`) | 1024 (`RLIMIT_NOFILE`) | no per-process handle limit |
+| Core dumps | n/a | disabled (`RLIMIT_CORE` = 0) | disabled (`RLIMIT_CORE` = 0) | n/a |
+| Disk | image is read-only, tmpfs 64 MiB | `RLIMIT_FSIZE` = the sandbox disk budget, **per file**. `/tmp` is a tmpfs without a size cap of its own. No aggregate quota. | `RLIMIT_FSIZE` = the disk budget, per file | **No limit** |
+| Root filesystem | pinned image | the host's `/usr` (read-only) | the host's system volume (read-only) | the host's system directories (read-only to AppContainers) |
+| Network | none | none, or the policy proxy below | none | none |
 
 Aggregate memory, CPU, and process-count limits need a delegated cgroup, which
 an unprivileged process does not have by default. Use the Docker backend when

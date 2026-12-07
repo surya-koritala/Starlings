@@ -10,6 +10,25 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Native process sandboxes for macOS (#335) and Windows (#336):
+  `IsolationLevel::Process` (and `[sandbox] isolation = "process"`) now works
+  on both. macOS runs each command under a deny-by-default Seatbelt profile
+  applied by the new `starlings-sandbox-supervisor`, which shares the
+  command's sandbox instance and alone may signal it, so it stops every
+  descendant (including ones that left their session) on exit, timeout,
+  output overflow, cancellation, crossed memory/process limits or kernel
+  death; Seatbelt was chosen over App Sandbox entitlements, which cannot
+  confine temporary writes, process groups or execution
+  (docs/MACOS_PROCESS_ISOLATION.md). Windows gives each agent sandbox a
+  capability-less AppContainer granted only its workspace, and each command a
+  Job Object (no breakaway, process/memory/CPU-rate limits, UI restrictions,
+  whole-tree termination). Both refuse writes to protected workspace entries,
+  network, escalations, and fail closed when their self-test fails; start-up
+  reconciliation stops orphaned supervisors and deletes orphaned profiles.
+  A new CI job runs the escape tests on hosted macOS (ARM64, Intel) and
+  Windows runners and writes an exact-commit qualification report.
+  `ProcessLimits` gains `max_processes`; `[sandbox]` gains `supervisor_path`.
+
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name

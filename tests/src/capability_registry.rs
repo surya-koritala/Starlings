@@ -271,7 +271,7 @@ fn provider_matrix_names_every_resource_provider_status_and_platform_contract() 
         ("`BuiltinNetworkProvider`", "Linux; macOS; Windows"),
         (
             "`BuiltinAppProvider`",
-            "Linux host; digest-pinned Alpine container",
+            "Linux host; digest-pinned Alpine container; macOS Seatbelt process sandbox; Windows AppContainer process sandbox",
         ),
         ("`IpcResourceProvider`", "Linux; macOS; Windows"),
         ("Kernel browser provider", "None — unavailable"),
