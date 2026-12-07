@@ -1411,3 +1411,85 @@ async fn an_external_signing_backend_signs_receipts_without_exposing_its_key() {
         ReceiptSigner::from_backend(test_kms(true) as Arc<dyn ReceiptKeyBackend>).unwrap_err();
     assert!(error.to_string().contains("does not verify"), "{error}");
 }
+
+#[tokio::test]
+async fn a_turn_that_fails_after_reaching_the_provider_records_its_usage() {
+    let (kernel, agent) = kernel_with_agent("standard").await;
+    install_script(
+        &kernel,
+        agent,
+        vec![
+            Ok(tool_call(
+                "call-1",
+                "read_file",
+                serde_json::json!({"path": "missing.txt"}),
+            )),
+            Err(ConnectorError::ProtocolError("bad frame".into())),
+        ],
+    );
+    assert!(kernel.send_message(agent, "read it").await.is_err());
+    let usage = kernel
+        .context_manager
+        .latest_usage(agent)
+        .expect("the failed turn's usage is recorded");
+    assert_eq!(
+        (
+            usage.tokens_used,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.llm_requests,
+            usage.tool_calls
+        ),
+        (4, 3, 1, 1, 1)
+    );
+
+    // A turn whose first provider call fails spent nothing.
+    let (kernel, agent) = kernel_with_agent("standard").await;
+    install_script(
+        &kernel,
+        agent,
+        vec![Err(ConnectorError::ProtocolError("bad frame".into()))],
+    );
+    assert!(kernel.send_message(agent, "fail").await.is_err());
+    assert!(kernel.context_manager.latest_usage(agent).is_none());
+}
+
+#[tokio::test]
+async fn a_resumed_turn_that_fails_records_what_it_spent_after_the_pause() {
+    let (kernel, agent) = kernel_with_agent("standard").await;
+    kernel.set_user_interactive(true);
+    install_script(
+        &kernel,
+        agent,
+        vec![
+            Ok(tool_call(
+                "call-q",
+                "ask_user",
+                serde_json::json!({"question": "Which file?"}),
+            )),
+            Ok(tool_call(
+                "call-2",
+                "read_file",
+                serde_json::json!({"path": "missing.txt"}),
+            )),
+            Err(ConnectorError::ProtocolError("bad frame".into())),
+        ],
+    );
+    kernel.send_message(agent, "start").await.unwrap();
+    let paused = kernel.context_manager.latest_usage(agent).unwrap();
+    assert_eq!(paused.llm_requests, 1);
+    assert!(kernel
+        .answer_user_question(agent, "call-q", "missing.txt")
+        .await
+        .is_err());
+    let resumed = kernel.context_manager.latest_usage(agent).unwrap();
+    assert_eq!(
+        (
+            resumed.tokens_used,
+            resumed.llm_requests,
+            resumed.tool_calls
+        ),
+        (4, 1, 2),
+        "only the part after the pause: the answered question and the read"
+    );
+}

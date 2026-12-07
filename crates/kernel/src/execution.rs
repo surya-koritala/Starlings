@@ -971,6 +971,9 @@ pub struct AgentExecutor {
     /// Session on the smaller auxiliary model, used for the forced closing
     /// summary of a budget stop.
     auxiliary_session: Option<Box<dyn LlmSession>>,
+    /// Accounting of the latest turn that ended in an error (tool calls,
+    /// tokens, usage), until the kernel records it.
+    failed_turn: Option<(usize, u32, UsageTelemetry)>,
 }
 
 /// How often a turn waiting on a provider call reports itself alive.
@@ -1077,6 +1080,7 @@ impl AgentExecutor {
             reasoning_effort: None,
             prompt_cache: true,
             auxiliary_session: None,
+            failed_turn: None,
         }
     }
 
@@ -2268,6 +2272,33 @@ impl AgentExecutor {
         seed_tokens: u32,
         usage: UsageTelemetry,
     ) -> Result<TurnResult, KernelError> {
+        let mut turn = TurnState {
+            user_message,
+            tool_calls_made: seed_tool_calls,
+            total_tokens: seed_tokens,
+            usage,
+            started: std::time::Instant::now(),
+        };
+        let result = self.drive_turn(&mut turn).await;
+        // A turn that fails after reaching a provider still spent tokens:
+        // keep its accounting for the kernel to record.
+        self.failed_turn =
+            result
+                .is_err()
+                .then_some((turn.tool_calls_made, turn.total_tokens, turn.usage));
+        result
+    }
+
+    /// The accounting of the latest turn that ended in an error, as an
+    /// output with no content. Taken once.
+    pub fn take_failed_turn(&mut self) -> Option<AgentOutput> {
+        let (tool_calls, tokens, usage) = self.failed_turn.take()?;
+        Some(self.output(String::new(), tool_calls, tokens, usage))
+    }
+
+    /// The body of [`drive_loop`](Self::drive_loop); `turn` keeps the turn's
+    /// accounting however the loop ends.
+    async fn drive_turn(&mut self, turn: &mut TurnState) -> Result<TurnResult, KernelError> {
         // Offer only tools the gate could admit for this agent. Every call is
         // still authorized by the gate when it is made.
         let mut tools = self
@@ -2311,13 +2342,6 @@ impl AgentExecutor {
             tools.retain(|tool| limit.contains(&tool.name));
         }
         self.offer_loaded_tools(&mut tools, limit.as_deref()).await;
-        let mut turn = TurnState {
-            user_message,
-            tool_calls_made: seed_tool_calls,
-            total_tokens: seed_tokens,
-            usage,
-            started: std::time::Instant::now(),
-        };
 
         // A pause can land after an assistant response declared several tool
         // calls but before all of them ran. Completed results are already in
@@ -2326,7 +2350,7 @@ impl AgentExecutor {
         // crash inside an external side effect is necessarily at-least-once
         // unless that tool implements its own idempotency key.
         let pending_tool_calls = self.pending_tool_calls();
-        match self.run_tool_batch(&pending_tool_calls, &mut turn).await? {
+        match self.run_tool_batch(&pending_tool_calls, turn).await? {
             BatchOutcome::Continue => {}
             BatchOutcome::Paused(checkpoint) => return Ok(TurnResult::Paused(*checkpoint)),
             BatchOutcome::Stop(stop) => return self.finish_at_budget(stop, turn).await,
@@ -2339,9 +2363,9 @@ impl AgentExecutor {
             // Pause boundary: between LLM rounds. Capture a checkpoint of the
             // work so far instead of discarding it.
             if self.cancel_token.is_cancelled() {
-                return Ok(TurnResult::Paused(self.pause(&turn).await));
+                return Ok(TurnResult::Paused(self.pause(turn).await));
             }
-            if self.turn_deadline_passed(&turn) {
+            if self.turn_deadline_passed(turn) {
                 return self.finish_at_budget(BudgetStop::WallTime, turn).await;
             }
 
@@ -2353,7 +2377,7 @@ impl AgentExecutor {
 
             // Page out old context to keep the active window within the token
             // budget before each LLM call (no-op when the budget is 0).
-            self.compact_for_turn(&tools, Some(&mut turn)).await?;
+            self.compact_for_turn(&tools, Some(&mut *turn)).await?;
 
             // Atomically check configured cumulative USD ceilings and hold each
             // relevant scope through provider accounting. This prevents two
@@ -2387,11 +2411,11 @@ impl AgentExecutor {
                 Ok(call) => call,
                 Err(_error) if self.cancel_token.is_cancelled() => {
                     drop(budget_call);
-                    return Ok(TurnResult::Paused(self.pause(&turn).await));
+                    return Ok(TurnResult::Paused(self.pause(turn).await));
                 }
                 Err(error) => return Err(error),
             };
-            let response = self.account_provider_call(call, &mut turn);
+            let response = self.account_provider_call(call, turn);
             drop(budget_call);
 
             // Function-calling shim: models without native structured
@@ -2482,7 +2506,7 @@ impl AgentExecutor {
             assistant_msg.provider_metadata = response.provider_metadata.clone();
             self.messages.push(assistant_msg);
 
-            match self.run_tool_batch(&tool_calls, &mut turn).await? {
+            match self.run_tool_batch(&tool_calls, turn).await? {
                 BatchOutcome::Continue => {}
                 BatchOutcome::Paused(checkpoint) => return Ok(TurnResult::Paused(*checkpoint)),
                 BatchOutcome::Stop(stop) => return self.finish_at_budget(stop, turn).await,
@@ -2810,11 +2834,11 @@ impl AgentExecutor {
     async fn finish_at_budget(
         &mut self,
         stop: BudgetStop,
-        mut turn: TurnState,
+        turn: &mut TurnState,
     ) -> Result<TurnResult, KernelError> {
         let fallback = self.budget_stop_text(stop);
         let summary = if self.summarize_on_budget_stop && !self.cancel_token.is_cancelled() {
-            self.forced_summary(stop, &mut turn).await
+            self.forced_summary(stop, turn).await
         } else {
             None
         };
