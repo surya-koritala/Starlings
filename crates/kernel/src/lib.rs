@@ -5905,6 +5905,63 @@ impl AgentKernelImpl {
         executor.compact_now(focus).await
     }
 
+    /// How full `agent_id`'s context is, from its executor: `None` before
+    /// its first turn of this process and while a turn holds the executor.
+    pub fn context_usage(&self, agent_id: AgentId) -> Option<crate::execution::ContextUsage> {
+        let executor = self.executors.get(&agent_id)?.value().clone();
+        let executor = executor.try_lock().ok()?;
+        Some(executor.context_usage())
+    }
+
+    /// Serve `agent_id`'s later turns from the registered provider
+    /// `provider`, between turns. The agent's executor is rebuilt on its next
+    /// turn from the persisted conversation, so the history, budgets and
+    /// settings carry over while the model changes. Nothing is widened: the
+    /// provider must already be registered and its tool policy must admit
+    /// the agent's tools. The change lasts for this process.
+    pub async fn switch_agent_provider(
+        &self,
+        agent_id: AgentId,
+        provider: &str,
+    ) -> Result<(), KernelError> {
+        let lifecycle_lock = self.lifecycle_lock(agent_id);
+        let _lifecycle = lifecycle_lock.lock().await;
+        let mut config = self
+            .agent_manager
+            .get_agent_config(agent_id)
+            .ok_or(AgentError::NotFound(agent_id))?;
+        if !self
+            .connector
+            .list_providers()
+            .iter()
+            .any(|info| info.id == provider)
+        {
+            return Err(KernelError::Connector(ConnectorError::ProviderUnavailable(
+                format!("{provider} is not registered"),
+            )));
+        }
+        let provider_id: ProviderId = provider.to_string();
+        let tools = self
+            .tool_registry
+            .definitions_for_agent(&self.syscall_gate, agent_id);
+        self.connector
+            .validate_primary_tool_policy(&provider_id, &tools)
+            .map_err(KernelError::Connector)?;
+        if let Some(executor) = self
+            .executors
+            .get(&agent_id)
+            .map(|entry| entry.value().clone())
+        {
+            let _idle = executor.try_lock().map_err(|_| {
+                KernelError::Policy("a turn is running; switch models after it ends".into())
+            })?;
+            self.executors.remove(&agent_id);
+        }
+        config.llm_provider = provider_id;
+        self.agent_manager.update_agent_config(agent_id, config);
+        Ok(())
+    }
+
     /// Content-free durable and live context-pressure usage for one agent.
     pub fn context_pressure_stats(
         &self,

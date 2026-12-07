@@ -801,6 +801,18 @@ impl ProjectInstructions {
     }
 }
 
+/// How full an agent's context is (see [`AgentExecutor::context_usage`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextUsage {
+    /// Prompt tokens of the latest model request, as the provider reported
+    /// them; 0 before the first request.
+    pub prompt_tokens: u32,
+    /// Tokens at which older messages are paged out; 0 when unbounded.
+    pub budget_tokens: u32,
+    /// The model's whole context window, when known.
+    pub context_window: Option<u32>,
+}
+
 impl UsageTelemetry {
     fn record(&mut self, call: &ProviderCall) {
         let tier_counter = match call.tool_tier {
@@ -877,6 +889,9 @@ pub struct AgentExecutor {
     /// Max active-context tokens; older non-system messages are paged out (via
     /// the context pager) when exceeded. 0 = disabled (no token bound).
     context_budget_tokens: u32,
+    /// Prompt tokens the provider reported for the latest request (0 before
+    /// the first), for the client's context read-out.
+    last_prompt_tokens: std::sync::atomic::AtomicU32,
     /// Maximum cumulative tool calls in one logical turn. Unlike the cgroup
     /// slot limit, this is not a concurrency control: it counts calls across
     /// response batches and LLM rounds, and is carried by checkpoints. 0 means
@@ -1046,6 +1061,7 @@ impl AgentExecutor {
             rate_limiter: None,
             context_admission: None,
             context_budget_tokens: 0,
+            last_prompt_tokens: std::sync::atomic::AtomicU32::new(0),
             max_tool_calls_per_turn: 0,
             max_output_tokens_per_request: 0,
             provider_request_timeout: None,
@@ -1231,6 +1247,21 @@ impl AgentExecutor {
     /// disables it (unbounded — prior behavior).
     pub fn set_context_budget(&mut self, max_tokens: u32) {
         self.context_budget_tokens = max_tokens;
+    }
+
+    /// How full the context is: the provider-reported prompt of the latest
+    /// request against the compaction budget and the model's window.
+    pub fn context_usage(&self) -> ContextUsage {
+        ContextUsage {
+            prompt_tokens: self
+                .last_prompt_tokens
+                .load(std::sync::atomic::Ordering::Relaxed),
+            budget_tokens: self.context_budget_tokens,
+            context_window: self
+                .session
+                .model_info()
+                .and_then(|info| info.context_window),
+        }
     }
 
     /// Set the cumulative tool-call ceiling for each logical user turn.
@@ -2719,6 +2750,12 @@ impl AgentExecutor {
         turn: &mut TurnState,
     ) -> crate::connector::LlmResponse {
         turn.usage.record(&call);
+        if call.usage.input_tokens > 0 {
+            self.last_prompt_tokens.store(
+                call.usage.input_tokens,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         turn.total_tokens = turn.total_tokens.saturating_add(call.usage.total());
         // Price this response against the agent's provider and accrue spend.
         if let Some(ref budget) = self.budget_enforcer {
