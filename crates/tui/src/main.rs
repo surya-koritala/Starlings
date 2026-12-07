@@ -127,8 +127,10 @@ fn run(
         terminal.draw(|f| ui(f, app))?;
 
         let conversation_active = app.conversation.as_ref().is_some_and(|view| view.in_turn());
+        // Streamed items wait for this poll to end before they are drawn:
+        // keep it to one frame while a turn runs.
         let poll_interval = if app.has_active_message_stream() || conversation_active {
-            Duration::from_millis(50)
+            Duration::from_millis(16)
         } else {
             Duration::from_millis(500)
         };
