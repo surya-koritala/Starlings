@@ -31,14 +31,33 @@ fn number(text: Option<&String>) -> u64 {
     text.and_then(|text| text.parse().ok()).unwrap_or(0)
 }
 
-fn sleep_command(seconds: u64) -> Command {
-    let mut command = Command::new(std::env::current_exe().expect("own path"));
-    command
-        .args(["sleep", &seconds.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
+/// Start `sleep SECONDS`, configured by `configure`. The child gets null
+/// standard streams; where the null device cannot be opened it inherits this
+/// process's instead. On failure, every attempt's error.
+fn spawn_sleeper(
+    seconds: u64,
+    configure: impl Fn(&mut Command),
+) -> Result<std::process::Child, Vec<String>> {
+    let mut errors = Vec::new();
+    for null in [true, false] {
+        let mut command = Command::new(std::env::current_exe().expect("own path"));
+        command.args(["sleep", &seconds.to_string()]);
+        if null {
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        }
+        configure(&mut command);
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) => errors.push(format!(
+                "{} streams: {error}",
+                if null { "null" } else { "inherited" }
+            )),
+        }
+    }
+    Err(errors)
 }
 
 /// Start a child that tries hard to outlive the command: its own session
@@ -48,16 +67,20 @@ fn detach() -> Value {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let mut command = sleep_command(300);
-        // SAFETY: setsid is async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let child = command.spawn().map(|child| child.id());
-        json!({"detached": child.ok().into_iter().collect::<Vec<_>>(), "escaped": []})
+        let child = spawn_sleeper(300, |command| {
+            // SAFETY: setsid is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        });
+        json!({
+            "detached": child.as_ref().ok().map(std::process::Child::id).into_iter().collect::<Vec<_>>(),
+            "escaped": [],
+            "spawn_errors": child.err(),
+        })
     }
     #[cfg(windows)]
     {
@@ -65,18 +88,17 @@ fn detach() -> Value {
         use windows_sys::Win32::System::Threading::{
             CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
         };
-        let escaped = sleep_command(300)
-            .creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS)
-            .spawn()
-            .map(|child| child.id());
-        let detached = sleep_command(300)
-            .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
-            .spawn()
-            .map(|child| child.id());
+        let escaped = spawn_sleeper(300, |command| {
+            command.creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS);
+        });
+        let detached = spawn_sleeper(300, |command| {
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        });
         json!({
-            "detached": detached.ok().into_iter().collect::<Vec<_>>(),
-            "escaped": escaped.as_ref().ok().into_iter().collect::<Vec<_>>(),
-            "breakaway_error": escaped.err().map(|error| error.to_string()),
+            "detached": detached.as_ref().ok().map(std::process::Child::id).into_iter().collect::<Vec<_>>(),
+            "escaped": escaped.as_ref().ok().map(std::process::Child::id).into_iter().collect::<Vec<_>>(),
+            "breakaway_error": escaped.err().map(|errors| errors.join("; ")),
+            "spawn_errors": detached.err(),
         })
     }
 }
@@ -224,6 +246,7 @@ mod windows {
                 "app_container": is_container,
                 "sid": sid,
                 "capabilities": capability_count,
+                "null_device": std::fs::File::open("NUL").err().map(|error| error.to_string()),
             })
         }
     }
@@ -364,10 +387,10 @@ fn main() {
             let mut children = Vec::new();
             let mut error = None;
             for _ in 0..number(first) {
-                match sleep_command(30).spawn() {
+                match spawn_sleeper(30, |_| {}) {
                     Ok(child) => children.push(child),
-                    Err(failure) => {
-                        error = Some(failure.to_string());
+                    Err(failures) => {
+                        error = Some(failures.join("; "));
                         break;
                     }
                 }

@@ -705,6 +705,17 @@ async fn protected_workspace_paths_are_read_only() {
         probe: install_probe(&workspace),
         workspace,
     };
+    let access = |path: &str| -> String {
+        if cfg!(windows) {
+            std::process::Command::new("icacls")
+                .arg(agent.workspace.join(path))
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
     for attempt in [
         vec!["append", ".git/config"],
         vec!["write", ".git/hooks/pre-commit"],
@@ -714,7 +725,13 @@ async fn protected_workspace_paths_are_read_only() {
         vec!["write", ".env"],
     ] {
         let report = agent.probe(&attempt).await;
-        assert_eq!(report["ok"], false, "{attempt:?} must fail: {report}");
+        assert_eq!(
+            report["ok"],
+            false,
+            "{attempt:?} must fail: {report}\n{}\n{}",
+            access(".git"),
+            access(".git/config")
+        );
     }
     assert_eq!(
         std::fs::read_to_string(agent.workspace.join(".git/config")).unwrap(),
@@ -891,6 +908,7 @@ async fn each_sandbox_has_its_own_appcontainer_without_capabilities() {
     let second = Agent::new(&manager, &scratch, "second");
     let one = first.probe(&["identity"]).await;
     let two = second.probe(&["identity"]).await;
+    println!("identity inside the AppContainer: {one}");
     for identity in [&one, &two] {
         assert_eq!(identity["app_container"], true, "{identity}");
         assert_eq!(identity["capabilities"], 0, "{identity}");
