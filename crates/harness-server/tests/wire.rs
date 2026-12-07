@@ -1529,6 +1529,13 @@ async fn a_plan_is_revised_approved_and_executed_by_the_server_hosted_orchestrat
         .iter()
         .any(|item| matches!(item, TurnItem::SubagentFinished { step_id, .. } if step_id == "s2")));
     assert!(!outcome.content.is_empty());
+    // Usage counts every agent the run drove, split into prompt and output.
+    let usage = outcome.usage;
+    assert!(
+        usage.input_tokens > 0 && usage.output_tokens > 0 && usage.llm_requests > 2,
+        "{usage:?}"
+    );
+    assert!(usage.total_tokens >= usage.input_tokens, "{usage:?}");
     // The verification of the done-contract is carried over the wire.
     let verdicts: Vec<&str> = items
         .iter()
