@@ -327,10 +327,16 @@ async fn the_plan_prompt_lists_only_tools_the_agent_is_offered() {
     for tool in ["ask_user", "ask_parent", "spawn_agent"] {
         assert!(!listed.contains(&tool), "{tool} in {listed:?}");
     }
-    // Exactly what the executor offers the agent, minus those calls.
+    // Exactly what the executor offers the agent while a step's calls can
+    // be approved, minus those calls.
+    let attended = kernel::tools::TurnAttendance {
+        user: true,
+        supervisor: true,
+        approvals: true,
+    };
     let offered: Vec<String> = rig
         .kernel
-        .agent_offered_tool_names(rig.agent)
+        .agent_tool_names_for(rig.agent, attended)
         .await
         .unwrap()
         .into_iter()

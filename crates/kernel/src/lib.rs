@@ -6813,13 +6813,30 @@ impl AgentKernelImpl {
         Ok(())
     }
 
-    /// Names of the tools `agent_id`'s model would be offered: the same
-    /// filter the executor applies before every turn (registered, offered by
-    /// default, visible in the agent's namespace, not statically denied, and
-    /// usable by whoever is attached to its turns).
+    /// Names of the tools `agent_id`'s model would be offered in its next
+    /// turn: the same filter the executor applies before every turn
+    /// (registered, offered by default, visible in the agent's namespace, not
+    /// statically denied, and usable by whoever is attached to its turns).
     pub async fn agent_offered_tool_names(
         &self,
         agent_id: AgentId,
+    ) -> Result<Vec<String>, KernelError> {
+        let interaction = self.agent_interaction(agent_id);
+        let attendance = crate::tools::TurnAttendance {
+            user: self.user_interactive() || interaction.user_questions,
+            supervisor: self.is_supervised(agent_id),
+            approvals: interaction.tool_approvals || self.dry_run(agent_id),
+        };
+        self.agent_tool_names_for(agent_id, attendance).await
+    }
+
+    /// Names of the tools `agent_id`'s model would be offered in a turn
+    /// attended as `attendance` (see
+    /// [`agent_offered_tool_names`](Self::agent_offered_tool_names)).
+    pub async fn agent_tool_names_for(
+        &self,
+        agent_id: AgentId,
+        attendance: crate::tools::TurnAttendance,
     ) -> Result<Vec<String>, KernelError> {
         if self.agent_manager.get_agent_provider(agent_id).is_none() {
             return Err(AgentError::NotFound(agent_id).into());
@@ -6828,12 +6845,6 @@ impl AgentKernelImpl {
             .tool_registry
             .offered_definitions_for_agent(&self.syscall_gate, agent_id)
             .await;
-        let interaction = self.agent_interaction(agent_id);
-        let attendance = crate::tools::TurnAttendance {
-            user: self.user_interactive() || interaction.user_questions,
-            supervisor: self.is_supervised(agent_id),
-            approvals: interaction.tool_approvals || self.dry_run(agent_id),
-        };
         self.tool_registry
             .retain_usable(&self.syscall_gate, agent_id, attendance, &mut tools);
         let mut names: Vec<String> = tools

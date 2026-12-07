@@ -1241,6 +1241,15 @@ async fn tools_that_cannot_succeed_are_not_offered() {
     ] {
         assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
     }
+    // run_command needs an approval: offered only where one can be given.
+    assert!(!offered(open).await.contains(&"run_command".to_string()));
+    kernel.set_agent_interaction(
+        open,
+        kernel::conversation::AgentInteraction {
+            tool_approvals: true,
+            ..Default::default()
+        },
+    );
     let names = offered(open).await;
     for tool in ["run_command", "git_status", "git_diff", "web_fetch"] {
         assert!(names.contains(&tool.to_string()), "{tool} not in {names:?}");
