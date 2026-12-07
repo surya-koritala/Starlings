@@ -9,6 +9,7 @@
 //!   starlings -c "..." --output json # Newline-delimited JSON events (docs/HEADLESS.md)
 //!   echo "text" | starlings "prompt" # Pipe mode
 //!   starlings acp                    # Agent Client Protocol agent on stdio
+//!   starlings mcp add|list|test|...  # Manage MCP servers (docs/MCP.md)
 //!
 //! Every prompt is a turn on the in-process conversation hub
 //! (`harness_server::ConversationHub`), the same runtime `starlings-server`
@@ -35,6 +36,7 @@ use tokio::sync::Notify;
 
 mod flock_cmd;
 mod logging;
+mod mcp_cmd;
 mod models_cmd;
 mod policy_cmd;
 /// Canonical `starlings` usage text, mirroring the module documentation above.
@@ -51,6 +53,8 @@ USAGE:
   starlings --dry-run -c \"...\"       Plan only: read-only tools run, no changing tool executes
   starlings policy <ARGS...>         Validate or dry-run a policy document (offline)
   starlings models [--json]          List the provider's models and capabilities
+  starlings mcp <COMMAND>            Add, list, test, sign in to and remove MCP servers
+                                     (starlings mcp help, docs/MCP.md)
   starlings flock run [OPTIONS] TASK...  A lead writes a skill per task family; followers
                                      run it (starlings flock --help, docs/FLOCK.md)
 
@@ -203,6 +207,31 @@ async fn handle_slash(
             }
             true
         }
+        "/mcp" => {
+            let statuses = kernel.mcp().status().await;
+            if statuses.is_empty() {
+                println!("\x1b[90mNo MCP servers. Add one with `starlings mcp add` (docs/MCP.md).\x1b[0m");
+            }
+            for status in statuses {
+                let state = if status.running {
+                    "running"
+                } else if status.on_demand {
+                    "starts on first call"
+                } else {
+                    "stopped"
+                };
+                println!(
+                    "\x1b[90m{}  {state}  {} tools{}\x1b[0m",
+                    status.name,
+                    status.tools.len(),
+                    status
+                        .last_error
+                        .map(|error| format!("  error: {error}"))
+                        .unwrap_or_default()
+                );
+            }
+            true
+        }
         "/receipt" => {
             print!(
                 "\x1b[90m{}\x1b[0m",
@@ -233,6 +262,9 @@ async fn handle_slash(
             println!("  /id          Show the conversation ID (resume with --conversation)");
             println!("  /history     List saved conversations");
             println!("  /usage       Show token usage and cost");
+            println!(
+                "  /mcp         Show MCP servers and their tools (manage with `starlings mcp`)"
+            );
             println!("  /receipt [ID]");
             println!(
                 "               Show the signed receipt of the latest turn (or ID), with its sub-agents'"
@@ -355,6 +387,10 @@ async fn main() {
     if argv.get(1).map(String::as_str) == Some("models") {
         std::process::exit(models_cmd::run(&argv).await);
     }
+    // `mcp` edits the configuration and talks to servers; no kernel is booted.
+    if argv.get(1).map(String::as_str) == Some("mcp") {
+        std::process::exit(mcp_cmd::run(&argv).await);
+    }
     // `flock` takes its own options and boots its own kernel.
     if argv.get(1).map(String::as_str) == Some("flock") {
         logging::init_logging_to_stderr();
@@ -429,6 +465,10 @@ async fn main() {
     let _runtime = kernel.start_runtime();
     // MCP servers from `[mcp]`: stdio servers start only in the process
     // sandbox. One that cannot start is reported and its tools are absent.
+    // Servers with a cached tool list start at their first call.
+    kernel
+        .mcp()
+        .set_secret_store(starlings_cli::mcp::secret_store(&config.data_dir));
     for status in kernel.connect_mcp_servers().await {
         if let Some(error) = &status.last_error {
             eprintln!(

@@ -14,6 +14,9 @@ pub mod acp;
 pub mod cluster;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
+/// MCP servers from the operator's side: credentials, configuration edits
+/// and the `mcpServers` import.
+pub mod mcp;
 /// Model and capability listing for the configured provider.
 pub mod models;
 /// Terminal front end for the orchestrator (`--orchestrate`).
