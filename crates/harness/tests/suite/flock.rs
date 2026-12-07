@@ -680,6 +680,39 @@ async fn failing_runs_refine_the_skill_and_refinement_that_does_not_recover_reti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_refinement_failing_runs_keep_the_first_version() {
+    let setup = setup(Duration::ZERO).await;
+    *setup.behaviour.content.lock().unwrap() = "goodbye".into();
+    let rules = ScoreRules {
+        min_runs: 2,
+        max_refinements: 1,
+        ..ScoreRules::default()
+    };
+    let report = setup
+        .run(
+            FlockConfig {
+                rules,
+                refine: false,
+                ..config(5)
+            },
+            &[
+                "Write a greeting note for alice",
+                "Write a greeting note for bob",
+                "Write a greeting note for carol",
+                "Write a greeting note for dave",
+            ],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(events(&report), ["opened greetings", "written 1.0.0"]);
+    assert_eq!(report.runs.len(), 4);
+    assert!(report
+        .runs
+        .iter()
+        .all(|run| !run.passed && run.version == "1.0.0"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deviating_runs_that_pass_more_often_trigger_a_refinement() {
     let setup = setup(Duration::ZERO).await;
     setup.behaviour.deviate.store(true, Ordering::SeqCst);

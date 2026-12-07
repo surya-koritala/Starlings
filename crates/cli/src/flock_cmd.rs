@@ -38,6 +38,11 @@ OPTIONS:
   --follower-provider P      Provider of the followers (default: [provider])
   --follower-model M         Model the followers' provider serves
   --follower-base-url URL    Endpoint of the followers' provider
+  --run-check-commands       Let the verifier run the skill's command and test
+                             done-checks (also needs [orchestrator.verifier]
+                             allow_commands)
+  --no-refine                Keep each skill's first version: no refinement
+                             or retirement from scores
   --json                     Print the report as JSON
   -h, --help                 Print this help
 
@@ -53,6 +58,8 @@ struct Args {
     passes: Option<u32>,
     lead: Role,
     follower: Role,
+    run_check_commands: bool,
+    no_refine: bool,
     json: bool,
 }
 
@@ -105,6 +112,8 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "--follower-provider" => parsed.follower.provider = Some(value()?),
             "--follower-model" => parsed.follower.model = Some(value()?),
             "--follower-base-url" => parsed.follower.base_url = Some(value()?),
+            "--run-check-commands" => parsed.run_check_commands = true,
+            "--no-refine" => parsed.no_refine = true,
             "--json" => parsed.json = true,
             "--help" | "-h" => return Ok(None),
             "--" => {
@@ -303,6 +312,8 @@ async fn execute(parsed: Args) -> Result<FlockReport, String> {
             follower_provider: Some(follower_provider),
             required_passes: parsed.passes.unwrap_or(defaults.required_passes),
             max_parallel: parsed.followers.unwrap_or(defaults.max_parallel),
+            run_check_commands: parsed.run_check_commands,
+            refine: !parsed.no_refine,
             harness,
             ..defaults
         },
@@ -342,7 +353,7 @@ mod tests {
     #[test]
     fn run_arguments_parse() {
         let parsed = parse(&argv(
-            "flock run --family-hint notes --followers 3 --passes 2 --lead-provider anthropic --lead-model m1 --follower-provider openai-compatible --follower-base-url http://gpu:8000/v1 --follower-model qwen --json first -- --second",
+            "flock run --family-hint notes --followers 3 --passes 2 --lead-provider anthropic --lead-model m1 --follower-provider openai-compatible --follower-base-url http://gpu:8000/v1 --follower-model qwen --run-check-commands --no-refine --json first -- --second",
         ))
         .unwrap()
         .unwrap();
@@ -359,7 +370,7 @@ mod tests {
                 base_url: Some("http://gpu:8000/v1".into()),
             }
         );
-        assert!(parsed.json);
+        assert!(parsed.json && parsed.run_check_commands && parsed.no_refine);
     }
 
     #[test]

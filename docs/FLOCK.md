@@ -60,8 +60,9 @@ task ──▶ route ──┬── family has a usable skill ──▶ followe
    verification record naming the skill's digest and done-checks.
 5. **Evidence.** One record per run: family, skill and version, task, the
    follower's provider and model (from its receipt), each check's result,
-   tokens, tool calls, tools used, denied calls, deviations, changed files,
-   receipt ids and the verification record id. The record is kept in the
+   tokens, tool calls, tools used, denied calls, deviations, changed files
+   and the changes themselves (an `apply_patch` envelope), the follower's
+   answer, receipt ids and the verification record id. The record is kept in the
    root agent's storage, and a one-line run result, sourced to the record, in
    the family's knowledge.
 6. **Score.** Per skill version, over its last `window` runs (default 10),
@@ -74,6 +75,8 @@ task ──▶ route ──┬── family has a usable skill ──▶ followe
    - **Retire** when a refinement would be needed after `max_refinements` (2).
      The family goes back to the lead, which writes the next version from
      scratch.
+   - With `refine` off (`--no-refine`) every version the lead wrote first is
+     kept, whatever its score.
 
 ## Skills a flock writes
 
@@ -135,8 +138,8 @@ or in `skill.toml` as `[done_checks.<id>]` tables. Kinds: `file_exists`,
 `command_succeeds` and `tests_pass` (`command`, `args`). Paths are relative to
 the workspace and may not contain `..`.
 
-Command checks run only when `run_check_commands` and the verifier's
-`allow_commands` are both on: each follower's run is then recorded as a plan
+Command checks run only when `run_check_commands` (`--run-check-commands`)
+and the verifier's `allow_commands` (`[orchestrator.verifier]`) are both on: each follower's run is then recorded as a plan
 (the skill digest and the task) approved by configuration, so the kernel can
 grant the verifier exactly those commands. Otherwise they are reported as not
 verified, and such a run is not a verified pass.
@@ -161,7 +164,9 @@ Each role's provider defaults to `[provider]`; `--lead-*` and `--follower-*`
 register another provider (or another model of the same one) under the ids
 `flock-lead` and `flock-follower`, with keys and endpoints read as in
 `docs/PROVIDERS.md`. Followers' changes stay in their private workspaces,
-which are removed when they finish; the report lists the files each changed.
+which are removed when they finish; each run in the report lists the files it
+changed, carries them as an `apply_patch` envelope the caller may apply, and
+has the follower's answer.
 
 From code (for example a benchmark rig):
 
