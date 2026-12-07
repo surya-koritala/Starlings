@@ -20,6 +20,7 @@ OpenAI, Anthropic and others. It does not run models itself.
 git clone https://github.com/surya-koritala/Starlings.git && cd Starlings
 cargo install --locked --path crates/cli           # Rust 1.97+
 starlings models                                   # check the model endpoint
+starlings                                          # chat in this directory
 starlings -c "summarize this project"              # one task
 starlings --orchestrate                            # research, plan, then wait for your approval
 ```

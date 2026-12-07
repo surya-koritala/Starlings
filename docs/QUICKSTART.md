@@ -228,7 +228,7 @@ starlings -c "summarize what this project does"
 
 | Command | What it does |
 |---|---|
-| `starlings` | Interactive session (`/help` lists its commands) |
+| `starlings` | Chat in the terminal (see below); `--plain` for the line REPL |
 | `starlings -c "..."` | One prompt, then exit |
 | `starlings --orchestrate` | Plan first: research runs, changes wait for your approval ([HARNESS.md](HARNESS.md)) |
 | `starlings --dry-run -c "..."` | Read-only tools run; changing tool calls are judged, not executed |
@@ -236,6 +236,40 @@ starlings -c "summarize what this project does"
 
 The agent works in the directory you start it in. State (conversations,
 checkpoints, audit records) is kept under `data_dir`.
+
+### The chat
+
+On a terminal, `starlings` opens a chat at the bottom of the screen. The
+agent's answer streams in as it is written, tool calls show while they run
+and then with the first lines of their result, and everything finished stays
+in the terminal's scrollback. The status line shows the model, how full the
+context is, the conversation's tokens and cost (`≈` marks an estimate from
+list prices when no pricing is configured), and what the agent is doing.
+
+| Key | What it does |
+|---|---|
+| Enter | Send. While the agent works, the line is added to the running turn; if the turn cannot take it, it is sent next |
+| Alt+Enter, Ctrl+J, `\` then Enter | New line; pasted text keeps its lines (a long paste shows as one placeholder) |
+| Esc, Ctrl+C | Stop the agent; Ctrl+C clears the input, and twice at an empty prompt exits |
+| `y` / `s` / `n` | At an approval: allow this call once, allow such calls for this session, deny (Esc denies too) |
+| Up, Down | Earlier input (kept between sessions), or move between lines |
+| Tab | Complete a command |
+
+| Command | What it does |
+|---|---|
+| `/model [NAME]` | Show the model and the provider's models, or move this conversation to NAME |
+| `/retry` | Take back the last exchange and ask it again |
+| `/undo`, `/rewind`, `/checkpoints` | Undo file changes, or rewind files and the conversation ([CHECKPOINTS.md](CHECKPOINTS.md)) |
+| `/compress [FOCUS]` | Summarise older messages now |
+| `/clear` | Start a new conversation |
+| `/resume [N\|ID]` | Pick a saved conversation to continue (`starlings --conversation ID` does the same at start) |
+| `/skills`, `/memory` | What applies to this conversation, and what the agent remembers |
+| `/cost`, `/status` | Tokens and cost per model; model, context, workspace and settings |
+| `/help` | Every command and key |
+
+The line REPL (`starlings --plain`, or when the input or output is not a
+terminal) has the same commands and streams the answer, one line of input at
+a time. While the chat runs, log lines go to `starlings.log` in `data_dir`.
 
 ## Troubleshooting
 

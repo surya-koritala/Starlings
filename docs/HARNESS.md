@@ -585,7 +585,7 @@ is asked again.
 - Interactive: batched questions are asked with the same rendering as
   `ask_user`; the report is printed, then `approve/changes/reject ›`. Type `a`,
   `c <what to change>` or `r`. A bare "yes" or "no" is refused as ambiguous.
-  `/resume` continues a run that stopped on an error.
+  `/continue` continues a run that stopped on an error.
 - `-c` or piped input is headless: questions are not asked (the brief records
   the assumption), and a plan that needs approval is printed and ends the run
   with **exit status 3**, nothing changed. `0` is finished, `1` is finished
