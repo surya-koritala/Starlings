@@ -648,8 +648,11 @@ fn resolve_program(program: &str, workspace: &Path) -> Result<Option<PathBuf>, S
     Ok(Some(application))
 }
 
-/// The command's environment: the system directories and a temporary
-/// directory of its own, nothing of the kernel's.
+/// The command's environment: the system directories, a temporary
+/// directory of its own, and the two profile locations Windows needs to
+/// start an AppContainer process (it redirects them into the container's
+/// folder; without them process creation fails with
+/// `ERROR_ENVVAR_NOT_FOUND`). Nothing else of the kernel's.
 fn environment(container: &AppContainer) -> Vec<u16> {
     let root = system_root();
     let temporary = container
@@ -657,14 +660,16 @@ fn environment(container: &AppContainer) -> Vec<u16> {
         .map(|folder| folder.join("Temp"))
         .filter(|folder| folder.is_dir())
         .unwrap_or_else(|| plain(&container.workspace));
-    let path = std::env::join_paths(search_path()).unwrap_or_default();
     let drive = root
         .to_str()
         .and_then(|text| text.get(..2))
         .unwrap_or("C:")
         .to_string();
-    let variables: [(&str, OsString); 7] = [
-        ("PATH", path),
+    let mut variables: Vec<(&str, OsString)> = vec![
+        (
+            "PATH",
+            std::env::join_paths(search_path()).unwrap_or_default(),
+        ),
         ("PATHEXT", ".COM;.EXE".into()),
         ("SystemDrive", drive.into()),
         ("SystemRoot", root.clone().into_os_string()),
@@ -672,6 +677,13 @@ fn environment(container: &AppContainer) -> Vec<u16> {
         ("TMP", temporary.into_os_string()),
         ("windir", root.into_os_string()),
     ];
+    for name in ["LOCALAPPDATA", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(name) {
+            variables.push((name, value));
+        }
+    }
+    // Windows expects the block sorted by name, ignoring case.
+    variables.sort_by_key(|(name, _)| name.to_ascii_uppercase());
     let mut block = Vec::new();
     for (name, value) in variables {
         block.extend(OsStr::new(name).encode_wide());

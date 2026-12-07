@@ -215,8 +215,10 @@ Details and the design decision are in
   would run through an implicit `cmd.exe`), arguments quoted for the standard
   command-line parser, exactly the three standard handles inherited (standard
   input is `NUL`), the workspace as working directory, and an environment of
-  `PATH`, `PATHEXT`, `SystemRoot`, `windir`, `SystemDrive`, and `TEMP`/`TMP` in
-  the AppContainer's own folder.
+  `PATH`, `PATHEXT`, `SystemRoot`, `windir`, `SystemDrive`, `TEMP`/`TMP` in
+  the AppContainer's own folder, and `LOCALAPPDATA`/`USERPROFILE` (Windows
+  needs them to start an AppContainer process and redirects them into the
+  container's folder).
 
 macOS and Windows refuse per-call escalations and network allow lists, and do
 not run hooks or MCP stdio servers; those remain Linux-only. Windows also
