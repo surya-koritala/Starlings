@@ -155,6 +155,9 @@ pub struct AppContainer {
     /// Protected entries this container may only read, with their original
     /// access lists (SDDL), restored when the container is deleted.
     protected: Mutex<Vec<(PathBuf, String)>>,
+    /// Host paths outside the workspace granted read access (a service's
+    /// program and read-only paths), revoked when the container is deleted.
+    granted: Mutex<Vec<PathBuf>>,
 }
 
 impl AppContainer {
@@ -205,6 +208,7 @@ impl AppContainer {
             sid,
             workspace,
             protected: Mutex::new(Vec::new()),
+            granted: Mutex::new(Vec::new()),
         };
         container.update_access(
             &container.workspace,
@@ -293,6 +297,29 @@ impl AppContainer {
             if status != ERROR_SUCCESS {
                 return Err(failed("changed", status));
             }
+        }
+        Ok(())
+    }
+
+    /// Let the container read and execute `path` (and, for a directory,
+    /// everything below it). Paths every AppContainer can already read (the
+    /// system and program directories) are left alone.
+    fn grant_read(&self, path: &Path) -> Result<(), String> {
+        let path = plain(
+            &std::fs::canonicalize(path)
+                .map_err(|error| format!("{} is not usable: {error}", path.display()))?,
+        );
+        if default_readable_roots().any(|root| path.starts_with(root)) {
+            return Ok(());
+        }
+        let inheritance = if path.is_dir() {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        };
+        self.update_access(&path, &[self.entry(GRANT_ACCESS, READ_RIGHTS, inheritance)])?;
+        if let Ok(mut granted) = self.granted.lock() {
+            granted.push(path);
         }
         Ok(())
     }
@@ -513,6 +540,13 @@ impl Drop for AppContainer {
             }
         }
         let revoke = [self.entry(REVOKE_ACCESS, 0, NO_INHERITANCE)];
+        if let Ok(granted) = self.granted.lock() {
+            for path in granted.iter().filter(|path| path.exists()) {
+                if let Err(error) = self.update_access(path, &revoke) {
+                    tracing::warn!("{error}");
+                }
+            }
+        }
         if self.workspace.exists() {
             let restored = self
                 .update_access(&self.workspace, &revoke)
@@ -587,6 +621,12 @@ struct Job(OwnedHandle);
 
 impl Job {
     fn create(limits: &ProcessLimits) -> Result<Self, String> {
+        Self::new(limits, true)
+    }
+
+    /// A job for `limits`; `cpu_time` adds the CPU-time backstop behind the
+    /// wall-clock timeout (not for a long-lived service).
+    fn new(limits: &ProcessLimits, cpu_time: bool) -> Result<Self, String> {
         // SAFETY: anonymous job with default security.
         let handle = unsafe { CreateJobObjectW(null(), null()) };
         if handle.is_null() {
@@ -601,8 +641,10 @@ impl Job {
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY
             | JOB_OBJECT_LIMIT_JOB_MEMORY
-            | JOB_OBJECT_LIMIT_JOB_TIME
             | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        if cpu_time {
+            extended.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
+        }
         extended.BasicLimitInformation.ActiveProcessLimit = limits.max_processes;
         // CPU time in 100 ns units: a backstop behind the wall-clock timeout.
         extended.BasicLimitInformation.PerJobUserTimeLimit =
@@ -744,6 +786,19 @@ fn push_argument(line: &mut String, argument: &str) {
     line.push('"');
 }
 
+/// Directories every AppContainer process may read: the Windows directory
+/// and the program directories.
+fn default_readable_roots() -> impl Iterator<Item = PathBuf> {
+    [Some(system_root())]
+        .into_iter()
+        .chain(
+            ["ProgramFiles", "ProgramFiles(x86)"]
+                .map(|variable| std::env::var_os(variable).map(PathBuf::from)),
+        )
+        .flatten()
+        .filter_map(|root| std::fs::canonicalize(root).ok().map(|root| plain(&root)))
+}
+
 fn command_line(application: &Path, arguments: &[String]) -> String {
     let mut line = format!("\"{}\"", application.display());
     for argument in arguments {
@@ -753,14 +808,22 @@ fn command_line(application: &Path, arguments: &[String]) -> String {
     line
 }
 
-/// The program's canonical path, `Ok(None)` when it does not exist.
-fn resolve_program(program: &str, workspace: &Path) -> Result<Option<PathBuf>, String> {
+/// The program's canonical path, `Ok(None)` when it does not exist. A bare
+/// name is searched in the system directories, then in the directories of
+/// `granted`; the program must lie in the workspace, a system or program
+/// directory, or `granted`.
+fn resolve_program(
+    program: &str,
+    workspace: &Path,
+    granted: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
     let given = Path::new(program);
     let bases: Vec<PathBuf> = if given.is_absolute() || program.contains(['\\', '/']) {
         vec![workspace.join(given)]
     } else {
         search_path()
             .into_iter()
+            .chain(granted.iter().filter(|path| path.is_dir()).cloned())
             .map(|directory| directory.join(given))
             .collect()
     };
@@ -795,14 +858,10 @@ fn resolve_program(program: &str, workspace: &Path) -> Result<Option<PathBuf>, S
             "batch files run through an implicit cmd.exe; run cmd.exe with /c explicitly".into(),
         );
     }
-    let mut roots = [Some(workspace.to_path_buf()), Some(system_root())]
-        .into_iter()
-        .chain(
-            ["ProgramFiles", "ProgramFiles(x86)"]
-                .map(|variable| std::env::var_os(variable).map(PathBuf::from)),
-        )
-        .flatten()
-        .filter_map(|root| std::fs::canonicalize(root).ok().map(|root| plain(&root)));
+    let mut roots = std::iter::once(workspace.to_path_buf())
+        .chain(granted.iter().cloned())
+        .filter_map(|root| std::fs::canonicalize(root).ok().map(|root| plain(&root)))
+        .chain(default_readable_roots());
     if !roots.any(|root| application.starts_with(root)) {
         return Err(format!(
             "{} is outside the workspace and the system program directories",
@@ -816,8 +875,9 @@ fn resolve_program(program: &str, workspace: &Path) -> Result<Option<PathBuf>, S
 /// directory of its own, and the two profile locations Windows needs to
 /// start an AppContainer process (it redirects them into the container's
 /// folder; without them process creation fails with
-/// `ERROR_ENVVAR_NOT_FOUND`). Nothing else of the kernel's.
-fn environment(container: &AppContainer) -> Vec<u16> {
+/// `ERROR_ENVVAR_NOT_FOUND`), plus `extra` (a service's own variables).
+/// Nothing else of the kernel's.
+fn environment(container: &AppContainer, extra: &[(String, String)]) -> Vec<u16> {
     let root = system_root();
     let temporary = container
         .folder()
@@ -844,6 +904,14 @@ fn environment(container: &AppContainer) -> Vec<u16> {
     for name in ["LOCALAPPDATA", "USERPROFILE"] {
         if let Some(value) = std::env::var_os(name) {
             variables.push((name, value));
+        }
+    }
+    for (name, value) in extra {
+        if !variables
+            .iter()
+            .any(|(present, _)| present.eq_ignore_ascii_case(name))
+        {
+            variables.push((name, value.into()));
         }
     }
     // Windows expects the block sorted by name, ignoring case.
@@ -921,6 +989,15 @@ fn inheritable(handle: HANDLE) -> Result<HANDLE, String> {
     Ok(handle)
 }
 
+/// What one process start adds to a [`LaunchSpec`]: standard input (the
+/// null device when `None`), granted paths and extra variables.
+#[derive(Default)]
+struct Extras<'a> {
+    stdin: Option<std::io::PipeReader>,
+    granted: &'a [PathBuf],
+    environment: &'a [(String, String)],
+}
+
 /// Start the command suspended inside the AppContainer, place it in `job`,
 /// then let it run. Exactly the three standard handles are inherited.
 /// `Ok(None)` when the program does not exist.
@@ -929,21 +1006,27 @@ fn spawn(
     job: &Job,
     stdout: std::io::PipeWriter,
     stderr: std::io::PipeWriter,
+    extras: Extras<'_>,
 ) -> Result<Option<OwnedHandle>, String> {
     let workspace = plain(&spec.container.workspace);
-    let Some(application) = resolve_program(spec.program, &workspace)? else {
+    let Some(application) = resolve_program(spec.program, &workspace, extras.granted)? else {
         return Ok(None);
     };
     let application_name = wide(&application);
     let mut line = wide(command_line(&application, spec.arguments));
-    let environment = environment(spec.container);
+    let environment = environment(spec.container, extras.environment);
     let directory = wide(
         spec.working_dir
             .map_or_else(|| workspace.clone(), |directory| workspace.join(directory)),
     );
-    let null_device = std::fs::File::open("NUL").map_err(|error| error.to_string())?;
+    let input: OwnedHandle = match extras.stdin {
+        Some(pipe) => pipe.into(),
+        None => std::fs::File::open("NUL")
+            .map_err(|error| error.to_string())?
+            .into(),
+    };
     let handles = [
-        inheritable(null_device.as_raw_handle() as HANDLE)?,
+        inheritable(input.as_raw_handle() as HANDLE)?,
         inheritable(stdout.as_raw_handle() as HANDLE)?,
         inheritable(stderr.as_raw_handle() as HANDLE)?,
     ];
@@ -996,7 +1079,7 @@ fn spawn(
     };
     let error = std::io::Error::last_os_error();
     // The child has its own copies now.
-    drop((attributes, null_device, stdout, stderr));
+    drop((attributes, input, stdout, stderr));
     if created == 0 {
         return Err(format!("cannot execute {}: {error}", spec.program));
     }
@@ -1061,7 +1144,7 @@ pub async fn execute(spec: LaunchSpec<'_>) -> Result<serde_json::Value, String> 
     let pipe = || std::io::pipe().map_err(|error| format!("sandbox pipe: {error}"));
     let (stdout_read, stdout_write) = pipe()?;
     let (stderr_read, stderr_write) = pipe()?;
-    let Some(process) = spawn(&spec, &job, stdout_write, stderr_write)? else {
+    let Some(process) = spawn(&spec, &job, stdout_write, stderr_write, Extras::default())? else {
         return Ok(serde_json::json!({
             "stdout": "",
             "stderr": format!("starlings-sandbox: cannot execute {}: not found\n", spec.program),
@@ -1106,6 +1189,97 @@ pub async fn execute(spec: LaunchSpec<'_>) -> Result<serde_json::Value, String> 
     }))
 }
 
+/// What starts a long-lived server (an MCP server speaking over standard
+/// input and output) in its own AppContainer and job.
+pub struct ServiceSpec<'a> {
+    /// The server's private directory: the only place it may write.
+    pub workspace: &'a Path,
+    /// An absolute path, or a name found in the system directories or the
+    /// directories of `readonly_paths`.
+    pub program: &'a str,
+    /// Arguments, quoted for the standard Windows command-line parser.
+    pub arguments: &'a [String],
+    /// Memory and process bounds; the timeout and output caps do not apply.
+    pub limits: ProcessLimits,
+    /// Host paths the server may read and execute (granted to this
+    /// container only, revoked when it stops).
+    pub readonly_paths: &'a [PathBuf],
+    /// Variables added to the fixed environment.
+    pub environment: &'a [(String, String)],
+}
+
+/// A running service. Dropping it kills every process in its job, then
+/// revokes the container's grants and deletes its profile.
+pub struct Service {
+    // Field order is drop order: the processes go before their grants.
+    _job: Job,
+    _process: OwnedHandle,
+    _container: AppContainer,
+}
+
+/// Start a long-lived server in a fresh AppContainer without capabilities
+/// (no network) and a job without a CPU-time limit. Returns the service and
+/// the server's standard input, output and error.
+pub fn spawn_service(
+    spec: ServiceSpec<'_>,
+) -> Result<
+    (
+        Service,
+        std::io::PipeWriter,
+        std::io::PipeReader,
+        std::io::PipeReader,
+    ),
+    String,
+> {
+    let container = AppContainer::create(spec.workspace)?;
+    let mut granted: Vec<PathBuf> = spec.readonly_paths.to_vec();
+    if Path::new(spec.program).is_absolute() {
+        granted.push(PathBuf::from(spec.program));
+    }
+    for path in &granted {
+        container.grant_read(path)?;
+    }
+    let job = Job::new(&spec.limits, false)?;
+    let pipe = || std::io::pipe().map_err(|error| format!("sandbox pipe: {error}"));
+    let (stdin_read, stdin_write) = pipe()?;
+    let (stdout_read, stdout_write) = pipe()?;
+    let (stderr_read, stderr_write) = pipe()?;
+    let launch = LaunchSpec {
+        container: &container,
+        working_dir: None,
+        program: spec.program,
+        arguments: spec.arguments,
+        limits: spec.limits.clone(),
+    };
+    let process = spawn(
+        &launch,
+        &job,
+        stdout_write,
+        stderr_write,
+        Extras {
+            stdin: Some(stdin_read),
+            granted: &granted,
+            environment: spec.environment,
+        },
+    )?
+    .ok_or_else(|| {
+        format!(
+            "MCP server command {} was not found (give an absolute path, or a name in the system directories or in a read-only directory)",
+            spec.program
+        )
+    })?;
+    Ok((
+        Service {
+            _job: job,
+            _process: process,
+            _container: container,
+        },
+        stdin_write,
+        stdout_read,
+        stderr_read,
+    ))
+}
+
 fn self_test() -> Result<(), String> {
     let workspace = std::env::temp_dir().join(format!(
         "starlings-sandbox-{}",
@@ -1125,7 +1299,8 @@ fn self_test() -> Result<(), String> {
             arguments: &arguments,
             limits: ProcessLimits::default(),
         };
-        let process = spawn(&spec, &job, stdout, stderr)?.ok_or("cmd.exe was not found")?;
+        let process = spawn(&spec, &job, stdout, stderr, Extras::default())?
+            .ok_or("cmd.exe was not found")?;
         // SAFETY: a valid process handle.
         if unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, 30_000) }
             != WAIT_OBJECT_0

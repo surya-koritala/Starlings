@@ -498,7 +498,10 @@ pub use seatbelt::{availability, execute, reconcile_orphans, LaunchSpec};
 #[cfg(windows)]
 mod appcontainer;
 #[cfg(windows)]
-pub use appcontainer::{availability, execute, reconcile_orphans, AppContainer, LaunchSpec};
+pub use appcontainer::{
+    availability, execute, reconcile_orphans, spawn_service, AppContainer, LaunchSpec, Service,
+    ServiceSpec,
+};
 
 /// An executable helper: the configured path, then `variable`, then `name`
 /// next to the running executable (or one directory up, where Cargo places

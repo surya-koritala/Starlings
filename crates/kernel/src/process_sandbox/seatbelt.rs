@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 /// File name of the supervisor executable.
 pub const SUPERVISOR_NAME: &str = "starlings-sandbox-supervisor";
+/// `PATH` inside the sandbox.
+pub const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 /// Stands for the supervisor's own executable path in a rendered profile.
 /// The supervisor replaces it with the path the kernel reports for itself,
 /// which is the path `process-path` is matched against, even when the
@@ -94,6 +96,9 @@ pub struct Profile<'a> {
     /// running supervisor (by the path it reports for itself) is the only
     /// process allowed to list and signal the sandbox's members.
     pub supervisor: &'a Path,
+    /// A loopback port (the kernel's egress proxy) the command may connect
+    /// to. `None`: no network use at all.
+    pub proxy_port: Option<u16>,
 }
 
 /// An SBPL string literal for `path`. Paths with control characters are
@@ -143,6 +148,10 @@ impl Profile<'_> {
             .map(|name| format!("(sysctl-name \"{name}\")"))
             .collect::<Vec<_>>()
             .join(" ");
+        let proxy = self
+            .proxy_port
+            .map(|port| format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"))
+            .unwrap_or_default();
         Ok([
             "(version 1)".to_string(),
             "(deny default)".to_string(),
@@ -174,13 +183,15 @@ impl Profile<'_> {
             ),
         ]
         .join("\n")
-            + "\n")
+            + "\n"
+            + &proxy)
     }
 }
 
 #[cfg(target_os = "macos")]
 pub use launcher::{
-    availability, execute, reconcile_orphans, self_test, supervisor_main, LaunchSpec,
+    availability, execute, reconcile_orphans, self_test, spawn_service, supervisor_main,
+    LaunchSpec, Service, ServiceSpec,
 };
 
 #[cfg(target_os = "macos")]
@@ -198,18 +209,21 @@ mod launcher {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use super::{Profile, SUPERVISOR_NAME};
+    use super::{Profile, SANDBOX_PATH, SUPERVISOR_NAME};
     use crate::process_sandbox::{ProcessLimits, ProcessSandboxSettings};
     use crate::sandbox::PrivateDirectory;
 
-    const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
     /// The supervisor writes its one-line report here.
     const STATUS_FD: RawFd = 3;
+    /// A service's control pipe: its standard input is the server's.
+    const CONTROL_FD: RawFd = 4;
     /// How long stopping a sandbox (or the self-test) may take.
     const STOP_DEADLINE: Duration = Duration::from_secs(15);
     /// How often the supervisor checks the command, its limits and the
     /// control pipe.
     const POLL_INTERVAL: Duration = Duration::from_millis(25);
+    /// The same for a long-lived service, which is not waited on.
+    const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(250);
     /// `PROC_UID_ONLY` from `<sys/proc_info.h>`.
     const PROC_UID_ONLY: u32 = 4;
 
@@ -372,11 +386,11 @@ mod launcher {
     }
 
     /// Whether the kernel asked the supervisor to stop: `SIGTERM`, or the
-    /// control pipe (standard input) closed or written to. Waits at most
-    /// `wait` for the pipe.
-    fn stop_requested(wait: Duration) -> bool {
+    /// control pipe (`control`: standard input, or a service's descriptor 4)
+    /// closed or written to. Waits at most `wait` for the pipe.
+    fn stop_requested(control: RawFd, wait: Duration) -> bool {
         let mut control = libc::pollfd {
-            fd: 0,
+            fd: control,
             events: libc::POLLIN,
             revents: 0,
         };
@@ -390,6 +404,8 @@ mod launcher {
         Run {
             max_processes: usize,
             max_memory: u64,
+            /// 0, or [`CONTROL_FD`] for a service.
+            control: RawFd,
             program: Vec<OsString>,
         },
     }
@@ -399,6 +415,7 @@ mod launcher {
         let mut self_test = None;
         let mut max_processes = crate::process_sandbox::DEFAULT_MAX_PROCESSES as usize;
         let mut max_memory = 0;
+        let mut control = 0;
         let mut program = Vec::new();
         let number = |value: OsString| {
             value
@@ -419,6 +436,7 @@ mod launcher {
                 Some("--self-test") => self_test = Some(PathBuf::from(value)),
                 Some("--max-processes") => max_processes = number(value)? as usize,
                 Some("--max-memory") => max_memory = number(value)?,
+                Some("--control-fd") if value == "4" => control = CONTROL_FD,
                 _ => return Err(format!("unexpected argument {argument:?}")),
             }
         }
@@ -432,6 +450,7 @@ mod launcher {
             None => Mode::Run {
                 max_processes,
                 max_memory,
+                control,
                 program,
             },
         };
@@ -465,9 +484,21 @@ mod launcher {
     /// Run the command, enforce the limits, and empty the sandbox when the
     /// command exits, a limit is crossed, or the kernel asks to stop.
     /// Returns the report line.
-    fn supervise(max_processes: usize, max_memory: u64, program: &[OsString]) -> String {
+    fn supervise(
+        max_processes: usize,
+        max_memory: u64,
+        control: RawFd,
+        program: &[OsString],
+    ) -> String {
+        // A service keeps the standard input it was given: it is the
+        // server's request stream.
+        let (stdin, interval) = if control == 0 {
+            (Stdio::null(), POLL_INTERVAL)
+        } else {
+            (Stdio::inherit(), SERVICE_POLL_INTERVAL)
+        };
         let mut command = std::process::Command::new(&program[0]);
-        command.args(&program[1..]).stdin(Stdio::null());
+        command.args(&program[1..]).stdin(stdin);
         // SAFETY: setsid is async-signal-safe. A new session keeps the
         // command off any terminal the kernel may have.
         unsafe {
@@ -489,7 +520,7 @@ mod launcher {
             }
         };
         let outcome = loop {
-            if stop_requested(POLL_INTERVAL) {
+            if stop_requested(control, interval) {
                 break "stopped".to_string();
             }
             match child.try_wait() {
@@ -577,13 +608,23 @@ mod launcher {
         }
         // SAFETY: descriptor 3 is open (checked above) and owned from here on.
         let mut status = unsafe { File::from_raw_fd(STATUS_FD) };
+        let parsed = parse(std::env::args_os().skip(1));
+        let control = match &parsed {
+            Ok((_, Mode::Run { control, .. })) if *control == CONTROL_FD => Some(CONTROL_FD),
+            _ => None,
+        };
         // Nothing but the standard streams and the status pipe may reach the
-        // command.
-        for descriptor in STATUS_FD + 1..1024 {
+        // command; a service's control pipe stays with the supervisor.
+        for descriptor in (STATUS_FD + 1..1024).filter(|descriptor| Some(*descriptor) != control) {
             // SAFETY: closing a descriptor this process does not use.
             unsafe { libc::close(descriptor) };
         }
-        let report = match parse(std::env::args_os().skip(1)) {
+        if let Some(descriptor) = control {
+            // SAFETY: fcntl on a descriptor number; a missing one makes the
+            // first poll report it and the sandbox stops.
+            unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        let report = match parsed {
             Err(error) => format!("failed {error}"),
             Ok((profile, mode)) => {
                 // A hang-up (an orphaned, stopped process group gets one) or
@@ -605,8 +646,9 @@ mod launcher {
                         Mode::Run {
                             max_processes,
                             max_memory,
+                            control,
                             program,
-                        } => supervise(max_processes, max_memory, &program),
+                        } => supervise(max_processes, max_memory, control, &program),
                     },
                 }
             }
@@ -667,7 +709,8 @@ mod launcher {
 
     /// The supervisor command, before the mode arguments: fixed environment,
     /// the workspace as working directory, its own process group, the
-    /// status pipe on descriptor 3, and kernel-enforced per-process limits.
+    /// status pipe on descriptor 3 (and a service's control pipe on 4), and
+    /// kernel-enforced per-process limits.
     fn supervisor_command(
         supervisor: &Path,
         profile: &str,
@@ -675,6 +718,7 @@ mod launcher {
         temporary: &Path,
         limits: &ProcessLimits,
         status: RawFd,
+        control: Option<RawFd>,
     ) -> std::process::Command {
         // RLIMIT_NPROC counts every process of the user, so it is only a
         // fork-bomb backstop above what is running now; the supervisor
@@ -704,6 +748,11 @@ mod launcher {
             command.pre_exec(move || {
                 if libc::dup2(status, STATUS_FD) < 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if let Some(control) = control {
+                    if libc::dup2(control, CONTROL_FD) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 set_limit(libc::RLIMIT_NOFILE, 1024)?;
                 set_limit(libc::RLIMIT_CORE, 0)?;
@@ -761,6 +810,7 @@ mod launcher {
             protected: &[],
             readonly: &[],
             supervisor,
+            proxy_port: None,
         }
         .render()?;
         let (mut status, status_write) = status_pipe()?;
@@ -771,6 +821,7 @@ mod launcher {
             &temporary,
             &ProcessLimits::default(),
             status_write.as_raw_fd(),
+            None,
         )
         .arg("--self-test")
         .arg(&outside)
@@ -938,6 +989,7 @@ mod launcher {
             protected: &protected,
             readonly: &readonly,
             supervisor: spec.supervisor,
+            proxy_port: None,
         }
         .render()?;
         let (status, status_write) = status_pipe()?;
@@ -951,6 +1003,7 @@ mod launcher {
             &temporary,
             &spec.limits,
             status_write.as_raw_fd(),
+            None,
         );
         command
             .arg("--max-processes")
@@ -1013,6 +1066,143 @@ mod launcher {
         }))
     }
 
+    /// What starts a long-lived server (an MCP server speaking over standard
+    /// input and output) under its own profile.
+    #[derive(Debug, Clone)]
+    pub struct ServiceSpec<'a> {
+        /// Canonical path of the supervisor, as returned by [`availability`].
+        pub supervisor: &'a Path,
+        /// The server's private directory: its working directory and the
+        /// only place it may write (besides its temporary directory).
+        pub workspace: &'a Path,
+        /// Program to execute; resolved on the sandbox `PATH`, never by a shell.
+        pub program: &'a str,
+        /// Arguments passed verbatim.
+        pub arguments: &'a [String],
+        /// Memory, process, file-size and descriptor bounds; the timeout and
+        /// output caps do not apply to a service.
+        pub limits: ProcessLimits,
+        /// Extra host paths, readable and executable.
+        pub readonly_paths: &'a [PathBuf],
+        /// Variables added to the fixed environment.
+        pub environment: &'a [(String, String)],
+        /// Port of a loopback egress proxy; the only network the server may
+        /// use, through the `HTTP(S)_PROXY` variables.
+        pub proxy_port: Option<u16>,
+    }
+
+    /// A running service's supervisor. Dropping it closes the control pipe:
+    /// the supervisor stops the server, empties the sandbox and reports.
+    pub struct Service {
+        control: Option<OwnedFd>,
+        status: Option<File>,
+        pid: Option<u32>,
+        _scratch: PrivateDirectory,
+    }
+
+    impl Drop for Service {
+        fn drop(&mut self) {
+            self.control.take();
+            let (Some(mut status), pid) = (self.status.take(), self.pid) else {
+                return;
+            };
+            // Not on the async runtime: the report can take a moment.
+            std::thread::spawn(move || {
+                let confirmed = read_report(&mut status, STOP_DEADLINE)
+                    .is_some_and(|report| !report.starts_with("failed"));
+                if !confirmed {
+                    tracing::error!(supervisor = ?pid, "a stopped MCP server sandbox could not be confirmed empty");
+                    if let Some(pid) = pid.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+                        // SAFETY: signals only the supervisor this service started.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+            });
+        }
+    }
+
+    /// Start a long-lived server under a fresh Seatbelt profile: the same
+    /// confinement as [`execute`] (writes only to `spec.workspace` and a
+    /// private temporary directory, no network but `spec.proxy_port`), with
+    /// the supervisor's standard streams handed to the server. The caller
+    /// owns the child's pipes. Dropping the [`Service`] (or the kernel
+    /// exiting, which closes the control pipe) stops the server and every
+    /// process it started.
+    pub fn spawn_service(
+        spec: ServiceSpec<'_>,
+    ) -> Result<(tokio::process::Child, Service), String> {
+        let workspace = std::fs::canonicalize(spec.workspace)
+            .map_err(|error| format!("MCP server directory unavailable: {error}"))?;
+        let scratch = PrivateDirectory::create().map_err(|error| {
+            format!("sandbox temporary directory could not be created: {error}")
+        })?;
+        let temporary = std::fs::canonicalize(scratch.path())
+            .map_err(|error| format!("sandbox temporary directory unavailable: {error}"))?;
+        let readonly: Vec<PathBuf> = spec
+            .readonly_paths
+            .iter()
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .collect();
+        let profile = Profile {
+            workspace: &workspace,
+            temporary: &temporary,
+            protected: &[],
+            readonly: &readonly,
+            supervisor: spec.supervisor,
+            proxy_port: spec.proxy_port,
+        }
+        .render()?;
+        let (status, status_write) = status_pipe()?;
+        let (control_read, control_write) = status_pipe()?;
+        let mut command = supervisor_command(
+            spec.supervisor,
+            &profile,
+            &workspace,
+            &temporary,
+            &spec.limits,
+            status_write.as_raw_fd(),
+            Some(control_read.as_raw_fd()),
+        );
+        command.envs(spec.environment.iter().map(|(name, value)| (name, value)));
+        if let Some(port) = spec.proxy_port {
+            let proxy = format!("http://127.0.0.1:{port}");
+            for name in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                command.env(name, &proxy);
+            }
+        }
+        command
+            .arg("--max-processes")
+            .arg(spec.limits.max_processes.to_string())
+            .arg("--max-memory")
+            .arg(spec.limits.memory_bytes.to_string())
+            .arg("--control-fd")
+            .arg(CONTROL_FD.to_string())
+            .arg("--")
+            .arg(spec.program)
+            .args(spec.arguments);
+        let child = tokio::process::Command::from(command)
+            .spawn()
+            .map_err(|error| format!("failed to start process sandbox: {error}"))?;
+        drop((status_write, control_read));
+        let pid = child.id();
+        Ok((
+            child,
+            Service {
+                control: Some(control_write),
+                status: Some(status),
+                pid,
+                _scratch: scratch,
+            },
+        ))
+    }
+
     /// Stop supervisors left by a kernel that exited without stopping them
     /// (their parent is launchd). Each empties its sandbox before it exits.
     /// Returns how many were found.
@@ -1061,6 +1251,7 @@ mod tests {
             protected: &protected,
             readonly: &readonly,
             supervisor: Path::new("/opt/starlings/starlings-sandbox-supervisor"),
+            proxy_port: None,
         }
         .render()
         .unwrap();
@@ -1101,6 +1292,29 @@ mod tests {
     }
 
     #[test]
+    fn a_service_with_a_proxy_may_reach_only_that_loopback_port() {
+        let text = Profile {
+            workspace: Path::new("/srv/mcp/docs"),
+            temporary: Path::new("/t"),
+            protected: &[],
+            readonly: &[],
+            supervisor: Path::new("/s"),
+            proxy_port: Some(49152),
+        }
+        .render()
+        .unwrap();
+        let network: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("network"))
+            .collect();
+        assert_eq!(
+            network,
+            ["(allow network-outbound (remote ip \"localhost:49152\"))"]
+        );
+        assert!(!text.contains("network-bind") && !text.contains("network-inbound"));
+    }
+
+    #[test]
     fn profile_without_protected_entries_and_hostile_paths() {
         let text = Profile {
             workspace: Path::new("/srv/we \"ird\\ws"),
@@ -1108,6 +1322,7 @@ mod tests {
             protected: &[],
             readonly: &[],
             supervisor: Path::new("/s"),
+            proxy_port: None,
         }
         .render()
         .unwrap();
@@ -1118,6 +1333,7 @@ mod tests {
             protected: &[],
             readonly: &[],
             supervisor: Path::new("/s"),
+            proxy_port: None,
         }
         .render()
         .is_err());
