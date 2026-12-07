@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use chrono::Utc;
 use ring::signature::Ed25519KeyPair;
 use starlings_sdk::{
-    AuthorityCommand, AuthorityResponse, ClusterCertificateRollout, ClusterMember,
-    ClusterMemberRegistration, SdkError, WireErrorCode,
+    AuthorityCommand, AuthorityResponse, AuthoritySigner, ClusterCertificateRollout, ClusterMember,
+    ClusterMemberRegistration, ClusterReconfigurationStatus, RaftReconfigurationChange, SdkError,
+    WireErrorCode,
 };
 use uuid::Uuid;
 
@@ -64,7 +65,7 @@ impl PrincipalOptions {
 
 pub(super) struct PrincipalSigner {
     options: PrincipalOptions,
-    key: Ed25519KeyPair,
+    key: std::sync::Arc<Ed25519KeyPair>,
     cluster_id: Option<String>,
     actor: Option<String>,
 }
@@ -78,10 +79,53 @@ impl PrincipalSigner {
         })?;
         Ok(Self {
             options,
-            key,
+            key: std::sync::Arc::new(key),
             cluster_id: None,
             actor: None,
         })
+    }
+
+    async fn verified_cluster(&mut self, client: &mut OperatorClient) -> Result<String, SdkError> {
+        if self.cluster_id.is_none() {
+            let actual = client.cluster_membership().await?.cluster_id;
+            if actual != self.options.cluster_id {
+                return Err(SdkError::Configuration(
+                    "authority cluster does not match the explicit principal signing profile"
+                        .into(),
+                ));
+            }
+            self.cluster_id = Some(actual);
+        }
+        Ok(self.cluster_id.clone().expect("verified cluster"))
+    }
+
+    /// Sign and propose one live voter-set or transport-trust change.
+    pub(super) async fn reconfigure(
+        &mut self,
+        client: &mut OperatorClient,
+        operation_id: &str,
+        change: RaftReconfigurationChange,
+        expected_generation: u64,
+        reason: &str,
+    ) -> Result<ClusterReconfigurationStatus, SdkError> {
+        let cluster_id = self.verified_cluster(client).await?;
+        let key = self.key.clone();
+        let signer = AuthoritySigner::new(
+            self.options.id.clone(),
+            self.options.generation,
+            None,
+            move |payload| key.sign(payload).as_ref().to_vec(),
+        );
+        client
+            .propose_cluster_reconfiguration_with_operation_id(
+                operation_id,
+                change,
+                expected_generation,
+                reason,
+                &cluster_id,
+                &signer,
+            )
+            .await
     }
 
     pub(super) async fn actor(&mut self, client: &mut OperatorClient) -> Result<String, SdkError> {
@@ -106,20 +150,11 @@ impl PrincipalSigner {
         client: &mut OperatorClient,
         command: AuthorityCommand,
     ) -> Result<AuthorityResponse, SdkError> {
-        if self.cluster_id.is_none() {
-            let actual = client.cluster_membership().await?.cluster_id;
-            if actual != self.options.cluster_id {
-                return Err(SdkError::Configuration(
-                    "authority cluster does not match the explicit principal signing profile"
-                        .into(),
-                ));
-            }
-            self.cluster_id = Some(actual);
-        }
+        let cluster_id = self.verified_cluster(client).await?;
         client
             .submit_authority_command_with_signer(
                 command,
-                self.cluster_id.as_ref().expect("loaded cluster"),
+                &cluster_id,
                 &self.options.id,
                 self.options.generation,
                 |payload| Ok(self.key.sign(payload).as_ref().to_vec()),

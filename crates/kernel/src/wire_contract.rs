@@ -797,6 +797,49 @@ const REQUEST_VARIANTS: &[Variant] = &[
         fields: &[],
     },
     Variant {
+        tag: "propose_cluster_voter_change",
+        fields: &[
+            Field::required("operation_id", S),
+            Field::required("target_voter_ids", A),
+            Field::required("expected_generation", I),
+            Field::required("reason", S),
+            Field::required("principal_proof", O),
+        ],
+    },
+    Variant {
+        tag: "propose_cluster_trust_change",
+        fields: &[
+            Field::required("operation_id", S),
+            Field::required("target_catalog", O),
+            Field::required("expected_generation", I),
+            Field::optional("overlap_not_after", N),
+            Field::required("reason", S),
+            Field::required("principal_proof", O),
+        ],
+    },
+    Variant {
+        tag: "get_cluster_reconfiguration_status",
+        fields: &[],
+    },
+    Variant {
+        tag: "get_cluster_raft_metrics",
+        fields: &[],
+    },
+    Variant {
+        tag: "list_cluster_audit_events",
+        fields: &[
+            Field::optional("after_sequence", I),
+            Field::optional("limit", I),
+        ],
+    },
+    Variant {
+        tag: "list_cluster_authority_audit_events",
+        fields: &[
+            Field::optional("after_sequence", I),
+            Field::optional("limit", I),
+        ],
+    },
+    Variant {
         tag: "list_cluster_membership_audit",
         fields: &[Field::optional("limit", I)],
     },
@@ -902,6 +945,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::required("agent_id", S),
             Field::required("proof", O),
             Field::required("mutation", O),
+            Field::optional("operation_id", S),
         ],
     },
     Variant {
@@ -1221,6 +1265,12 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                         | "finalize_cluster_member_certificate_rollout"
                         | "set_cluster_member_state"
                         | "get_cluster_membership"
+                        | "propose_cluster_voter_change"
+                        | "propose_cluster_trust_change"
+                        | "get_cluster_reconfiguration_status"
+                        | "get_cluster_raft_metrics"
+                        | "list_cluster_audit_events"
+                        | "list_cluster_authority_audit_events"
                         | "list_cluster_membership_audit"
                         | "list_cluster_certificate_rollout_audit"
                         | "claim_cluster_agent_ownership"
@@ -1303,6 +1353,12 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                             "operation_id":"00000000-0000-0000-0000-000000000006", "command_sha256":"00".repeat(32),
                             "issued_at":"2026-01-01T00:00:00Z", "expires_at":"2026-01-01T00:00:30Z", "signature_hex":"00".repeat(64)}
                     }}),
+                    ("principal_proof", JsonKind::Object) => serde_json::json!({
+                        "version":1,"cluster_id":"00000000-0000-0000-0000-000000000005",
+                        "principal_id":"00000000-0000-0000-0000-000000000007", "principal_generation":1,
+                        "operation_id":"00000000-0000-0000-0000-000000000006", "command_sha256":"00".repeat(32),
+                        "issued_at":"2026-01-01T00:00:00Z", "expires_at":"2026-01-01T00:00:30Z", "signature_hex":"00".repeat(64)
+                    }),
                     ("registration", JsonKind::Object) => serde_json::json!({
                         "node_id": "00000000-0000-0000-0000-000000000004",
                         "fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1717,6 +1773,22 @@ const REPLY_VARIANTS: &[Variant] = &[
     Variant {
         tag: "cluster_membership",
         fields: &[Field::required("membership", O)],
+    },
+    Variant {
+        tag: "cluster_reconfiguration_status",
+        fields: &[Field::required("reconfiguration", O)],
+    },
+    Variant {
+        tag: "cluster_raft_metrics",
+        fields: &[Field::required("metrics", O)],
+    },
+    Variant {
+        tag: "cluster_audit_events",
+        fields: &[Field::required("page", O)],
+    },
+    Variant {
+        tag: "cluster_authority_audit_events",
+        fields: &[Field::required("page", O)],
     },
     Variant {
         tag: "cluster_membership_audit",
@@ -2442,7 +2514,7 @@ mod tests {
             }
         }
         assert_eq!(conformance_request_fixtures(1).unwrap().len(), 100);
-        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 158);
+        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 164);
         assert!(conformance_request_fixtures(0).is_err());
         assert!(conformance_request_fixtures(PROTOCOL_VERSION + 1).is_err());
     }

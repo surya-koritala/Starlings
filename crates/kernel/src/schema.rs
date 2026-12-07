@@ -12,7 +12,7 @@ use crate::ContextError;
 /// ASCII `AIOS`, registered on every database owned by this kernel.
 pub(crate) const APPLICATION_ID: i64 = 0x4149_4f53;
 /// Latest schema this binary can read and write.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 17;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 18;
 const MIN_READABLE_SCHEMA_VERSION: i64 = 1;
 // Older adapters flatten streamed native Content boundaries even when they
 // retain opaque metadata, and older cluster readers cannot retain durable
@@ -39,6 +39,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (15, "add-session-approval-rules"),
     (16, "retain-actor-bound-cluster-operation-receipts"),
     (17, "require-independent-principal-authority-history"),
+    (18, "add-signed-cluster-audit-outbox"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +100,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "cluster_node_control",
     "cluster_node_control_audit",
     "cluster_operation_receipts",
+    "cluster_audit_events",
     "cluster_membership_authority",
     "cluster_join_challenges",
     "cluster_members",

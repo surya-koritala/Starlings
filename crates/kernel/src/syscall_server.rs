@@ -847,6 +847,48 @@ pub enum Syscall {
     },
     /// Read one transactionally consistent authority discovery snapshot.
     GetClusterMembership,
+    /// Live OpenRaft voter-set change inside the current transport catalog.
+    /// The operator principal signs the `ReconfigureRaft` command; the quorum
+    /// admits the exact generation and the running leader executes it (#306).
+    ProposeClusterVoterChange {
+        operation_id: String,
+        target_voter_ids: std::collections::BTreeSet<u64>,
+        expected_generation: u64,
+        reason: String,
+        principal_proof: crate::cluster_principal::AuthorityPrincipalProof,
+    },
+    /// Live replacement of the complete Raft transport catalog (#306).
+    ProposeClusterTrustChange {
+        operation_id: String,
+        #[serde(with = "crate::cluster_consensus::node_id_map")]
+        target_catalog: std::collections::BTreeMap<u64, crate::cluster_consensus::ClusterRaftNode>,
+        expected_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlap_not_after: Option<DateTime<Utc>>,
+        reason: String,
+        principal_proof: crate::cluster_principal::AuthorityPrincipalProof,
+    },
+    /// Target voter/trust generations, voters, overlap, catalog digest and
+    /// settlement, as printed by `starlings-server` at startup.
+    GetClusterReconfigurationStatus,
+    /// This node's local Raft term, role, leader and log position.
+    GetClusterRaftMetrics,
+    /// Page this node's signed, hash-chained audit outbox (#433). Tenant
+    /// callers receive other tenants' events redacted to identity and chain.
+    ListClusterAuditEvents {
+        #[serde(default)]
+        after_sequence: u64,
+        #[serde(default = "default_tunable_audit_limit")]
+        limit: usize,
+    },
+    /// Page the quorum-ordered authority event stream after a linearizable
+    /// barrier, with the same tenant redaction.
+    ListClusterAuthorityAuditEvents {
+        #[serde(default)]
+        after_sequence: u64,
+        #[serde(default = "default_tunable_audit_limit")]
+        limit: usize,
+    },
     /// Read the durable membership mutation history.
     ListClusterMembershipAudit {
         #[serde(default = "default_tunable_audit_limit")]
@@ -969,6 +1011,10 @@ pub enum Syscall {
         agent_id: String,
         proof: AgentMutationFenceProof,
         mutation: Box<Syscall>,
+        /// Caller-stable UUID: the destination journals the side effect and
+        /// a retry replays its recorded outcome instead of executing again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
     },
     /// SLO qualification only, refused unless the server was started with
     /// qualification probes enabled: present `call`, which policy must refuse,
@@ -1991,6 +2037,22 @@ pub enum SyscallReply {
     ClusterMembership {
         membership: crate::cluster_control::ClusterMembershipSnapshot,
     },
+    /// Local Raft observation.
+    ClusterRaftMetrics {
+        metrics: crate::cluster_runtime::ClusterRaftObservation,
+    },
+    /// One page of a node's audit outbox.
+    ClusterAuditEvents {
+        page: crate::cluster_audit::ClusterAuditPage,
+    },
+    /// One page of the authority event stream.
+    ClusterAuthorityAuditEvents {
+        page: crate::cluster_audit::AuthorityAuditPage,
+    },
+    /// Live Raft reconfiguration target and settlement.
+    ClusterReconfigurationStatus {
+        reconfiguration: crate::cluster_runtime::ClusterReconfigurationStatus,
+    },
     /// Durable membership audit entries.
     ClusterMembershipAudit {
         entries: Vec<crate::cluster_control::ClusterMembershipAudit>,
@@ -2186,6 +2248,199 @@ fn redact_debug_fields(value: &mut serde_json::Value, fields: &[&str]) {
     for field in fields {
         if object.contains_key(*field) {
             object.insert((*field).to_string(), serde_json::json!("[REDACTED]"));
+        }
+    }
+}
+
+/// Delivery contract of one wire operation: what a caller may do after an
+/// ambiguous outcome (#316). Linux analogue: which syscalls restart after a
+/// signal (`SA_RESTART`) and which return `EINTR` to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryContract {
+    /// No durable effect; always safe to retry.
+    ReadOnly,
+    /// Repeating the exact request cannot add a second effect (exact,
+    /// generation-fenced or naturally idempotent state).
+    Idempotent,
+    /// Never retried automatically. With a caller-stable operation id the
+    /// node journals it and a retry replays the recorded outcome; an
+    /// ambiguous pending entry is refused, never re-executed.
+    AtMostOnce,
+    /// Redelivered until acknowledged; the receiver deduplicates.
+    AtLeastOnce,
+}
+
+impl Syscall {
+    /// Exhaustive by construction: a new operation does not compile until it
+    /// declares its contract.
+    pub fn delivery_contract(&self) -> DeliveryContract {
+        match self {
+            Self::ListTenants
+            | Self::ListUsers
+            | Self::ListApiKeys
+            | Self::ListUsersForTenant { .. }
+            | Self::ListApiKeysForTenant { .. }
+            | Self::ListAgents
+            | Self::GetAgentStatus { .. }
+            | Self::WaitAgent { .. }
+            | Self::ListGenerationCheckpoints { .. }
+            | Self::VfsMounts { .. }
+            | Self::VfsWorkspaceMounts { .. }
+            | Self::VfsNamespaceMounts { .. }
+            | Self::VfsMountEntries { .. }
+            | Self::VfsReadWorkspace { .. }
+            | Self::VfsListWorkspace { .. }
+            | Self::VfsStatWorkspace { .. }
+            | Self::VfsReadData { .. }
+            | Self::VfsListData { .. }
+            | Self::VfsStatData { .. }
+            | Self::GateStats
+            | Self::AgentInfo { .. }
+            | Self::ListProviders
+            | Self::MemoryQuery { .. }
+            | Self::StorageGet { .. }
+            | Self::ContextPressure { .. }
+            | Self::ListSnapshots { .. }
+            | Self::Hello { .. }
+            | Self::DescribeProtocol
+            | Self::Ping
+            | Self::FetchPackage { .. }
+            | Self::SearchPackages { .. }
+            | Self::ListInstalledPackages
+            | Self::NodeInfo
+            | Self::ProveNodeIdentity { .. }
+            | Self::ListNodeControlAudit { .. }
+            | Self::GetAuthorityPrincipalRegistry
+            | Self::GetClusterMembership
+            | Self::GetClusterReconfigurationStatus
+            | Self::GetClusterRaftMetrics
+            | Self::ListClusterAuditEvents { .. }
+            | Self::ListClusterAuthorityAuditEvents { .. }
+            | Self::ListClusterMembershipAudit { .. }
+            | Self::ListClusterCertificateRolloutAudit { .. }
+            | Self::GetClusterAgentOwnership { .. }
+            | Self::ListClusterAgentOwnerships { .. }
+            | Self::ListClusterAgentOwnershipAudit { .. }
+            | Self::GetAgentCreationReceipt { .. }
+            | Self::GetAgentMutationFence { .. }
+            | Self::ListAgentMutationFenceAudit { .. }
+            | Self::Metrics
+            | Self::OperatorSnapshot
+            | Self::ListOperatorTunables
+            | Self::ListOperatorTunableAudit { .. }
+            | Self::StorageBackupStatus
+            | Self::StorageDataInventory
+            | Self::ListReceipts { .. }
+            | Self::ExportReceipt { .. }
+            | Self::ReceiptPublicKey
+            | Self::ListServices
+            | Self::ListServiceHistory { .. }
+            | Self::ThreadList
+            | Self::TurnAttach { .. }
+            | Self::TurnStatus { .. }
+            | Self::ThreadFilesList { .. }
+            | Self::ThreadFilesRead { .. }
+            | Self::ApprovalRulesList { .. }
+            | Self::ThreadCheckpointsList { .. }
+            | Self::ThreadDryRunTool { .. }
+            | Self::ThreadSkillsList { .. }
+            | Self::ListProviderModels { .. } => DeliveryContract::ReadOnly,
+            Self::RevokeTenant { .. }
+            | Self::RevokeUser { .. }
+            | Self::RevokeApiKey { .. }
+            | Self::PauseAgent { .. }
+            | Self::ResumeAgent { .. }
+            | Self::StopAgent { .. }
+            | Self::KillAgent { .. }
+            | Self::DeleteGenerationCheckpoint { .. }
+            | Self::CancelRequest { .. }
+            | Self::VfsClose { .. }
+            | Self::VfsMount { .. }
+            | Self::VfsUnmount { .. }
+            | Self::MemoryReindex { .. }
+            | Self::StoragePut { .. }
+            | Self::StorageDelete { .. }
+            | Self::DeleteSnapshot { .. }
+            | Self::Authenticate { .. }
+            | Self::TrustPackageKey { .. }
+            | Self::RevokePackageKey { .. }
+            | Self::YankPackage { .. }
+            | Self::RollbackPackage { .. }
+            | Self::RollbackPackageExact { .. }
+            | Self::RemovePackage { .. }
+            | Self::RemovePackageExact { .. }
+            | Self::SetNodeAvailability { .. }
+            | Self::SetNodeProfile { .. }
+            | Self::InstallAgentMutationFence { .. }
+            | Self::RetireAgentMutationFence { .. }
+            | Self::SetOperatorTunable { .. }
+            | Self::RollbackOperatorTunable { .. }
+            | Self::EnforceStorageBackupRetention { .. }
+            | Self::EraseData { .. }
+            | Self::StartService { .. }
+            | Self::StopService { .. }
+            | Self::ReloadServices
+            | Self::ThreadResume { .. }
+            | Self::TurnInterrupt { .. }
+            | Self::ApprovalRuleRevoke { .. }
+            | Self::ThreadSkillSet { .. } => DeliveryContract::Idempotent,
+            Self::CreateTenant { .. }
+            | Self::CreateUser { .. }
+            | Self::IssueApiKey { .. }
+            | Self::CreateUserForTenant { .. }
+            | Self::IssueApiKeyForTenant { .. }
+            | Self::CreateAgent { .. }
+            | Self::CloneAgent { .. }
+            | Self::ResumeGenerationCheckpoint { .. }
+            | Self::SendMessage { .. }
+            | Self::SendMessageStream { .. }
+            | Self::CallTool { .. }
+            | Self::VfsOpen { .. }
+            | Self::VfsInvoke { .. }
+            | Self::VfsOpenWorkspace { .. }
+            | Self::VfsOpenAt { .. }
+            | Self::VfsDupWorkspace { .. }
+            | Self::VfsWriteWorkspace { .. }
+            | Self::VfsOpenData { .. }
+            | Self::VfsDupData { .. }
+            | Self::VfsWriteData { .. }
+            | Self::MemoryStore { .. }
+            | Self::MemoryUpdate { .. }
+            | Self::MemoryDelete { .. }
+            | Self::MemoryConsolidate { .. }
+            | Self::StorageList { .. }
+            | Self::SnapshotContext { .. }
+            | Self::RestoreSnapshot { .. }
+            | Self::LoadPackage { .. }
+            | Self::PublishPackage { .. }
+            | Self::InstallPackage { .. }
+            | Self::RunInstalledPackage { .. }
+            | Self::SubmitSignedAuthorityCommand { .. }
+            | Self::IssueClusterJoinChallenge { .. }
+            | Self::RegisterClusterMember { .. }
+            | Self::PrepareClusterMemberCertificateRollout { .. }
+            | Self::AbortClusterMemberCertificateRollout { .. }
+            | Self::FinalizeClusterMemberCertificateRollout { .. }
+            | Self::SetClusterMemberState { .. }
+            | Self::ProposeClusterVoterChange { .. }
+            | Self::ProposeClusterTrustChange { .. }
+            | Self::ClaimClusterAgentOwnership { .. }
+            | Self::RenewClusterAgentOwnership { .. }
+            | Self::ReleaseClusterAgentOwnership { .. }
+            | Self::FencedAgentMutation { .. }
+            | Self::CreateStorageBackup { .. }
+            | Self::RestartService { .. }
+            | Self::ThreadStart { .. }
+            | Self::ThreadFork { .. }
+            | Self::ThreadCompact { .. }
+            | Self::TurnStart { .. }
+            | Self::TurnSteer { .. }
+            | Self::ServerRequestAnswer { .. }
+            | Self::ThreadRewind { .. }
+            | Self::ThreadUndo { .. }
+            // A probe is counted as qualification evidence; a retry would count it twice.
+            | Self::QualificationProbe { .. } => DeliveryContract::AtMostOnce,
         }
     }
 }
@@ -2476,6 +2731,24 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
             (AccessLevel::System, "cluster.membership.state.set", None)
         }
         Syscall::GetClusterMembership => (AccessLevel::System, "cluster.membership.snapshot", None),
+        Syscall::ProposeClusterVoterChange { .. } => {
+            (AccessLevel::System, "cluster.voters.change", None)
+        }
+        Syscall::ProposeClusterTrustChange { .. } => {
+            (AccessLevel::System, "cluster.trust.change", None)
+        }
+        Syscall::GetClusterReconfigurationStatus => {
+            (AccessLevel::System, "cluster.reconfiguration.status", None)
+        }
+        Syscall::GetClusterRaftMetrics => (AccessLevel::System, "cluster.raft.metrics", None),
+        Syscall::ListClusterAuditEvents { .. } => {
+            (AccessLevel::ReadOnly, "cluster.audit.events", None)
+        }
+        Syscall::ListClusterAuthorityAuditEvents { .. } => (
+            AccessLevel::ReadOnly,
+            "cluster.audit.authority_events",
+            None,
+        ),
         Syscall::ListClusterMembershipAudit { .. } => {
             (AccessLevel::System, "cluster.membership.audit", None)
         }
@@ -3248,6 +3521,12 @@ fn quarantine_recovery_call(call: &Syscall) -> bool {
             | Syscall::FinalizeClusterMemberCertificateRollout { .. }
             | Syscall::SetClusterMemberState { .. }
             | Syscall::GetClusterMembership
+            | Syscall::ProposeClusterVoterChange { .. }
+            | Syscall::ProposeClusterTrustChange { .. }
+            | Syscall::GetClusterReconfigurationStatus
+            | Syscall::GetClusterRaftMetrics
+            | Syscall::ListClusterAuditEvents { .. }
+            | Syscall::ListClusterAuthorityAuditEvents { .. }
             | Syscall::ListClusterMembershipAudit { .. }
             | Syscall::ListClusterCertificateRolloutAudit { .. }
             | Syscall::ClaimClusterAgentOwnership { .. }
@@ -3896,9 +4175,28 @@ fn authority_command_error(response: AuthorityResponse) -> SyscallReply {
                 | AuthorityRejection::SequenceExhausted
                 | AuthorityRejection::NotInitialized
                 | AuthorityRejection::CapacityReached => "replicated authority unavailable",
+                AuthorityRejection::GenerationMismatch => "reconfiguration generation mismatch",
+                AuthorityRejection::GenerationSkip => "reconfiguration generation skip",
+                AuthorityRejection::GenerationReuse => "reconfiguration generation reuse",
+                AuthorityRejection::ConcurrentReconfiguration => {
+                    "concurrent voter and trust reconfiguration"
+                }
             };
-            SyscallReply::Error {
-                message: format!("{category}: {message}"),
+            let message = format!("{category}: {message}");
+            if matches!(
+                reason,
+                AuthorityRejection::GenerationMismatch
+                    | AuthorityRejection::GenerationSkip
+                    | AuthorityRejection::GenerationReuse
+                    | AuthorityRejection::ConcurrentReconfiguration
+            ) {
+                SyscallReply::TypedError {
+                    code: WireErrorCode::Conflict,
+                    message,
+                    retryable: false,
+                }
+            } else {
+                SyscallReply::Error { message }
             }
         }
         other => SyscallReply::Error {
@@ -3930,6 +4228,51 @@ fn principal_proof_error(error: crate::cluster_principal::PrincipalProofError) -
         code: WireErrorCode::AuthorizationDenied,
         message: error.to_string(),
         retryable: false,
+    }
+}
+
+/// Bounded wait for the local node to observe an admitted live change; the
+/// leader continues past it and the status reports `settled: false`.
+const LIVE_RECONFIGURATION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn live_reconfiguration_unavailable() -> SyscallReply {
+    SyscallReply::TypedError {
+        code: WireErrorCode::Unavailable,
+        message: "live Raft reconfiguration requires the replicated cluster_raft authority".into(),
+        retryable: false,
+    }
+}
+
+/// Commit one operator-signed `ReconfigureRaft` command. A retry with the same
+/// operation id replays the retained quorum receipt and reports current status.
+async fn propose_cluster_reconfiguration(
+    kernel: &AgentKernelImpl,
+    command: AuthorityCommand,
+    principal_proof: crate::cluster_principal::AuthorityPrincipalProof,
+) -> SyscallReply {
+    let authority = match configured_cluster_authority(kernel) {
+        Ok(Some(authority)) => authority,
+        Ok(None) => return live_reconfiguration_unavailable(),
+        Err(error) => return authority_io_error(error),
+    };
+    let command = AuthorityCommand::Authorized {
+        command: Box::new(command),
+        principal_proof,
+    };
+    match commit_delegated_authority(kernel, &authority, command).await {
+        Ok(AuthorityResponse::RaftReconfigurationAuthorized {
+            reconfiguration, ..
+        }) => match authority
+            .wait_for_reconfiguration(&reconfiguration, LIVE_RECONFIGURATION_WAIT)
+            .await
+        {
+            Ok(status) => SyscallReply::ClusterReconfigurationStatus {
+                reconfiguration: status,
+            },
+            Err(error) => authority_io_error(error),
+        },
+        Ok(response) => authority_command_error(response),
+        Err(error) => authority_io_error(error),
     }
 }
 
@@ -3970,12 +4313,27 @@ async fn dispatch_scoped_inner_with_fence(
     if let Err(message) = enforce_node_admission(kernel, &call) {
         return SyscallReply::Error { message };
     }
+    let journal_entry = matches!(
+        &call,
+        Syscall::FencedAgentMutation {
+            operation_id: Some(_),
+            ..
+        }
+    )
+    .then(|| call.clone());
     if let Syscall::FencedAgentMutation {
         agent_id,
         proof,
         mutation,
+        ..
     } = call
     {
+        if journal_entry.is_some() && matches!(mutation.as_ref(), Syscall::SendMessageStream { .. })
+        {
+            return SyscallReply::Error {
+                message: "a streamed fenced mutation cannot carry an operation id".into(),
+            };
+        }
         if is_conversation_call(&mutation) {
             return SyscallReply::Error {
                 message: "conversation operations are not accepted inside a fenced envelope".into(),
@@ -4053,10 +4411,38 @@ async fn dispatch_scoped_inner_with_fence(
                 message: error.to_string(),
             };
         }
-        return Box::pin(dispatch_scoped_inner_with_fence(
+        // The side-effect journal shares the verified fence guard: a retry of
+        // a completed operation id replays its outcome and a pending one is
+        // refused, so the nested mutation executes at most once.
+        let receipt = match journal_entry.as_ref().map(|entry| {
+            crate::cluster_operation_receipts::prepare(
+                &kernel.context_manager,
+                &kernel.cluster_control.identity().node_id,
+                entry,
+                principal,
+            )
+        }) {
+            None | Some(Ok(crate::cluster_operation_receipts::Admission::Legacy)) => None,
+            Some(Ok(crate::cluster_operation_receipts::Admission::Prepared(receipt))) => {
+                Some(receipt)
+            }
+            Some(Ok(crate::cluster_operation_receipts::Admission::Replay(reply))) => return *reply,
+            Some(Err(reply)) => return *reply,
+        };
+        let reply = Box::pin(dispatch_scoped_inner_with_fence(
             kernel, *mutation, None, true, true,
         ))
         .await;
+        if let Some(receipt) = receipt {
+            if let Err(error) = crate::cluster_operation_receipts::complete(
+                &kernel.context_manager,
+                receipt,
+                &reply,
+            ) {
+                return *error;
+            }
+        }
+        return reply;
     }
     let _mutation_fence_read = if !fence_verified {
         if let Some(agent_id) = mutable_agent_target(&call) {
@@ -5980,6 +6366,105 @@ async fn dispatch_call(
                 }
             }
         }
+        Syscall::ProposeClusterVoterChange {
+            operation_id,
+            target_voter_ids,
+            expected_generation,
+            reason,
+            principal_proof,
+        } => {
+            propose_cluster_reconfiguration(
+                kernel,
+                crate::cluster_runtime::raft_reconfiguration_command(
+                    operation_id,
+                    crate::cluster_consensus::RaftReconfigurationChange::Voters {
+                        target_voter_ids,
+                    },
+                    expected_generation,
+                    &kernel.cluster_control.identity().node_id,
+                    reason,
+                ),
+                principal_proof,
+            )
+            .await
+        }
+        Syscall::ProposeClusterTrustChange {
+            operation_id,
+            target_catalog,
+            expected_generation,
+            overlap_not_after,
+            reason,
+            principal_proof,
+        } => {
+            propose_cluster_reconfiguration(
+                kernel,
+                crate::cluster_runtime::raft_reconfiguration_command(
+                    operation_id,
+                    crate::cluster_consensus::RaftReconfigurationChange::TransportTrust {
+                        target_catalog,
+                        overlap_not_after,
+                    },
+                    expected_generation,
+                    &kernel.cluster_control.identity().node_id,
+                    reason,
+                ),
+                principal_proof,
+            )
+            .await
+        }
+        Syscall::GetClusterRaftMetrics => match configured_cluster_authority(kernel) {
+            Ok(Some(authority)) => SyscallReply::ClusterRaftMetrics {
+                metrics: authority.raft_observation(),
+            },
+            Ok(None) => live_reconfiguration_unavailable(),
+            Err(error) => authority_io_error(error),
+        },
+        Syscall::ListClusterAuditEvents {
+            after_sequence,
+            limit,
+        } => match kernel.cluster_control.audit_events(
+            after_sequence,
+            limit,
+            principal.map(|principal| principal.tenant_id.as_str()),
+        ) {
+            Ok(page) => SyscallReply::ClusterAuditEvents { page },
+            Err(error) => SyscallReply::Error {
+                message: error.to_string(),
+            },
+        },
+        Syscall::ListClusterAuthorityAuditEvents {
+            after_sequence,
+            limit,
+        } => match configured_cluster_authority(kernel) {
+            Ok(Some(authority)) => match authority
+                .authority_audit_events(
+                    after_sequence,
+                    limit,
+                    principal.map(|principal| principal.tenant_id.as_str()),
+                )
+                .await
+            {
+                Ok(page) => SyscallReply::ClusterAuthorityAuditEvents { page },
+                Err(error) => authority_io_error(error),
+            },
+            Ok(None) => SyscallReply::TypedError {
+                code: WireErrorCode::Unavailable,
+                message: "authority audit events require the replicated cluster_raft authority"
+                    .into(),
+                retryable: false,
+            },
+            Err(error) => authority_io_error(error),
+        },
+        Syscall::GetClusterReconfigurationStatus => match configured_cluster_authority(kernel) {
+            Ok(Some(authority)) => match authority.reconfiguration_status().await {
+                Ok(status) => SyscallReply::ClusterReconfigurationStatus {
+                    reconfiguration: status,
+                },
+                Err(error) => authority_io_error(error),
+            },
+            Ok(None) => live_reconfiguration_unavailable(),
+            Err(error) => authority_io_error(error),
+        },
         Syscall::ListClusterMembershipAudit { limit } => {
             let authority = match configured_cluster_authority(kernel) {
                 Ok(authority) => authority,
@@ -7839,6 +8324,7 @@ where
             agent_id: fenced_agent_id.clone(),
             proof: proof.clone(),
             mutation: Box::new(call.clone()),
+            operation_id: None,
         },
         None => call.clone(),
     };
@@ -8966,14 +9452,18 @@ impl SyscallServer {
             if authed
                 && matches!(
                     &parsed,
-                    Ok(Syscall::FencedAgentMutation { mutation, .. })
-                        if matches!(mutation.as_ref(), Syscall::SendMessageStream { .. })
+                    Ok(Syscall::FencedAgentMutation {
+                        mutation,
+                        operation_id: None,
+                        ..
+                    }) if matches!(mutation.as_ref(), Syscall::SendMessageStream { .. })
                 )
             {
                 let Ok(Syscall::FencedAgentMutation {
                     agent_id: fenced_agent_id,
                     proof,
                     mutation,
+                    ..
                 }) = parsed
                 else {
                     unreachable!("fenced stream pattern checked above")
@@ -9226,6 +9716,12 @@ impl SyscallServer {
                                 | Syscall::FinalizeClusterMemberCertificateRollout { .. }
                                 | Syscall::SetClusterMemberState { .. }
                                 | Syscall::GetClusterMembership
+                                | Syscall::ProposeClusterVoterChange { .. }
+                                | Syscall::ProposeClusterTrustChange { .. }
+                                | Syscall::GetClusterReconfigurationStatus
+                                | Syscall::GetClusterRaftMetrics
+                                | Syscall::ListClusterAuditEvents { .. }
+                                | Syscall::ListClusterAuthorityAuditEvents { .. }
                                 | Syscall::ListClusterMembershipAudit { .. }
                                 | Syscall::ListClusterCertificateRolloutAudit { .. }
                                 | Syscall::ClaimClusterAgentOwnership { .. }
@@ -9644,6 +10140,7 @@ mod tests {
             ownerships: vec![ownership],
             ownership_audit: vec![audit],
             logical_time: now,
+            raft_reconfiguration: None,
         };
         let verify = |view: &crate::cluster_consensus::ReplicatedAuthorityView,
                       proof: &AgentMutationFenceProof,
@@ -10936,6 +11433,158 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn delivery_contracts_cover_every_operation_and_journaled_writes_are_at_most_once() {
+        let mut rows = Vec::new();
+        for request in crate::wire_contract::conformance_request_fixtures(PROTOCOL_VERSION).unwrap()
+        {
+            let call: Syscall = serde_json::from_value(request.clone()).unwrap();
+            let contract = call.delivery_contract();
+            let tag = request["op"].as_str().unwrap();
+            if crate::cluster_operation_receipts::journaled(&call) {
+                assert!(
+                    matches!(
+                        contract,
+                        DeliveryContract::AtMostOnce | DeliveryContract::Idempotent
+                    ),
+                    "journaled {tag} must not be retried as read-only or at-least-once"
+                );
+            }
+            rows.push(format!(
+                "| `{tag}` | {} |",
+                serde_json::to_value(contract).unwrap().as_str().unwrap()
+            ));
+        }
+        rows.sort();
+        assert!(
+            include_str!("../../../docs/DELIVERY_CONTRACTS.md").contains(&rows.join("\n")),
+            "docs/DELIVERY_CONTRACTS.md must list every operation's delivery contract"
+        );
+    }
+
+    #[tokio::test]
+    async fn journaled_fenced_side_effects_execute_at_most_once_across_retry_restart_and_handoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.db");
+        let kernel = AgentKernelImpl::with_db_path(&path).unwrap();
+        let agent_id = kernel
+            .create_agent_full(AgentConfig {
+                name: "journaled".into(),
+                task: "count side effects".into(),
+                llm_provider: "stub".into(),
+                permission_profile: "standard".into(),
+                priority: Priority::default(),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .id
+            .to_string();
+        let cluster_id = uuid::Uuid::new_v4().to_string();
+        let owner_node_id = kernel.cluster_control.identity().node_id.clone();
+        let expires = Utc::now() + chrono::Duration::seconds(120);
+        let install = |kernel: &AgentKernelImpl, generation, token| {
+            kernel
+                .cluster_control
+                .install_agent_mutation_fence(
+                    &agent_id,
+                    &cluster_id,
+                    &owner_node_id,
+                    1,
+                    generation,
+                    token,
+                    expires,
+                    "system",
+                    "journal fixture",
+                )
+                .unwrap();
+        };
+        install(&kernel, 1, 1);
+        let store = |token, operation_id: &str| Syscall::FencedAgentMutation {
+            agent_id: agent_id.clone(),
+            proof: AgentMutationFenceProof {
+                cluster_id: cluster_id.clone(),
+                owner_node_id: owner_node_id.clone(),
+                authority_term: 1,
+                authority_generation: token,
+                fencing_token: token,
+                proof_expires_at: expires,
+            },
+            mutation: Box::new(Syscall::MemoryStore {
+                agent_id: agent_id.clone(),
+                content: format!("journal probe {operation_id}"),
+                category: None,
+                options: MemoryStoreOptions::default(),
+            }),
+            operation_id: Some(operation_id.to_string()),
+        };
+        let executions = |kernel: &AgentKernelImpl| -> i64 {
+            kernel
+                .context_manager
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM facts WHERE content LIKE 'journal probe %'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let first = uuid::Uuid::new_v4().to_string();
+        let reply = dispatch(&kernel, store(1, &first)).await;
+        assert!(!matches!(reply, SyscallReply::Error { .. }), "{reply:?}");
+        let replayed = dispatch(&kernel, store(1, &first)).await;
+        assert_eq!(
+            serde_json::to_value(&replayed).unwrap(),
+            serde_json::to_value(&reply).unwrap(),
+            "a retry replays the recorded outcome"
+        );
+        assert_eq!(executions(&kernel), 1);
+
+        // An ambiguous attempt (pending, never completed) is refused, not run.
+        let pending = uuid::Uuid::new_v4().to_string();
+        let crate::cluster_operation_receipts::Admission::Prepared(_) =
+            crate::cluster_operation_receipts::prepare(
+                &kernel.context_manager,
+                &owner_node_id,
+                &store(1, &pending),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("pending receipt fixture");
+        };
+        assert!(matches!(
+            dispatch(&kernel, store(1, &pending)).await,
+            SyscallReply::TypedError { .. } | SyscallReply::Error { .. }
+        ));
+        assert_eq!(executions(&kernel), 1);
+
+        // The journal survives a restart.
+        drop(kernel);
+        let kernel = AgentKernelImpl::with_db_path(&path).unwrap();
+        let after_restart = dispatch(&kernel, store(1, &first)).await;
+        assert_eq!(
+            serde_json::to_value(&after_restart).unwrap(),
+            serde_json::to_value(&reply).unwrap()
+        );
+        assert_eq!(executions(&kernel), 1);
+
+        // After a fence handoff the old proof cannot execute anything new,
+        // and the old operation stays recorded once.
+        install(&kernel, 2, 2);
+        assert!(matches!(
+            dispatch(&kernel, store(1, &uuid::Uuid::new_v4().to_string())).await,
+            SyscallReply::Error { .. }
+        ));
+        assert!(!matches!(
+            dispatch(&kernel, store(2, &uuid::Uuid::new_v4().to_string())).await,
+            SyscallReply::Error { .. }
+        ));
+        assert_eq!(executions(&kernel), 2);
+    }
+
     #[tokio::test]
     async fn destination_fence_rejects_unfenced_stale_and_mismatched_mutations() {
         let kernel = AgentKernelImpl::new().expect("kernel new");
@@ -10990,6 +11639,7 @@ mod tests {
                 proof_expires_at,
             },
             mutation: Box::new(mutation),
+            operation_id: None,
         };
         assert!(matches!(
             dispatch(
@@ -11028,6 +11678,7 @@ mod tests {
                     mutation: Box::new(Syscall::PauseAgent {
                         agent_id: agent_id.clone(),
                     }),
+                    operation_id: None,
                 },
             )
             .await,
@@ -11177,6 +11828,7 @@ mod tests {
                     mutation: Box::new(Syscall::PauseAgent {
                         agent_id: mutation_agent_id,
                     }),
+                    operation_id: None,
                 },
             )
             .await
@@ -11365,6 +12017,7 @@ mod tests {
                             request_id: request_id.clone(),
                             agent_id: agent_id.clone(),
                         }),
+                        operation_id: None,
                     },
                 ),
             )
@@ -11418,6 +12071,7 @@ mod tests {
                         request_id,
                         agent_id: created.id.to_string(),
                     }),
+                    operation_id: None,
                 },
             )
             .await,
@@ -12522,6 +13176,20 @@ memory = ["remember this"]
         }
     }
 
+    fn fixture_principal_proof() -> crate::cluster_principal::AuthorityPrincipalProof {
+        crate::cluster_principal::AuthorityPrincipalProof {
+            version: 1,
+            cluster_id: crate::cluster_principal::FIXTURE_CLUSTER_ID.into(),
+            principal_id: "00000000-0000-0000-0000-000000000900".into(),
+            principal_generation: 1,
+            operation_id: "00000000-0000-0000-0000-000000000001".into(),
+            command_sha256: "0".repeat(64),
+            issued_at: chrono::Utc::now(),
+            expires_at: chrono::Utc::now(),
+            signature_hex: "0".repeat(128),
+        }
+    }
+
     #[tokio::test]
     async fn authorization_policy_classifies_every_syscall_and_agent_resource() {
         let kernel = AgentKernelImpl::new().expect("kernel new");
@@ -13263,6 +13931,46 @@ memory = ["remember this"]
             ),
             (Syscall::GetClusterMembership, AccessLevel::System),
             (
+                Syscall::GetClusterReconfigurationStatus,
+                AccessLevel::System,
+            ),
+            (Syscall::GetClusterRaftMetrics, AccessLevel::System),
+            (
+                Syscall::ListClusterAuditEvents {
+                    after_sequence: 0,
+                    limit: 10,
+                },
+                AccessLevel::ReadOnly,
+            ),
+            (
+                Syscall::ListClusterAuthorityAuditEvents {
+                    after_sequence: 0,
+                    limit: 10,
+                },
+                AccessLevel::ReadOnly,
+            ),
+            (
+                Syscall::ProposeClusterVoterChange {
+                    operation_id: "00000000-0000-0000-0000-000000000001".into(),
+                    target_voter_ids: std::collections::BTreeSet::from([1]),
+                    expected_generation: 0,
+                    reason: "test".into(),
+                    principal_proof: fixture_principal_proof(),
+                },
+                AccessLevel::System,
+            ),
+            (
+                Syscall::ProposeClusterTrustChange {
+                    operation_id: "00000000-0000-0000-0000-000000000001".into(),
+                    target_catalog: std::collections::BTreeMap::new(),
+                    expected_generation: 0,
+                    overlap_not_after: None,
+                    reason: "test".into(),
+                    principal_proof: fixture_principal_proof(),
+                },
+                AccessLevel::System,
+            ),
+            (
                 Syscall::ListClusterMembershipAudit { limit: 10 },
                 AccessLevel::System,
             ),
@@ -13386,6 +14094,7 @@ memory = ["remember this"]
                     mutation: Box::new(Syscall::PauseAgent {
                         agent_id: "00000000-0000-0000-0000-000000000001".into(),
                     }),
+                    operation_id: None,
                 },
                 AccessLevel::System,
             ),
@@ -13546,7 +14255,7 @@ memory = ["remember this"]
                     .to_string()
             })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(calls.len(), 158);
+        assert_eq!(calls.len(), 164);
         assert_eq!(fixture_tags, schema_tags);
     }
 
@@ -14815,6 +15524,7 @@ profile = "standard"
                         key: "key".into(),
                         value: "private fenced mutation".into(),
                     }),
+                    operation_id: None,
                 }
             ),
         ];

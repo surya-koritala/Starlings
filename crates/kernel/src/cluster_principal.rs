@@ -190,6 +190,7 @@ pub fn authority_command_class(
         AuthorityCommand::EnrollPrincipal { .. } | AuthorityCommand::RevokePrincipal { .. } => {
             Ok(AuthorityCommandClass::PrincipalAdmin)
         }
+        AuthorityCommand::ReconfigureRaft { .. } => Ok(AuthorityCommandClass::TransportAdmin),
         AuthorityCommand::Initialize { .. }
         | AuthorityCommand::Barrier { .. }
         | AuthorityCommand::AdvanceTime { .. }
@@ -421,7 +422,8 @@ pub(crate) fn command_proposed_at(command: &AuthorityCommand) -> Option<DateTime
         | AuthorityCommand::ReserveAgentIdentity { proposed_at, .. }
         | AuthorityCommand::PublishAgentIdentity { proposed_at, .. }
         | AuthorityCommand::AbortAgentIdentity { proposed_at, .. }
-        | AuthorityCommand::RetireAgentIdentity { proposed_at, .. } => Some(*proposed_at),
+        | AuthorityCommand::RetireAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::ReconfigureRaft { proposed_at, .. } => Some(*proposed_at),
         _ => None,
     }
 }
@@ -446,7 +448,8 @@ pub(crate) fn set_committed_command_time(command: &mut AuthorityCommand, at: Dat
         | AuthorityCommand::ReserveAgentIdentity { proposed_at, .. }
         | AuthorityCommand::PublishAgentIdentity { proposed_at, .. }
         | AuthorityCommand::AbortAgentIdentity { proposed_at, .. }
-        | AuthorityCommand::RetireAgentIdentity { proposed_at, .. } => *proposed_at = at,
+        | AuthorityCommand::RetireAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::ReconfigureRaft { proposed_at, .. } => *proposed_at = at,
         _ => {}
     }
 }
@@ -466,7 +469,8 @@ pub(crate) fn set_verified_audit_actor(command: &mut AuthorityCommand, principal
         | AuthorityCommand::ReserveAgentIdentity { actor, .. }
         | AuthorityCommand::PublishAgentIdentity { actor, .. }
         | AuthorityCommand::AbortAgentIdentity { actor, .. }
-        | AuthorityCommand::RetireAgentIdentity { actor, .. } => {
+        | AuthorityCommand::RetireAgentIdentity { actor, .. }
+        | AuthorityCommand::ReconfigureRaft { actor, .. } => {
             *actor = format!("principal:{principal_id}")
         }
         _ => {}

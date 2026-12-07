@@ -10,6 +10,36 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Delivery contracts and a side-effect journal (#316): every wire operation
+  declares `read_only`, `idempotent`, `at_most_once` or `at_least_once`
+  (`docs/DELIVERY_CONTRACTS.md`, enforced by an exhaustive match and a registry
+  test). `fenced_agent_mutation` accepts an optional `operation_id`; the
+  destination journals it under the fence guard so a retry replays the
+  recorded outcome and never executes twice.
+- Cluster chaos harness (#315): `tests/src/cluster_chaos.rs` runs real server
+  processes with kill/restart, partition, one-way partition, latency, clock
+  skew/jump, live certificate revocation and stale-client faults, locally on
+  Linux or on provisioned hosts (`STARLINGS_CHAOS_HOSTS`,
+  `scripts/chaos/`). New: `get_cluster_raft_metrics`,
+  `[cluster_raft].bind_outbound_to_listen_ip`, `starlingsctl cluster identity`.
+- Cluster audit identity (#433): every node keeps a signed, hash-chained
+  audit outbox (schema 18, `cluster_audit_events`) written in the transaction
+  of the mutation it records, with `<node>/<incarnation>/<sequence>` ids; the
+  replicated authority exposes its receipts as a quorum-ordered event chain
+  with term attribution. `list_cluster_audit_events` and
+  `list_cluster_authority_audit_events` page both with tenant redaction, and
+  the SDK `AuditCollector` verifies, deduplicates and reports gaps, retention
+  floors, divergence, restarts and unreachable sources.
+- Live Raft reconfiguration (#306): `propose_cluster_voter_change`,
+  `propose_cluster_trust_change` and `get_cluster_reconfiguration_status`
+  change the voter set or the complete transport catalog without restarting
+  any node. An operator principal signs a `ReconfigureRaft` command that the
+  quorum admits against the applied membership (distinct generation mismatch,
+  skip, reuse and concurrency errors); the running leader executes the
+  existing intent/catch-up/joint-consensus or catalog-replacement path.
+  `starlingsctl cluster reconfigure-voters`, `reconfigure-trust` and
+  `reconfiguration-status` are now backed. Config files are never rewritten;
+  restart with the converged generations.
 - Flock (`harness::flock`, `starlings flock run`, docs/FLOCK.md): tasks are
   routed to task families by skill and knowledge-base match; a read-only lead
   (research mode) stores sourced findings and writes a skill with steps,

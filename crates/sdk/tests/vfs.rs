@@ -228,6 +228,7 @@ async fn vfs_mutations_require_the_exact_destination_ownership_fence() {
         agent_id: agent.clone(),
         proof: proof.clone(),
         mutation: Box::new(mutation),
+        operation_id: None,
     };
     let handle = match client
         .call(wrap(Syscall::VfsOpen {
