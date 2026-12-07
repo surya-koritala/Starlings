@@ -72,6 +72,7 @@ impl RuntimeDir {
             "{RUNTIME_DIR_PREFIX}{}",
             uuid::Uuid::new_v4().simple()
         ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
