@@ -916,6 +916,7 @@ async fn sub_agent_and_verifier_receipts_link_to_the_spawning_run() {
                 read_only: true,
                 drop_capabilities: Vec::new(),
                 private_workspace: false,
+                llm_provider: None,
             },
         )
         .await
