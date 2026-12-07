@@ -36,11 +36,11 @@ advertised.
 
 The `Live provider qualification` workflow reaches self-hosted runtimes over
 HTTPS on one AWS GPU host (`scripts/aws/ci_hosts.py up providers`, EC2
-`g6.xlarge`, NVIDIA L4 24 GB, account `908494155939`, `us-east-1`).
+`g6e.xlarge`, NVIDIA L40S 48 GB, account `908494155939`, `us-east-1`).
 
 | Provider | Endpoint secret | Pinned model | Endpoint owner | Rotation owner |
 |---|---|---|---|---|
-| `ollama` | `OLLAMA_BASE_URL` | `qwen2.5:7b` (Ollama digest `845dbda0ea48`), kept loaded (`OLLAMA_KEEP_ALIVE=-1`) | repository owner | repository owner |
+| `ollama` | `OLLAMA_BASE_URL` | `qwen2.5:7b` (Ollama digest `845dbda0ea48`), kept loaded (`OLLAMA_KEEP_ALIVE=-1`), 32,768-token context (`OLLAMA_CONTEXT_LENGTH`; the default 4,096 silently truncates longer prompts on the OpenAI-compatible endpoint) | repository owner | repository owner |
 | `vllm` | `VLLM_BASE_URL`, `VLLM_API_KEY` | `Qwen/Qwen2.5-3B-Instruct`, image `vllm/vllm-openai` | repository owner | repository owner |
 
 Network path: both servers listen on loopback only. Caddy, on an Elastic IP
