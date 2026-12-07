@@ -182,7 +182,7 @@ gpg --import starlings-release-signing-key.asc
 gpg --verify "${asset}.asc" "$asset"
 ```
 
-Custody (owner decisions, recorded in [desktop
+Custody (maintainer decisions, recorded in [desktop
 distribution](DESKTOP_DISTRIBUTION.md#linux-release-signing-key)): the private
 key and passphrase are secrets of the protected `release-signing` GitHub
 environment; the release workflow signs on a runner that holds them and verifies

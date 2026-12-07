@@ -12,7 +12,7 @@ If you discover a security vulnerability, please report it privately:
 
 ## Response targets
 
-> **Owner decision (proposed).** These targets were proposed on 2026-12-06 and
+> **Proposed.** These targets were proposed on 2026-12-06 and
 > take effect when the owner approves them (#369).
 
 | Severity (CVSS v4) | First response | Triage decision | Fix released |

@@ -7,7 +7,7 @@ supported versions table; [RELEASING.md](../RELEASING.md#after-10) applies the
 rules when a release is cut. `scripts/verify_support_policy.py` fails CI when this page, the
 security policy, the storage upgrade fixtures or the SLO evaluator disagree.
 
-> **Owner decisions.** Every value marked *Owner decision (proposed)* was
+> **Maintainer decisions.** Every value marked *Proposed* was
 > proposed on 2026-12-06 and takes effect when the owner approves it (#370).
 > Until then the pre-1.0 rules in [RELEASING.md](../RELEASING.md) govern.
 
@@ -15,10 +15,10 @@ security policy, the storage upgrade fixtures or the SLO evaluator disagree.
 
 | Promise | Value | Status |
 | --- | --- | --- |
-| v1.0 support window | 18 months from the v1.0.0 release date: bug and security fixes on the 1.0 line | Owner decision (proposed) |
-| Security-fix window | 24 months from the v1.0.0 release date: security fixes only after the support window ends | Owner decision (proposed) |
-| Protocol versions served after 1.0 | at least 2: every 1.x server keeps `MIN_PROTOCOL_VERSION` <= `PROTOCOL_VERSION` - 1 | Owner decision (proposed) |
-| Database versions an upgrade accepts after 1.0 | every release of the 3 previous minor lines and every 1.x release, each proven by an upgrade fixture | Owner decision (proposed) |
+| v1.0 support window | 18 months from the v1.0.0 release date: bug and security fixes on the 1.0 line | Proposed |
+| Security-fix window | 24 months from the v1.0.0 release date: security fixes only after the support window ends | Proposed |
+| Protocol versions served after 1.0 | at least 2: every 1.x server keeps `MIN_PROTOCOL_VERSION` <= `PROTOCOL_VERSION` - 1 | Proposed |
+| Database versions an upgrade accepts after 1.0 | every release of the 3 previous minor lines and every 1.x release, each proven by an upgrade fixture | Proposed |
 | Pre-1.0 releases | only the latest 0.x release and `main` get fixes; no backports | In force |
 
 ## Supported versions
@@ -75,10 +75,10 @@ measured results.
 
 | Removal | Minimum deprecation notice | Status |
 | --- | --- | --- |
-| Syscall variant or wire field (after 1.0) | 2 minor releases and 6 months, and only in a release that bumps `PROTOCOL_VERSION` | Owner decision (proposed) |
-| CLI flag or subcommand (after 1.0) | 2 minor releases and 6 months | Owner decision (proposed) |
-| Config key (after 1.0) | 2 minor releases and 6 months | Owner decision (proposed) |
-| Anything before 1.0 | 1 minor release | Owner decision (proposed) |
+| Syscall variant or wire field (after 1.0) | 2 minor releases and 6 months, and only in a release that bumps `PROTOCOL_VERSION` | Proposed |
+| CLI flag or subcommand (after 1.0) | 2 minor releases and 6 months | Proposed |
+| Config key (after 1.0) | 2 minor releases and 6 months | Proposed |
+| Anything before 1.0 | 1 minor release | Proposed |
 
 A deprecation is announced in the `### Deprecated` group of `CHANGELOG.md` and
 in that release's notes, naming the replacement and the earliest release that
