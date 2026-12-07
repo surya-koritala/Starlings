@@ -12,16 +12,18 @@ use crate::docs::{Check, CheckKind, CheckStatus, DoneContract};
 use crate::port::{AgentId, ChildSpec, TurnOutcome};
 use crate::prompts;
 use crate::state::{CheckResult, EvidenceKind};
-use crate::structured::parse_reply;
+use crate::structured::{lenient_list, lenient_text, parse_reply};
 use crate::verify::{Answer, Citation, IndependentVerifier, Verifier, VerifyRequest};
 
+/// The follower's report. Read leniently: a mistyped field is rendered,
+/// not a reason to lose the others.
 #[derive(Deserialize)]
 struct FollowReply {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     deviations: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_text")]
     answer: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     sources: Vec<serde_json::Value>,
 }
 
@@ -426,5 +428,33 @@ impl Flock {
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_with_a_structured_answer_keeps_its_other_fields() {
+        let reply: FollowReply = parse_reply(
+            r#"{"answer": {"total": 3, "unit": "items"}, "sources": "guide.md",
+                "deviations": {"step": "1", "what": "skipped the guide"}}"#,
+        )
+        .unwrap();
+        assert!(reply.answer.contains("\"total\": 3"), "{}", reply.answer);
+        assert_eq!(reply.sources.iter().filter_map(citation).count(), 1);
+        assert_eq!(
+            reply
+                .deviations
+                .iter()
+                .map(deviation_text)
+                .collect::<Vec<_>>(),
+            ["1 / skipped the guide"]
+        );
+        let lines: FollowReply =
+            parse_reply(r#"{"answer": ["first", "second"], "sources": null}"#).unwrap();
+        assert_eq!(lines.answer, "first\nsecond");
+        assert!(lines.sources.is_empty() && lines.deviations.is_empty());
     }
 }

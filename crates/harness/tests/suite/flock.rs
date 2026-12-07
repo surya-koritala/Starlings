@@ -968,3 +968,32 @@ async fn an_answer_check_passes_only_when_every_cited_path_holds_its_quote() {
     assert!(seen[3].1.contains("missing.md does not exist"), "{seen:?}");
     assert!(seen[4].1.contains("cites no workspace path"), "{seen:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_given_as_an_object_keeps_the_reports_sources() {
+    let setup = setup(Duration::ZERO).await;
+    *setup.behaviour.checks.lock().unwrap() = json!([{"id": "cited", "kind": "answer_cites"}]);
+    *setup.behaviour.answer.lock().unwrap() = Some(json!({
+        "answer": {"greeting": "starts with hello", "file": "guide.md"},
+        "sources": [{"path": "guide.md", "quote": "start with hello"}],
+    }));
+    let report = setup
+        .run(
+            FlockConfig {
+                refine: false,
+                ..config(50)
+            },
+            &["What does a greeting start with?"],
+            Some("greetings"),
+        )
+        .await;
+    let run = report.runs.last().unwrap();
+    assert_eq!(run.checks[0].status, CheckStatus::Passed, "{run:?}");
+    assert!(run.answer.contains("starts with hello"), "{run:?}");
+    assert!(
+        run.deviations
+            .iter()
+            .all(|deviation| !deviation.contains("could not be read")),
+        "{run:?}"
+    );
+}
