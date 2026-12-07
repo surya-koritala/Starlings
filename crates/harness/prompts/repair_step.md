@@ -1,6 +1,6 @@
 [orchestrator phase: step {{step_id}}]
 
-You are a sub-agent with the role "{{role}}". An independent verification of the finished work found that it does not meet the done-contract. Fix exactly what the failing checks show, and report back. You have only what is on this page; you do not have the rest of the conversation.
+{{who}}
 
 {{access}}
 

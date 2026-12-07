@@ -647,4 +647,11 @@ async fn light_mode_runs_the_steps_on_the_main_agent_under_the_same_boundary() {
             .any(|event| matches!(event, OrchestratorEvent::SubagentStarted { .. })),
         "light mode starts no sub-agents"
     );
+    // The main agent's system prompt makes phase messages thinking-only; the
+    // step it is handed in a light session must say it is work to do itself.
+    let step = &rig.recorder.transcripts_for("step s2")[0];
+    assert!(step.contains("You do it yourself"), "{step}");
+    assert!(step.contains("It is work, not a thinking phase"), "{step}");
+    assert!(!step.contains("You are a sub-agent"), "{step}");
+    assert!(!step.contains("ask_parent"), "{step}");
 }

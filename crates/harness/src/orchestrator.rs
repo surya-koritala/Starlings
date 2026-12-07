@@ -2078,7 +2078,14 @@ impl Orchestrator {
             prompts::REPAIR_STEP,
             &[
                 ("step_id", &step_id),
-                ("role", role),
+                (
+                    "who",
+                    &crate::subagent::who_text(
+                        role,
+                        inline,
+                        "An independent verification of the finished work found that it does not meet the done-contract. Fix exactly what the failing checks show, and report back.",
+                    ),
+                ),
                 ("access", crate::subagent::access_text(false)),
                 ("brief", &brief),
                 ("plan", &plan.body()),
