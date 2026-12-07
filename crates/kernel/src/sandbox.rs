@@ -131,9 +131,10 @@ pub trait SandboxManager: Send + Sync {
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError>;
     /// Execute an application command in the configured host-isolation
-    /// backend. `Process` uses the bubblewrap launcher on Linux and is
-    /// refused elsewhere; `Container` uses the hardened rootless OCI backend
-    /// on Linux.
+    /// backend. `Process` uses the native process sandbox (bubblewrap on
+    /// Linux, Seatbelt on macOS, AppContainer and a Job Object on Windows)
+    /// and is refused elsewhere; `Container` uses the hardened rootless OCI
+    /// backend on Linux.
     async fn execute_process(
         &self,
         sandbox_id: SandboxId,
@@ -183,6 +184,10 @@ struct SandboxState {
     /// Verifier sandbox: commands run on a private copy of the workspace,
     /// without network, and never with an escalation.
     verification_view: bool,
+    /// The agent's AppContainer, created with its first command and deleted
+    /// when the sandbox is destroyed.
+    #[cfg(windows)]
+    app_container: Arc<Mutex<Option<Arc<crate::process_sandbox::AppContainer>>>>,
 }
 
 /// Concrete sandbox manager implementation.
@@ -294,6 +299,16 @@ impl SandboxManagerImpl {
         {
             static ORPHAN_CLEANUP: std::sync::Once = std::sync::Once::new();
             ORPHAN_CLEANUP.call_once(crate::docker_sandbox::cleanup_orphans_best_effort);
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            static ORPHAN_CLEANUP: std::sync::Once = std::sync::Once::new();
+            ORPHAN_CLEANUP.call_once(|| {
+                let reaped = crate::process_sandbox::reconcile_orphans();
+                if reaped > 0 {
+                    tracing::warn!(reaped, "stopped process sandboxes left by an earlier run");
+                }
+            });
         }
         Self {
             sandboxes: DashMap::new(),
@@ -475,11 +490,11 @@ impl SandboxManagerImpl {
     /// Sandbox for an agent created without an explicit one:
     /// [`Self::default_config`], with the operator-selected isolation level
     /// and network allow list applied. Process isolation is selected only
-    /// where a native backend exists (Linux).
+    /// where a native backend exists (Linux, macOS, Windows).
     pub fn default_agent_config(&self) -> SandboxConfig {
         let settings = self.process_settings();
         let mut config = self.default_config();
-        if cfg!(target_os = "linux")
+        if cfg!(any(target_os = "linux", target_os = "macos", windows))
             && settings.isolation == crate::process_sandbox::DefaultIsolation::Process
         {
             config.isolation_level = IsolationLevel::Process;
@@ -835,14 +850,13 @@ impl SandboxManagerImpl {
                 "agent already has a sandbox".into(),
             ));
         }
-        // The Linux backend (bubblewrap) is probed when a command runs, so
-        // filesystem tools keep working on a host without it while commands
-        // fail closed. Other platforms have no native backend yet.
-        #[cfg(not(target_os = "linux"))]
+        // The native backend is probed when a command runs, so filesystem
+        // tools keep working on a host without it while commands fail
+        // closed. Other platforms have no native backend.
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         if config.isolation_level == IsolationLevel::Process {
             return Err(SandboxError::CreationFailed(
-                "native process isolation is only available on Linux; macOS is tracked in #335 and Windows in #336"
-                    .into(),
+                "native process isolation is available on Linux, macOS and Windows only".into(),
             ));
         }
         if config.isolation_level == IsolationLevel::Container {
@@ -1010,6 +1024,8 @@ impl SandboxManagerImpl {
             operation_lock: Arc::new(Mutex::new(())),
             process_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             verification_view: false,
+            #[cfg(windows)]
+            app_container: Arc::default(),
         };
         if managed_workspace {
             managed_registry
@@ -2640,6 +2656,107 @@ impl SandboxManagerImpl {
         result
     }
 
+    /// `run_command` in the macOS or Windows process sandbox. Escalations
+    /// are refused there: these backends have no egress proxy and grant no
+    /// extra writable path.
+    #[cfg(any(target_os = "macos", windows))]
+    async fn execute_native_process(
+        &self,
+        state: &SandboxState,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        use crate::process_sandbox as native;
+
+        let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
+        if escalation.is_some() {
+            return Err(SandboxError::BoundaryViolation(
+                "escalation requests are not supported by this platform's process sandbox".into(),
+            ));
+        }
+        let settings = self.process_settings();
+        #[cfg(target_os = "macos")]
+        let supervisor =
+            native::availability(&settings).map_err(SandboxError::BoundaryViolation)?;
+        #[cfg(windows)]
+        native::availability(&settings).map_err(SandboxError::BoundaryViolation)?;
+        let limits =
+            native::ProcessLimits::for_sandbox(state.max_memory_bytes, state.max_disk_usage_bytes);
+        let _permit = state
+            .process_lock
+            .acquire()
+            .await
+            .map_err(|_| SandboxError::BoundaryViolation("process sandbox closed".into()))?;
+        #[cfg(target_os = "macos")]
+        {
+            // A verifier never runs a command on the real workspace.
+            let verification_copy = if state.verification_view {
+                let source = state.workspace_dir.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        let directory = PrivateDirectory::create()?;
+                        let target = directory.0.join("workspace");
+                        std::fs::create_dir(&target)?;
+                        copy_workspace_tree(&source, &target, &mut CopyBudget::default())?;
+                        std::fs::canonicalize(&target).map(|path| (directory, path))
+                    })
+                    .await
+                    .map_err(|error| SandboxError::BoundaryViolation(error.to_string()))?
+                    .map_err(|error| {
+                        SandboxError::BoundaryViolation(format!(
+                            "the workspace could not be copied for verification: {error}"
+                        ))
+                    })?,
+                )
+            } else {
+                None
+            };
+            native::execute(native::LaunchSpec {
+                supervisor: &supervisor,
+                workspace: verification_copy
+                    .as_ref()
+                    .map_or(state.workspace_dir.as_path(), |(_, path)| path.as_path()),
+                program: &program,
+                arguments: &arguments,
+                limits,
+                readonly_paths: &settings.readonly_paths,
+            })
+            .await
+            .map_err(SandboxError::BoundaryViolation)
+        }
+        #[cfg(windows)]
+        {
+            if state.verification_view {
+                return Err(SandboxError::BoundaryViolation(
+                    "verification commands need a private workspace copy, which the Windows process sandbox does not make".into(),
+                ));
+            }
+            let container = {
+                let mut slot = state.app_container.lock().map_err(|_| {
+                    SandboxError::BoundaryViolation("sandbox AppContainer unavailable".into())
+                })?;
+                match slot.as_ref() {
+                    Some(container) => Arc::clone(container),
+                    None => {
+                        let container = Arc::new(
+                            native::AppContainer::create(&state.workspace_dir)
+                                .map_err(SandboxError::BoundaryViolation)?,
+                        );
+                        *slot = Some(Arc::clone(&container));
+                        container
+                    }
+                }
+            };
+            native::execute(native::LaunchSpec {
+                container: &container,
+                program: &program,
+                arguments: &arguments,
+                limits,
+            })
+            .await
+            .map_err(SandboxError::BoundaryViolation)
+        }
+    }
+
     async fn execute_process_inner(
         state: &SandboxState,
         parameters: &serde_json::Value,
@@ -2721,6 +2838,18 @@ impl SandboxManager for SandboxManagerImpl {
         if state.isolation_level == IsolationLevel::Container {
             crate::docker_sandbox::cleanup_agent_best_effort(state.agent_id);
         }
+        // Revoke the AppContainer's workspace access and delete its profile
+        // before the workspace goes.
+        #[cfg(windows)]
+        drop(
+            state
+                .app_container
+                .lock()
+                .map_err(|_| {
+                    SandboxError::DestructionFailed("sandbox AppContainer unavailable".into())
+                })?
+                .take(),
+        );
         // Quiesce every filesystem sandbox and revoke its shared directory
         // capability before publishing destruction. This is required for
         // Windows, which will not allow callers to remove the workspace while
@@ -2930,7 +3059,7 @@ impl SandboxManager for SandboxManagerImpl {
             .get(&sandbox_id)
             .map(|state| state.clone())
             .ok_or_else(|| SandboxError::BoundaryViolation("Sandbox not found".to_string()))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if state.isolation_level == IsolationLevel::Process {
             return self.execute_native_process(&state, parameters).await;
         }
@@ -2955,13 +3084,13 @@ impl SandboxManager for SandboxManagerImpl {
 }
 
 /// Bounds of one verification copy of a workspace.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct CopyBudget {
     entries: u64,
     bytes: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Default for CopyBudget {
     fn default() -> Self {
         Self {
@@ -2974,7 +3103,7 @@ impl Default for CopyBudget {
 /// Copy a workspace tree without following symbolic links (they are
 /// recreated as links and only ever resolved inside the sandbox). Sockets,
 /// devices and FIFOs are skipped. Fails when the tree exceeds `budget`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn copy_workspace_tree(
     source: &Path,
     target: &Path,
@@ -3001,10 +3130,10 @@ fn copy_workspace_tree(
 }
 
 /// A 0700 directory under the system temporary directory, removed on drop.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct PrivateDirectory(PathBuf);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl PrivateDirectory {
     /// The directory's path.
     pub(crate) fn path(&self) -> &Path {
@@ -3014,14 +3143,16 @@ impl PrivateDirectory {
     /// Create a fresh `0700` directory under the temporary directory.
     pub(crate) fn create() -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        let path =
-            std::env::temp_dir().join(format!("starlings-proxy-{}", uuid::Uuid::new_v4().simple()));
+        let path = std::env::temp_dir().join(format!(
+            "starlings-sandbox-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for PrivateDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
