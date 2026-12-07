@@ -33,6 +33,7 @@ use starlings_cli::session::{
 };
 use tokio::sync::Notify;
 
+mod flock_cmd;
 mod logging;
 mod models_cmd;
 mod policy_cmd;
@@ -50,6 +51,8 @@ USAGE:
   starlings --dry-run -c \"...\"       Plan only: read-only tools run, no changing tool executes
   starlings policy <ARGS...>         Validate or dry-run a policy document (offline)
   starlings models [--json]          List the provider's models and capabilities
+  starlings flock run [OPTIONS] TASK...  A lead writes a skill per task family; followers
+                                     run it (starlings flock --help, docs/FLOCK.md)
 
 OPTIONS:
   -c <COMMAND>                   Run one command and exit
@@ -351,6 +354,11 @@ async fn main() {
     // `models` talks to the configured provider only; no kernel is booted.
     if argv.get(1).map(String::as_str) == Some("models") {
         std::process::exit(models_cmd::run(&argv).await);
+    }
+    // `flock` takes its own options and boots its own kernel.
+    if argv.get(1).map(String::as_str) == Some("flock") {
+        logging::init_logging_to_stderr();
+        std::process::exit(flock_cmd::run(&argv).await);
     }
     // Help and argument errors are answered before any initialization. Falling
     // through to `AgentKernelImpl::from_config` created the data directory,
