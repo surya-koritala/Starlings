@@ -27,7 +27,7 @@ pub mod action;
 pub mod outline;
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -533,11 +533,28 @@ pub struct BrowserManager {
     audit: Arc<dyn ObservabilityEngine>,
     resolver: RwLock<Arc<dyn EgressResolver>>,
     slots: DashMap<AgentId, Arc<Slot>>,
+    /// This kernel's own profile directory (see [`Self::profile_root`]).
+    profile_root: PathBuf,
+}
+
+impl Drop for BrowserManager {
+    fn drop(&mut self) {
+        // Each session removes its own profile; the empty root goes too.
+        self.slots.clear();
+        let _ = std::fs::remove_dir(&self.profile_root);
+    }
 }
 
 impl BrowserManager {
-    /// Build a manager with no driver and browser use disabled.
-    pub fn new(sandbox: Arc<dyn SandboxManager>, audit: Arc<dyn ObservabilityEngine>) -> Arc<Self> {
+    /// Build a manager with no driver and browser use disabled. Profiles go
+    /// in `store_name`'s own directory, named like the sandbox's own
+    /// workspace root (`SandboxManagerImpl::store_name`), so only the kernel
+    /// that holds the store reconciles them.
+    pub fn new(
+        sandbox: Arc<dyn SandboxManager>,
+        audit: Arc<dyn ObservabilityEngine>,
+        store_name: &str,
+    ) -> Arc<Self> {
         Arc::new(Self {
             driver: RwLock::new(None),
             settings: RwLock::new(BrowserSettings::default()),
@@ -545,7 +562,46 @@ impl BrowserManager {
             audit,
             resolver: RwLock::new(Arc::new(SystemResolver)),
             slots: DashMap::new(),
+            profile_root: std::env::temp_dir()
+                .join("starlings-browser")
+                .join(store_name),
         })
+    }
+
+    /// Directory holding this kernel's browser profiles, one
+    /// `<agent>/<session>/profile` per session. It is outside every
+    /// workspace, so file tools cannot read cookies or site data.
+    pub fn profile_root(&self) -> &Path {
+        &self.profile_root
+    }
+
+    /// Kill the Chromium processes and remove the profiles that an earlier
+    /// run of this store left behind (a crash skips the orderly close).
+    /// Only this store's [`Self::profile_root`] is considered, and agents
+    /// with a session slot in this kernel are skipped, so another runtime's
+    /// browsers and this kernel's live ones are never touched. Returns how
+    /// many processes were killed.
+    pub fn reconcile_orphans(&self) -> usize {
+        let root = self.profile_root.to_string_lossy().into_owned();
+        let orphaned = |text: &str| {
+            text.split(&format!("{root}{}", std::path::MAIN_SEPARATOR))
+                .skip(1)
+                .filter_map(|rest| rest.split(std::path::MAIN_SEPARATOR).next())
+                .filter_map(|agent| uuid::Uuid::parse_str(agent).ok())
+                .any(|agent| !self.slots.contains_key(&agent))
+        };
+        let killed = orphan_process::kill_matching(orphaned);
+        for entry in std::fs::read_dir(&self.profile_root).into_iter().flatten() {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && orphaned(&format!("{root}{}{name}", std::path::MAIN_SEPARATOR))
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&self.profile_root);
+        killed
     }
 
     /// Install the low-level driver. The last installed driver is used for
@@ -658,10 +714,6 @@ impl BrowserManager {
         )
     }
 
-    fn profile_root() -> PathBuf {
-        std::env::temp_dir().join("starlings-browser")
-    }
-
     async fn start(self: &Arc<Self>, agent: AgentId, slot: &Arc<Slot>) -> Result<Live, String> {
         let executable = self.availability()?;
         let driver = self
@@ -698,7 +750,8 @@ impl BrowserManager {
         // One private directory per session, outside the workspace tree the
         // agent's file tools can read, so cookies and site data are not
         // reachable through `read_file`.
-        let session_dir = Self::profile_root()
+        let session_dir = self
+            .profile_root
             .join(agent.to_string())
             .join(uuid::Uuid::new_v4().to_string());
         let profile_dir = session_dir.join("profile");
@@ -707,9 +760,9 @@ impl BrowserManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for directory in [Self::profile_root(), session_dir.clone()] {
-                let _ =
-                    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+            let base = self.profile_root.parent().unwrap_or(&self.profile_root);
+            for directory in [base, &self.profile_root, &session_dir] {
+                let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
             }
         }
         let launched = tokio::time::timeout(
@@ -1490,6 +1543,82 @@ fn request_agent(params: &serde_json::Value) -> Result<AgentId, ResourceError> {
         .ok_or_else(|| {
             ResourceError::OperationFailed("browser request has no agent identity".into())
         })
+}
+
+/// Processes found by command line, for [`BrowserManager::reconcile_orphans`].
+mod orphan_process {
+    /// SIGKILL every process whose command line satisfies `matches`, and its
+    /// descendants, then wait briefly for them to exit. Returns how many were
+    /// signalled.
+    #[cfg(unix)]
+    pub(super) fn kill_matching(matches: impl Fn(&str) -> bool) -> usize {
+        let table = processes();
+        let mut doomed: Vec<u32> = table
+            .iter()
+            .filter(|(_, _, command)| matches(command))
+            .map(|(pid, _, _)| *pid)
+            .collect();
+        let mut index = 0;
+        while index < doomed.len() {
+            let parent = doomed[index];
+            for (pid, ppid, _) in &table {
+                if *ppid == parent && !doomed.contains(pid) {
+                    doomed.push(*pid);
+                }
+            }
+            index += 1;
+        }
+        let own = std::process::id();
+        // SAFETY: `kill` has no memory-safety preconditions.
+        let send = |pid: u32, signal| unsafe { libc::kill(pid as libc::pid_t, signal) == 0 };
+        doomed.retain(|pid| *pid != own && send(*pid, libc::SIGKILL));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while doomed.iter().any(|pid| send(*pid, 0)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        doomed.len()
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn kill_matching(_matches: impl Fn(&str) -> bool) -> usize {
+        0
+    }
+
+    /// `(pid, parent pid, command line)` of every process.
+    #[cfg(target_os = "linux")]
+    fn processes() -> Vec<(u32, u32, String)> {
+        let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+                // `pid (comm) state ppid …`; comm may hold spaces and parentheses.
+                let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+                let command = std::fs::read(entry.path().join("cmdline")).ok()?;
+                let command = String::from_utf8_lossy(&command).replace('\0', " ");
+                Some((pid, ppid.parse().ok()?, command))
+            })
+            .collect()
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn processes() -> Vec<(u32, u32, String)> {
+        let Ok(listing) = std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,ppid=,command="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?.parse().ok()?;
+                let ppid = fields.next()?.parse().ok()?;
+                Some((pid, ppid, fields.collect::<Vec<_>>().join(" ")))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

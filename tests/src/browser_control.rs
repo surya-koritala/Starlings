@@ -1177,6 +1177,91 @@ async fn browser_closes_with_the_agent_and_when_idle() {
     assert!(error.contains("no page is open"), "{error}");
 }
 
+/// Whether `pid` is gone or a zombie.
+#[cfg(unix)]
+fn exited(pid: u32) -> bool {
+    let status = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let status = String::from_utf8_lossy(&status.stdout);
+    status.trim().is_empty() || status.trim_start().starts_with('Z')
+}
+
+/// A stand-in for a browser a crashed run left behind: a process whose
+/// command line names `profile` the way Chromium's does, with a child.
+/// Returns it and the child's pid.
+#[cfg(unix)]
+pub(crate) fn orphan_browser(profile: &std::path::Path) -> (std::process::Child, u32) {
+    std::fs::create_dir_all(profile).unwrap();
+    let pid_file = profile.join("child.pid");
+    let parent = std::process::Command::new("sh")
+        .args(["-c", "sleep 300 & echo $! > \"$1\"; wait", "chromium"])
+        .arg(&pid_file)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .spawn()
+        .unwrap();
+    let child = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    (parent, child)
+}
+
+/// A crash skips the orderly close; the next start of the same store kills
+/// the browsers its sessions left and removes their profiles, and leaves
+/// another store's browser alone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_reaps_only_this_stores_orphaned_browsers() {
+    let data = std::env::temp_dir().join(format!("starlings-orphans-{}", uuid::Uuid::new_v4()));
+    let database = data.join("starlings.db");
+    let root = AgentKernelImpl::with_db_path(&database)
+        .unwrap()
+        .browser()
+        .profile_root()
+        .to_path_buf();
+    let session = |root: &std::path::Path| {
+        root.join(uuid::Uuid::new_v4().to_string())
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("profile")
+    };
+    let orphan_profile = session(&root);
+    let (mut orphan, orphan_child) = orphan_browser(&orphan_profile);
+    let foreign_root = root.with_file_name(format!("other-store-{}", uuid::Uuid::new_v4()));
+    let (mut foreign, foreign_child) = orphan_browser(&session(&foreign_root));
+
+    let restarted = AgentKernelImpl::with_db_path(&database).unwrap();
+    assert_eq!(
+        restarted.browser().profile_root(),
+        root,
+        "the root is per store"
+    );
+    let status = orphan.wait().unwrap();
+    assert!(!status.success(), "the orphan was killed: {status}");
+    assert!(exited(orphan_child), "its child was killed too");
+    assert!(!orphan_profile.exists(), "the orphan's profile is removed");
+    assert!(
+        foreign.try_wait().unwrap().is_none(),
+        "another store's browser runs on"
+    );
+    assert!(!exited(foreign_child));
+
+    foreign.kill().unwrap();
+    foreign.wait().unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &foreign_child.to_string()])
+        .status();
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&foreign_root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 /// The registry's fail-closed rules for browser declarations.
 #[test]
 fn browser_declarations_are_validated() {

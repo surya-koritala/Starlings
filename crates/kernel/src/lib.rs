@@ -1758,6 +1758,7 @@ impl AgentKernelImpl {
         kernel.resource_broker.web_config().set_search(web_search);
         kernel.configure_browser(config.browser.clone());
         kernel.configure_desktop(config.desktop.clone());
+        kernel.set_computer_use_enabled(config.computer_use.enabled);
         kernel.configure_mcp(config.mcp.clone())?;
         kernel.set_prompt_caching(config.provider.prompt_caching);
         *kernel
@@ -1953,8 +1954,11 @@ impl AgentKernelImpl {
         // Browser control: the kernel-side provider and action classifier.
         // It answers "browser unavailable" until an entry point installs a
         // driver (`install_browser_driver`) and the operator enables it.
-        let browser =
-            crate::browser::BrowserManager::new(sandbox_manager.clone(), observability.clone());
+        let browser = crate::browser::BrowserManager::new(
+            sandbox_manager.clone(),
+            observability.clone(),
+            sandbox_manager.store_name(),
+        );
         resource_broker
             .register_provider(Box::new(crate::browser::BrowserResourceProvider::new(
                 browser.clone(),
@@ -3304,6 +3308,12 @@ impl AgentKernelImpl {
         self.sandbox_manager
             .reclaim_legacy_managed_workspaces(&retired_managed_workspaces)
             .map_err(KernelError::Sandbox)?;
+        // Browsers a crashed run of this store left running, and their
+        // profiles; no session of this store survives a restart.
+        let killed = self.browser.reconcile_orphans();
+        if killed > 0 {
+            tracing::warn!("killed {killed} orphaned browser process(es) of this store");
+        }
         let mut restored = Vec::new();
         for p in persisted {
             // An explicit reconciliation pass may run after boot. Treat an

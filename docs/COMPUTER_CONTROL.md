@@ -83,10 +83,19 @@ page (`click`, `type`, `select`, `press`) also need `CAP_EXEC`, so a
   `idle_timeout_secs` without a call. Closing kills the process and deletes
   the profile.
 - **Private profile.** Each session gets an empty profile directory under the
-  system temporary directory (`starlings-browser/<agent>/<session>/profile`).
-  It is deliberately outside the agent's workspace, so cookies and stored
-  logins cannot be read back with the file tools. Nothing is shared between
-  agents or between sessions of one agent.
+  system temporary directory
+  (`starlings-browser/<store>/<agent>/<session>/profile`). It is
+  deliberately outside the agent's workspace, so cookies and stored logins
+  cannot be read back with the file tools. Nothing is shared between agents
+  or between sessions of one agent.
+- **Crash recovery.** `<store>` is the kernel's own directory name, the same
+  one its managed workspaces use: the store identity for a persistent
+  database, `instance-<uuid>` for an in-memory kernel. A crash skips the
+  orderly close, so when the same store starts again
+  (`rehydrate_agents`) the kernel kills every process whose command line
+  names a profile under its own directory, with their descendants, and
+  removes those profiles. Browsers of another store or another in-memory
+  kernel are never touched, nor are this kernel's live sessions.
 - **Downloads are refused** by the driver. There is no upload tool.
 - **A cancelled call closes the session.** The operation runs to its end in
   its own task, so a browser that is starting is never orphaned; the session
@@ -590,16 +599,18 @@ is reached every desktop call fails until an operator resumes.
   tests set `no_sandbox = true` because they were written on a container that
   runs as root; nothing outside the tests sets it.
 - The `Real browser (Chromium)` job in `.github/workflows/ci.yml` runs them
-  on GitHub's `ubuntu-latest` runner: it downloads Chrome for Testing
-  131.0.6778.85 (digest-pinned), points `STARLINGS_BROWSER_EXECUTABLE` at it, sets `STARLINGS_REQUIRE_BROWSER=1` so a
+  on GitHub's `ubuntu-latest` runner: it installs the Chromium revision pinned
+  by `crates/tauri-app/ui/package-lock.json` with Playwright, points
+  `STARLINGS_BROWSER_EXECUTABLE` at it, sets `STARLINGS_REQUIRE_BROWSER=1` so a
   missing browser fails instead of skipping, runs
   `cargo test -p integration-tests --features browser --locked browser_`, and
-  runs Clippy over the feature-gated code.
-- **Known incompatibility.** With Chrome for Testing 151.0.7922.34 (the
-  revision the UI lockfile's Playwright installs) every real-browser test
-  fails, on `main` as well: `Page.navigate` and `Page.getFrameTree` time out
-  in the CDP driver. All eight pass with 131.0.6778.85 on Linux. The driver
-  needs fixing for current Chrome before the pin can move.
+  runs Clippy over the feature-gated code. Playwright 1.65.2 installs Chrome
+  for Testing 159.0.8154.6.
+- Chrome compatibility: the real-browser tests pass with Chrome for Testing
+  131.0.6778.85, 151.0.7922.34, 158.0.8127.107 (stable on 2026-12-06) and
+  159.0.8154.6. The driver does not disable Chrome's `OptimizationHints`
+  feature: with it disabled, Chrome 151 stops answering the page session once
+  a document has loaded, so every navigation timed out.
 - `sessions_are_isolated_downloads_denied_and_processes_reaped` is the one
   test the extended-security qualification cites (with Chromium's own sandbox
   on, `STARLINGS_BROWSER_SANDBOX=1`): agent A's cookie is not sent for agent
@@ -608,6 +619,11 @@ is reached every desktop call fails until an operator resumes.
   `~/Downloads`, and a cancelled navigation, an agent kill and an agent stop
   each leave no Chromium process (found by profile path and descendants) and
   no profile directory.
+- `a_restart_reaps_the_chromium_a_crashed_run_left` starts a real Chromium
+  on a profile under a store's directory, as a crashed run leaves it, and
+  checks that the next start of that store kills it and every helper process
+  and removes the profile; `browser_control.rs` checks the same with a
+  stand-in process and that another store's browser keeps running.
 - Default-suite tests prove that runtime discovery lists the browser
   provider only while it is available, that an agent without
   `CAP_NET_ACCESS` is refused before a browser starts, and that URL
@@ -714,11 +730,25 @@ started isolated (`STARLINGS_DESKTOP_SESSION=isolated`); the driver refuses a
 helper that does not report one. Closing the session kills the helper and
 the bus, stops Xvfb (so it removes its socket and lock file) and removes
 the runtime directory. The Linux backend is the AT-SPI2 device event
-controller (pointer and keyboard) and X11 (whole-screen capture). No entry
-point installs the driver yet: an embedding enables computer use with
+controller (pointer and keyboard) and X11 (whole-screen capture). The
+`starlings` CLI installs the driver for the same helper desktop control uses
+(`[desktop] helper`, `STARLINGS_DESKTOP_HELPER`, then beside `starlings`;
+build it with `cargo build -p starlings-resources --features desktop`), and
+the configuration turns computer use on:
+
+```toml
+[computer_use]
+enabled = true
+# Allow rules for the `computer_use` MAC action, placed ahead of the MAC
+# policy (whose defaults deny it). Leave empty to decide in a policy file.
+allow_profiles = ["full-access"]
+```
+
+An embedding does the same with
 `AgentKernelImpl::install_computer_use_driver` and
-`set_computer_use_enabled(true)`, and runtime discovery lists the provider
-only while both hold.
+`set_computer_use_enabled(true)`. Runtime discovery lists the provider only
+while a driver is installed, computer use is enabled and the driver is
+available (the helper, `Xvfb` and `dbus-daemon` are found).
 
 Not available: macOS and Windows have no isolated backend
 (`HelperDisplayDriver` reports itself unavailable there, so the provider is
@@ -737,8 +767,9 @@ Wayland; multiple displays; drag, scroll and double click.
   availability, the helper refuses display operations outside an isolated
   session, and an isolated command carries none of the user session's
   variables.
-- `tests/src/computer_use_live.rs` (feature `desktop`, Linux) starts the
-  isolated display through the real helper, takes a screenshot, clicks,
+- `tests/src/computer_use_live.rs` (feature `desktop`, Linux) enables
+  computer use through `[computer_use]` and the CLI's driver wiring, starts
+  the isolated display through the real helper, takes a screenshot, clicks,
   types, kills the agent while a capture is in flight, and checks that no
   helper, Xvfb, bus or AT-SPI process and no session directory, X lock file
   or X socket is left. It prints `SKIPPED` and returns when a requirement is

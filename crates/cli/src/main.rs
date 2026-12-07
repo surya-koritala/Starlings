@@ -460,6 +460,8 @@ async fn main() {
     // process this launcher starts, and kills it to stop.
     #[cfg(feature = "desktop")]
     starlings_cli::providers::install_desktop_control(&kernel, &config);
+    // Computer use runs the helper only in an isolated session of its own.
+    starlings_cli::providers::install_computer_use(&kernel, &config);
 
     if acp {
         let hub_config = HubConfig::from_config(&config)

@@ -643,6 +643,14 @@ impl SandboxManagerImpl {
             .unwrap_or_else(Self::managed_root)
     }
 
+    /// Name of this kernel's own directory: the store's identity, or
+    /// `instance-<uuid>` for a kernel without a durable store. Other
+    /// kernel-owned state that must be reconciled per store (browser
+    /// profiles) uses the same name.
+    pub fn store_name(&self) -> &str {
+        &self.store_name
+    }
+
     /// This kernel's own root: its store's directory in
     /// [`Self::workspace_base`]. New managed workspaces are created here, and
     /// start-up reconciliation never looks anywhere else.

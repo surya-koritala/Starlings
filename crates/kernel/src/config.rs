@@ -1239,6 +1239,11 @@ pub struct Config {
     /// provider. See `docs/COMPUTER_CONTROL.md`.
     #[serde(default)]
     pub desktop: crate::desktop::DesktopSettings,
+    /// Computer use (`computer_*` tools) on an isolated display: off unless
+    /// enabled here, with the profiles the MAC policy allows it for. See
+    /// `docs/COMPUTER_CONTROL.md`.
+    #[serde(default)]
+    pub computer_use: crate::computer_use::ComputerUseSettings,
     /// MCP servers whose tools agents may call (`[mcp]`, `[[mcp.servers]]`).
     /// stdio servers run only in the Linux process sandbox. See
     /// `docs/MCP.md`.
@@ -1700,6 +1705,7 @@ impl Default for Config {
             web_search: None,
             browser: crate::browser::BrowserSettings::default(),
             desktop: crate::desktop::DesktopSettings::default(),
+            computer_use: crate::computer_use::ComputerUseSettings::default(),
             mcp: crate::mcp::McpConfig::default(),
             permission_profile: default_permission_profile(),
             budgets: BudgetConfig::default(),
@@ -1925,7 +1931,8 @@ impl Config {
     /// hard error so startup fails loudly with a clear message rather than
     /// silently dropping to permissive mode. With no `policy_file`, inline rules
     /// are validated for canonical action/decision labels and non-empty
-    /// selectors before they are returned.
+    /// selectors before they are returned. The allow rules of an enabled
+    /// `[computer_use]` go first ([`crate::computer_use::ComputerUseSettings`]).
     pub fn resolve_mac(&self) -> Result<(bool, Vec<crate::mac::PolicyRule>), String> {
         match &self.policy_file {
             Some(path) => {
@@ -1940,6 +1947,11 @@ impl Config {
                 Ok((self.mac_enforcing, self.mac_rules.clone()))
             }
         }
+        .map(|(enforcing, rules)| {
+            let mut allowed = self.computer_use.mac_rules();
+            allowed.extend(rules);
+            (enforcing, allowed)
+        })
     }
 
     /// Load config from the default path, or create default if missing.
@@ -3283,6 +3295,32 @@ usd_per_1k_tokens = inf
         let (enforcing, rules) = cfg.resolve_mac().unwrap();
         assert!(enforcing);
         assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn computer_use_allow_rules_precede_the_default_deny_only_when_enabled() {
+        let base =
+            "llm_provider = \"local\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n";
+        let mut cfg: Config = toml::from_str(&format!(
+            "{base}[computer_use]\nenabled = false\nallow_profiles = [\"full-access\"]\n"
+        ))
+        .unwrap();
+        let decide = |cfg: &Config, profile: &str| {
+            let mut engine = crate::mac::MacEngine::new(true);
+            engine.load_policy(cfg.resolve_mac().unwrap().1);
+            let subject = format!("profile:{profile}");
+            let display = crate::computer_use::DISPLAY_TARGET;
+            engine
+                .evaluate(&subject, "computer_use", display, display)
+                .0
+        };
+        assert_eq!(decide(&cfg, "full-access"), crate::mac::MacDecision::Deny);
+        cfg.computer_use.enabled = true;
+        assert_eq!(decide(&cfg, "full-access"), crate::mac::MacDecision::Allow);
+        assert_eq!(decide(&cfg, "standard"), crate::mac::MacDecision::Deny);
+        assert!(
+            toml::from_str::<Config>(&format!("{base}[computer_use]\nhelper = \"x\"\n")).is_err()
+        );
     }
 
     #[test]
