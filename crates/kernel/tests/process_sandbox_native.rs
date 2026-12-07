@@ -85,10 +85,14 @@ fn process_config(workspace: &Path) -> SandboxConfig {
     }
 }
 
-/// Copy the probe into `workspace` and return the command that runs it.
+/// Copy the probe into `workspace`, once, and return the command that runs
+/// it. Copying again can race Windows still releasing the image of a probe
+/// that was just killed.
 fn install_probe(workspace: &Path) -> String {
     let target = workspace.join(PROBE_NAME);
-    std::fs::copy(PROBE, &target).unwrap();
+    if !target.exists() {
+        std::fs::copy(PROBE, &target).unwrap();
+    }
     target.to_str().unwrap().to_string()
 }
 
