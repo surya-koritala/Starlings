@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,9 +106,11 @@ def main() -> None:
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
     )
     log = completed.stdout + completed.stderr
-    print(log)
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     arguments.output.with_suffix(".log").write_text(log, encoding="utf-8")
+    # The Windows console code page cannot print every character tests emit.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print(log)
     if completed.returncode:
         raise SystemExit("the native process sandbox escape tests failed")
     data = report(arguments.platform, log, commit, dirty)

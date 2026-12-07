@@ -290,9 +290,12 @@ mod launcher {
             .into_iter()
             .filter(|&pid| {
                 // SAFETY: signal 0 only checks permission and existence.
+                // kill(2) reports success for any zombie without a permission
+                // check, so a member must also be a running process whose
+                // information the profile lets this supervisor read.
                 pid != me
                     && unsafe { libc::kill(pid, 0) } == 0
-                    && bsd_info(pid).is_none_or(|info| info.pbi_status != libc::SZOMB)
+                    && bsd_info(pid).is_some_and(|info| info.pbi_status != libc::SZOMB)
             })
             .collect()
     }
