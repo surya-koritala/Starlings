@@ -26,10 +26,12 @@ pub enum SecurityAction {
     PackageInstall,
     /// Reading or driving the desktop through the accessibility layer.
     DesktopAutomation,
+    /// Capturing or driving an isolated display (computer use).
+    ComputerUse,
 }
 
 impl SecurityAction {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Read,
         Self::Write,
         Self::Delete,
@@ -40,6 +42,7 @@ impl SecurityAction {
         Self::CredentialAccess,
         Self::PackageInstall,
         Self::DesktopAutomation,
+        Self::ComputerUse,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -54,6 +57,7 @@ impl SecurityAction {
             Self::CredentialAccess => "credential",
             Self::PackageInstall => "package-install",
             Self::DesktopAutomation => "desktop",
+            Self::ComputerUse => "computer_use",
         }
     }
 
@@ -68,6 +72,9 @@ impl SecurityAction {
             Self::Execute | Self::DesktopAutomation => vec![CapabilitySet::CAP_EXEC],
             Self::CredentialAccess => vec![CapabilitySet::CAP_ADMIN],
             Self::PackageInstall => vec![CapabilitySet::CAP_EXEC, CapabilitySet::CAP_ADMIN],
+            // A screenshot reads everything on the display: its own
+            // capability, and no network capability.
+            Self::ComputerUse => vec![CapabilitySet::CAP_COMPUTER_USE],
         }
     }
 
@@ -77,9 +84,11 @@ impl SecurityAction {
             ResourceType::Network => self == Self::Network,
             ResourceType::Browser => self == Self::BrowserAutomation,
             ResourceType::Desktop => self == Self::DesktopAutomation,
+            ResourceType::ComputerUse => self == Self::ComputerUse,
+            // Read is only `process_list` (see `for_provider_operation`).
             ResourceType::Application => matches!(
                 self,
-                Self::Execute | Self::CredentialAccess | Self::PackageInstall
+                Self::Read | Self::Execute | Self::CredentialAccess | Self::PackageInstall
             ),
             ResourceType::Ipc => self == Self::Ipc,
             ResourceType::Memory => matches!(self, Self::Read | Self::Write),
@@ -114,7 +123,7 @@ impl SecurityAction {
             (
                 ResourceType::Memory,
                 "query" | "list" | "stat" | "kv_get" | "kv_list" | "kv_dir_stat" | "kv_stat"
-                | "todo_read" | "skill_load" | "skill_file",
+                | "todo_read" | "skill_load" | "skill_file" | "tool_search",
             ) => Some(Self::Read),
             (
                 ResourceType::Memory,
@@ -125,9 +134,11 @@ impl SecurityAction {
                 ResourceType::Network,
                 "get" | "post" | "put" | "delete" | "browse" | "fetch" | "search",
             ) => Some(Self::Network),
-            (ResourceType::Application, "launch" | "close" | "send_input" | "read_output") => {
-                Some(Self::Execute)
-            }
+            (
+                ResourceType::Application,
+                "launch" | "close" | "send_input" | "read_output" | "process_kill",
+            ) => Some(Self::Execute),
+            (ResourceType::Application, "process_list") => Some(Self::Read),
             (ResourceType::Application, "install" | "uninstall") => Some(Self::PackageInstall),
             (ResourceType::Application, "credential" | "credential_access" | "read_credential") => {
                 Some(Self::CredentialAccess)
@@ -145,6 +156,11 @@ impl SecurityAction {
                     .any(|(name, _)| *name == operation) =>
             {
                 Some(Self::DesktopAutomation)
+            }
+            (ResourceType::ComputerUse, operation)
+                if crate::computer_use::COMPUTER_USE_OPERATIONS.contains(&operation) =>
+            {
+                Some(Self::ComputerUse)
             }
             (
                 ResourceType::Ipc,
@@ -642,6 +658,17 @@ pub const DESKTOP_GROUNDING_TOOL_NAMES: [&str; 1] = ["ui_locate"];
 /// The desktop tools that synthesise raw input (`[desktop] raw_input`).
 pub const DESKTOP_RAW_TOOL_NAMES: [&str; 3] = ["ui_click_at", "ui_type_text", "ui_key"];
 
+/// The built-in computer-use tools. They are registered and gated like
+/// every other built-in but are offered to a model only while computer use is
+/// available (see [`ToolRegistry::set_offer_computer_use_tools`]).
+pub const COMPUTER_USE_TOOL_NAMES: [&str; 5] = [
+    "computer_screenshot",
+    "computer_move",
+    "computer_click",
+    "computer_key",
+    "computer_type",
+];
+
 const OFFER_DESKTOP: u8 = 1;
 const OFFER_DESKTOP_GROUNDING: u8 = 2;
 const OFFER_DESKTOP_RAW: u8 = 4;
@@ -667,6 +694,8 @@ pub struct ToolRegistry {
     offer_browser: std::sync::atomic::AtomicBool,
     /// Which groups of [`DESKTOP_TOOL_NAMES`] models are offered.
     offer_desktop: std::sync::atomic::AtomicU8,
+    /// When set, models are also offered [`COMPUTER_USE_TOOL_NAMES`].
+    offer_computer_use: std::sync::atomic::AtomicBool,
     /// Per-call classifier for browser element actions.
     call_assessor: std::sync::OnceLock<Arc<dyn CallAssessor>>,
     /// Per-call classifier for desktop actions.
@@ -678,8 +707,9 @@ pub struct ToolRegistry {
 
 /// The built-in tools offered to a model by default (25). Every other built-in
 /// stays registered and callable — it is only left out of the offered set so
-/// the model's tool list stays small. Tools from MCP servers, packages and
-/// `tools.toml` are always offered. `docs/TOOLS.md` documents the full set.
+/// the model's tool list stays small, and [`TOOL_SEARCH`] loads it on demand.
+/// Tools from MCP servers, packages and `tools.toml` are always offered.
+/// `docs/TOOLS.md` documents the full set.
 pub const CORE_TOOL_NAMES: [&str; 25] = [
     "read_file",
     "write_file",
@@ -703,10 +733,17 @@ pub const CORE_TOOL_NAMES: [&str; 25] = [
     "send_agent_message",
     "check_inbox",
     "delegate_task",
-    "delegation_status",
     "complete_delegation",
     "discover_agents",
+    TOOL_SEARCH,
 ];
+
+/// The loader: finds tools that are not in the model's list and loads them
+/// for the agent's later model calls. Answered by the agent loop
+/// ([`crate::execution`]), not by a resource provider.
+pub const TOOL_SEARCH: &str = "tool_search";
+/// Most tools one `tool_search` call loads.
+pub const TOOL_SEARCH_MAX_LOADED: usize = 8;
 
 fn builtin_tool_names() -> &'static std::collections::HashSet<String> {
     static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
@@ -734,6 +771,7 @@ impl ToolRegistry {
             offer_all_builtin: std::sync::atomic::AtomicBool::new(false),
             offer_browser: std::sync::atomic::AtomicBool::new(false),
             offer_desktop: std::sync::atomic::AtomicU8::new(0),
+            offer_computer_use: std::sync::atomic::AtomicBool::new(false),
             call_assessor: std::sync::OnceLock::new(),
             desktop_assessor: std::sync::OnceLock::new(),
             hooks: std::sync::RwLock::new(None),
@@ -924,6 +962,7 @@ impl ToolRegistry {
             CapabilitySet::CAP_EXEC,
             CapabilitySet::CAP_ADMIN,
             CapabilitySet::CAP_SYS_RESOURCE,
+            CapabilitySet::CAP_COMPUTER_USE,
         ];
         let mut seen_capabilities = std::collections::HashSet::new();
         for capability in &binding.security.required_capabilities {
@@ -981,7 +1020,7 @@ impl ToolRegistry {
             SecurityAction::Delete
                 | SecurityAction::BrowserAutomation
                 | SecurityAction::DesktopAutomation
-        ) || binding.resource_type == ResourceType::Peripheral)
+        ) || binding.resource_type.is_operator_granted())
             && binding.security.approval_policy == ApprovalPolicy::None
             && !browser_approval_by_class
         {
@@ -997,7 +1036,7 @@ impl ToolRegistry {
                 | SecurityAction::BrowserAutomation
                 | SecurityAction::DesktopAutomation
                 | SecurityAction::CredentialAccess
-        ) || binding.resource_type == ResourceType::Peripheral)
+        ) || binding.resource_type.is_operator_granted())
             && binding.security.sandbox_requirement != SandboxRequirement::Required
         {
             return Err(ToolRegistrationError::MissingSandbox(
@@ -1524,8 +1563,9 @@ impl ToolRegistry {
         binding_id: Option<uuid::Uuid>,
     ) -> Result<(PreparedToolExecution, crate::cgroups::ToolCallGuard), ToolAuthorizationError>
     {
-        let (mut prepared, request_identity) =
-            self.prepare_gated_call(gate, agent_id, name, arguments, binding_id)?;
+        let (mut prepared, request_identity) = self
+            .prepare_gated_call(gate, agent_id, name, arguments, binding_id)
+            .inspect_err(|_| gate.record_declaration_denial(agent_id))?;
         let rule_subject = self.approval_rule_subject(name, &prepared);
         self.run_pre_tool_hooks(
             gate,
@@ -1545,14 +1585,24 @@ impl ToolRegistry {
                 crate::syscall_gate::GateAdmissionContract {
                     approval_contract: &prepared.approval_contract_digest,
                     request_identity: &request_identity,
-                    track_peripheral_activity: prepared.request.resource_type
-                        == ResourceType::Peripheral,
+                    track_peripheral_activity: prepared.request.resource_type.is_operator_granted(),
                     read_only: prepared.read_only,
                     rule_subject: rule_subject.as_ref(),
                 },
             )
             .await
-            .map_err(ToolAuthorizationError::Denied)?;
+            .map_err(|denial| {
+                // A peripheral or computer-use call waits for the local
+                // operator, who sees it by its opaque target identity only.
+                if matches!(
+                    denial,
+                    crate::syscall_gate::GateDenial::ApprovalRequired { .. }
+                ) && prepared.request.resource_type.is_operator_granted()
+                {
+                    gate.note_peripheral_request(agent_id, name, arguments);
+                }
+                ToolAuthorizationError::Denied(denial)
+            })?;
         prepared.request.gate_admission = Some(proof);
         prepared.approval_rule = approval_rule;
         Ok((prepared, guard))
@@ -1691,7 +1741,8 @@ impl ToolRegistry {
         };
         // Tools whose every call needs a person: administrator approval,
         // destructive or credential/package actions, element-classified
-        // browser and desktop actions, peripherals and memory confirmation.
+        // browser and desktop actions, peripherals, computer use and memory
+        // confirmation.
         let always_ask = security.approval_policy != ApprovalPolicy::User
             || matches!(
                 security.action,
@@ -1700,10 +1751,12 @@ impl ToolRegistry {
                     | SecurityAction::PackageInstall
                     | SecurityAction::BrowserAutomation
                     | SecurityAction::DesktopAutomation
+                    | SecurityAction::ComputerUse
             )
+            || request.resource_type.is_operator_granted()
             || matches!(
                 request.resource_type,
-                ResourceType::Browser | ResourceType::Desktop | ResourceType::Peripheral
+                ResourceType::Browser | ResourceType::Desktop
             )
             || (request.resource_type == ResourceType::Memory && request.operation == "confirm");
         let extracted = |argument: &str| {
@@ -1714,11 +1767,14 @@ impl ToolRegistry {
             && request.operation == "launch"
             && extracted("command")
         {
-            // A call that asks for a sandbox escalation needs its own grant.
-            if parameters
-                .get("escalation")
-                .is_some_and(|value| !value.is_null())
-            {
+            // A call that asks for a sandbox escalation, another working
+            // directory (it changes what relative arguments name) or a
+            // background job needs its own grant.
+            if ["escalation", "cwd", "background"].iter().any(|key| {
+                parameters
+                    .get(key)
+                    .is_some_and(|value| !value.is_null() && value != false)
+            }) {
                 eligible = false;
             }
             let mut argv = Vec::new();
@@ -1919,6 +1975,7 @@ impl ToolRegistry {
         registry.register_browser_tools();
         registry.register_skill_tools();
         registry.register_desktop_tools();
+        registry.register_computer_use_tools();
         registry
     }
 
@@ -1961,6 +2018,13 @@ impl ToolRegistry {
             OFFER_DESKTOP
         };
         offer & needed != 0
+    }
+
+    /// Offer the computer-use tools to models. Registration and
+    /// authorization are unaffected either way.
+    pub fn set_offer_computer_use_tools(&self, offer: bool) {
+        self.offer_computer_use
+            .store(offer, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Install the classifier for calls whose approval depends on their
@@ -2045,6 +2109,20 @@ impl ToolRegistry {
         })
     }
 
+    /// Whether `name` is granted only by a trusted local operator
+    /// ([`crate::AgentKernelImpl::approve_peripheral_call`]): a peripheral or
+    /// computer-use tool. A turn never pauses to ask a conversation client
+    /// for it.
+    pub fn needs_local_operator_grant(&self, name: &str) -> bool {
+        let _publication = self
+            .publication
+            .read()
+            .expect("tool registry publication lock poisoned");
+        self.tools
+            .get(name)
+            .is_some_and(|binding| binding.resource_type.is_operator_granted())
+    }
+
     /// Whether `name` is bound to the user-question operation (`ask_user`).
     pub fn is_user_question_tool(&self, name: &str) -> bool {
         let _publication = self
@@ -2117,6 +2195,10 @@ impl ToolRegistry {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 && BROWSER_TOOL_NAMES.contains(&name))
             || self.desktop_tool_offered(name)
+            || (self
+                .offer_computer_use
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && COMPUTER_USE_TOOL_NAMES.contains(&name))
             || !builtin_tool_names().contains(name)
     }
 
@@ -2219,7 +2301,13 @@ impl ToolRegistry {
         // cannot select another agent as sender, inbox owner, or namespace
         // viewer while authorizing a harmless constant.
         let parameters = match (&binding_rt, binding_op.as_str()) {
-            (ResourceType::Memory | ResourceType::Browser | ResourceType::Desktop, _) => {
+            (
+                ResourceType::Memory
+                | ResourceType::Browser
+                | ResourceType::Desktop
+                | ResourceType::ComputerUse,
+                _,
+            ) => {
                 let mut parameters = tool_call.arguments.as_object()?.clone();
                 parameters.insert(
                     "agent".into(),
@@ -2394,13 +2482,15 @@ impl ToolRegistry {
 
         self.register(ToolBinding {
             name: "run_command".into(),
-            description: "Run a program in the sandbox. No shell: the program goes in `command`, its arguments in `args`. Returns exit_code, stdout and stderr.".into(),
+            description: "Run `command` with `args` in the sandbox, without a shell. Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_kill).".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Program to execute"},
-                    "args": {"type": "array", "items": {"type": "string"}, "description": "Program arguments"},
-                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Default 30"},
+                    "command": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "cwd": {"type": "string", "description": "workspace subdirectory"},
+                    "background": {"type": "boolean"},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30},
                     "escalation": crate::process_sandbox::escalation_parameter_schema()
                 },
                 "required": ["command"]
@@ -2412,6 +2502,33 @@ impl ToolRegistry {
                 .sandboxed(),
         })
         .expect("built-in run_command security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: "process_list".into(),
+            description: "List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"process_id": {"type": "string"}}
+            }),
+            resource_type: ResourceType::Application,
+            operation: "process_list".into(),
+            security: ToolSecurity::constant(SecurityAction::Read, "process:self").sandboxed(),
+        })
+        .expect("built-in process_list security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: "process_kill".into(),
+            description: "Stop one of your background commands, with everything it started".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"process_id": {"type": "string"}},
+                "required": ["process_id"]
+            }),
+            resource_type: ResourceType::Application,
+            operation: "process_kill".into(),
+            security: ToolSecurity::constant(SecurityAction::Execute, "process:self").sandboxed(),
+        })
+        .expect("built-in process_kill security declaration must be valid");
 
         self.register_command_tool(
             ToolBinding {
@@ -2549,7 +2666,7 @@ mod tests {
         } else {
             security
         };
-        let security = if resource_type == ResourceType::Peripheral {
+        let security = if resource_type.is_operator_granted() {
             let security = if security.approval_policy == ApprovalPolicy::None {
                 security.with_approval(ApprovalPolicy::User)
             } else {
@@ -2900,6 +3017,21 @@ mod tests {
                 SecurityAction::Write,
             ),
             (ResourceType::Peripheral, "print", SecurityAction::Write),
+            (
+                ResourceType::ComputerUse,
+                "screen_capture",
+                SecurityAction::ComputerUse,
+            ),
+            (
+                ResourceType::ComputerUse,
+                "pointer_click",
+                SecurityAction::ComputerUse,
+            ),
+            (
+                ResourceType::ComputerUse,
+                "key_type",
+                SecurityAction::ComputerUse,
+            ),
         ];
 
         for (resource_type, operation, action) in expected {
@@ -2980,6 +3112,16 @@ mod tests {
             (ResourceType::Network, "get", SecurityAction::Read),
             (ResourceType::Browser, "navigate", SecurityAction::Network),
             (ResourceType::Peripheral, "print", SecurityAction::Read),
+            (
+                ResourceType::ComputerUse,
+                "screen_capture",
+                SecurityAction::Read,
+            ),
+            (
+                ResourceType::ComputerUse,
+                "pointer_click",
+                SecurityAction::DesktopAutomation,
+            ),
             (ResourceType::Ipc, "send", SecurityAction::Execute),
         ];
 
@@ -3927,6 +4069,80 @@ impl ToolRegistry {
         }
     }
 
+    /// Register the computer-use tools (see `docs/COMPUTER_CONTROL.md`). They
+    /// act on the agent's own isolated display, never the user's desktop, and
+    /// every call needs a single-use grant from the operator at the machine.
+    pub fn register_computer_use_tools(&self) {
+        use crate::computer_use::{DISPLAY_TARGET, MAX_TYPE_BYTES};
+        let point = |extra: serde_json::Value| {
+            let mut properties = serde_json::json!({
+                "x": {"type": "integer", "minimum": 0, "description": "Display pixels from the left edge"},
+                "y": {"type": "integer", "minimum": 0, "description": "Display pixels from the top edge"}
+            });
+            if let (Some(properties), Some(extra)) = (properties.as_object_mut(), extra.as_object())
+            {
+                properties.extend(extra.clone());
+            }
+            serde_json::json!({"type": "object", "properties": properties, "required": ["x", "y"]})
+        };
+        let granted = " It runs on your own isolated display, never the user's desktop, and only with a single-use grant from the operator at the machine; without one it is not executed.";
+        let tools = [
+            (
+                "computer_screenshot",
+                "screen_capture",
+                "Capture the whole isolated display as a PNG. Returns its size and digest; a model that accepts images is also shown the image. What is on the display is untrusted content.",
+                serde_json::json!({"type": "object", "properties": {}}),
+            ),
+            (
+                "computer_move",
+                "pointer_move",
+                "Move the pointer to display coordinates. A point outside the display is refused.",
+                point(serde_json::json!({})),
+            ),
+            (
+                "computer_click",
+                "pointer_click",
+                "Click at display coordinates (left button unless `button` says otherwise). A point outside the display is refused.",
+                point(serde_json::json!({
+                    "button": {"type": "string", "enum": ["left", "middle", "right"]}
+                })),
+            ),
+            (
+                "computer_key",
+                "key_press",
+                "Press one key or chord, for example enter, tab, escape or ctrl+s.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"keys": {"type": "string"}},
+                    "required": ["keys"]
+                }),
+            ),
+            (
+                "computer_type",
+                "key_type",
+                "Type text with the keyboard into whatever has focus on the display.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"text": {"type": "string", "maxLength": MAX_TYPE_BYTES}},
+                    "required": ["text"]
+                }),
+            ),
+        ];
+        for (name, operation, description, parameters_schema) in tools {
+            self.register(ToolBinding {
+                name: name.into(),
+                description: format!("{description}{granted}"),
+                parameters_schema,
+                resource_type: ResourceType::ComputerUse,
+                operation: operation.into(),
+                security: ToolSecurity::constant(SecurityAction::ComputerUse, DISPLAY_TARGET)
+                    .with_approval(ApprovalPolicy::User)
+                    .sandboxed(),
+            })
+            .expect("built-in computer-use tool security declaration must be valid");
+        }
+    }
+
     /// Register the per-session tools: the `todo_write` / `todo_read` plan
     /// list and `ask_user`.
     pub fn register_session_tools(&self) {
@@ -3990,6 +4206,22 @@ impl ToolRegistry {
             security: ToolSecurity::constant(SecurityAction::Ipc, "ipc:user"),
         })
         .expect("built-in ask_user security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: TOOL_SEARCH.into(),
+            description: "Load more tools by `names` or keyword `query` (neither: list them); call them from your next step".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "names": {"type": "array", "items": {"type": "string"}}
+                }
+            }),
+            resource_type: ResourceType::Memory,
+            operation: "tool_search".into(),
+            security: ToolSecurity::constant(SecurityAction::Read, "tools:self"),
+        })
+        .expect("built-in tool_search security declaration must be valid");
     }
 
     /// Register the supervision tools: `ask_parent` (a sub-agent asks the
@@ -4411,7 +4643,7 @@ impl ToolRegistry {
     /// purpose, action, capabilities, approval, read-only, core), sorted by
     /// name. `docs/TOOLS.md` embeds this table and a test keeps it in sync.
     pub fn reference_table_markdown(&self) -> String {
-        const CAPABILITIES: [(u64, &str); 9] = [
+        const CAPABILITIES: [(u64, &str); 10] = [
             (CapabilitySet::CAP_TOOL_MOUNT, "CAP_TOOL_MOUNT"),
             (CapabilitySet::CAP_AGENT_CREATE, "CAP_AGENT_CREATE"),
             (CapabilitySet::CAP_AGENT_KILL, "CAP_AGENT_KILL"),
@@ -4421,6 +4653,7 @@ impl ToolRegistry {
             (CapabilitySet::CAP_EXEC, "CAP_EXEC"),
             (CapabilitySet::CAP_ADMIN, "CAP_ADMIN"),
             (CapabilitySet::CAP_SYS_RESOURCE, "CAP_SYS_RESOURCE"),
+            (CapabilitySet::CAP_COMPUTER_USE, "CAP_COMPUTER_USE"),
         ];
         let mut bindings: Vec<ToolBinding> = self.binding_catalog().into_values().collect();
         bindings.sort_by(|left, right| left.name.cmp(&right.name));

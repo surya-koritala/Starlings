@@ -1,0 +1,40 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DescribeCannotBeResourceScoped",
+      "Effect": "Allow",
+      "Action": ["ec2:DescribeInstances", "ec2:DescribeVolumes"],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "us-east-1"}}
+    },
+    {
+      "Sid": "PowerAndVolumeFaultsOnTheVictimInstanceOnly",
+      "Effect": "Allow",
+      "Action": ["ec2:StopInstances", "ec2:StartInstances", "ec2:DetachVolume", "ec2:AttachVolume"],
+      "Resource": "arn:aws:ec2:us-east-1:*:instance/*",
+      "Condition": {
+        "StringEquals": {"aws:ResourceTag/Project": "starlings-ci", "aws:ResourceTag/Role": "storage-victim"}
+      }
+    },
+    {
+      "Sid": "DetachAndAttachTheVictimDataVolumeOnly",
+      "Effect": "Allow",
+      "Action": ["ec2:DetachVolume", "ec2:AttachVolume"],
+      "Resource": "arn:aws:ec2:us-east-1:*:volume/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "starlings-ci",
+          "aws:ResourceTag/Role": "storage-victim",
+          "aws:ResourceTag/StarlingsStorage": "data"
+        }
+      }
+    },
+    {
+      "Sid": "TheTagsThatScopeThisRoleCannotBeChanged",
+      "Effect": "Deny",
+      "Action": ["ec2:CreateTags", "ec2:DeleteTags"],
+      "Resource": "*"
+    }
+  ]
+}

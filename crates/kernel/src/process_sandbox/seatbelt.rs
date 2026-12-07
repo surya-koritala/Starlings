@@ -223,8 +223,11 @@ mod launcher {
     pub struct LaunchSpec<'a> {
         /// Canonical path of the supervisor, as returned by [`availability`].
         pub supervisor: &'a Path,
-        /// The agent workspace; the working directory.
+        /// The agent workspace.
         pub workspace: &'a Path,
+        /// Directory the command starts in, relative to the workspace and
+        /// already resolved inside it; `None` starts in the workspace.
+        pub working_dir: Option<&'a Path>,
         /// Program to execute; resolved on the sandbox `PATH`, never by a shell.
         pub program: &'a str,
         /// Arguments passed verbatim.
@@ -938,10 +941,13 @@ mod launcher {
         }
         .render()?;
         let (status, status_write) = status_pipe()?;
+        let start = spec
+            .working_dir
+            .map_or_else(|| workspace.clone(), |directory| workspace.join(directory));
         let mut command = supervisor_command(
             spec.supervisor,
             &profile,
-            &workspace,
+            &start,
             &temporary,
             &spec.limits,
             status_write.as_raw_fd(),

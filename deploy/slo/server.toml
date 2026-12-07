@@ -1,0 +1,23 @@
+# Frozen server configuration for the release-SLO target deployment. Its
+# SHA-256 is the observation's environment.configuration_sha256: any change
+# starts a new 30-day window. Secrets (tokens, hosted-provider keys) are never
+# in this file.
+llm_provider = "local"
+default_model = "llama3.2"
+data_dir = "/data/share/starlings"
+setup_complete = true
+
+[api_keys]
+local = "http://ollama:11434"
+
+[backup]
+enabled = true
+root = "/backups"
+interval_seconds = 3600
+run_on_start = true
+keep_latest = 48
+max_age_seconds = 604800
+
+[storage_encryption]
+required = true
+key_path = "/keys/storage.json"

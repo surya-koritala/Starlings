@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use kernel::conversation::{
     ClientCapabilities, ServerRequest, ServerRequestAnswer, StopReason, ThreadFile, ThreadInfo,
-    ThreadSkill, TurnItem, TurnMode, TurnStatus, TurnUsage,
+    ThreadSkill, TurnImage, TurnItem, TurnMode, TurnStatus, TurnUsage,
 };
 use kernel::file_checkpoints::{CheckpointId, CheckpointSummary, RewindReport, RewindScope};
 
@@ -71,6 +71,11 @@ pub struct TurnOptions {
     /// Run a direct turn in dry-run mode: read-only tools execute, every
     /// other call is judged by the gate and not executed.
     pub dry_run: bool,
+    /// Images on the input of a direct turn (see [`TurnImage`]). The server
+    /// refuses the turn when one is malformed, or when the thread's model
+    /// cannot take images. A server without the `turn_image_attachments`
+    /// feature ignores them.
+    pub attachments: Vec<TurnImage>,
 }
 
 impl TurnOptions {
@@ -103,6 +108,12 @@ impl TurnOptions {
     /// The same options with an explicit turn id.
     pub fn with_turn_id(mut self, turn_id: impl Into<String>) -> Self {
         self.turn_id = Some(turn_id.into());
+        self
+    }
+
+    /// The same options with images on the input (direct turns only).
+    pub fn with_attachments(mut self, attachments: Vec<TurnImage>) -> Self {
+        self.attachments = attachments;
         self
     }
 }
@@ -730,6 +741,7 @@ impl KernelClient {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
             input: input.into(),
+            attachments: options.attachments,
             mode: options.mode,
             client: options.client,
             dry_run: options.dry_run,
@@ -823,6 +835,7 @@ impl KernelClient {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
             input: input.into(),
+            attachments: options.attachments,
             mode: options.mode,
             client: options.client,
             dry_run: options.dry_run,
@@ -1000,6 +1013,7 @@ impl ThreadClient {
             thread_id: self.info.thread_id.clone(),
             turn_id: turn_id.clone(),
             input: input.into(),
+            attachments: options.attachments,
             mode: options.mode,
             client: options.client,
             dry_run: options.dry_run,

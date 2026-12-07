@@ -146,6 +146,16 @@ pub fn install_desktop_control(kernel: &AgentKernelImpl, config: &Config) {
     register_desktop_grounding(kernel, config);
 }
 
+/// Wire computer use into a kernel built from `config`: its display driver
+/// starts the same helper as desktop control, but only ever in a fresh
+/// isolated session. `[computer_use] enabled` (applied by the kernel)
+/// decides whether the tools are offered.
+pub fn install_computer_use(kernel: &AgentKernelImpl, config: &Config) {
+    kernel.install_computer_use_driver(Arc::new(kernel::computer_use::HelperDisplayDriver::new(
+        config.desktop.resolved_helper(),
+    )));
+}
+
 /// Environment variable holding the API key of the `[desktop.grounding]`
 /// endpoint, when it needs one.
 pub const DESKTOP_GROUNDING_KEY_ENV: &str = "STARLINGS_DESKTOP_GROUNDING_API_KEY";
@@ -499,6 +509,32 @@ mod tests {
             .list_providers()
             .iter()
             .any(|provider| provider.id == "grounder"));
+    }
+
+    #[test]
+    fn computer_use_is_enabled_by_config_and_gets_the_isolated_display_driver() {
+        let mut config = config("openai");
+        config.data_dir =
+            std::env::temp_dir().join(format!("starlings-cu-{}", uuid::Uuid::new_v4()));
+        config.desktop.helper = Some("/nonexistent/starlings-desktop-helper".into());
+        config.computer_use.enabled = true;
+        let kernel = AgentKernelImpl::from_config(&config).expect("kernel");
+        let before = kernel.computer_use().availability().expect_err("no driver");
+        assert!(before.contains("no display driver"), "{before}");
+
+        install_computer_use(&kernel, &config);
+
+        // Enabled with a driver: what is missing now is the helper (or, off
+        // Linux, the isolated backend itself).
+        let after = kernel.computer_use().availability().expect_err("no helper");
+        assert!(!after.contains("no display driver"), "{after}");
+        assert!(!after.contains("not enabled"), "{after}");
+        assert!(
+            after.contains("helper") || after.contains("Linux only"),
+            "{after}"
+        );
+        drop(kernel);
+        let _ = std::fs::remove_dir_all(&config.data_dir);
     }
 
     fn config(provider: &str) -> Config {

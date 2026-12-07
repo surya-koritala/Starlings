@@ -1406,6 +1406,7 @@ async fn the_kill_switch_reaches_through_the_helper_protocol() {
                 HelperInfo {
                     backend: "fake".into(),
                     platform: "test".into(),
+                    ..HelperInfo::default()
                 },
             )
             .await
@@ -1699,6 +1700,41 @@ async fn actions_are_rate_limited_and_runs_have_a_maximum_duration() {
     call(&kernel, agent, "ui_apps", serde_json::json!({}))
         .await
         .unwrap();
+}
+
+/// The grounding model has its own call quota, counted apart from the
+/// desktop action limit: running out of one leaves the other untouched.
+/// (`ui_locate` also needs `CAP_NET_ACCESS`, see
+/// `gate_denies_desktop_tools_without_the_desktop_capability`, and a model
+/// grounder charges its tokens to the calling agent, see
+/// `vision_attachments::ui_locate_asks_the_configured_vision_model_through_the_connector`.)
+#[tokio::test]
+async fn vision_grounding_has_its_own_call_quota() {
+    let mut settings = DesktopSettings {
+        max_actions_per_minute: 1,
+        ..settings()
+    };
+    settings.grounding.max_calls_per_minute = 2;
+    let (kernel, agent, desktop) = kernel_with_desktop(settings).await;
+    kernel.install_desktop_grounder(Arc::new(ScriptedGrounder::default()));
+    let tree = notes_tree(&kernel, agent).await;
+    let more = press(&ref_of(&tree, "push button", "Show more"));
+    call(&kernel, agent, "ui_act", more.clone()).await.unwrap();
+    let error = call(&kernel, agent, "ui_act", more).await.unwrap_err();
+    assert!(error.contains("rate limit reached (1 actions"), "{error}");
+
+    let locate = serde_json::json!({"window": "w1", "instruction": "the delete button"});
+    for _ in 0..2 {
+        call(&kernel, agent, "ui_locate", locate.clone())
+            .await
+            .expect("grounding has its own quota");
+    }
+    let error = call(&kernel, agent, "ui_locate", locate).await.unwrap_err();
+    assert!(
+        error.contains("vision grounding quota reached (2 calls per minute)"),
+        "{error}"
+    );
+    assert_eq!(desktop.count("press Show more"), 1);
 }
 
 /// The configuration table parses with the documented keys and safe

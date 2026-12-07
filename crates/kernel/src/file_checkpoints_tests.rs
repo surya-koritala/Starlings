@@ -1762,9 +1762,10 @@ async fn dry_run_turn_executes_no_changing_tool_but_runs_read_only_ones() {
         .contains(&format!("| {} | format_disk", expected.len())));
 
     // Dry-run verdicts did not count as gate decisions; only the executed
-    // read-only calls did.
+    // read-only calls did, and `tool_search`, which the gate admits and the
+    // agent loop answers without a provider.
     let after = kernel.syscall_gate.stats();
-    assert_eq!(after.allowed - before.allowed, executed.len() as u64);
+    assert_eq!(after.allowed - before.allowed, executed.len() as u64 + 1);
     assert_eq!(after.denied_approval, before.denied_approval);
     assert_eq!(after.denied_unknown, before.denied_unknown);
 

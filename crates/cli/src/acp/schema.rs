@@ -8,8 +8,9 @@
 //!
 //! Every ACP type the agent reads or writes is defined in this one module so
 //! that a schema change is a change here and nowhere else. The types were
-//! written from the published schema; they have **not** been validated
-//! against a real ACP client (see `docs/ACP.md`). Unknown fields are ignored
+//! written from the published schema and checked against acpx, a published
+//! ACP client on the official TypeScript SDK (`scripts/acp_client_check.py`,
+//! see `docs/ACP.md`). Unknown fields are ignored
 //! on input and optional fields are omitted on output, which is what the
 //! protocol asks of both sides.
 
@@ -549,13 +550,16 @@ pub struct PermissionOption {
 
 /// What a permission option means.
 ///
-/// Only the two single-use kinds are ever offered: a Starlings approval is
-/// an exact, single-use grant, so there is no "always" to offer.
+/// There is no "reject always": a refusal is for one call. "Allow always"
+/// is offered only where the server offers a session approval rule, and it
+/// means that rule, for this session only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionOptionKind {
     /// Allow this one call.
     AllowOnce,
+    /// Allow this call and later calls the session rule covers.
+    AllowAlways,
     /// Refuse this one call.
     RejectOnce,
 }
@@ -585,3 +589,5 @@ pub enum PermissionOutcome {
 pub const OPTION_ALLOW: &str = "allow";
 /// Option id: refuse this one call.
 pub const OPTION_REJECT: &str = "reject";
+/// Option id: allow the call and install the session rule the server offers.
+pub const OPTION_ALLOW_SESSION: &str = "allow_session";

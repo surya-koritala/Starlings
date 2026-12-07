@@ -42,6 +42,19 @@ pub enum ResourceType {
     /// Tools served by an external MCP server that the kernel's `mcp`
     /// subsystem runs in its own sandbox or reaches through its egress policy.
     Mcp,
+    /// Screen capture, pointer and keyboard on an isolated display the
+    /// kernel's `computer_use` subsystem opens for one agent.
+    ComputerUse,
+}
+
+impl ResourceType {
+    /// Whether every call needs an exact single-use grant from the trusted
+    /// local operator ([`crate::AgentKernelImpl::approve_peripheral_call`]),
+    /// whatever the agent's isolation level, and is a revocable active use
+    /// while it runs.
+    pub fn is_operator_granted(&self) -> bool {
+        matches!(self, Self::Peripheral | Self::ComputerUse)
+    }
 }
 
 /// A request from an agent to access a resource.
@@ -112,10 +125,21 @@ pub(crate) fn provider_target_spec(
             // window and element is bound into the request by the kernel.
             Some(ProviderTargetSpec::Constant("desktop:seat"))
         }
+        (ResourceType::ComputerUse, operation)
+            if crate::computer_use::COMPUTER_USE_OPERATIONS.contains(&operation) =>
+        {
+            // Every operation acts on the agent's one isolated display.
+            Some(ProviderTargetSpec::Constant(
+                crate::computer_use::DISPLAY_TARGET,
+            ))
+        }
         (ResourceType::Mcp, operation) if crate::mcp::MCP_OPERATIONS.contains(&operation) => {
             Some(ProviderTargetSpec::Bound(crate::mcp::MCP_TARGET_PREFIX))
         }
         (ResourceType::Application, "launch") => Some(ProviderTargetSpec::Argument("command")),
+        (ResourceType::Application, "process_list" | "process_kill") => {
+            Some(ProviderTargetSpec::Constant("process:self"))
+        }
         (ResourceType::Application, "install" | "uninstall") => {
             Some(ProviderTargetSpec::Argument("package"))
         }
@@ -134,6 +158,7 @@ pub(crate) fn provider_target_spec(
         (ResourceType::Memory, "todo_read" | "todo_write") => {
             Some(ProviderTargetSpec::Constant("todo:self"))
         }
+        (ResourceType::Memory, "tool_search") => Some(ProviderTargetSpec::Constant("tools:self")),
         (ResourceType::Memory, "store" | "query" | "stat" | "update" | "retract" | "list") => {
             Some(ProviderTargetSpec::Constant("memory:self"))
         }
@@ -483,6 +508,12 @@ pub struct ResourceCapability {
 pub trait ResourceProvider: Send + Sync {
     fn resource_type(&self) -> ResourceType;
     fn supported_operations(&self) -> Vec<String>;
+    /// Whether the provider can serve calls now (its backend is installed
+    /// and enabled). Runtime discovery lists only available providers; a
+    /// call to an unavailable one still fails with the provider's own reason.
+    fn available(&self) -> bool {
+        true
+    }
     async fn execute(
         &self,
         operation: &str,
@@ -568,6 +599,10 @@ fn process_request(
 /// Normalize a process backend result to the stable `run_command` shape:
 /// `{exit_code, stdout, stderr, truncated, duration_ms}`.
 fn process_result(data: serde_json::Value, elapsed: std::time::Duration) -> serde_json::Value {
+    // A background command returns its job id, not an outcome.
+    if data.get("process_id").is_some() {
+        return data;
+    }
     let mut truncated = false;
     let mut stream = |name: &str| {
         let text = data
@@ -840,6 +875,8 @@ impl ResourceBrokerImpl {
             (ResourceType::Desktop, 4),
             (ResourceType::Mcp, 16),
             (ResourceType::Peripheral, 8),
+            // A pointer and keyboard stream is serial.
+            (ResourceType::ComputerUse, 1),
             (ResourceType::Network, 64),
             (ResourceType::Ipc, 256),
             (ResourceType::Memory, 32),
@@ -909,6 +946,7 @@ impl ResourceBrokerImpl {
             ResourceType::Desktop => Ok(SandboxAction::PeripheralAccess(target)),
             ResourceType::Application => Ok(SandboxAction::ProcessExec(target)),
             ResourceType::Peripheral => Ok(SandboxAction::PeripheralAccess(target)),
+            ResourceType::ComputerUse => Ok(SandboxAction::ComputerUseAccess(target)),
             ResourceType::Ipc => Ok(SandboxAction::Ipc),
             ResourceType::Memory => Ok(SandboxAction::AgentData),
             // Never reached: MCP requests are confined by the MCP subsystem
@@ -1008,7 +1046,7 @@ impl ResourceBrokerImpl {
             } else {
                 Self::sandbox_action(request)?
             };
-            if request.resource_type == ResourceType::Peripheral {
+            if request.resource_type.is_operator_granted() {
                 manager
                     .intercept_action_with_operator_grant(actual, &action, approval_satisfied)
                     .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
@@ -1263,7 +1301,9 @@ impl ResourceBrokerImpl {
                         )
                         .await
                         .map(|pending| (pending, crate::file_checkpoints::StepKind::FileTool))
-                } else if let Some(sandbox_id) = isolated_process {
+                } else if let Some(sandbox_id) =
+                    isolated_process.filter(|_| request.operation == "launch")
+                {
                     store
                         .before_process(Arc::clone(manager), sandbox_id)
                         .await
@@ -1353,20 +1393,32 @@ impl ResourceBrokerImpl {
                     .as_ref()
                     .expect("sandbox identity came from a sandbox manager"),
             );
-            let (parameters, timeout) = process_request(&request.parameters)?;
-            let started = std::time::Instant::now();
-            tokio::time::timeout(timeout, manager.execute_process(sandbox_id, &parameters))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(crate::SandboxError::BoundaryViolation(format!(
-                        "command timed out after {} seconds",
-                        timeout.as_secs()
-                    )))
-                })
-                .map(|data| process_result(data, started.elapsed()))
-                .map_err(|error| ResourceError::OperationFailed(error.to_string()))
+            match request.operation.as_str() {
+                "process_list" => manager
+                    .list_processes(sandbox_id, &request.parameters)
+                    .await
+                    .map_err(|error| ResourceError::OperationFailed(error.to_string())),
+                "process_kill" => manager
+                    .kill_process(sandbox_id, &request.parameters)
+                    .await
+                    .map_err(|error| ResourceError::OperationFailed(error.to_string())),
+                _ => {
+                    let (parameters, timeout) = process_request(&request.parameters)?;
+                    let started = std::time::Instant::now();
+                    tokio::time::timeout(timeout, manager.execute_process(sandbox_id, &parameters))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(crate::SandboxError::BoundaryViolation(format!(
+                                "command timed out after {} seconds",
+                                timeout.as_secs()
+                            )))
+                        })
+                        .map(|data| process_result(data, started.elapsed()))
+                        .map_err(|error| ResourceError::OperationFailed(error.to_string()))
+                }
+            }
         } else {
-            let provider_cancellation = if request.resource_type == ResourceType::Peripheral {
+            let provider_cancellation = if request.resource_type.is_operator_granted() {
                 gate_admission
                     .as_ref()
                     .and_then(|admission| admission.peripheral_activity.as_ref())
@@ -1466,7 +1518,7 @@ impl ResourceBroker for ResourceBrokerImpl {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let resource_type = provider.resource_type();
                     let operations = provider.supported_operations();
-                    (!operations.is_empty()).then(|| ResourceCapability {
+                    (!operations.is_empty() && provider.available()).then(|| ResourceCapability {
                         operations,
                         description: format!("{resource_type:?} provider"),
                         resource_type,

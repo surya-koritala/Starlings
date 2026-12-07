@@ -80,7 +80,7 @@ own root, which is a directory of the workspace base named after the store:
 
 | Kernel | Managed workspace |
 |---|---|
-| Persistent store (`from_config`, `with_db_path`) | `<base>/<installation_id>-<digest>/<uuid>` |
+| Persistent store (`from_config`, `with_db_path`) | `<base>/store-<store id>/<uuid>` |
 | In-memory (`AgentKernelImpl::new`) | `<temp>/starlings-workspaces/instance-<uuid>/<uuid>`; the `instance-` directory is removed when the kernel is dropped |
 
 The base is `workspace_root`: a kernel started from a configuration file puts
@@ -88,32 +88,54 @@ it at `<data_dir>/workspaces` unless `[sandbox] workspace_root` names another
 directory, so workspaces sit on the same durable volume as the database;
 `with_db_path` uses `workspaces` beside the database file; a kernel with no
 configured base uses `<system temporary directory>/starlings-workspaces`.
-`installation_id` is the store's immutable id (`storage_meta`) and `<digest>`
-is 16 hex characters of the SHA-256 of the canonical database path, so a copy
-of a database opened at another path gets its own directory. The same store at
-the same path always gets the same directory; the exclusive database lease
-means one running kernel owns it at a time (an empty one is removed when the
-kernel stops and recreated on demand).
+The store id is an opaque UUID assigned on first boot, while the kernel holds
+the database lease, and kept owner-only beside the database in
+`<database>.workspace-store` together with the canonical database path it was
+assigned for. A copy or a move of the database (with that file) opens at
+another path, so it is a different store and gets a fresh id and its own
+directory. The same store at the same path always gets the same directory;
+the exclusive database lease means one running kernel owns it at a time (one
+holding nothing but its claim is removed when the kernel stops and recreated
+on demand).
+
+**Ownership manifests.** Each store directory has a private `.control`
+directory beside the workspaces, out of reach of every agent's workspace
+capability. `.control/store.json` claims the directory for one store id and
+database; a kernel whose claim differs refuses to use or sweep it.
+`.control/<uuid>.json` binds one workspace to its store id and agent. It is
+written owner-only, synced with its directory and never through a symbolic
+link, **before** the workspace directory is created, and removed when the
+workspace is.
 
 After a restart each agent is re-attached to the workspace recorded for it;
 files written before the restart are still there. Stopping an agent removes
-its workspace. At boot a kernel removes UUID-named workspaces **in its own
-directory only** whose agent is not running or paused (crash leftovers).
+its workspace. At boot a kernel removes the workspaces **in its own directory
+only** whose manifest binds them to its store and whose agent is not running
+or paused (crash leftovers), and retires manifests whose workspace was never
+created. A UUID-named directory without such a manifest is left in place.
 Several stores may share a base (two databases in one directory, one
 `workspace_root` configured for several data directories, every in-memory
 kernel and test process sharing `TMPDIR`), so a kernel never sweeps the base,
 another store's directory or another kernel's `instance-` directory (#429).
-Ownership comes from that directory and the store's agent rows; the
-`.starlings-managed` file inside a workspace is informational only.
+Ownership comes from the manifests and the store's agent rows; a
+`.starlings-managed` file inside a workspace (written by earlier builds) is
+never proof of ownership.
+
+Rootless Docker containers are labelled with the store directory
+(`starlings.owner=store-<id>`); a kernel's crash cleanup removes only
+containers with its own label, never another runtime's.
 
 **Workspaces from earlier builds.** Earlier builds put workspaces directly in
-the base as `<base>/<uuid>`, or in
-`<system temporary directory>/starlings-workspaces/<uuid>`. A kernel keeps
+the base as `<base>/<uuid>`, in
+`<system temporary directory>/starlings-workspaces/<uuid>`, or in a store
+directory named `<installation_id>-<digest>` (the installation id from
+`storage_meta` and 16 hex characters of the SHA-256 of the canonical database
+path). A kernel keeps
 using such a workspace while its store lists the agent as running or paused,
 and removes it at boot or on stop once the agent has stopped or failed.
 Anything else there is left in place, because it may belong to another store.
 To reclaim that space, stop every Starlings runtime that uses the base, then
-delete the UUID-named directories directly in it; leave the
+delete the UUID-named directories directly in it; leave the `store-<id>` and
 `<installation_id>-<digest>` directories alone. An `instance-<uuid>` directory
 left by a killed process, and the directory of a store whose database was
 deleted, can be deleted once no runtime uses them. Do not run an older build

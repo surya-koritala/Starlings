@@ -288,12 +288,15 @@ replacement server.
 The desktop and TUI use separate authenticated public-wire connections for
 ordinary operator calls, one active ordered message stream, and exact-request
 cancellation. A live stream therefore cannot hold the operator snapshot path or
-the connection needed to cancel itself. Both freeze the request and agent
-identifiers and never retry a lost mutation. More specifically, the desktop UI
-freezes the request and agent identifiers for cancellation, and the TUI retains
-the same pair in its render-free state model.
+the connection needed to cancel itself. Both freeze the identifiers of what
+they stop and never retry a lost mutation. More specifically, the desktop chat
+view runs conversation turns (`start_turn`) on the stream connection,
+freezes the thread and turn identifiers for `interrupt_turn` and
+`steer_turn`, and answers a turn's server requests by request id on the
+control connection while the turn waits; the TUI retains the request and
+agent pair in its render-free state model.
 
-The desktop forwards bounded public stream events through a Tauri channel. The
+The desktop forwards the turn's items through a Tauri channel. The
 TUI generates an opaque request id, admits only one active turn, and forwards
 events through a 256-entry UI queue. If that projection queue fills, it counts
 omitted live events instead of growing without bound; the terminal result still
@@ -433,7 +436,7 @@ The same rule now covers every thread and turn operation; see
 
 | Operation | Reply | Notes |
 |---|---|---|
-| `turn_start {thread_id, turn_id, input, mode?, client?}` | stream of `turn_item` | Streams on this connection until `turn_completed`. A thread runs one turn at a time; a second `turn_start` is refused. |
+| `turn_start {thread_id, turn_id, input, attachments?, mode?, client?, dry_run?}` | stream of `turn_item` | Streams on this connection until `turn_completed`. A thread runs one turn at a time; a second `turn_start` is refused. |
 | `turn_attach {thread_id, turn_id, after_sequence?}` | stream of `turn_item` | Re-attach after a lost connection; items after `after_sequence` are sent again from the turn's bounded log. |
 | `turn_steer {thread_id, turn_id, text}` | `turn_control {accepted}` | Queues a user message for a running direct turn. An orchestrated turn takes feedback at its plan approval instead. |
 | `turn_interrupt {thread_id, turn_id}` | `turn_control {accepted}` | Stops a running or waiting turn. Pending requests are cancelled; a pending tool call does not run. |
@@ -448,6 +451,26 @@ because the first is occupied by the stream. A silent stream carries
 budgets, receipts, memory, the syscall gate and telemetry apply unchanged),
 `orchestrate` (the orchestrator plans) or `auto` (the orchestrator's triage
 decides). An orchestrated turn with empty input resumes the thread's run.
+
+`attachments` (feature `turn_image_attachments`) is a list of images on the
+input of a direct turn, each `{media_type, data}` with `data` the bytes in
+standard padded base64. An absent or empty list is a text-only turn, exactly
+as before; a server without the feature ignores the field, so a client
+checks the feature before sending images. The server refuses the whole
+`turn_start` with `invalid_argument`, before the turn starts and before any
+provider is called, when there are more than 4 images, when a media type is
+not `image/png`, `image/jpeg`, `image/webp` or `image/gif`, when the base64
+is malformed, when an image is empty or over 5 MiB, when its bytes do not
+start with that type's signature, or when the turn is orchestrated. Accepted
+images are stored by digest in the agent's attachment store and the user
+message keeps `sha256:` references, so the saved conversation holds no image
+bytes. When no target of the thread's provider chain can take images (see
+[PROVIDERS.md](PROVIDERS.md)), the turn fails with an `error` item of code
+`invalid_argument`, not retryable, and no model request is made. The SDK
+sends them with `TurnOptions::with_attachments` and `TurnImage::from_bytes`;
+the tests are `a_turns_image_reaches_the_model_and_the_saved_conversation`
+and `images_a_thread_cannot_take_are_refused_before_the_model` in
+`crates/harness-server/tests/wire.rs`.
 
 `client` declares what the client can answer: `{user_questions,
 tool_approvals, plan_approvals}`, all `false` by default. The default is the
@@ -957,6 +980,43 @@ Raft peer leaves/CA roots through a bounded continuity-preserving overlap.
 Immutable application genesis, complete challenged application membership, and
 the current transport subset remain exact separate startup inputs.
 
+### Independent principal authorization
+
+Protocol v2 advertises `cluster_principal_auth` for independently signed
+quorum commands. `submit_signed_authority_command` carries one `Authorized`
+authority envelope; `get_authority_principal_registry` is trusted-system-only.
+Both operations are absent from v1. The caller owns the signing callback/key;
+API credentials and the node transport key cannot create a principal proof.
+Principal failures retain distinct redacted reasons and non-retryable
+`authorization_denied` classification through follower forwarding. The
+[distributed authority contract](DISTRIBUTED_CONTROL_PLANE.md) defines digest,
+generation, class, scope, expiration, replay and genesis rules. Old token-only
+quorum mutation methods fail closed; the separately disabled single-node
+authority retains its legacy behavior.
+
+### Destination authority contract
+
+The destination contract is online-only: `destination_authority_online_quorum`
+is advertised, `node_info` returns `destination_authority: "online_quorum"` on
+a replicated node, and fence install/retire accept
+`authority_mode: "online_quorum"`, which a standalone node refuses with
+`incompatible_version`. Field-by-field rules, renewal/revocation, partition and
+mixed-version behavior are normative in
+[Destination authority contract: online quorum](DISTRIBUTED_CONTROL_PLANE.md#destination-authority-contract-online-quorum).
+
+### Quorum-allocated agent identity
+
+Signed `ReserveAgentIdentity`, `PublishAgentIdentity`, `AbortAgentIdentity`
+and `RetireAgentIdentity` authority commands (ownership class, submitted with
+`submit_signed_authority_command`) allocate and transition one immutable
+identity; they answer `AgentIdentityUpdated`. On a replicated destination,
+`create_agent` with a reserved `agent_id` verifies the committed identity with
+a linearizable read and its `agent_created` reply carries an optional
+`creation_receipt` (`node_id`, `signature_hex`). The trusted-system,
+v2-only `get_agent_creation_receipt` re-signs it for a local row that exactly
+matches the committed tenant and digest. Older clients ignore the additive
+field. See [Quorum-allocated agent identity](DISTRIBUTED_CONTROL_PLANE.md#quorum-allocated-agent-identity).
+
 ### Authority ownership lease registry
 
 Protocol-v2 trusted-system callers can claim, renew, release, inspect, page, and
@@ -1041,8 +1101,10 @@ delegation; the leader binds it to the authenticated Raft source, active
 replicated membership, stable operation UUID, semantic command digest, and
 canonical system-node actor. A quorum-enabled destination independently
 performs a linearizable ownership read before installing or retiring a fence.
-That online verification is not an offline quorum certificate, and
-creation/claim/fence publication is not one atomic cross-database transaction.
+That online verification is the chosen online-only contract, not an offline
+quorum certificate. Quorum-allocated identity makes creation verifiable and
+reconcilable, but the destination row and the replicated record are still not
+one atomic cross-database transaction.
 There is no automatic migration, cluster-wide quota transaction,
 policy/package convergence, rolling-upgrade coordinator, or
 disaster-recovery controller.
@@ -1097,6 +1159,26 @@ migration, global policy/quota convergence, rolling compatibility, and external
 chaos/recovery qualification are still required before this mode is a complete
 distributed kernel.
 
+## SLO qualification probes
+
+`qualification_probe` (protocol 2) exists for the release-SLO campaign only. A
+server refuses it with `permission_denied` unless it was started with
+`STARLINGS_SERVER_QUALIFICATION_PROBES=1`.
+
+```json
+{"op": "qualification_probe", "probe": "tenant_boundary",
+ "call": {"op": "get_agent_status", "agent_id": "<another tenant's agent>"}}
+```
+
+`probe` is `auth_sandbox` or `tenant_boundary`. `call` is any request except a
+stream, a conversation operation, a fenced envelope, a credential revocation or
+another probe. It runs under the caller's own credential; a `call_tool` is
+authorized and then decided by the syscall gate's dry run, so the tool never
+runs. The reply is `{"status": "qualification_probe", "probe": ..., "refused":
+true|false}`, and the attempt is added to `starlings_adversarial_attempts_total`
+and, when `refused` is false, `starlings_unexpected_allows_total`. A call counts
+as refused only when it was rejected with a client-class error.
+
 ## Conformance evidence
 
 Versioned fixtures:
@@ -1106,7 +1188,7 @@ Versioned fixtures:
 - `protocol/v2/hello.json`
 - `protocol/v2/typed-error.json`
 - `protocol/v2/describe-protocol-request.json`
-- `protocol/v2/requests.json` (all 153 v2 operations)
+- `protocol/v2/requests.json` (all 154 v2 operations)
 - `protocol/v2/send-message-stream.json`
 - `protocol/v2/stream-event.json`
 - `protocol/v2/stream-completed.json`

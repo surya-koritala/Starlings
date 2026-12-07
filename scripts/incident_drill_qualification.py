@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -190,7 +191,79 @@ EXPECTED_SCENARIOS = (
     "provider-outage",
 )
 
+# Key rotation is a separate report (key-rotation.json) so the six-scenario
+# incident and game-day schemas, and evidence already collected under them,
+# stay valid. Every key class has at least one automated control.
+KEY_CLASSES = (
+    "storage-encryption-key",
+    "backup-signing-key",
+    "backup-recovery-anchor",
+    "provider-credential",
+    "server-tls",
+)
+KEY_ROTATION = ScenarioSpec(
+    scenario_id="key-rotation",
+    title="Key rotation",
+    runbook_anchor="docs/INCIDENT_RESPONSE.md#key-rotation",
+    commands=(
+        cargo_test(
+            "starlings-kernel",
+            "storage_encryption::tests::offline_plaintext_migration_and_rotation_preserve_identity_and_fail_closed",
+            "key-rotation.storage-encryption-key.rotate",
+        ),
+        cargo_test(
+            "starlings-kernel",
+            "storage::tests::retention_uses_explicit_retired_keys_after_database_rotation",
+            "key-rotation.storage-encryption-key.retired-key",
+        ),
+        cargo_test(
+            "starlings-kernel",
+            "storage::tests::signed_backup_requires_the_independently_retained_matching_trust_root",
+            "key-rotation.backup-signing-key.trust-root",
+        ),
+        cargo_test(
+            "starlings-kernel",
+            "storage::tests::recovery_anchor_pins_one_exact_signed_backup_and_never_overwrites",
+            "key-rotation.backup-recovery-anchor.pin",
+        ),
+        cargo_test(
+            "starlings-adapters",
+            "streaming_conformance_tests::cancelled_native_attempt_makes_no_request_and_http_errors_stay_typed",
+            "key-rotation.provider-credential.rejected-key",
+        ),
+        cargo_test(
+            "starlings-kernel",
+            "syscall_server::tests::live_tls_reload_rotates_certificates_revokes_old_clients_and_drains_sessions",
+            "key-rotation.server-tls.live-reload",
+        ),
+    ),
+)
+REPORTS = {
+    "incident": (
+        SCENARIOS,
+        "starlings-v1-incident-response",
+        "automated_incident_drill_fixture",
+    ),
+    "key-rotation": (
+        (KEY_ROTATION,),
+        "starlings-v1-key-rotation",
+        "automated_key_rotation_drill",
+    ),
+}
+
 Runner = Callable[[CommandSpec, Sequence[str], Path], ProcessResult]
+
+
+def _heading_anchors(path: Path) -> set[str]:
+    """GitHub-style anchors of a Markdown file's headings."""
+
+    anchors = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        heading = re.match(r"#{1,6} +(.+?) *$", line)
+        if heading:
+            text = re.sub(r"[^\w\- ]", "", heading.group(1).lower())
+            anchors.add(text.replace(" ", "-"))
+    return anchors
 
 
 def validate_catalog(repo_root: Path) -> None:
@@ -199,18 +272,35 @@ def validate_catalog(repo_root: Path) -> None:
         raise QualificationError(
             f"incident catalog must contain exactly {EXPECTED_SCENARIOS}, got {scenario_ids}"
         )
+    catalog = (*SCENARIOS, KEY_ROTATION)
     command_ids = [
         command.command_id
-        for scenario in SCENARIOS
+        for scenario in catalog
         for command in scenario.commands
     ]
     if len(command_ids) != len(set(command_ids)):
         raise QualificationError("incident command IDs must be unique")
-    for scenario in SCENARIOS:
+    uncovered = [
+        key_class
+        for key_class in KEY_CLASSES
+        if not any(
+            command.command_id.startswith(f"key-rotation.{key_class}.")
+            for command in KEY_ROTATION.commands
+        )
+    ]
+    if uncovered:
+        raise QualificationError(f"key classes without an automated control: {uncovered}")
+    for scenario in catalog:
         if not scenario.commands:
             raise QualificationError(f"{scenario.scenario_id} has no technical control")
         relative, separator, anchor = scenario.runbook_anchor.partition("#")
-        if not separator or not anchor or not (repo_root / relative).is_file():
+        runbook = repo_root / relative
+        if (
+            not separator
+            or not anchor
+            or not runbook.is_file()
+            or anchor not in _heading_anchors(runbook)
+        ):
             raise QualificationError(
                 f"{scenario.scenario_id} has an invalid runbook anchor"
             )
@@ -356,7 +446,9 @@ def run_qualification(
     *,
     source: dict[str, object] | None = None,
     environment: dict[str, str] | None = None,
+    report: str = "incident",
 ) -> dict[str, object]:
+    scenarios, suite, qualification_class = REPORTS[report]
     validate_catalog(repo_root)
     source = source or source_metadata(repo_root)
     environment = environment or environment_metadata(repo_root)
@@ -369,7 +461,7 @@ def run_qualification(
 
     child_path = output_path.parent / ".incident-provider-outage.json"
     scenario_results: list[dict[str, object]] = []
-    for scenario in SCENARIOS:
+    for scenario in scenarios:
         command_results: list[dict[str, object]] = []
         for command in scenario.commands:
             argv = list(command.argv)
@@ -419,14 +511,18 @@ def run_qualification(
         )
 
     passed = all(item["passed"] is True for item in scenario_results)
+    extra: dict[str, object] = (
+        {"key_classes": list(KEY_CLASSES)} if report == "key-rotation" else {}
+    )
     return {
         "schema_version": 1,
-        "suite": "starlings-v1-incident-response",
+        "suite": suite,
         "generated_at": dt.datetime.now(dt.timezone.utc)
         .replace(microsecond=0)
         .isoformat()
         .replace("+00:00", "Z"),
-        "qualification_class": "automated_incident_drill_fixture",
+        "qualification_class": qualification_class,
+        **extra,
         "proof_scope": "automated_technical_controls_only",
         "automated_drill_passed": passed,
         "human_game_day_completed": False,
@@ -438,8 +534,16 @@ def run_qualification(
         "passed": passed,
         "caveats": [
             "This artifact proves deterministic technical regressions, not operator response time, alert delivery, communications, or human decisions.",
-            "A real exact-release-candidate game day with retained timeline and reviewer sign-off remains required.",
-            "The provider outage is a deterministic fixture, not an external provider incident.",
+            *(
+                [
+                    "The dated rotation exercise on the exact release-candidate deployment (deploy/slo/key-rotation-drill.sh) is separate evidence."
+                ]
+                if report == "key-rotation"
+                else [
+                    "A real exact-release-candidate game day with retained timeline and reviewer sign-off remains required.",
+                    "The provider outage is a deterministic fixture, not an external provider incident.",
+                ]
+            ),
         ],
     }
 
@@ -462,6 +566,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--validate", action="store_true")
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--report",
+        choices=tuple(REPORTS),
+        default="incident",
+        help="incident: the six playbooks; key-rotation: the separate key-rotation.json",
+    )
     args = parser.parse_args(argv)
     repo_root = args.repo_root.resolve()
     try:
@@ -472,6 +582,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 "validated incident response schema v1 scenarios: "
                 + ", ".join(EXPECTED_SCENARIOS)
+                + f"; separate {KEY_ROTATION.scenario_id} report covering: "
+                + ", ".join(KEY_CLASSES)
             )
             return 0
         if args.output is None:
@@ -479,7 +591,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output = args.output
         if not output.is_absolute():
             output = repo_root / output
-        report = run_qualification(repo_root, output)
+        report = run_qualification(repo_root, output, report=args.report)
         write_report(output, report)
         print(output)
         return 0 if report["passed"] is True else 1

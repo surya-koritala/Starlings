@@ -195,9 +195,25 @@ impl LlmProviderAdapter for OpenAiAdapter {
             tool_calls: true,
             parallel_tool_calls: true,
             prompt_cancellation: true,
+            model_discovery: true,
             api_family: "openai-v1".into(),
             ..Default::default()
         }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
+        crate::model_discovery::list_openai_compatible(
+            &self.id,
+            &self.base_url,
+            &self.api_key,
+            &self.capabilities(),
+        )
+        .await
+    }
+
+    async fn model_info(&self, model_id: &str) -> ModelInfo {
+        // Listing is for operators; opening a session does not wait on it.
+        ModelInfo::new(model_id, self.capabilities(), ModelSource::Default)
     }
 
     async fn is_available(&self) -> bool {

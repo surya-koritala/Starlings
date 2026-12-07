@@ -702,9 +702,11 @@ impl Drop for Job {
 /// Everything needed to run one confined command.
 #[derive(Debug, Clone)]
 pub struct LaunchSpec<'a> {
-    /// The agent sandbox's AppContainer; its workspace is the working
-    /// directory.
+    /// The agent sandbox's AppContainer.
     pub container: &'a AppContainer,
+    /// Directory the command starts in, relative to the workspace and
+    /// already resolved inside it; `None` starts in the workspace.
+    pub working_dir: Option<&'a Path>,
     /// Program to execute: a name found in the system directories, or a path
     /// (relative to the workspace) inside the workspace or a system
     /// directory. Batch files are refused: they run through `cmd.exe`.
@@ -935,7 +937,10 @@ fn spawn(
     let application_name = wide(&application);
     let mut line = wide(command_line(&application, spec.arguments));
     let environment = environment(spec.container);
-    let directory = wide(&workspace);
+    let directory = wide(
+        spec.working_dir
+            .map_or_else(|| workspace.clone(), |directory| workspace.join(directory)),
+    );
     let null_device = std::fs::File::open("NUL").map_err(|error| error.to_string())?;
     let handles = [
         inheritable(null_device.as_raw_handle() as HANDLE)?,
@@ -1115,6 +1120,7 @@ fn self_test() -> Result<(), String> {
         let arguments = ["/d".to_string(), "/c".into(), "exit 7".into()];
         let spec = LaunchSpec {
             container: &container,
+            working_dir: None,
             program: "cmd.exe",
             arguments: &arguments,
             limits: ProcessLimits::default(),

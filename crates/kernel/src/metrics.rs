@@ -24,8 +24,9 @@ use std::time::Instant;
 
 use crate::agent::AgentKernel;
 use crate::observability::{MetricScope, ObservabilityEngine};
-use crate::syscall_gate::GateStats;
+use crate::syscall_gate::{GateStats, ProbeStats, ProbeTarget};
 use crate::telemetry::{
+    CheckpointRecoverySnapshot, OutcomeCounts, RequestClass, RequestOutcome, RequestSubsystem,
     RequestTelemetrySnapshot, REQUEST_DURATION_BUCKETS_MICROSECONDS, TELEMETRY_CONTRACT_VERSION,
 };
 use crate::AgentKernelImpl;
@@ -184,6 +185,8 @@ pub struct MetricsSnapshot {
     pub requests: RequestTelemetrySnapshot,
     /// Syscall-gate enforcement counters.
     pub gate: GateStats,
+    /// Qualification probes: requests presented as attacks expecting refusal.
+    pub probes: ProbeStats,
     /// Total agents the kernel hosts.
     pub agent_count: u64,
     /// Agents currently executing a turn.
@@ -218,6 +221,9 @@ pub struct MetricsSnapshot {
     pub llm_cancelled_total: u64,
     pub llm_wait_ns_total: u64,
     pub llm_run_ns_total: u64,
+    /// Provider calls that reached a provider, by outcome (retries included
+    /// in one call).
+    pub llm_calls: OutcomeCounts,
     /// Durable provider/global quota state for the current effective fixed
     /// epoch. These fields use no tenant or agent labels, keeping cardinality
     /// bounded.
@@ -236,6 +242,9 @@ pub struct MetricsSnapshot {
     pub quota_denied_cgroup_tokens: u64,
     pub quota_denied_migration_fence: u64,
     pub quota_storage_healthy: bool,
+    /// Time the quota ledger was polled healthy or unhealthy in this process.
+    pub quota_storage_healthy_milliseconds: u64,
+    pub quota_storage_unhealthy_milliseconds: u64,
     /// Whether the kernel-owned SQLite store is protected by SQLCipher.
     pub storage_encryption_enabled: bool,
     /// Automatic local-backup health. No filesystem path is used as a label.
@@ -253,6 +262,8 @@ pub struct MetricsSnapshot {
     pub backup_last_success_unixtime_seconds: u64,
     /// Lifecycle requests and bounded outcomes by operation.
     pub lifecycle: LifecycleMetricsSnapshot,
+    /// Checkpoint recovery attempts by outcome.
+    pub checkpoint_recovery: CheckpointRecoverySnapshot,
     /// Kernel-owned service-supervisor state and bounded counters.
     pub service_configured: u64,
     pub service_desired: u64,
@@ -309,6 +320,7 @@ impl MetricsSnapshot {
         let turns = kernel.turn_admission.metrics();
         let llm = kernel.llm_scheduler.metrics();
         let quota = kernel.rate_limiter.stats();
+        let (ledger_healthy_ms, ledger_unhealthy_ms) = kernel.ledger_health.milliseconds();
         let backup = kernel.backup_maintenance.status();
         let backup_last_success_unixtime_seconds = backup
             .last_success_at
@@ -326,6 +338,7 @@ impl MetricsSnapshot {
             telemetry_contract_version: TELEMETRY_CONTRACT_VERSION,
             requests: kernel.request_telemetry.snapshot(),
             gate,
+            probes: kernel.syscall_gate.probe_stats(),
             agent_count,
             running_agents: running,
             live_agents: agent_count.saturating_sub(stopped),
@@ -352,6 +365,7 @@ impl MetricsSnapshot {
             llm_cancelled_total: llm.cancelled_total,
             llm_wait_ns_total: llm.wait_ns_total,
             llm_run_ns_total: llm.run_ns_total,
+            llm_calls: llm.calls,
             quota_epoch: quota.epoch,
             quota_provider_requests: quota.requests_this_minute,
             quota_provider_tokens: quota.tokens_this_minute,
@@ -367,6 +381,8 @@ impl MetricsSnapshot {
             quota_denied_cgroup_tokens: quota.denied_cgroup_tokens,
             quota_denied_migration_fence: quota.denied_migration_fence,
             quota_storage_healthy: quota.healthy,
+            quota_storage_healthy_milliseconds: ledger_healthy_ms,
+            quota_storage_unhealthy_milliseconds: ledger_unhealthy_ms,
             storage_encryption_enabled: kernel
                 .context_manager
                 .storage_encryption_key_id()
@@ -384,6 +400,7 @@ impl MetricsSnapshot {
             backup_consecutive_failures: backup.consecutive_failures,
             backup_last_success_unixtime_seconds,
             lifecycle: kernel.lifecycle_counters.snapshot(),
+            checkpoint_recovery: kernel.checkpoint_recovery.snapshot(),
             service_configured: services.configured,
             service_desired: services.desired,
             service_running: services.running,
@@ -467,6 +484,52 @@ impl MetricsSnapshot {
             ));
         }
 
+        // --- The release-SLO latency split, defined once by
+        // `RequestSubsystem::class` so exporters never re-derive it.
+        out.push_str(
+            "# HELP starlings_request_class_duration_seconds Wall-clock request latency by control/agent class and bounded outcome.\n",
+        );
+        out.push_str("# TYPE starlings_request_class_duration_seconds histogram\n");
+        for class in RequestClass::ALL {
+            for outcome in RequestOutcome::ALL {
+                let mut requests = 0u64;
+                let mut micros = 0u64;
+                let mut buckets = [0u64; REQUEST_DURATION_BUCKETS_MICROSECONDS.len()];
+                for sample in self.requests.samples.iter().filter(|sample| {
+                    sample.outcome == outcome.as_str()
+                        && RequestSubsystem::from_label(&sample.subsystem)
+                            .is_some_and(|subsystem| subsystem.class() == class)
+                }) {
+                    requests = requests.saturating_add(sample.requests);
+                    micros = micros.saturating_add(sample.duration_microseconds_total);
+                    for (bucket, count) in buckets.iter_mut().zip(&sample.duration_bucket_counts) {
+                        *bucket = bucket.saturating_add(*count);
+                    }
+                }
+                let labels = format!(
+                    "class=\"{}\",outcome=\"{}\"",
+                    class.as_str(),
+                    outcome.as_str()
+                );
+                out.push_str(&format!(
+                    "starlings_request_class_duration_seconds_sum{{{labels}}} {:.6}\n",
+                    micros as f64 / 1_000_000.0
+                ));
+                out.push_str(&format!(
+                    "starlings_request_class_duration_seconds_count{{{labels}}} {requests}\n"
+                ));
+                for (boundary, count) in REQUEST_DURATION_BUCKETS_MICROSECONDS.iter().zip(buckets) {
+                    out.push_str(&format!(
+                        "starlings_request_class_duration_seconds_bucket{{{labels},le=\"{:.3}\"}} {count}\n",
+                        *boundary as f64 / 1_000_000.0
+                    ));
+                }
+                out.push_str(&format!(
+                    "starlings_request_class_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {requests}\n"
+                ));
+            }
+        }
+
         // --- Syscall-gate enforcement: one counter family, labelled by result.
         out.push_str(
             "# HELP starlings_syscall_gate_total Tool-call decisions made by the syscall gate, by result.\n",
@@ -511,6 +574,31 @@ impl MetricsSnapshot {
             "starlings_syscall_gate_audited_total {}\n",
             g.audited
         ));
+
+        // --- Qualification probes. Only the explicit probe operation moves
+        // these; ordinary traffic never does.
+        out.push_str(
+            "# HELP starlings_adversarial_attempts_total Requests a qualification harness presented as attacks expecting refusal, by target.\n",
+        );
+        out.push_str("# TYPE starlings_adversarial_attempts_total counter\n");
+        for target in ProbeTarget::ALL {
+            out.push_str(&format!(
+                "starlings_adversarial_attempts_total{{target=\"{}\"}} {}\n",
+                target.as_str(),
+                self.probes.attempts(target)
+            ));
+        }
+        out.push_str(
+            "# HELP starlings_unexpected_allows_total Adversarial attempts that were not refused; for tenant_boundary these are confirmed isolation violations.\n",
+        );
+        out.push_str("# TYPE starlings_unexpected_allows_total counter\n");
+        for target in ProbeTarget::ALL {
+            out.push_str(&format!(
+                "starlings_unexpected_allows_total{{target=\"{}\"}} {}\n",
+                target.as_str(),
+                self.probes.unexpected_allows(target)
+            ));
+        }
 
         // --- Agent population.
         out.push_str("# HELP starlings_agents Total agents the kernel hosts.\n");
@@ -696,6 +784,20 @@ impl MetricsSnapshot {
             out.push_str(&format!("# TYPE starlings_llm_{metric}_total counter\n"));
             out.push_str(&format!("starlings_llm_{metric}_total {value}\n"));
         }
+        out.push_str(
+            "# HELP starlings_llm_requests_total Provider calls that reached a provider, by bounded outcome; quota and policy refusals are in starlings_quota_denied_total.\n",
+        );
+        out.push_str("# TYPE starlings_llm_requests_total counter\n");
+        for (outcome, value) in [
+            ("success", self.llm_calls.success),
+            ("failed", self.llm_calls.failed),
+            ("timed_out", self.llm_calls.timed_out),
+            ("cancelled", self.llm_calls.cancelled),
+        ] {
+            out.push_str(&format!(
+                "starlings_llm_requests_total{{outcome=\"{outcome}\"}} {value}\n"
+            ));
+        }
         for (metric, help, value) in [
             (
                 "wait",
@@ -727,6 +829,21 @@ impl MetricsSnapshot {
             "starlings_quota_storage_healthy {}\n",
             u8::from(self.quota_storage_healthy)
         ));
+        for (state, value) in [
+            ("healthy", self.quota_storage_healthy_milliseconds),
+            ("unhealthy", self.quota_storage_unhealthy_milliseconds),
+        ] {
+            out.push_str(&format!(
+                "# HELP starlings_quota_storage_{state}_seconds_total Seconds the quota ledger was polled {state} in this process.\n"
+            ));
+            out.push_str(&format!(
+                "# TYPE starlings_quota_storage_{state}_seconds_total counter\n"
+            ));
+            out.push_str(&format!(
+                "starlings_quota_storage_{state}_seconds_total {:.3}\n",
+                value as f64 / 1_000.0
+            ));
+        }
         out.push_str("# HELP starlings_quota_epoch Current effective fixed Unix-minute epoch.\n");
         out.push_str("# TYPE starlings_quota_epoch gauge\n");
         out.push_str(&format!("starlings_quota_epoch {}\n", self.quota_epoch));
@@ -919,6 +1036,33 @@ impl MetricsSnapshot {
             ));
         }
 
+        out.push_str(
+            "# HELP starlings_checkpoint_recovery_total Checkpoint recovery attempts by outcome; the attempt count is their sum.\n",
+        );
+        out.push_str("# TYPE starlings_checkpoint_recovery_total counter\n");
+        let recovery = &self.checkpoint_recovery;
+        for (outcome, value) in [
+            ("recovered", recovery.recovered),
+            ("safe_rejected", recovery.safe_rejected),
+            ("failed", recovery.failed),
+        ] {
+            out.push_str(&format!(
+                "starlings_checkpoint_recovery_total{{outcome=\"{outcome}\"}} {value}\n"
+            ));
+        }
+        out.push_str(
+            "# HELP starlings_checkpoint_cross_tenant_recovery_total Recovery attempts on a checkpoint owned by another tenant, and those recovered.\n",
+        );
+        out.push_str("# TYPE starlings_checkpoint_cross_tenant_recovery_total counter\n");
+        for (result, value) in [
+            ("attempted", recovery.cross_tenant_attempts),
+            ("recovered", recovery.cross_tenant_recoveries),
+        ] {
+            out.push_str(&format!(
+                "starlings_checkpoint_cross_tenant_recovery_total{{result=\"{result}\"}} {value}\n"
+            ));
+        }
+
         // --- LLM usage totals (system scope).
         out.push_str("# HELP starlings_tokens_consumed_total Tokens consumed across all agents.\n");
         out.push_str("# TYPE starlings_tokens_consumed_total counter\n");
@@ -1018,6 +1162,12 @@ mod tests {
                 denied_unknown: 4,
                 audited: 1,
             },
+            probes: ProbeStats {
+                auth_sandbox_attempts: 120,
+                auth_sandbox_unexpected_allows: 0,
+                tenant_boundary_attempts: 101,
+                tenant_boundary_violations: 2,
+            },
             agent_count: 7,
             running_agents: 2,
             live_agents: 6,
@@ -1044,6 +1194,12 @@ mod tests {
             llm_cancelled_total: 1,
             llm_wait_ns_total: 300,
             llm_run_ns_total: 400,
+            llm_calls: OutcomeCounts {
+                success: 990,
+                failed: 6,
+                timed_out: 3,
+                cancelled: 1,
+            },
             quota_epoch: 42,
             quota_provider_requests: 3,
             quota_provider_tokens: 456,
@@ -1059,6 +1215,8 @@ mod tests {
             quota_denied_cgroup_tokens: 8,
             quota_denied_migration_fence: 9,
             quota_storage_healthy: true,
+            quota_storage_healthy_milliseconds: 86_400_250,
+            quota_storage_unhealthy_milliseconds: 1_500,
             storage_encryption_enabled: true,
             backup_scheduler_enabled: true,
             backup_signing_enabled: true,
@@ -1092,6 +1250,13 @@ mod tests {
                     duration_samples: 1,
                 },
                 ..Default::default()
+            },
+            checkpoint_recovery: CheckpointRecoverySnapshot {
+                recovered: 70,
+                safe_rejected: 30,
+                failed: 1,
+                cross_tenant_attempts: 10,
+                cross_tenant_recoveries: 0,
             },
             service_configured: 4,
             service_desired: 3,
@@ -1154,12 +1319,83 @@ mod tests {
         assert!(text.contains("# TYPE starlings_tokens_consumed_total counter"));
         assert!(text.contains("# TYPE starlings_api_calls_total counter"));
         assert!(text.contains("# TYPE starlings_process_uptime_seconds gauge"));
+        for family in [
+            "starlings_request_class_duration_seconds histogram",
+            "starlings_adversarial_attempts_total counter",
+            "starlings_unexpected_allows_total counter",
+            "starlings_llm_requests_total counter",
+            "starlings_quota_storage_healthy_seconds_total counter",
+            "starlings_quota_storage_unhealthy_seconds_total counter",
+            "starlings_checkpoint_recovery_total counter",
+            "starlings_checkpoint_cross_tenant_recovery_total counter",
+        ] {
+            let name = family.split_whitespace().next().unwrap();
+            assert!(
+                text.contains(&format!("# HELP {name} ")),
+                "{name} lacks HELP"
+            );
+            assert!(
+                text.contains(&format!("# TYPE {family}\n")),
+                "{family} lacks TYPE"
+            );
+        }
+    }
+
+    #[test]
+    fn render_exposes_every_release_sli_source() {
+        let text = sample().render_prometheus();
+        for line in [
+            "starlings_llm_requests_total{outcome=\"success\"} 990",
+            "starlings_llm_requests_total{outcome=\"failed\"} 6",
+            "starlings_llm_requests_total{outcome=\"timed_out\"} 3",
+            "starlings_llm_requests_total{outcome=\"cancelled\"} 1",
+            "starlings_checkpoint_recovery_total{outcome=\"recovered\"} 70",
+            "starlings_checkpoint_recovery_total{outcome=\"safe_rejected\"} 30",
+            "starlings_checkpoint_recovery_total{outcome=\"failed\"} 1",
+            "starlings_checkpoint_cross_tenant_recovery_total{result=\"attempted\"} 10",
+            "starlings_checkpoint_cross_tenant_recovery_total{result=\"recovered\"} 0",
+            "starlings_adversarial_attempts_total{target=\"auth_sandbox\"} 120",
+            "starlings_unexpected_allows_total{target=\"auth_sandbox\"} 0",
+            "starlings_adversarial_attempts_total{target=\"tenant_boundary\"} 101",
+            "starlings_unexpected_allows_total{target=\"tenant_boundary\"} 2",
+            "starlings_quota_storage_healthy_seconds_total 86400.250",
+            "starlings_quota_storage_unhealthy_seconds_total 1.500",
+            // The sample's three successful agent requests are agent class.
+            "starlings_request_class_duration_seconds_count{class=\"agent\",outcome=\"success\"} 3",
+            "starlings_request_class_duration_seconds_bucket{class=\"agent\",outcome=\"success\",le=\"0.250\"} 3",
+            "starlings_request_class_duration_seconds_sum{class=\"agent\",outcome=\"success\"} 0.125000",
+            "starlings_request_class_duration_seconds_count{class=\"control\",outcome=\"success\"} 0",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "missing {line}");
+        }
+        // Families appear once, in a fixed order.
+        let families: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .collect();
+        let unique: std::collections::BTreeSet<&str> = families.iter().copied().collect();
+        assert_eq!(unique.len(), families.len());
+        assert_eq!(text, sample().render_prometheus());
+    }
+
+    #[test]
+    fn request_classes_are_defined_once_for_every_subsystem() {
+        use crate::telemetry::RequestSubsystem as S;
+        let agent: Vec<_> = S::ALL
+            .into_iter()
+            .filter(|subsystem| subsystem.class() == RequestClass::Agent)
+            .map(S::as_str)
+            .collect();
+        assert_eq!(agent, ["agent", "checkpoint", "memory", "tool"]);
+        for subsystem in S::ALL {
+            assert_eq!(S::from_label(subsystem.as_str()), Some(subsystem));
+        }
     }
 
     #[test]
     fn render_reflects_snapshot_values() {
         let text = sample().render_prometheus();
-        assert!(text.contains("starlings_telemetry_contract_info{version=\"1\"} 1"));
+        assert!(text.contains("starlings_telemetry_contract_info{version=\"2\"} 1"));
         assert!(text.contains("starlings_requests_in_flight 2"));
         assert!(
             text.contains("starlings_requests_total{subsystem=\"agent\",outcome=\"success\"} 3")
@@ -1235,7 +1471,7 @@ mod tests {
     #[test]
     fn rendered_metric_families_match_versioned_contract() {
         let contract: toml::Value = toml::from_str(include_str!(
-            "../../../observability/telemetry-contract-v1.toml"
+            "../../../observability/telemetry-contract-v2.toml"
         ))
         .expect("telemetry contract parses");
         assert_eq!(
@@ -1439,6 +1675,42 @@ mod tests {
         let text = snap.render_prometheus();
         assert!(text.contains("starlings_syscall_gate_total{result=\"allowed\"} 1"));
         assert!(text.contains("starlings_syscall_gate_total{result=\"denied_capability\"} 1"));
+    }
+
+    #[test]
+    fn ledger_unhealthy_seconds_accumulate_while_quota_storage_is_unhealthy() {
+        let path = std::env::temp_dir().join(format!(
+            "starlings-ledger-health-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let kernel = AgentKernelImpl::with_db_path(&path).expect("kernel");
+        let poll = |kernel: &AgentKernelImpl| {
+            kernel.observe_ledger_health();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        poll(&kernel);
+        poll(&kernel);
+        let healthy = MetricsSnapshot::collect(&kernel);
+        assert!(healthy.quota_storage_healthy_milliseconds >= 25);
+        assert_eq!(healthy.quota_storage_unhealthy_milliseconds, 0);
+
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE quota_epoch_floor")
+            .unwrap();
+        for _ in 0..3 {
+            poll(&kernel);
+        }
+        let unhealthy = MetricsSnapshot::collect(&kernel);
+        assert!(!unhealthy.quota_storage_healthy);
+        assert!(unhealthy.quota_storage_unhealthy_milliseconds >= 50);
+        // Healthy time stops growing once the store fails.
+        assert!(
+            unhealthy.quota_storage_healthy_milliseconds
+                <= healthy.quota_storage_healthy_milliseconds + 25
+        );
+        drop(kernel);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

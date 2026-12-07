@@ -23,25 +23,44 @@ plaintext tool shim is separate.
 
 | Provider | Text fixture | Native stream | Tools / parallel | Usage parsed | Cancel / timeout | Vision / audio | Model/API selection | Live evidence for this commit |
 |---|---:|---:|---:|---:|---:|---:|---|---|
-| Azure OpenAI | Yes | Yes, SSE | Yes / yes | Input, output, cached | Yes / yes | Not in the standard message contract | Deployment + configured API version | **Not run** |
-| OpenAI | Yes | Yes, SSE | Yes / yes | Input, output, cached | Yes / yes | Not in the standard message contract | Configured model; OpenAI v1 family | **Not run** |
-| Anthropic | Yes | Yes, SSE | Yes / yes | Input, output, cache-read | Yes / yes | Not in the standard message contract | Configured model; Messages API family | **Not run** |
-| Groq | Yes | Yes, SSE | Yes / yes | Prompt, completion, cached when present | Yes / yes | Unsupported | Configured model; OpenAI-compatible v1 | **Not run** |
-| DeepSeek | Yes | Yes, SSE | Yes / yes | Prompt, completion, cache-hit when present | Yes / yes | Unsupported | Configured model; OpenAI-compatible v1 | **Not run** |
-| Gemini | Yes | Yes, SSE | Yes / yes | Prompt, candidate + thought, cached | Yes / yes | Not in the standard message contract | Configured model; GenerateContent v1beta family | **Not run** |
-| Hugging Face text generation (default) | Yes | No; bounded non-streaming fallback | No / no; explicit governed shim or reject | Estimated input/output bytes; not provider-reported | Yes / yes | Unsupported | Configured legacy model endpoint | **Not run** |
-| Hugging Face chat router (opt-in) | Yes | Yes, SSE | Yes / yes; selected model/provider must support functions | Prompt, completion, cached when supplied | Yes / yes | Unsupported | Configured router endpoint and model:provider | **Not run** |
-| vLLM | Yes | Yes, SSE | Yes / yes | Prompt, completion, cached when present | Yes / yes | Unsupported | Configured model; OpenAI-compatible v1 | **Not run** |
-| Ollama | Yes | Yes, NDJSON | Yes / yes | Prompt/eval counts when present | Yes / yes | Vision flag from `/api/show`; no image content in the message contract | Configured endpoint and model; `/api/tags` + `/api/show` discovery | **Not run** |
-| OpenAI-compatible (generic), and the `glyd`, `openrouter`, `llamacpp` presets | Yes | Yes, SSE | Yes / yes, or a fallback tier per model | Prompt, completion, cached when present | Yes / yes | Vision flag where the listing reports it; no image content in the message contract | Configured endpoint and model; `GET {base}/models` discovery | **Not run** |
-| Candle/GGUF | Controlled decoder/drain fixtures; gated real-model test | Yes, token decode | No / no | Generated-token count; no input usage | Cooperative decode cancellation / wall timeout | Unsupported | CPU, quantized Llama-family GGUF; Simple, ChatML, or Llama 3 template | **Not run** |
+| Azure OpenAI | Yes | Yes, SSE | Yes / yes | Input, output, cached | Yes / yes | User images refused before I/O | Deployment + configured API version | **Not run** |
+| OpenAI | Yes | Yes, SSE | Yes / yes | Input, output, cached | Yes / yes | Images as `image_url` data-URL parts when the model reports `vision` | Configured model; OpenAI v1 family | **Not run** |
+| Anthropic | Yes | Yes, SSE | Yes / yes | Input, output, cache-read | Yes / yes | Images as base64 `image` blocks (in user messages and tool results) when the model reports `vision` | Configured model; Messages API family | **Not run** |
+| Groq | Yes | Yes, SSE | Yes / yes | Prompt, completion, cached when present | Yes / yes | User images refused before I/O | Configured model; OpenAI-compatible v1 | **Not run** |
+| DeepSeek | Yes | Yes, SSE | Yes / yes | Prompt, completion, cache-hit when present | Yes / yes | User images refused before I/O | Configured model; OpenAI-compatible v1 | **Not run** |
+| Gemini | Yes | Yes, SSE | Yes / yes | Prompt, candidate + thought, cached | Yes / yes | User images refused before I/O (no inline image parts yet) | Configured model; GenerateContent v1beta family | **Not run** |
+| Hugging Face text generation (default) | Yes | No; bounded non-streaming fallback | No / no; explicit governed shim or reject | Estimated input/output bytes; not provider-reported | Yes / yes | User images refused before I/O | Configured legacy model endpoint | **Not run** |
+| Hugging Face chat router (opt-in) | Yes | Yes, SSE | Yes / yes; selected model/provider must support functions | Prompt, completion, cached when supplied | Yes / yes | Images as `image_url` data-URL parts when the model reports `vision` | Configured router endpoint and model:provider | **Not run** |
+| vLLM | Yes | Yes, SSE | Yes / yes | Prompt, completion, cached when present | Yes / yes | Images as `image_url` data-URL parts when the model reports `vision` | Configured model; OpenAI-compatible v1 | **Not run** |
+| Ollama | Yes | Yes, NDJSON | Yes / yes | Prompt/eval counts when present | Yes / yes | Vision flag from `/api/show`; images not translated: user images refused before I/O | Configured endpoint and model; `/api/tags` + `/api/show` discovery | **Not run** |
+| OpenAI-compatible (generic), and the `glyd`, `openrouter`, `llamacpp` presets | Yes | Yes, SSE | Yes / yes, or a fallback tier per model | Prompt, completion, cached when present | Yes / yes | Images as `image_url` data-URL parts when the model reports `vision` (the listing or an override) | Configured endpoint and model; `GET {base}/models` discovery | **Not run** |
+| Candle/GGUF | Controlled decoder/drain fixtures; gated real-model test | Yes, token decode | No / no | Generated-token count; no input usage | Cooperative decode cancellation / wall timeout | User images refused before I/O | CPU, quantized Llama-family GGUF; Simple, ChatML, or Llama 3 template | **Not run** |
 
-No adapter advertises audio. The OpenAI-compatible adapter (and its presets),
-vLLM and Ollama implement model discovery and report per-model capabilities,
-including a `vision` flag where the server's listing says the model reads
-images; `StandardMessage` still carries text only, so the flag is information,
-not a working image path. Every other field defaults to false, so callers
-cannot infer support from a provider name. See
+No adapter advertises audio. Every adapter whose provider has a model-listing
+endpoint implements model discovery (`model_discovery` is true exactly for
+these, checked by a test over every adapter; see
+[Model listing](#model-listing)). Images are part of the message contract: a
+`StandardMessage` carries `attachments`, `sha256:<hex>` references to blobs in
+the kernel's attachment store (`image/png`, `image/jpeg`, `image/webp`,
+`image/gif`, at most 5 MiB each), and the connector fills in the bytes just
+before a request. The OpenAI, OpenAI-compatible, vLLM, Hugging Face chat-router
+and Anthropic adapters translate them, and only for a model whose capabilities
+report `vision`: from discovery (the OpenAI-compatible adapter and its presets,
+vLLM and Ollama read per-model capabilities from their listing) or
+`[provider.capabilities] vision = true`. Every adapter's default is `false`.
+`tests/src/vision_attachments.rs` asserts each adapter's exact image part in the
+request body.
+
+An image the user sent, on a target that cannot take it (an adapter without
+image parts, a model without `vision`, or an undeclared media type), is
+refused with the typed `UnsupportedContent` error before any request: failover
+skips that target without calling it, and a turn fails with
+`invalid_argument`. A tool's image (a screenshot) becomes a text note there
+instead, so desktop and browser tools keep working with text-only models. A
+request carries the newest 4 images; older ones, and blobs that are gone,
+become notes. The prompt estimate charges each image a fixed 5,000 tokens
+(`vision::IMAGE_PROMPT_TOKENS`). Every other capability field defaults to
+false, so callers cannot infer support from a provider name. See
 [Capability-aware model routing](#capability-aware-model-routing).
 
 A green nightly run with an empty provider set retains a dated `not_run` plan
@@ -170,6 +189,36 @@ Tools:    native tier
 configuration file. If discovery fails the command still succeeds, shows the
 configured model with configured and default values, and says why discovery
 failed. (The sample above is the format produced against a mock listing.)
+
+### Model listing
+
+| Adapter | Listing | `model_discovery` |
+|---|---|---|
+| OpenAI, Groq, DeepSeek, vLLM, OpenAI-compatible and its presets | `GET {base}/models` (bearer key when set) | yes |
+| Hugging Face chat router | `GET {base}/models` | yes; the legacy text-generation API has no listing |
+| Gemini | `GET {base}/v1beta/models`, paged by `nextPageToken`; only models that serve `generateContent`, `models/` stripped | yes |
+| Anthropic | `GET {base}/models` ([Models API](https://docs.anthropic.com/en/api/models-list)), paged by `has_more` / `last_id` | yes |
+| Ollama | `GET /api/tags`, then `POST /api/show` | yes |
+| Azure OpenAI | none for deployments (the adapter calls one deployment) | no |
+| Candle/GGUF | none (a local model file) | no |
+
+An adapter without a listing returns the typed `ConnectorError::Unsupported`;
+any other error means the listing was tried and failed. Listings are bounded:
+five seconds, an 8 MiB body, 16 pages and 2,048 models, and redirects are not
+followed, so a key sent in a header never reaches another origin. A failed
+HTTP status keeps the shared bounded (8 KiB), redacted diagnostic; a body that
+is too large or not JSON fails with fixed text and is never echoed. The cloud
+adapters list only on request; opening a session does not wait on a listing.
+
+Operators can ask a running server for a registered provider's listing:
+
+```bash
+starlingsctl --addr 127.0.0.1:7777 --token "$SYSTEM_TOKEN" models openai
+```
+
+`ListProviderModels` (`KernelClient::list_provider_models`) needs the system
+token because it spends the provider's credential; a provider without a
+listing answers with a typed error, not an empty list.
 
 ### The context window is used
 

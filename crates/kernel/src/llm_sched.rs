@@ -50,6 +50,8 @@ pub struct LlmScheduler {
     cancelled_total: std::sync::atomic::AtomicU64,
     wait_ns_total: std::sync::atomic::AtomicU64,
     run_ns_total: std::sync::atomic::AtomicU64,
+    /// Outcomes of the provider calls these cores admitted.
+    calls: crate::telemetry::ProviderCallTelemetry,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,6 +64,7 @@ pub struct LlmSchedulerMetrics {
     pub cancelled_total: u64,
     pub wait_ns_total: u64,
     pub run_ns_total: u64,
+    pub calls: crate::telemetry::OutcomeCounts,
 }
 
 impl LlmScheduler {
@@ -86,7 +89,14 @@ impl LlmScheduler {
             cancelled_total: std::sync::atomic::AtomicU64::new(0),
             wait_ns_total: std::sync::atomic::AtomicU64::new(0),
             run_ns_total: std::sync::atomic::AtomicU64::new(0),
+            calls: Default::default(),
         }
+    }
+
+    /// Start accounting one provider call; see
+    /// [`ProviderCallObservation`](crate::telemetry::ProviderCallObservation).
+    pub(crate) fn observe_call(&self) -> crate::telemetry::ProviderCallObservation<'_> {
+        self.calls.start()
     }
 
     /// Total number of cores in the pool.
@@ -122,6 +132,7 @@ impl LlmScheduler {
             cancelled_total: self.cancelled_total.load(Ordering::Relaxed),
             wait_ns_total: self.wait_ns_total.load(Ordering::Relaxed),
             run_ns_total: self.run_ns_total.load(Ordering::Relaxed),
+            calls: self.calls.snapshot(),
         }
     }
 

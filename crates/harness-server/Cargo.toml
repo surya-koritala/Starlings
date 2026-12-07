@@ -28,3 +28,4 @@ proptest = { workspace = true }
 tempfile = { workspace = true }
 starlings-sdk = { path = "../sdk", version = "=0.4.0-rc.1" }
 starlings-tui = { path = "../tui", version = "=0.4.0-rc.1" }
+tauri-app = { path = "../tauri-app", version = "=0.4.0-rc.1", default-features = false }

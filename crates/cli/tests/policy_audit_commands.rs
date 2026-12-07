@@ -285,3 +285,117 @@ async fn canonical_starlingsctl_system_audits_are_live_and_tenant_credentials_ar
     server_task.abort();
     let _ = server_task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_stats_with_an_agent_id_prints_that_agents_counters_to_its_tenant() {
+    let kernel = Arc::new(AgentKernelImpl::new().expect("kernel"));
+    let tenant_a = kernel.create_tenant("gate-stats-a").await.expect("tenant");
+    let tenant_b = kernel.create_tenant("gate-stats-b").await.expect("tenant");
+    let reader = kernel
+        .register_user(
+            &tenant_a,
+            "counter-reader",
+            "reader@gate-stats.invalid",
+            Role::ReadOnly,
+        )
+        .await
+        .expect("reader");
+    let reader_token = kernel
+        .issue_api_key(&reader, "gate-stats-reader")
+        .await
+        .expect("reader API key");
+    let agent = |name: &str| kernel::AgentConfig {
+        name: name.into(),
+        task: "gate-stats fixture".into(),
+        llm_provider: "stub".into(),
+        permission_profile: "read-only".into(),
+        priority: kernel::Priority::default(),
+        sandbox_config: None,
+    };
+    let own = kernel
+        .create_agent_for_tenant(&tenant_a, agent("own"))
+        .await
+        .expect("own agent");
+    let foreign = kernel
+        .create_agent_for_tenant(&tenant_b, agent("foreign"))
+        .await
+        .expect("foreign agent");
+
+    let system_token = "starlingsctl-gate-stats-secret";
+    let server = kernel::syscall_server::SyscallServer::bind(Arc::clone(&kernel), "127.0.0.1:0")
+        .await
+        .expect("bind gate-stats server")
+        .with_auth_token(system_token);
+    let address = server.local_addr().expect("server address").to_string();
+    let server_task = tokio::spawn(server.serve());
+
+    // The process-wide output keeps its exact bytes and field order.
+    let zero = b"{\n  \"allowed\": 0,\n  \"denied_capability\": 0,\n  \"denied_mac\": 0,\n  \"denied_approval\": 0,\n  \"denied_cgroup\": 0,\n  \"denied_namespace\": 0,\n  \"denied_unknown\": 0,\n  \"audited\": 0\n}\n";
+    let global = starlingsctl(&address, Some(system_token), &["gate-stats"]);
+    assert_success(&global, "gate-stats");
+    assert_eq!(global.stdout, zero);
+
+    // A read-only agent has no CAP_FILE_WRITE: one capability denial for
+    // the own agent, two for the foreign one.
+    let mut system = starlings_sdk::KernelClient::connect(address.as_str())
+        .await
+        .expect("connect");
+    system
+        .authenticate(system_token)
+        .await
+        .expect("authenticate");
+    for id in [own.id, foreign.id, foreign.id] {
+        assert!(system
+            .call_tool(
+                id.to_string(),
+                "write_file",
+                serde_json::json!({"path": "never-written.txt", "content": "x"}),
+            )
+            .await
+            .is_err());
+    }
+    let own_id = own.id.to_string();
+    let output = starlingsctl(&address, Some(&reader_token), &["gate-stats", &own_id]);
+    assert_success(&output, "gate-stats AGENT_ID");
+    assert_eq!(
+        json(&output),
+        serde_json::json!({
+            "allowed": 0, "denied_capability": 1, "denied_mac": 0, "denied_approval": 0,
+            "denied_cgroup": 0, "denied_namespace": 0, "denied_unknown": 0, "audited": 0,
+        })
+    );
+    for id in [foreign.id, uuid::Uuid::new_v4()] {
+        let denied = starlingsctl(
+            &address,
+            Some(&reader_token),
+            &["gate-stats", &id.to_string()],
+        );
+        assert!(!denied.status.success());
+        assert!(denied.stdout.is_empty(), "foreign counters leaked");
+        assert!(
+            String::from_utf8_lossy(&denied.stderr).contains("resource not found or access denied")
+        );
+    }
+    let extra = starlingsctl(
+        &address,
+        Some(system_token),
+        &["gate-stats", &own_id, "extra"],
+    );
+    assert_eq!(extra.status.code(), Some(2));
+    assert!(extra.stdout.is_empty());
+
+    server_task.abort();
+    let _ = server_task.await;
+}
+
+#[test]
+fn help_says_gate_counters_are_per_agent_and_process_local() {
+    let output = Command::new(env!("CARGO_BIN_EXE_starlingsctl"))
+        .arg("--help")
+        .output()
+        .expect("run starlingsctl --help");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).expect("UTF-8 help");
+    assert!(help.contains("gate-stats [AGENT_ID]"));
+    assert!(help.contains("process-local and reset on restart"));
+}

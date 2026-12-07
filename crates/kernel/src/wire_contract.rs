@@ -19,7 +19,12 @@ use crate::wire_io::{
 /// Stable feature identifiers announced by `hello`.
 pub const WIRE_FEATURES: &[&str] = &[
     "agent_enforcement_introspection",
+    "agent_gate_statistics",
+    "provider_model_discovery",
     "authorized_cluster_membership",
+    "cluster_principal_auth",
+    "destination_authority_online_quorum",
+    crate::cluster_operation_receipts::FEATURE,
     "bounded_certificate_rollout",
     "cluster_ownership_leases",
     "backup_retention",
@@ -58,6 +63,7 @@ pub const WIRE_FEATURES: &[&str] = &[
     "server_requests",
     "tool_approvals",
     "orchestrator_turns",
+    "turn_image_attachments",
 ];
 
 /// A complete top-level protocol contract returned by `describe_protocol`.
@@ -492,6 +498,10 @@ const REQUEST_VARIANTS: &[Variant] = &[
         fields: &[],
     },
     Variant {
+        tag: "list_provider_models",
+        fields: &[Field::required("provider_id", S)],
+    },
+    Variant {
         tag: "memory_store",
         fields: &[
             Field::required("agent_id", S),
@@ -696,6 +706,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "set_node_availability",
         fields: &[
+            Field::optional("operation_id", S),
             Field::required("availability", S),
             Field::required("expected_generation", I),
             Field::required("reason", S),
@@ -704,6 +715,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "set_node_profile",
         fields: &[
+            Field::optional("operation_id", S),
             Field::required("profile", O),
             Field::required("expected_generation", I),
             Field::required("reason", S),
@@ -719,6 +731,14 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::optional("operation_id", S),
             Field::required("ttl_seconds", I),
         ],
+    },
+    Variant {
+        tag: "submit_signed_authority_command",
+        fields: &[Field::required("command", O)],
+    },
+    Variant {
+        tag: "get_authority_principal_registry",
+        fields: &[],
     },
     Variant {
         tag: "register_cluster_member",
@@ -837,6 +857,8 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "install_agent_mutation_fence",
         fields: &[
+            Field::optional("operation_id", S),
+            Field::optional("authority_mode", S),
             Field::required("agent_id", S),
             Field::required("cluster_id", S),
             Field::required("owner_node_id", S),
@@ -850,6 +872,8 @@ const REQUEST_VARIANTS: &[Variant] = &[
     Variant {
         tag: "retire_agent_mutation_fence",
         fields: &[
+            Field::optional("operation_id", S),
+            Field::optional("authority_mode", S),
             Field::required("agent_id", S),
             Field::required("cluster_id", S),
             Field::required("owner_node_id", S),
@@ -859,6 +883,10 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::required("proof_expires_at", S),
             Field::required("reason", S),
         ],
+    },
+    Variant {
+        tag: "get_agent_creation_receipt",
+        fields: &[Field::required("agent_id", S)],
     },
     Variant {
         tag: "get_agent_mutation_fence",
@@ -875,6 +903,10 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::required("proof", O),
             Field::required("mutation", O),
         ],
+    },
+    Variant {
+        tag: "qualification_probe",
+        fields: &[Field::required("probe", S), Field::required("call", O)],
     },
     Variant {
         tag: "metrics",
@@ -1015,6 +1047,7 @@ const REQUEST_VARIANTS: &[Variant] = &[
             Field::required("thread_id", S),
             Field::required("turn_id", S),
             Field::required("input", S),
+            Field::optional("attachments", A),
             Field::optional("mode", S),
             Field::optional("client", O),
             Field::optional("dry_run", B),
@@ -1165,6 +1198,9 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                 || !matches!(
                     variant.tag,
                     "send_message_stream"
+                        | "list_provider_models"
+                        | "submit_signed_authority_command"
+                        | "get_authority_principal_registry"
                         | "cancel_request"
                         | "enforce_storage_backup_retention"
                         | "storage_backup_status"
@@ -1196,8 +1232,10 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                         | "install_agent_mutation_fence"
                         | "retire_agent_mutation_fence"
                         | "get_agent_mutation_fence"
+                        | "get_agent_creation_receipt"
                         | "list_agent_mutation_fence_audit"
                         | "fenced_agent_mutation"
+                        | "qualification_probe"
                 )
         })
         .map(|variant| {
@@ -1252,8 +1290,19 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                     ("signature_hex", JsonKind::String) => Value::String("00".into()),
                     ("availability", JsonKind::String) => Value::String("active".into()),
                     ("state", JsonKind::String) => Value::String("left".into()),
+                    ("authority_mode", JsonKind::String) => Value::String("online_quorum".into()),
                     ("kind", JsonKind::String) => Value::String("tools".into()),
                     ("request", JsonKind::Object) => serde_json::json!({"path":if variant.tag == "vfs_open_at" { "file.bin" } else { "/workspace/file.bin" },"kind":"file","rights":["read","stat"],"allow_missing":false}),
+                    ("command", JsonKind::Object) => serde_json::json!({"Authorized": {
+                        "command": {"IssueJoinChallenge": {
+                            "operation_id":"00000000-0000-0000-0000-000000000006", "challenge_hex":"00", "ttl_seconds":5,
+                            "proposed_at":"2026-01-01T00:00:00Z"
+                        }},
+                        "principal_proof": {"version":1,"cluster_id":"00000000-0000-0000-0000-000000000005",
+                            "principal_id":"00000000-0000-0000-0000-000000000007", "principal_generation":1,
+                            "operation_id":"00000000-0000-0000-0000-000000000006", "command_sha256":"00".repeat(32),
+                            "issued_at":"2026-01-01T00:00:00Z", "expires_at":"2026-01-01T00:00:30Z", "signature_hex":"00".repeat(64)}
+                    }}),
                     ("registration", JsonKind::Object) => serde_json::json!({
                         "node_id": "00000000-0000-0000-0000-000000000004",
                         "fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1275,6 +1324,8 @@ pub fn conformance_request_fixtures(protocol_version: u32) -> Result<Vec<Value>,
                         "fencing_token": 1,
                         "proof_expires_at": "2026-01-01T00:00:00Z"
                     }),
+                    ("probe", JsonKind::String) => Value::String("auth_sandbox".into()),
+                    ("call", JsonKind::Object) => serde_json::json!({"op": "node_info"}),
                     ("mutation", JsonKind::Object) => serde_json::json!({
                         "op": "pause_agent",
                         "agent_id": "00000000-0000-0000-0000-000000000001"
@@ -1367,7 +1418,14 @@ const REPLY_VARIANTS: &[Variant] = &[
     },
     Variant {
         tag: "agent_created",
-        fields: &[Field::required("id", S)],
+        fields: &[
+            Field::required("id", S),
+            Field::optional("creation_receipt", O),
+        ],
+    },
+    Variant {
+        tag: "agent_creation_receipt",
+        fields: &[Field::required("receipt", O)],
     },
     Variant {
         tag: "agent_cloned",
@@ -1475,11 +1533,19 @@ const REPLY_VARIANTS: &[Variant] = &[
             Field::required("pid", I),
             Field::required("capabilities", A),
             Field::required("namespaces", A),
+            Field::optional("gate_decisions", O),
         ],
     },
     Variant {
         tag: "providers",
         fields: &[Field::required("providers", A)],
+    },
+    Variant {
+        tag: "provider_models",
+        fields: &[
+            Field::required("provider_id", S),
+            Field::required("models", A),
+        ],
     },
     Variant {
         tag: "memory_stored",
@@ -1630,6 +1696,14 @@ const REPLY_VARIANTS: &[Variant] = &[
         fields: &[Field::required("challenge", O)],
     },
     Variant {
+        tag: "authority_command_committed",
+        fields: &[Field::required("response", O)],
+    },
+    Variant {
+        tag: "authority_principal_registry",
+        fields: &[Field::required("principals", A)],
+    },
+    Variant {
         tag: "cluster_member_updated",
         fields: &[Field::required("member", O)],
     },
@@ -1671,6 +1745,10 @@ const REPLY_VARIANTS: &[Variant] = &[
     Variant {
         tag: "agent_mutation_fence_audit",
         fields: &[Field::required("entries", A)],
+    },
+    Variant {
+        tag: "qualification_probe",
+        fields: &[Field::required("probe", S), Field::required("refused", B)],
     },
     Variant {
         tag: "metrics",
@@ -2201,6 +2279,46 @@ mod tests {
     }
 
     #[test]
+    fn agent_info_gate_decisions_are_an_additive_reply_field() {
+        let description = protocol_description();
+        assert_eq!(description.protocol_version, 2);
+        assert_eq!(description.min_protocol_version, 1);
+        assert!(description
+            .features
+            .contains(&"agent_gate_statistics".to_string()));
+        let agent_info = description.reply_schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|variant| variant["properties"]["status"]["const"] == "agent_info")
+            .unwrap();
+        assert_eq!(agent_info["properties"]["gate_decisions"]["type"], "object");
+        assert!(!agent_info["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gate_decisions")));
+        let encoded = serde_json::to_value(crate::syscall_server::SyscallReply::AgentInfo {
+            pid: 1,
+            capabilities: vec![],
+            namespaces: vec![],
+            gate_decisions: crate::syscall_gate::GateStats::default(),
+        })
+        .unwrap();
+        let counters = encoded["gate_decisions"].as_object().unwrap();
+        assert_eq!(counters.len(), 8);
+        // A reply from a server without the field still parses, as zeros.
+        let old: crate::syscall_server::SyscallReply = serde_json::from_str(
+            r#"{"status":"agent_info","pid":7,"capabilities":[],"namespaces":[1]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            crate::syscall_server::SyscallReply::AgentInfo { gate_decisions, .. }
+                if gate_decisions == crate::syscall_gate::GateStats::default()
+        ));
+    }
+
+    #[test]
     fn versioned_golden_fixtures_parse_with_the_public_types() {
         let v1: crate::syscall_server::SyscallReply =
             serde_json::from_str(include_str!("../../../protocol/v1/error.json")).unwrap();
@@ -2324,7 +2442,7 @@ mod tests {
             }
         }
         assert_eq!(conformance_request_fixtures(1).unwrap().len(), 100);
-        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 153);
+        assert_eq!(conformance_request_fixtures(2).unwrap().len(), 158);
         assert!(conformance_request_fixtures(0).is_err());
         assert!(conformance_request_fixtures(PROTOCOL_VERSION + 1).is_err());
     }

@@ -92,6 +92,14 @@ ID and schema version, and rejects corrupt, unrelated, or newer databases before
 changing durability PRAGMAs or schema objects. A newer binary may migrate an
 older supported database. An older binary must never write a newer schema.
 
+Schema 17 records minimum reader 17 for independent principal authority:
+immutable operator public-key genesis, signed command envelopes,
+enrollment/revocation history and committed clock evidence cannot be ignored
+by an older snapshot or receipt reader. Migration 16 adds the actor-bound
+pending/completed cluster operation receipts. An older binary refuses the
+store before writes; the new binary never downgrades a principal proof to a
+system-node credential.
+
 ## Migration contract
 
 Schema versions only move forward. Startup holds an immediate SQLite

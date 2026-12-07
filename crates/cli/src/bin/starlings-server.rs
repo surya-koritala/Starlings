@@ -22,6 +22,9 @@
 //!   STARLINGS_SERVER_ALLOW_INSECURE_REMOTE=1 # explicit development-only override
 //!   STARLINGS_SERVER_CONFIG=/etc/starlings/config.toml
 //!                                       # explicit absolute operator config
+//!   STARLINGS_SERVER_QUALIFICATION_PROBES=1
+//!                                       # accept `qualification_probe` (SLO
+//!                                       # qualification deployments only)
 
 #[path = "../logging.rs"]
 mod logging;
@@ -332,6 +335,13 @@ async fn main() {
             eprintln!("starlings-server: invalid [orchestrator] configuration: {error}");
             std::process::exit(1);
         }
+    }
+
+    if kernel::config::legacy_env::var("STARLINGS_SERVER_QUALIFICATION_PROBES")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+    {
+        kernel.set_qualification_probes(true);
+        tracing::warn!("qualification probes enabled: adversarial attempts are counted");
     }
 
     // Optional Prometheus scrape endpoint. Only started when explicitly

@@ -83,11 +83,23 @@ page (`click`, `type`, `select`, `press`) also need `CAP_EXEC`, so a
   `idle_timeout_secs` without a call. Closing kills the process and deletes
   the profile.
 - **Private profile.** Each session gets an empty profile directory under the
-  system temporary directory (`starlings-browser/<agent>/<session>/profile`).
-  It is deliberately outside the agent's workspace, so cookies and stored
-  logins cannot be read back with the file tools. Nothing is shared between
-  agents or between sessions of one agent.
+  system temporary directory
+  (`starlings-browser/<store>/<agent>/<session>/profile`). It is
+  deliberately outside the agent's workspace, so cookies and stored logins
+  cannot be read back with the file tools. Nothing is shared between agents
+  or between sessions of one agent.
+- **Crash recovery.** `<store>` is the kernel's own directory name, the same
+  one its managed workspaces use: the store identity for a persistent
+  database, `instance-<uuid>` for an in-memory kernel. A crash skips the
+  orderly close, so when the same store starts again
+  (`rehydrate_agents`) the kernel kills every process whose command line
+  names a profile under its own directory, with their descendants, and
+  removes those profiles. Browsers of another store or another in-memory
+  kernel are never touched, nor are this kernel's live sessions.
 - **Downloads are refused** by the driver. There is no upload tool.
+- **A cancelled call closes the session.** The operation runs to its end in
+  its own task, so a browser that is starting is never orphaned; the session
+  is then closed and its profile removed.
 - **Chromium's own sandbox stays on** unless `no_sandbox = true`.
 
 ## Domain policy
@@ -478,9 +490,20 @@ candidate boxes. A reply that is not that JSON is an error.
 - Each candidate's centre is resolved to the deepest named element of the
   latest tree that contains it. A resolved candidate comes back with its
   `ref`, role and name, and the agent should use `ui_act` with that ref.
-- The kernel trait is `kernel::desktop::Grounder`. A hosted computer-use API
-  would be another implementation of it, installed with
-  `install_desktop_grounder`. None is implemented.
+- One adapter serves a local and a hosted model: the kernel trait is
+  `kernel::desktop::Grounder`, and its implementation `ModelGrounder` sends
+  an OpenAI-shaped request through the connector, so a local server (vLLM,
+  llama.cpp) and a hosted vision model behind an OpenAI-compatible endpoint
+  are both just a `[desktop.grounding]` provider. #485 names no particular
+  hosted computer-use API, so none is implemented. A vendor tool that
+  answers with actions instead of boxes would be another `Grounder`,
+  installed with `install_desktop_grounder`, and its answer would still have
+  to come back as candidate boxes that the kernel resolves and governs.
+- The grounding call quota (`max_calls_per_minute`, across all agents) is
+  counted apart from the desktop action limit (`max_actions_per_minute`):
+  running out of one leaves the other untouched
+  (`vision_grounding_has_its_own_call_quota` in
+  `tests/src/desktop_control.rs`).
 
 A raw click is classified by where it lands. On a named element it is
 governed as that element, so a click on "Delete account" needs the same
@@ -532,8 +555,12 @@ The raw tools are registered but not offered, and refuse to run, unless
 requires an interactive approver: the interactive CLI sets that, headless
 and one-shot modes do not, and an unattended run is refused.
 
-`session = "isolated"` makes the launcher start a private `Xvfb` display and
-a private `dbus-daemon` session bus, and the helper inside them. The
+`session = "isolated"` makes the launcher start a private `Xvfb` display, a
+private `dbus-daemon` session bus and a private runtime directory
+(`XDG_RUNTIME_DIR`, removed when the session ends), and the helper inside
+them. `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`,
+`AT_SPI_BUS_ADDRESS`, `XAUTHORITY`, `XDG_SESSION_ID` and `XDG_RUNTIME_DIR`
+are replaced by the session's own values or removed. The
 accessibility bus is the private one. Applications for the run are started
 with `HelperLauncher::isolated_environment()`. The user's windows are not on
 that display or that bus, so the agent can neither see nor drive them.
@@ -571,11 +598,38 @@ is reached every desktop call fails until an operator resumes.
   (`STARLINGS_BROWSER_EXECUTABLE`, else `/opt/pw-browsers/chromium`). These
   tests set `no_sandbox = true` because they were written on a container that
   runs as root; nothing outside the tests sets it.
-- No workflow runs the real-browser tests today. A job that does would need a
-  Chromium installed on the runner, `STARLINGS_BROWSER_EXECUTABLE` pointing at
-  it, and `cargo test -p integration-tests --features browser browser_chromium`.
-  `cargo clippy -p starlings-resources -p integration-tests -p starlings-cli --features browser --all-targets`
-  covers the feature-gated code.
+- The `Real browser (Chromium)` job in `.github/workflows/ci.yml` runs them
+  on GitHub's `ubuntu-latest` runner: it installs the Chromium revision pinned
+  by `crates/tauri-app/ui/package-lock.json` with Playwright, points
+  `STARLINGS_BROWSER_EXECUTABLE` at it, sets `STARLINGS_REQUIRE_BROWSER=1` so a
+  missing browser fails instead of skipping, runs
+  `cargo test -p integration-tests --features browser --locked browser_`, and
+  runs Clippy over the feature-gated code. Playwright 1.65.2 installs Chrome
+  for Testing 159.0.8154.6.
+- Chrome compatibility: the real-browser tests pass with Chrome for Testing
+  131.0.6778.85, 151.0.7922.34, 158.0.8127.107 (stable on 2026-12-06) and
+  159.0.8154.6. The driver does not disable Chrome's `OptimizationHints`
+  feature: with it disabled, Chrome 151 stops answering the page session once
+  a document has loaded, so every navigation timed out.
+- `sessions_are_isolated_downloads_denied_and_processes_reaped` is the one
+  test the extended-security qualification cites (with Chromium's own sandbox
+  on, `STARLINGS_BROWSER_SANDBOX=1`): agent A's cookie is not sent for agent
+  B, a page that starts a download and an attachment navigation leave no file
+  in the temporary directory, the working directory, the home directory or
+  `~/Downloads`, and a cancelled navigation, an agent kill and an agent stop
+  each leave no Chromium process (found by profile path and descendants) and
+  no profile directory.
+- `a_restart_reaps_the_chromium_a_crashed_run_left` starts a real Chromium
+  on a profile under a store's directory, as a crashed run leaves it, and
+  checks that the next start of that store kills it and every helper process
+  and removes the profile; `browser_control.rs` checks the same with a
+  stand-in process and that another store's browser keeps running.
+- Default-suite tests prove that runtime discovery lists the browser
+  provider only while it is available, that an agent without
+  `CAP_NET_ACCESS` is refused before a browser starts, and that URL
+  credentials, query strings and fragments reach no error, audit record or
+  log line. `kernel::netfilter` tests prove the proxy resolves a name once
+  per connection and refuses a later private answer before connecting.
 
 ### Desktop
 
@@ -591,13 +645,138 @@ is reached every desktop call fails until an operator resumes.
   button, sets text, enters a password with approval, takes screenshots,
   focuses the window, clicks, types, presses a key and a chord, and throws
   the kill switch, checking the helper process is gone. Each test prints
-  `SKIPPED` with the reason and returns when a requirement is missing.
+  `SKIPPED` with the reason and returns when a requirement is missing, or
+  fails when `STARLINGS_REQUIRE_DESKTOP_TESTS` is set.
+- The canvas test in the same file
+  (`a_canvas_task_completes_with_vision_and_the_unresolved_click_waits_for_approval`)
+  is the #485 task: a GTK application draws two squares on a drawing area,
+  which the tree shows as one unnamed element. `ui_locate` "the red square"
+  goes through `ModelGrounder` and the connector to a scripted
+  OpenAI-compatible endpoint that finds the red pixels in the real X
+  screenshot it is sent and answers a box in pixels. The candidate is
+  unresolved; `ui_click_at` there is refused with "requires User approval"
+  and the application sees no click; after the exact click is approved it
+  runs once and the application reports `clicked: red`.
 - Not exercised anywhere: `select`, `expand` and `scroll` on a real
   application; window activation under a window manager; any Wayland
   compositor; `session = "current"` against a real desktop; a real vision
-  model.
-- No workflow runs the real-desktop tests today. A job that does needs, on
-  Ubuntu: `xvfb`, `dbus`, `at-spi2-core`, `libatk-adaptor`, `python3-gi`,
-  `gir1.2-gtk-3.0`, and the two commands above.
+  model on the canvas task.
+- The CI job `desktop-atspi` runs these tests on Ubuntu with `xvfb`,
+  `dbus`, `at-spi2-core`, `libatk-adaptor`, `python3-gi`,
+  `python3-gi-cairo` and `gir1.2-gtk-3.0`, and
+  `STARLINGS_REQUIRE_DESKTOP_TESTS=1`.
+- The live step left for the canvas task: run the same test with the
+  scripted endpoint replaced by a real vision model, that is, point
+  `[desktop.grounding]` (`provider`, `model`, `base_url`) at a hosted or
+  local vision model and let an agent model drive `ui_locate` and
+  `ui_click_at` from the prompt "click the red square" with an approver
+  attached. It needs a model endpoint and a Linux host with the packages
+  above; the Qwen3-VL runs in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md)
+  (fault 3) are the closest so far.
   `cargo clippy -p starlings-resources -p integration-tests -p starlings-cli --features desktop --all-targets`
   covers the feature-gated code.
+
+## Computer use
+
+Computer use (`ResourceType::ComputerUse`, kernel module `computer_use`) is
+screen capture, pointer and keyboard on a whole display. Unlike desktop
+control it is never pointed at the user's session: each agent gets its own
+isolated display, opened on its first call and closed when the agent stops.
+It is **experimental and excluded from the v1 promise** until the
+independent security review in #127; see
+[PROVIDER_MATRIX.md](PROVIDER_MATRIX.md).
+
+| Tool | Operation | Arguments |
+|---|---|---|
+| `computer_screenshot` | `screen_capture` | none |
+| `computer_move` | `pointer_move` | `x`, `y` (display pixels) |
+| `computer_click` | `pointer_click` | `x`, `y`, `button` (`left`, `middle`, `right`) |
+| `computer_key` | `key_press` | `keys`, one chord such as `ctrl+s` |
+| `computer_type` | `key_type` | `text`, at most 1,024 bytes |
+
+Every call:
+
+- needs `CAP_COMPUTER_USE`, which only the `full-access` profile holds, and
+  the `computer_use` MAC action. The default policy denies that action ahead
+  of every allow rule, so an operator enables it with rules placed before
+  the defaults (`kernel::computer_use::mac_allow_rules`, or the same lines at
+  the top of a policy file). No network capability is involved;
+- needs an exact, single-use grant from the operator at the machine, also
+  for trusted agents: the interactive CLI's `/peripheral` command lists the
+  waiting call (by its opaque target identity) and grants it once. A turn
+  never pauses to ask a conversation client, `approve_tool_call` refuses
+  these tools, and the sandbox admits the call only with the consumed grant;
+- names the constant target `computer-use:display`, never a host display;
+- runs one at a time (admission limit 1) with a 10-second deadline, after
+  which the session is closed.
+
+Bounds are checked in the kernel and fail closed: a point outside the
+display is refused (never clamped); typed text is 1 to 1,024 bytes without
+control characters other than newline and tab; a chord is at most three
+modifiers and one key; a screenshot must be a PNG of exactly the display's
+size and at most 5 MiB. The PNG goes to the kernel attachment store; the
+result and the audit record carry its size, SHA-256 digest and reference,
+never its bytes, and typed text is recorded as a byte count.
+
+Teardown: a revoked grant, a dropped turn, an agent stop or kill, a failed or
+timed-out operation and kernel shutdown each close the session.
+
+The kernel's driver (`kernel::computer_use::HelperDisplayDriver`) starts one
+`starlings-desktop-helper` per agent through `HelperLauncher::isolated`,
+which refuses any session but a fresh isolated one (see
+[Sessions and isolation](#sessions-and-isolation)). The helper reports its
+session in the handshake and refuses every display operation unless it was
+started isolated (`STARLINGS_DESKTOP_SESSION=isolated`); the driver refuses a
+helper that does not report one. Closing the session kills the helper and
+the bus, stops Xvfb (so it removes its socket and lock file) and removes
+the runtime directory. The Linux backend is the AT-SPI2 device event
+controller (pointer and keyboard) and X11 (whole-screen capture). The
+`starlings` CLI installs the driver for the same helper desktop control uses
+(`[desktop] helper`, `STARLINGS_DESKTOP_HELPER`, then beside `starlings`;
+build it with `cargo build -p starlings-resources --features desktop`), and
+the configuration turns computer use on:
+
+```toml
+[computer_use]
+enabled = true
+# Allow rules for the `computer_use` MAC action, placed ahead of the MAC
+# policy (whose defaults deny it). Leave empty to decide in a policy file.
+allow_profiles = ["full-access"]
+```
+
+An embedding does the same with
+`AgentKernelImpl::install_computer_use_driver` and
+`set_computer_use_enabled(true)`. Runtime discovery lists the provider only
+while a driver is installed, computer use is enabled and the driver is
+available (the helper, `Xvfb` and `dbus-daemon` are found).
+
+Not available: macOS and Windows have no isolated backend
+(`HelperDisplayDriver` reports itself unavailable there, so the provider is
+not discovered, and the helper's platform driver refuses every operation);
+Wayland; multiple displays; drag, scroll and double click.
+
+### Computer-use tests
+
+- `tests/src/computer_use.rs` and the `computer_use`, `desktop::helper` and
+  `sandbox` kernel unit tests run in the default workspace test with a fake
+  display driver and the helper protocol over an in-memory stream: the gate
+  refuses before a display opens, every operation needs a consumed grant
+  (trusted agents included), bounds fail closed, a revoked call, a stop and
+  a kill each close the session and remove its directory, screenshot bytes
+  reach no result, error, audit record or log line, discovery follows
+  availability, the helper refuses display operations outside an isolated
+  session, and an isolated command carries none of the user session's
+  variables.
+- `tests/src/computer_use_live.rs` (feature `desktop`, Linux) enables
+  computer use through `[computer_use]` and the CLI's driver wiring, starts
+  the isolated display through the real helper, takes a screenshot, clicks,
+  types, kills the agent while a capture is in flight, and checks that no
+  helper, Xvfb, bus or AT-SPI process and no session directory, X lock file
+  or X socket is left. It prints `SKIPPED` and returns when a requirement is
+  missing, unless `STARLINGS_REQUIRE_DESKTOP=1`.
+- `.github/workflows/computer-use-qualification.yml` (manual and weekly, on
+  GitHub's `ubuntu-latest`) installs `xvfb`, `dbus`, `at-spi2-core` and
+  `libatk-adaptor`, runs that test with `STARLINGS_REQUIRE_DESKTOP=1`, and
+  writes `target/qualification/computer-use.json` with
+  `production_claim_allowed: false`. Until it has passed, no platform is
+  claimed for computer use.

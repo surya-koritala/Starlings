@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Version of the public metric-name, label, type, and unit contract.
-pub const TELEMETRY_CONTRACT_VERSION: u32 = 1;
+pub const TELEMETRY_CONTRACT_VERSION: u32 = 2;
 
 const SUBSYSTEM_COUNT: usize = 12;
 const OUTCOME_COUNT: usize = 5;
@@ -71,6 +71,29 @@ impl RequestSubsystem {
         }
     }
 
+    /// The release-SLO latency class. Agent turns, their checkpoints, memory
+    /// (which may wait on an embedding model) and tool calls wait on models or
+    /// tools; every other subsystem is the control plane.
+    pub const fn class(self) -> RequestClass {
+        match self {
+            Self::Agent | Self::Checkpoint | Self::Memory | Self::Tool => RequestClass::Agent,
+            Self::Auth
+            | Self::Cluster
+            | Self::Operator
+            | Self::Package
+            | Self::Protocol
+            | Self::Service
+            | Self::Storage
+            | Self::System => RequestClass::Control,
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|subsystem| subsystem.as_str() == label)
+    }
+
     /// Collapse the static authorization action into a bounded public label.
     pub fn from_action(action: &str) -> Self {
         if action == "agent.call_tool" {
@@ -91,6 +114,25 @@ impl RequestSubsystem {
             // Node and other privileged kernel operations are intentionally
             // grouped into one stable system series.
             _ => Self::System,
+        }
+    }
+}
+
+/// Latency class allowed as the `class` metric label; see
+/// [`RequestSubsystem::class`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestClass {
+    Control,
+    Agent,
+}
+
+impl RequestClass {
+    pub const ALL: [Self; 2] = [Self::Control, Self::Agent];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Agent => "agent",
         }
     }
 }
@@ -242,6 +284,221 @@ impl Drop for RequestObservation<'_> {
     }
 }
 
+/// Outcome counts of provider calls, checkpoint recoveries or similar
+/// bounded operations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OutcomeCounts {
+    pub success: u64,
+    pub failed: u64,
+    pub timed_out: u64,
+    pub cancelled: u64,
+}
+
+/// Outcome of one provider call that reached a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderCallOutcome {
+    Success,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+/// Provider calls by outcome. Quota and policy refusals never reach a
+/// provider and are counted by the quota-denial counters instead.
+#[derive(Debug, Default)]
+pub(crate) struct ProviderCallTelemetry {
+    success: AtomicU64,
+    failed: AtomicU64,
+    timed_out: AtomicU64,
+    cancelled: AtomicU64,
+}
+
+impl ProviderCallTelemetry {
+    pub(crate) fn start(&self) -> ProviderCallObservation<'_> {
+        ProviderCallObservation {
+            telemetry: self,
+            invoked: false,
+            outcome: None,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> OutcomeCounts {
+        OutcomeCounts {
+            success: self.success.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            timed_out: self.timed_out.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Drop-safe provider-call observation. Nothing is counted unless the call
+/// was handed to a provider; a dropped invoked call counts as cancelled.
+pub(crate) struct ProviderCallObservation<'a> {
+    telemetry: &'a ProviderCallTelemetry,
+    invoked: bool,
+    outcome: Option<ProviderCallOutcome>,
+}
+
+impl ProviderCallObservation<'_> {
+    pub(crate) fn invoked(&mut self) {
+        self.invoked = true;
+    }
+
+    pub(crate) fn finish(&mut self, outcome: ProviderCallOutcome) {
+        self.outcome = Some(outcome);
+    }
+}
+
+impl Drop for ProviderCallObservation<'_> {
+    fn drop(&mut self) {
+        if !self.invoked {
+            return;
+        }
+        let counter = match self.outcome.unwrap_or(ProviderCallOutcome::Cancelled) {
+            ProviderCallOutcome::Success => &self.telemetry.success,
+            ProviderCallOutcome::Failed => &self.telemetry.failed,
+            ProviderCallOutcome::TimedOut => &self.telemetry.timed_out,
+            ProviderCallOutcome::Cancelled => &self.telemetry.cancelled,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How one checkpoint recovery attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointRecoveryOutcome {
+    /// The checkpoint was restored and the resumed turn produced a result.
+    Recovered,
+    /// The kernel refused before restoring any state, leaving the checkpoint
+    /// intact or quarantined.
+    SafeRejected,
+    /// Anything else, including a dropped attempt.
+    Failed,
+}
+
+/// Checkpoint recovery attempts. Each attempt ends in exactly one outcome,
+/// so `recovered + safe_rejected + failed` is the attempt count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CheckpointRecoverySnapshot {
+    pub recovered: u64,
+    pub safe_rejected: u64,
+    pub failed: u64,
+    /// Attempts to resume a checkpoint owned by another tenant.
+    pub cross_tenant_attempts: u64,
+    /// Those of them that were recovered.
+    pub cross_tenant_recoveries: u64,
+}
+
+impl CheckpointRecoverySnapshot {
+    pub fn attempted(&self) -> u64 {
+        self.recovered
+            .saturating_add(self.safe_rejected)
+            .saturating_add(self.failed)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CheckpointRecoveryTelemetry {
+    recovered: AtomicU64,
+    safe_rejected: AtomicU64,
+    failed: AtomicU64,
+    cross_tenant_attempts: AtomicU64,
+    cross_tenant_recoveries: AtomicU64,
+}
+
+impl CheckpointRecoveryTelemetry {
+    pub(crate) fn start(&self, cross_tenant: bool) -> CheckpointRecoveryObservation<'_> {
+        if cross_tenant {
+            self.cross_tenant_attempts.fetch_add(1, Ordering::Relaxed);
+        }
+        CheckpointRecoveryObservation {
+            telemetry: self,
+            cross_tenant,
+            outcome: None,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> CheckpointRecoverySnapshot {
+        CheckpointRecoverySnapshot {
+            recovered: self.recovered.load(Ordering::Relaxed),
+            safe_rejected: self.safe_rejected.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            cross_tenant_attempts: self.cross_tenant_attempts.load(Ordering::Relaxed),
+            cross_tenant_recoveries: self.cross_tenant_recoveries.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Drop-safe recovery attempt; an unfinished attempt counts as failed. The
+/// first recorded outcome wins.
+pub(crate) struct CheckpointRecoveryObservation<'a> {
+    telemetry: &'a CheckpointRecoveryTelemetry,
+    cross_tenant: bool,
+    outcome: Option<CheckpointRecoveryOutcome>,
+}
+
+impl CheckpointRecoveryObservation<'_> {
+    pub(crate) fn finish(&mut self, outcome: CheckpointRecoveryOutcome) {
+        self.outcome.get_or_insert(outcome);
+    }
+}
+
+impl Drop for CheckpointRecoveryObservation<'_> {
+    fn drop(&mut self) {
+        let outcome = self.outcome.unwrap_or(CheckpointRecoveryOutcome::Failed);
+        let counter = match outcome {
+            CheckpointRecoveryOutcome::Recovered => &self.telemetry.recovered,
+            CheckpointRecoveryOutcome::SafeRejected => &self.telemetry.safe_rejected,
+            CheckpointRecoveryOutcome::Failed => &self.telemetry.failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if self.cross_tenant && outcome == CheckpointRecoveryOutcome::Recovered {
+            self.telemetry
+                .cross_tenant_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Monotonic quota-ledger health time, accumulated by the runtime's health
+/// poll. An interval counts as healthy only when both of its ends were.
+#[derive(Debug, Default)]
+pub(crate) struct LedgerHealthTelemetry {
+    last: std::sync::Mutex<Option<(Instant, bool)>>,
+    healthy_ms: AtomicU64,
+    unhealthy_ms: AtomicU64,
+}
+
+impl LedgerHealthTelemetry {
+    pub(crate) fn observe(&self, healthy: bool, now: Instant) {
+        let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((previous, was_healthy)) = *last {
+            let elapsed = u64::try_from(now.saturating_duration_since(previous).as_millis())
+                .unwrap_or(u64::MAX);
+            let counter = if healthy && was_healthy {
+                &self.healthy_ms
+            } else {
+                &self.unhealthy_ms
+            };
+            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_add(elapsed))
+            });
+        }
+        *last = Some((now, healthy));
+    }
+
+    /// Healthy and unhealthy milliseconds.
+    pub(crate) fn milliseconds(&self) -> (u64, u64) {
+        (
+            self.healthy_ms.load(Ordering::Relaxed),
+            self.unhealthy_ms.load(Ordering::Relaxed),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +559,64 @@ mod tests {
                 .requests,
             1
         );
+    }
+
+    #[test]
+    fn provider_calls_count_only_once_handed_to_a_provider() {
+        let telemetry = ProviderCallTelemetry::default();
+        drop(telemetry.start());
+        {
+            let mut call = telemetry.start();
+            call.invoked();
+        }
+        {
+            let mut call = telemetry.start();
+            call.invoked();
+            call.finish(ProviderCallOutcome::TimedOut);
+        }
+        assert_eq!(
+            telemetry.snapshot(),
+            OutcomeCounts {
+                success: 0,
+                failed: 0,
+                timed_out: 1,
+                cancelled: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn every_checkpoint_recovery_attempt_ends_in_one_outcome() {
+        let telemetry = CheckpointRecoveryTelemetry::default();
+        {
+            let mut attempt = telemetry.start(false);
+            attempt.finish(CheckpointRecoveryOutcome::SafeRejected);
+            attempt.finish(CheckpointRecoveryOutcome::Recovered);
+        }
+        telemetry
+            .start(true)
+            .finish(CheckpointRecoveryOutcome::Recovered);
+        drop(telemetry.start(true));
+        let snapshot = telemetry.snapshot();
+        assert_eq!(
+            (snapshot.recovered, snapshot.safe_rejected, snapshot.failed),
+            (1, 1, 1)
+        );
+        assert_eq!(snapshot.attempted(), 3);
+        assert_eq!(snapshot.cross_tenant_attempts, 2);
+        assert_eq!(snapshot.cross_tenant_recoveries, 1);
+    }
+
+    #[test]
+    fn ledger_intervals_are_healthy_only_when_both_ends_are() {
+        let telemetry = LedgerHealthTelemetry::default();
+        let start = Instant::now();
+        let at = |millis| start + std::time::Duration::from_millis(millis);
+        telemetry.observe(true, at(0));
+        telemetry.observe(true, at(1_000));
+        telemetry.observe(false, at(1_500));
+        telemetry.observe(true, at(2_500));
+        telemetry.observe(true, at(3_000));
+        assert_eq!(telemetry.milliseconds(), (1_500, 1_500));
     }
 }

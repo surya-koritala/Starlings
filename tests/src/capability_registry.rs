@@ -197,7 +197,7 @@ fn registry_is_complete_and_honest() {
     }
     assert_eq!(
         registry.capability.len(),
-        28,
+        29,
         "every roadmap child issue must have a capability decision"
     );
 
@@ -248,7 +248,8 @@ fn registry_is_complete_and_honest() {
         "adding or removing a public kernel module requires a capability classification"
     );
 
-    let expected_issues: BTreeSet<u64> = (106..=128).chain([392, 393, 394, 472, 488]).collect();
+    let expected_issues: BTreeSet<u64> =
+        (106..=128).chain([334, 392, 393, 394, 472, 488]).collect();
     assert_eq!(
         issues, expected_issues,
         "every child roadmap issue must be represented exactly once"
@@ -274,29 +275,16 @@ fn provider_matrix_names_every_resource_provider_status_and_platform_contract() 
             "Linux host; digest-pinned Alpine container; macOS Seatbelt process sandbox; Windows AppContainer process sandbox",
         ),
         ("`IpcResourceProvider`", "Linux; macOS; Windows"),
-        ("Kernel browser provider", "None — unavailable"),
+        (
+            "Kernel browser provider",
+            "Linux (operator-installed Chromium)",
+        ),
+        (
+            "Kernel desktop provider",
+            "Linux, X11 (isolated Xvfb session)",
+        ),
         ("Kernel peripheral provider", "None — unavailable"),
         ("Kernel computer-use provider", "None — unavailable"),
-        (
-            "`FilesystemProvider` (`resources` crate)",
-            "None — unavailable",
-        ),
-        (
-            "`NetworkProvider` (`resources` crate)",
-            "None — unavailable",
-        ),
-        (
-            "`ApplicationProvider` (`resources` crate)",
-            "None — unavailable",
-        ),
-        (
-            "`PeripheralProvider` (`resources` crate)",
-            "None — unavailable",
-        ),
-        (
-            "Feature-gated HTML/playwright helpers",
-            "Trusted operator process; feature-dependent",
-        ),
     ];
     for (provider, expected_platforms) in expected_platform_rows {
         let row = matrix
@@ -331,10 +319,9 @@ fn provider_matrix_names_every_resource_provider_status_and_platform_contract() 
     let root = workspace_root();
     let provider_sources = [
         "crates/kernel/src/lib.rs",
-        "crates/resources/src/application.rs",
-        "crates/resources/src/filesystem.rs",
-        "crates/resources/src/network.rs",
-        "crates/resources/src/peripheral.rs",
+        "crates/kernel/src/browser/mod.rs",
+        "crates/kernel/src/desktop/mod.rs",
+        "crates/kernel/src/computer_use.rs",
     ];
     let mut implementations = BTreeMap::<String, BTreeSet<String>>::new();
     for relative in provider_sources {
@@ -455,7 +442,11 @@ fn distributed_consistency_contract_is_published_and_fail_closed() {
         "Startup compares the immutable seed and complete application catalog",
         "retained peers must preserve an application identity",
         "Configured Raft peers can no longer forward a bare external command",
-        "proof delegates a system-node principal rather than",
+        "independent operator or tenant Ed25519 signature",
+        "before new execution or receipt replay",
+        "immutable operator public-key genesis",
+        "destination authority",
+        "quorum-allocated immutable agent identity #434",
         "host compromise that exposes both the",
         "records the OpenRaft leader term",
         "stops admitting new mutations at the exact expiry",
@@ -476,61 +467,92 @@ fn distributed_consistency_contract_is_published_and_fail_closed() {
 }
 
 #[test]
-fn trusted_browser_helpers_remain_isolated_bounded_and_outside_runtime_discovery() {
-    let automation = read_workspace_file("crates/resources/src/playwright.rs");
+fn kernel_browser_provider_is_isolated_bounded_and_discovered_only_when_available() {
+    let driver = read_workspace_file("crates/resources/src/cdp.rs");
     for contract in [
         ".respect_https_errors()",
-        ".user_data_dir(profile.path())",
-        "SetDownloadBehaviorBehavior::Deny",
-        "browser.wait()",
-        "profile.close()",
+        ".user_data_dir(&launch.profile_dir)",
+        "\"Browser.setDownloadBehavior\"",
+        "json!({\"behavior\": \"deny\"})",
+        "--proxy-server=http://{}",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
         "MAX_SCREENSHOT_BYTES",
-        "MAX_INPUT_BYTES",
-        "browser URL is invalid or too large",
-        "live_browser_denies_downloads_isolates_sessions_and_removes_profiles",
     ] {
         assert!(
-            automation.contains(contract),
-            "trusted Chromium helper lost security contract {contract:?}"
+            driver.contains(contract),
+            "Chromium driver lost security contract {contract:?}"
         );
     }
-
-    let html = read_workspace_file("crates/resources/src/browser.rs");
+    let kernel = read_workspace_file("crates/kernel/src/browser/mod.rs");
     for contract in [
-        ".no_proxy()",
-        ".redirect(reqwest::redirect::Policy::none())",
-        "MAX_HTML_BYTES",
-        "MAX_CONTENT_CHARS",
-        "String::from_utf8(bytes)",
-        "project_document_link",
-        "trusted_web_fetch_is_bounded_strict_and_does_not_follow_redirects",
+        "fn available(&self) -> bool",
+        "manager.close_agent(agent).await",
+        "let _ = std::fs::remove_dir_all(session);",
+        "URLs with embedded credentials are refused",
     ] {
         assert!(
-            html.contains(contract),
-            "trusted HTML helper lost security contract {contract:?}"
+            kernel.contains(contract),
+            "kernel browser provider lost contract {contract:?}"
+        );
+    }
+    for (file, test) in [
+        (
+            "tests/src/browser_chromium.rs",
+            "sessions_are_isolated_downloads_denied_and_processes_reaped",
+        ),
+        (
+            "tests/src/browser_control.rs",
+            "the_browser_provider_is_discovered_only_while_available",
+        ),
+        (
+            "tests/src/browser_control.rs",
+            "a_profile_without_network_access_is_refused_before_a_browser_starts",
+        ),
+        (
+            "tests/src/browser_control.rs",
+            "url_secrets_never_reach_errors_audit_or_logs",
+        ),
+        (
+            "crates/kernel/src/netfilter.rs",
+            "proxy_never_reresolves_and_refuses_a_private_later_answer",
+        ),
+    ] {
+        assert!(
+            read_workspace_file(file).contains(&format!("fn {test}(")),
+            "{file} lost {test}"
+        );
+    }
+    // The legacy trusted-process helpers are gone; the kernel provider is
+    // the one browser path.
+    for removed in [
+        "crates/resources/src/playwright.rs",
+        "crates/resources/src/browser.rs",
+    ] {
+        assert!(
+            !workspace_root().join(removed).exists(),
+            "{removed} is back"
         );
     }
 
     let matrix = read_workspace_file("docs/PROVIDER_MATRIX.md");
-    let helper_row = matrix
-        .lines()
-        .find(|line| line.contains("Feature-gated HTML/playwright helpers"))
-        .expect("provider matrix must retain the trusted helper row");
-    assert!(helper_row.contains("**Experimental**"));
-    assert!(helper_row.contains("Trusted operator process"));
-    assert!(helper_row.contains("not `ResourceProvider` implementations"));
-
     let browser_row = matrix
         .lines()
         .find(|line| line.contains("Kernel browser provider"))
         .expect("provider matrix must retain the kernel browser row");
-    assert!(browser_row.contains("Experimental — unavailable"));
-    assert!(browser_row.contains("None — unavailable"));
-    assert!(
-        !read_workspace_file("crates/kernel/src/lib.rs")
-            .contains("register_provider(ResourceType::Browser"),
-        "trusted helper work must not silently publish an unqualified kernel browser provider"
-    );
+    assert!(browser_row.contains("**Experimental**"));
+    assert!(browser_row.contains("Linux (operator-installed Chromium)"));
+    assert!(!matrix.contains("Feature-gated HTML/playwright helpers"));
+
+    let ci = read_workspace_file(".github/workflows/ci.yml");
+    for contract in [
+        "STARLINGS_REQUIRE_BROWSER: \"1\"",
+        "cargo test -p integration-tests --features browser --locked",
+    ] {
+        assert!(
+            ci.contains(contract),
+            "CI lost real-browser contract {contract:?}"
+        );
+    }
 
     let qualification = read_workspace_file(".github/workflows/extended-security.yml");
     for contract in [
@@ -560,7 +582,7 @@ fn trusted_browser_helpers_remain_isolated_bounded_and_outside_runtime_discovery
 fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
     let tools = read_workspace_file("crates/kernel/src/tools.rs");
     for contract in [
-        "binding.resource_type == ResourceType::Peripheral",
+        "binding.resource_type.is_operator_granted()",
         "binding.security.approval_policy == ApprovalPolicy::None",
         "binding.security.sandbox_requirement != SandboxRequirement::Required",
         "ResourceType::Peripheral,\n                \"capture_image\"",
@@ -587,6 +609,10 @@ fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
         "peripheral_grant_has_visible_active_state_and_revokes_exact_use",
         "admitted_peripheral_use_is_revocable_before_provider_dispatch",
         "agent_kill_revokes_active_peripheral_use",
+        "pub fn peripheral_requests(",
+        "pub fn approve_peripheral_request(",
+        "pub fn revoke_peripheral_request(",
+        "only the local operator can grant it",
     ] {
         assert!(
             kernel.contains(contract),
@@ -594,8 +620,60 @@ fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
         );
     }
 
+    // The one surface that grants: the interactive CLI, on a terminal.
+    let surface = read_workspace_file("crates/cli/src/peripheral.rs");
+    let repl = read_workspace_file("crates/cli/src/main.rs");
+    assert!(surface.contains("needs a local terminal"));
+    assert!(repl.contains("starlings_cli::peripheral::run(kernel, cmd, atty_is_terminal())"));
+    assert!(read_workspace_file("crates/kernel/src/execution.rs")
+        .contains("needs_local_operator_grant"));
+    // No remote, SDK, starlingsctl, TUI, MCP or package surface reaches it.
+    let grant_api = [
+        "approve_peripheral",
+        "revoke_peripheral",
+        "peripheral_call_state",
+        "peripheral_requests",
+        "peripheral::",
+    ];
+    let mut remote = vec![
+        workspace_root().join("crates/cli/src/bin/starlingsctl.rs"),
+        workspace_root().join("crates/kernel/src/syscall_server.rs"),
+        workspace_root().join("crates/kernel/src/mcp_server.rs"),
+        workspace_root().join("crates/kernel/src/package.rs"),
+        workspace_root().join("crates/kernel/src/agent_package.rs"),
+    ];
+    for directory in [
+        "crates/sdk/src",
+        "crates/tui/src",
+        "crates/kernel/src/mcp",
+        "crates/harness-server/src",
+    ] {
+        let mut pending = vec![workspace_root().join(directory)];
+        while let Some(path) = pending.pop() {
+            for entry in std::fs::read_dir(&path).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    remote.push(path);
+                }
+            }
+        }
+    }
+    for path in remote {
+        let source = std::fs::read_to_string(&path).unwrap();
+        for name in grant_api {
+            assert!(
+                !source.contains(name),
+                "{} reaches the peripheral grant API ({name})",
+                path.display()
+            );
+        }
+    }
+
     let resources = read_workspace_file("crates/kernel/src/resources.rs");
     for contract in [
+        "matches!(self, Self::Peripheral | Self::ComputerUse)",
         "pub(crate) struct PeripheralActivityLease",
         "peripheral_activity: Option<PeripheralActivityLease>",
         "peripheral gate admission lease required",
@@ -648,6 +726,7 @@ fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
         "pending-grant and active-use counts",
         "cooperatively cancels every active exact-match use",
         "No remote, SDK, package, or MCP surface can create, inspect, or revoke grants",
+        "The trusted in-process UI is the interactive `starlings` CLI",
     ] {
         assert!(
             row.contains(contract),
@@ -724,6 +803,228 @@ fn user_facing_status_docs_defer_to_the_registry() {
     );
 }
 
+/// Maturity words a document may use about a capability, with their tier.
+const TIER_WORDS: [(&str, usize); 7] = [
+    ("scaffolded", 0),
+    ("unit-tested", 1),
+    ("integrated", 2),
+    ("public-api-e2e", 3),
+    ("public-api e2e", 3),
+    ("production-qualified", 4),
+    ("production qualified", 4),
+];
+const HISTORICAL_BANNER: &str = "**Historical document.**";
+
+fn public_markdown(root: &Path) -> Vec<PathBuf> {
+    fn walk(directory: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = vec![root.join("README.md")];
+    walk(&root.join("docs"), &mut found);
+    found.sort();
+    found
+}
+
+/// Every line that names a capability as `` `id` `` and then a maturity word
+/// above that capability's registry tier, before the next capability name.
+/// A word right after "not", "below", "than" or "short of" is not a claim.
+fn tier_claim_errors(path: &str, text: &str, tiers: &BTreeMap<String, usize>) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        let mut mentions: Vec<(usize, usize, &str)> = Vec::new();
+        for id in tiers.keys() {
+            let quoted = format!("`{id}`");
+            for (start, _) in lower.match_indices(&quoted) {
+                mentions.push((start, start + quoted.len(), id.as_str()));
+            }
+        }
+        mentions.sort();
+        for (index, (_, end, id)) in mentions.iter().enumerate() {
+            let stop = mentions
+                .get(index + 1)
+                .map_or(lower.len(), |next| next.0.max(*end));
+            let segment = &lower[*end..stop];
+            for (word, tier) in TIER_WORDS {
+                for (at, _) in segment.match_indices(word) {
+                    let before = segment[..at].trim_end_matches(['`', '*', ' ']);
+                    let negated = ["not", "below", "than", "short of"]
+                        .iter()
+                        .any(|negation| before.ends_with(negation));
+                    if !negated && tier > tiers[*id] {
+                        errors.push(format!(
+                            "{path}:{}: `{id}` is described as {word}, above its registry tier {}",
+                            number + 1,
+                            MATURITY_MODEL[tiers[*id]]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn registry_tiers(registry: &Registry) -> BTreeMap<String, usize> {
+    registry
+        .capability
+        .iter()
+        .map(|capability| {
+            let tier = MATURITY_MODEL
+                .iter()
+                .position(|level| *level == capability.maturity)
+                .expect("registry_is_complete_and_honest validates maturity names");
+            (capability.id.clone(), tier)
+        })
+        .collect()
+}
+
+fn render_capability_status(registry: &Registry) -> String {
+    let mut page = String::from(
+        "# Capability status\n\n<!-- Generated from docs/capabilities.toml. Do not edit by hand:\n     \
+         run `STARLINGS_UPDATE_CAPABILITIES=1 cargo test --package integration-tests capability_registry`. -->\n\n\
+         The maturity of every capability, copied from [capabilities.toml](capabilities.toml),\n\
+         the only authority. The tiers, lowest first: `scaffolded`, `unit-tested`,\n\
+         `integrated`, `public-api-e2e`, `production-qualified`. Each row's `limitations`\n\
+         in the registry says what is not yet proven.\n\n\
+         | Capability | Title | Maturity | Release |\n| --- | --- | --- | --- |\n",
+    );
+    for capability in &registry.capability {
+        page.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            capability.id, capability.title, capability.maturity, capability.release
+        ));
+    }
+    page
+}
+
+#[test]
+fn capability_status_page_is_generated_from_the_registry() {
+    let path = workspace_root().join("docs/CAPABILITY_STATUS.md");
+    let rendered = render_capability_status(&load_registry());
+    if std::env::var_os("STARLINGS_UPDATE_CAPABILITIES").is_some() {
+        std::fs::write(&path, &rendered).expect("write docs/CAPABILITY_STATUS.md");
+    }
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        current == rendered,
+        "docs/CAPABILITY_STATUS.md does not match docs/capabilities.toml; regenerate it with \
+         STARLINGS_UPDATE_CAPABILITIES=1 cargo test --package integration-tests capability_registry"
+    );
+    let readme = read_workspace_file("README.md");
+    assert!(
+        readme.contains("docs/CAPABILITY_STATUS.md"),
+        "README.md must point at the generated capability status page"
+    );
+}
+
+#[test]
+fn downgrading_a_tier_without_a_doc_edit_fails() {
+    let mut registry = load_registry();
+    let current = read_workspace_file("docs/CAPABILITY_STATUS.md");
+    let capability = registry
+        .capability
+        .iter_mut()
+        .find(|capability| capability.maturity == "production-qualified")
+        .expect("at least one production-qualified capability");
+    capability.maturity = "integrated".into();
+    let id = capability.id.clone();
+    assert_ne!(
+        render_capability_status(&registry),
+        current,
+        "a downgrade of {id} must make the checked-in status page stale"
+    );
+
+    let mut tiers = registry_tiers(&registry);
+    tiers.insert("example".into(), 2);
+    let claim = "The `example` boundary is production-qualified on Linux.";
+    let errors = tier_claim_errors("docs/EXAMPLE.md", claim, &tiers);
+    assert_eq!(
+        errors,
+        ["docs/EXAMPLE.md:1: `example` is described as production-qualified, above its registry tier integrated"]
+    );
+    for honest in [
+        "The `example` boundary is integrated, not production-qualified.",
+        "`example` stays below `production-qualified`.",
+        "`example` (integrated) and `agent-lifecycle` (integrated).",
+    ] {
+        assert!(
+            tier_claim_errors("docs/EXAMPLE.md", honest, &tiers).is_empty(),
+            "{honest:?} must not count as an over-claim"
+        );
+    }
+}
+
+#[test]
+fn public_docs_never_claim_a_tier_above_the_registry() {
+    let root = workspace_root();
+    let tiers = registry_tiers(&load_registry());
+    let mut errors = Vec::new();
+    for path in public_markdown(&root) {
+        let relative = path.strip_prefix(&root).unwrap().display().to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        errors.extend(tier_claim_errors(&relative, &text, &tiers));
+        if !text.contains(HISTORICAL_BANNER) {
+            let lower = text.to_ascii_lowercase();
+            for phrase in [
+                "real operating system",
+                "kernel-mode",
+                "bootable kernel",
+                "real /proc",
+            ] {
+                if lower.contains(phrase) {
+                    errors.push(format!(
+                        "{relative} implies Linux equivalence ({phrase:?}); qualify it as an analogy"
+                    ));
+                }
+            }
+        }
+    }
+    for historical in ["docs/FULL_ROADMAP.md", "docs/COMPLETE_SPEC.md"] {
+        let text = read_workspace_file(historical);
+        if !(text.contains(HISTORICAL_BANNER) && text.contains("issues/105")) {
+            errors.push(format!(
+                "{historical} must be marked historical with a pointer to #105"
+            ));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "public claims exceed the evidence: {errors:#?}"
+    );
+}
+
+#[test]
+fn every_crate_describes_itself_without_claiming_to_be_an_os() {
+    let root = workspace_root();
+    let manifest: toml::Value = toml::from_str(&read_workspace_file("Cargo.toml")).unwrap();
+    let members = manifest["workspace"]["members"].as_array().unwrap();
+    for member in members {
+        let member = member.as_str().unwrap();
+        let crate_manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join(member).join("Cargo.toml")).unwrap())
+                .unwrap();
+        let description = crate_manifest["package"]
+            .get("description")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("{member}/Cargo.toml has no description"));
+        assert!(
+            !description.trim().is_empty()
+                && !description
+                    .to_ascii_lowercase()
+                    .contains("operating system"),
+            "{member} description must describe an agent runtime, not an OS: {description:?}"
+        );
+    }
+}
+
 #[test]
 fn canonical_client_contract_is_explicit_and_honest() {
     let protocol = read_workspace_file("docs/PROTOCOL.md");
@@ -767,12 +1068,50 @@ fn canonical_client_contract_is_explicit_and_honest() {
         "node-control-audit [LIMIT]",
         "cluster-membership-audit [LIMIT]",
         "cluster-certificate-rollout-audit [LIMIT]",
+        "cluster COMMAND [OPTIONS]",
     ] {
         assert!(
             starlingsctl.contains(command),
             "canonical operator client lost policy/audit command {command:?}"
         );
     }
+    let cluster_cli = read_workspace_file("crates/cli/src/cluster.rs");
+    for command in [
+        "node-availability",
+        "node-profile",
+        "join",
+        "members",
+        "member-state",
+        "cert-prepare",
+        "cert-activate",
+        "cert-abort",
+        "cert-finalize",
+        "ownerships",
+        "fence-install",
+        "fence-retire",
+        "fence-show",
+        "reconfigure-voters",
+        "reconfigure-trust",
+        "reconfiguration-status",
+        "drain-node",
+        "upgrade-node",
+        "remove-node",
+        "migrate-agent",
+        "--operation-id",
+        "--authority",
+        "--node",
+    ] {
+        assert!(
+            cluster_cli.contains(command),
+            "cluster operator help lost command {command:?}"
+        );
+    }
+    assert!(
+        cluster_cli.contains("#306")
+            && cluster_cli.contains("#310")
+            && cluster_cli.contains("#314"),
+        "missing cluster backends must remain explicitly tracked"
+    );
     assert!(
         starlingsctl.contains("policy::explain_file")
             && starlingsctl.contains(".gate_stats()")
@@ -1291,7 +1630,7 @@ fn desktop_stream_and_checkpoint_controls_stay_on_the_public_wire_boundary() {
     for contract in [
         "separate authenticated public-wire connections",
         "cannot hold the operator snapshot path",
-        "freezes the request and agent identifiers",
+        "freezes the thread and turn identifiers",
         "requires the full checkpoint identifier",
     ] {
         assert!(
@@ -1333,10 +1672,13 @@ fn desktop_stream_and_checkpoint_controls_stay_on_the_public_wire_boundary() {
     }
 
     let chat = read_workspace_file("crates/tauri-app/ui/src/lib/ChatPanel.svelte");
-    assert!(chat.contains("invoke('stream_message'"));
-    assert!(chat.contains("invoke('cancel_message'"));
-    assert!(chat.contains("requestId: target.requestId"));
-    assert!(chat.contains("agentId: target.agentId"));
+    for contract in [
+        "invoke('start_turn', { agentId: threadId, turnId, input: text, mode, onItem })",
+        "invoke('interrupt_turn', { threadId: target.threadId, turnId: target.turnId })",
+        "requestId: request.request_id",
+    ] {
+        assert!(chat.contains(contract), "desktop chat lost {contract:?}");
+    }
 
     let detail = read_workspace_file("crates/tauri-app/ui/src/lib/AgentDetail.svelte");
     assert!(detail.contains("pendingCheckpointDelete.agentId"));
@@ -1589,13 +1931,15 @@ fn desktop_release_foundation_is_versioned_and_fail_closed() {
     for contract in [
         "**qualification artifacts only**",
         "Support tier",
-        "CI candidate; native signing and clean-host qualification pending",
+        "GPG signing wired, release key not provisioned; clean-host qualification pending",
         "SUPPORTED_PLATFORMS.md",
         "do not replace native platform signing",
         "signed-updater foundation",
         "TAURI_SIGNING_PRIVATE_KEY",
         "automatic downgrade is not enabled",
-        "public `v*` tag is deliberately rejected",
+        "scripts/verify_desktop_publication.py",
+        "Missing evidence is a failure, never a pass",
+        "An apt repository is out of scope",
         "failed-update, and operator-led rollback evidence",
     ] {
         assert!(
@@ -1608,8 +1952,18 @@ fn desktop_release_foundation_is_versioned_and_fail_closed() {
     for contract in [
         "desktop-release-contract:",
         "python3 scripts/verify_desktop_release.py",
-        "if: startsWith(github.ref, 'refs/tags/v')",
-        "exit 1",
+        "if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.desktop == 'true'",
+        "python3 scripts/verify_desktop_publication.py",
+        "TAG_DESKTOP: ${{ vars.DESKTOP_ASSETS_QUALIFIED }}",
+        "if: needs.desktop-release-contract.outputs.desktop == 'true'",
+        "environment: release-signing",
+        "linux_package_signatures.py sign",
+        "linux_package_signatures.py verify",
+        "scripts/build_release_evidence.py",
+        "scripts/verify_release_assets.py",
+        "--license-dir",
+        "--verify-tag --draft",
+        "gh release edit \"$GITHUB_REF_NAME\" --draft=false",
         "bundles: deb,appimage",
         "bundles: app,dmg",
         "bundles: msi,nsis",
@@ -1630,6 +1984,10 @@ fn desktop_release_foundation_is_versioned_and_fail_closed() {
             "desktop release workflow lost {contract:?}"
         );
     }
+    assert!(
+        !release.contains("Block public tags until native signing"),
+        "the unconditional tag block must stay replaced by the evidence check"
+    );
     assert!(
         !release.contains("CARGO_TARGET_DIR=target-b"),
         "release builds must not embed a different target path in the second binary"
@@ -2098,11 +2456,11 @@ fn release_blocking_workflows_keep_their_security_contract() {
         "hung_process_cleanup",
         "Provider core live-path security controls",
         "Install the lockfile-pinned Chromium qualification runtime",
-        "live_browser_denies_downloads_isolates_sessions_and_removes_profiles",
+        "sessions_are_isolated_downloads_denied_and_processes_reaped",
         "browser_profiles_isolated_and_cleaned",
         "browser_sha256=",
         "Google Chrome for Testing|Chromium",
-        "kernel_browser_provider_unavailable",
+        "kernel_browser_provider_contract",
         "live_linux_provider_security_core",
         "scripts/provider_core_qualification.py",
         "provider-core-${{ github.sha }}",
@@ -2528,4 +2886,75 @@ fn release_blocking_workflows_keep_their_security_contract() {
             );
         }
     }
+}
+
+#[test]
+fn computer_use_is_isolated_operator_granted_and_not_promoted() {
+    // The provider reaches a display only through a launcher that refuses
+    // every session but a fresh isolated one.
+    let provider = read_workspace_file("crates/kernel/src/computer_use.rs");
+    assert!(provider.contains("HelperLauncher::isolated("));
+    for forbidden in ["DesktopSessionMode::Current", "HelperLauncher::new("] {
+        assert!(
+            !provider.contains(forbidden),
+            "computer use must not reach {forbidden}"
+        );
+    }
+    for (file, contract) in [
+        (
+            "crates/kernel/src/desktop/helper.rs",
+            "this launcher starts the desktop helper in an isolated session only",
+        ),
+        (
+            "crates/kernel/src/desktop/protocol.rs",
+            "if op.starts_with(\"display_\") && !isolated",
+        ),
+        (
+            "crates/kernel/src/config.rs",
+            "action: crate::tools::SecurityAction::ComputerUse.as_str().into(),",
+        ),
+        (
+            "crates/kernel/src/tools.rs",
+            "Self::ComputerUse => vec![CapabilitySet::CAP_COMPUTER_USE],",
+        ),
+        (
+            ".github/workflows/computer-use-qualification.yml",
+            "STARLINGS_REQUIRE_DESKTOP: \"1\"",
+        ),
+        (
+            "scripts/computer_use_qualification.py",
+            "\"production_claim_allowed\": False",
+        ),
+    ] {
+        assert!(
+            read_workspace_file(file).contains(contract),
+            "{file} lost {contract:?}"
+        );
+    }
+
+    let matrix = read_workspace_file("docs/PROVIDER_MATRIX.md");
+    let row = matrix
+        .lines()
+        .find(|line| line.contains("Kernel computer-use provider"))
+        .expect("computer-use row");
+    for claim in [
+        "`screen_capture`, `pointer_move`, `pointer_click`, `key_press`, `key_type`",
+        "**Experimental — unavailable**",
+        "**None — unavailable**",
+        "computer-use-qualification.yml",
+        "#127",
+    ] {
+        assert!(row.contains(claim), "computer-use row lost {claim:?}");
+    }
+
+    let registry = load_registry();
+    let entry = registry
+        .capability
+        .iter()
+        .find(|capability| capability.id == "computer-use")
+        .expect("computer-use capability");
+    assert_ne!(entry.maturity, "production-qualified");
+    assert_eq!(entry.qualification_issue, Some(127));
+    assert_eq!(entry.v1_disposition.as_deref(), Some("excluded-from-v1"));
+    assert!(entry.limitations.iter().any(|item| item.contains("#127")));
 }

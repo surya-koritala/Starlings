@@ -5,6 +5,90 @@ multi-node foundation tracked by issue #122. It describes the implementation
 that exists now and the invariants a production distributed kernel must add.
 It is not a production-readiness claim.
 
+## Operating a cluster with starlingsctl
+
+`starlingsctl cluster --help` lists the existing kernel-backed operator commands and
+the tracked commands whose backends remain unavailable. The operator uses the
+normal authenticated `KernelClient` boundary. No Rust program is required to
+admit nodes or inspect the resulting membership.
+
+Configure `STARLINGS_SERVER_TOKEN` for the authorized operator connection and the
+shared verified TLS profile with `STARLINGS_TLS_CA` and
+`STARLINGS_TLS_SERVER_NAME`. Joining a node requires both live connections:
+
+```sh
+starlingsctl cluster join --authority 127.0.0.1:7777 --node 127.0.0.1:7777 \
+  --node-server-name authority.example --reason "initial authority membership"
+starlingsctl cluster join --authority 127.0.0.1:7777 --node 127.0.0.1:7778 \
+  --node-server-name node-two.example --reason "admit second node"
+starlingsctl cluster join --authority 127.0.0.1:7777 --node 127.0.0.1:7779 \
+  --node-server-name node-three.example --reason "admit third node"
+starlingsctl --addr 127.0.0.1:7777 cluster members
+```
+
+The node inherits the authority's verified TLS CA profile. Use `--node-ca` and
+`--node-server-name` together for a distinct trust profile, and `--node-token`
+when the node uses a different credential. The full challenged admission checks
+the node information, negotiated protocol and live signature before registration;
+an identity change during that sequence fails closed with a distinct diagnostic.
+The commands do not configure Raft voters, peer transport trust or bootstrap;
+those remain governed by the existing startup configuration.
+
+Node availability and profile changes require the reviewed `--generation`:
+
+```sh
+starlingsctl --addr 127.0.0.1:7778 cluster node-availability draining \
+  "stop new placement" --generation 0 --operation-id 550e8400-e29b-41d4-a716-446655440000
+starlingsctl --addr 127.0.0.1:7777 cluster member-state NODE_ID left \
+  "clean leave" --generation 1
+starlingsctl --addr 127.0.0.1:7777 cluster ownerships --limit 100
+```
+
+Other backed verbs are `node-profile`, `cert-prepare`, `cert-activate`,
+`cert-abort`, `cert-finalize`, `fence-install`, `fence-retire` and `fence-show`.
+Certificate staging/abort/finalization require the configured replicated
+authority. Activation reconnects to the candidate leaf and runs the challenged
+re-admission at the exact returned member generation. Fence mutations consume
+the exact JSON ownership proof, retaining its term, generation, token and expiry;
+they do not manufacture ownership or weaken the destination admission barrier.
+
+Every write prints its attempted UUID before network I/O and returns the UUID
+with the actual kernel record on success. Supply `--operation-id` to retain one
+before the first attempt and reuse the exact generation, reason and payload on
+retry. Challenged writes derive a distinct stable challenge UUID from that
+mutation UUID, or accept an explicit `--challenge-operation-id`. Read verbs print
+JSON directly. New writes refuse a server that lacks
+`cluster-operation-receipts-v1`, because older local servers could ignore UUIDs.
+
+The schema-v16 local operator ledger binds canonical UUID, request digest and
+the admitted principal/node scope after current authorization. It reserves
+bounded reply capacity before dispatch, retains at most 4,096 receipts and
+64 MiB of reply/reservation bytes, and never automatically evicts an unresolved
+entry. Completed replies are historical outcomes; replay does not restore an old
+node generation or reactivate a retired fence. Read current state before using
+the record for another operation. Autonomous ownership claim/renew/release
+retain their existing replicated receipt behavior; this operator ledger does
+not add a lifetime quota to lease maintenance or promise local lease replay.
+
+An interrupted operation can leave a durable `pending` receipt before or after
+the underlying mutation commits. Reusing that UUID returns a non-retryable
+conflict requiring explicit state/audit reconciliation, without re-executing the
+mutation. A successfully persisted reply can be replayed after restart or a lost
+network response. This is bounded at-most-once admission with fail-closed
+ambiguity, not an atomic exactly-once mutation-and-receipt transaction or the
+distributed side-effect guarantee tracked in #316. Shared-secret connections
+remain trusted-system actors; independent end-user authority delegation remains
+a separate control-plane requirement.
+
+`draining` already rejects new work at the destination and in placement. It
+does not relocate existing agents, report completed drain, or prove safe stop.
+`reconfigure-voters`, `reconfigure-trust` and `reconfiguration-status` remain
+unavailable under #306; `migrate-agent` under #310; and `drain-node`,
+`upgrade-node` and `remove-node` under #314, which depends on #306 and #310.
+They are listed in help and fail with a nonzero exit until their kernels exist.
+Issue #307 retains that complete dependency scope and must not close merely
+because the currently backed commands can land first.
+
 ## Current maturity and authority model
 
 The default, single-node configuration retains the original designated
@@ -55,13 +139,48 @@ leaves, oversized frames, and invalid bounds.
 
 Configured Raft peers can no longer forward a bare external command or claim
 another node's actor: the leader independently verifies the application-node
-delegation described above. The currently supported cluster-authority surface
-is system-scoped, so this proof delegates a system-node principal rather than
-an end-user API-key/session principal. A host compromise that exposes both the
-Raft and application private keys can still act as that system node, and there
-is not yet a tenant credential or external operator signature that the quorum
-can validate independently. Compromised-host isolation and end-user
-operator/tenant delegation therefore remain unchecked #122 requirements.
+delegation described above. Each external mutation additionally requires an
+independent operator or tenant Ed25519 signature over that same canonical
+command digest. A token or system-node label cannot substitute for this proof.
+The origin and leader check the current replicated public-key registry,
+principal generation, allowed command class, cluster, operation UUID, digest,
+signature and bounded expiration. Replicated application repeats the check
+before new execution or receipt replay; a revoked principal cannot replay an
+old proof. Proof generation, issuance and signature are authentication envelope
+fields, so a newly authorized proof can replay the same principal/operation/body
+without changing the durable semantic request identity.
+
+Membership, principal enrollment/revocation and transport administration are
+operator classes. Tenant principals have ownership permission only, tied to
+one canonical tenant and immutable ownership-directory scope. They cannot
+adopt foreign or legacy unscoped ownership records. A fresh tenant claim binds
+an unused authority UUID to that tenant; it does not establish a distributed
+atomic destination creation transaction. Authority membership, certificate
+and ownership audit actors record `principal:<verified-id>`; older actor-string
+rows remain readable. No node stores the operator/tenant private key. The SDK
+signing callback stays on the caller side, and token-only mutable quorum paths
+fail closed. Legacy single-node authority remains the separate disabled-mode
+compatibility path.
+
+For `starlingsctl cluster join`, `member-state`, and certificate mutations in
+replicated mode, provide `--principal-id UUID --principal-generation N
+--principal-cluster-id UUID --principal-key PATH`. The explicit cluster UUID
+must match the authority before any signing or mutation, so a target cannot
+select a different cluster for a reused principal key. The file is Ed25519 PKCS#8 DER,
+limited to 4 KiB and verified as a current-owner-only regular file through the
+same no-follow Unix or Windows ACL/reparse boundary as private operator
+storage. Key bytes are read only by the client, never sent to a node or printed.
+The client signs the exact challenge and mutation commands; the API token still
+authenticates the connection. Retries retain the challenge/mutation UUIDs and
+body, while each attempt carries a fresh independently verified proof.
+
+A host compromise that exposes both the Raft and application private keys
+does not supply an enrolled principal signature. Production state machines pin
+the immutable operator public-key genesis even on pristine snapshot receivers.
+Incoming snapshots cannot replace applied receipts, the seed or the known
+clock floor, and signed projections are reproduced from verified committed
+history. This implements independent command authorization; external
+compromised-host, partition and clock qualification remains required by #122.
 
 `starlings-server` constructs and owns this runtime when `[cluster_raft].enabled`
 is true. Startup reads bounded no-follow PEM inputs, requires owner-only private
@@ -94,8 +213,14 @@ exists, application endpoint/TLS validation waits for a linearizable quorum
 read that advances the replicated clock; a restarted minority cannot use stale
 persisted time to extend a rollout window.
 
-All voters supply one identical immutable application genesis document on the
-first bootstrap. Later transport changes continue to publish that exact seed
+All voters supply one identical immutable application genesis document and
+initial operator public-key set on the first bootstrap. Operator seeds must
+have generation one, principal-admin permission, no revocation/expiry, unique
+canonical IDs/keys, and keys distinct from application-node identities. Live
+enrollment and revocation are majority-committed commands; they cannot change
+the original configured seed. Nodes refuse missing seeds or mismatched seed
+keys/permissions rather than inventing machine-derived principal credentials.
+Later transport changes continue to publish that exact seed
 separately from the complete current challenged application membership and the
 current Raft transport subset. The replicated state machine owns challenged
 join, membership generation and audit, leave/revocation, bounded
@@ -142,8 +267,11 @@ authority read and requires the exact active
 cluster/owner/term/generation/token/expiry revision. The presenting client is
 therefore no longer the source of truth for installation. This is online
 quorum verification, not a self-contained offline quorum certificate:
-installation fails when no majority can serve the read, and a standalone
-authority retains the legacy trusted-system path.
+installation fails when no majority can serve the read. It is the explicit
+production contract described in [Destination authority contract: online
+quorum](#destination-authority-contract-online-quorum); a standalone node keeps
+its legacy trusted-system path only for requests that do not require that
+contract.
 
 Each workload node owns a separate SQLite database under the existing
 single-process storage lease. Agent state is not replicated between nodes.
@@ -159,8 +287,11 @@ it. Managed routes can be renewed explicitly or by an opt-in maintenance worker
 that uses fresh authenticated connections, republishes exact fences, and
 exposes bounded health.
 
-In enabled mode the authority directory is quorum-replicated, but agent
-creation plus authority/fence publication is not atomic across databases. It
+In enabled mode the authority directory is quorum-replicated. A client with an
+enrolled principal signer allocates a quorum-committed immutable identity
+before creation (see [Quorum-allocated agent identity](#quorum-allocated-agent-identity)).
+The destination row and the replicated record remain two databases, so
+creation plus publication is not atomic across databases. It
 is durably reconcilable: the
 authority exposes a stable paginated ownership directory, reserved-ID creation
 cannot cross a retired fence, and discovery or `reconcile_routes` repairs an
@@ -192,6 +323,8 @@ node_id = 1
 authority_cluster_id = "2d1b98c1-6caf-4ed4-b87f-55acde52d1ee"
 listen_addr = "10.0.0.11:8788"
 cluster_name = "production-starlings"
+# Required: the only destination contract (no offline certificate mode).
+destination_authority = "online_quorum"
 voter_ids = [1, 2, 3]
 voter_set_generation = 0
 transport_trust_generation = 0
@@ -323,17 +456,23 @@ paths are rejected.
 
 | Object | System of record now | Current consistency | Production requirement |
 |---|---|---|---|
-| Cluster identity and membership | Replicated authority state when `[cluster_raft]` is enabled; designated SQLite authority otherwise | Enabled mode commits mutations through a majority, signs external forwarding with a short-lived application-node delegation, binds the signer to the authenticated Raft source and active membership, and uses linearizable reads; application leaves use bounded prepare/activate/finalize trust generations; voter changes use learner catch-up and joint consensus; separate digest-pinned transport-trust generations add/remove learners and rotate exact peer leaves/CA roots | End-user operator/tenant proof beyond the system-node principal, live administration, compromised-host isolation, and external partition/clock qualification |
+| Cluster identity and membership | Replicated authority state when `[cluster_raft]` is enabled; designated SQLite authority otherwise | Enabled mode commits mutations through a majority, requires independent principal key proof plus short-lived application-node delegation, binds the machine to the authenticated Raft source and active membership, and uses linearizable reads; principal enroll/revoke is quorum-backed; application leaves use bounded prepare/activate/finalize trust generations; voter changes use learner catch-up and joint consensus; separate digest-pinned transport-trust generations add/remove learners and rotate exact peer leaves/CA roots | Live administration, independently qualified compromised-host isolation, and external partition/clock qualification |
 | Node identity | Node-local Ed25519 key plus authority membership certificate fingerprint | Stable across restart; fresh challenges sign application-listener prepare and activation; candidate and previous leaf acceptance expire against replicated time; Raft peer leaves and roots use separately bounded trust epochs | Independent compromised-node and multi-host partition/clock qualification |
 | Node availability and placement profile | Node-local SQLite database | Generation-fenced on one node; discovery reads a point-in-time value | Signed or quorum-observed liveness/capacity with staleness bounds |
-| Agent identity | Authority reservation plus owning-node SQLite database | Managed creation reserves one UUID before exact destination creation; duplicates cannot overwrite a local agent | Quorum-allocated immutable identity and migration-aware placement record |
-| Agent ownership and routing | Quorum authority lease registry in enabled mode, destination fence tombstones, plus `ClusterClient` in-memory routes | Ownership mutations and reads are quorum-backed in enabled mode; a destination linearly confirms the exact active revision before fence install/retire; authority-discovered clients reserve, pre-fence, create, and publish exact routes; paginated reconciliation repairs or safely retires partial creation; every mutation revalidates exact term/generation/token/expiry agreement; expiry stops new destination admission; opt-in maintenance renews idle routes; a per-agent admission barrier prevents fence changes or expiry checks from crossing admitted work | Offline quorum certificate or explicitly online-only production contract, externally qualified partition/clock bounds, and migration admission |
+| Agent identity | Replicated identity record when `[cluster_raft]` is enabled, plus the owning-node SQLite row | A majority allocates each UUID once and binds tenant, creating principal, operation and creation digest immutably; the destination verifies the exact reservation online before creating and returns a signed receipt that publication verifies; aborted/retired identities are permanent tombstones; exact retries return the same receipt and a mismatched local row is never adopted | Migration-aware placement record (#310) and external multi-host backup/restore and partition qualification (#315/#316) |
+| Agent ownership and routing | Quorum authority lease registry in enabled mode, destination fence tombstones, plus `ClusterClient` in-memory routes | Ownership mutations and reads are quorum-backed in enabled mode; a destination linearly confirms the exact active revision before fence install/retire; authority-discovered clients reserve, pre-fence, create, and publish exact routes; paginated reconciliation repairs or safely retires partial creation; every mutation revalidates exact term/generation/token/expiry agreement; expiry stops new destination admission; opt-in maintenance renews idle routes; a per-agent admission barrier prevents fence changes or expiry checks from crossing admitted work | Migration-aware ownership transfer (#310) and external partition/clock qualification of the online-only destination contract |
 | Agent state and checkpoints | Owning node SQLite database | Transactional on one node; no cross-node replica or migration transaction | Checkpoint/handoff protocol with one committed owner, rollback point, and side-effect boundary |
 | Package metadata and trust roots | Node-local package registry and policy | Transactional per node; no cluster convergence guarantee | Versioned trust epoch distributed atomically or by a documented monotonic convergence protocol |
 | Authorization policy | Node-local kernel configuration and durable policy state | Enforced consistently across local entry points; not synchronized cluster-wide | Tenant policy epoch included in placement and mutation admission |
 | Quotas and accounting | Node-local durable quota ledger | Restart-safe per node; the same tenant can consume limits independently on several nodes | Cluster-wide reservation/commit protocol or conservatively partitioned quota grants |
 | Audit | Node-local audit stores; membership audit on the authority | Durable and ordered only within its store | Globally attributable event identity, node/authority terms, durable collection, and gap detection |
 | IPC and delegation | Owning-node kernel | Authorized locally; no cross-node delivery protocol | End-to-end principal/namespace propagation, ordering scope, idempotency key, and delivery guarantee |
+
+The [destination authority contract #432](https://github.com/surya-koritala/Starlings/issues/432)
+(online-only) and [quorum-allocated immutable agent identity #434](https://github.com/surya-koritala/Starlings/issues/434)
+are implemented with in-process CI evidence; their external multi-host
+qualification and [globally attributable durable audit #433](https://github.com/surya-koritala/Starlings/issues/433)
+remain open. Neither these nor independent principal proof complete epic #122.
 
 ## Current operation semantics
 
@@ -393,7 +532,7 @@ paths are rejected.
 |---|---|---|
 | Membership authority loss | Enabled mode elects a replacement while a majority remains; a minority or isolated old leader rejects authority writes and linearizable reads; exact voter and transport-trust changes are restart-safe | Live administration plus externally qualified partition/latency behavior |
 | Workload node loss | Calls to that node fail; another node must not recreate or resume its agents automatically; authority leases expire but workload state stays on the failed node | Durable replica/checkpoint and explicit recovery policy |
-| Network partition | Only the authority majority can mutate membership/ownership. Fence installation/retirement requires a linearizable quorum read; after installation a destination admits only its exact installed term/generation/token/expiry and stops new admission at expiry; an already-admitted operation retains its guard through completion | Decide and qualify the online-only versus offline-certificate contract plus external partition, delay, and clock qualification |
+| Network partition | Only the authority majority can mutate membership/ownership. Fence installation/retirement requires a linearizable quorum read; after installation a destination admits only its exact installed term/generation/token/expiry and stops new admission at expiry; an already-admitted operation retains its guard through completion | The online-only contract is chosen and enforced; external multi-host partition, delay, and clock qualification remains |
 | Duplicate agent ownership | Reconciliation compares every node with the durable authority directory, returns a conflict, and publishes neither arbitrary copy | Quorum-backed repair procedure and replicated workload evidence |
 | Stale route | In enabled mode a managed client receives a linearizable authority ownership read before each mutation, rejects released/expired/different ownership, propagates the committed authority term and same-owner renewal generation/expiry, and requires exact destination agreement before use; explicit reconciliation repairs exact same-owner evidence | Durable owner request identity and external partition qualification |
 | Client retry before visible output | Authority mutations accept a caller-stable UUID and return the original retained successful quorum result for an exact retry; reusing that retained ID for a different command fails closed. Rejections are not retained and never count as success. Local workload APIs remain safe only where their contract documents idempotency | Durable request identity and deduplication at each workload owner |
@@ -405,6 +544,123 @@ paths are rejected.
 Unknown outcomes are not successes. A timeout, broken connection, or authority
 change must be surfaced as an explicit retryable or terminal error according to
 whether replay can duplicate visible work.
+
+## Destination authority contract: online quorum
+
+Starlings implements an explicit online-only destination contract. There is
+no self-contained offline quorum certificate: a destination never accepts a
+proof it cannot confirm with a live majority.
+
+Mode and discovery. `[cluster_raft]` requires
+`destination_authority = "online_quorum"` when `enabled = true`; a missing
+value refuses to start and any other value is a configuration parse error.
+`node_info` reports `destination_authority: "online_quorum"` on a replicated
+node and omits it on a standalone node. Protocol v2 advertises the
+`destination_authority_online_quorum` feature. `install_agent_mutation_fence`
+and `retire_agent_mutation_fence` accept `authority_mode: "online_quorum"`; a
+standalone destination refuses such a request with non-retryable
+`incompatible_version` instead of admitting it under its local single-node
+authority. The SDK's `install_agent_mutation_fence_online`, used by managed
+identity creation and reconciliation, refuses a server that does not advertise
+the feature, because an older destination would ignore the mode.
+
+Verification sources and fields. Before it installs or retires a fence, the
+destination performs its own linearizable read of the replicated authority
+(an OpenRaft read barrier at the current leader) and requires all of:
+
+| Field | Verification source |
+|---|---|
+| cluster | replicated membership cluster id |
+| owner, committing term, generation, fencing token, expiry | the exact active ownership revision; the authority clock must be before expiry |
+| immutable agent identity | the replicated identity record, if any, must be `reserved` or `active` |
+| tenant | the identity tenant, or the ownership tenant scope, must equal the local agent's tenant when that row exists |
+| authorizing principal | the principal recorded on the current ownership generation must be enrolled, unrevoked and unexpired (install only) |
+
+The caller's API token and the node's own keys cannot substitute for this read;
+every fence syscall is trusted-system only, and reserved creation repeats the
+read for the identity (see [Quorum-allocated agent identity](#quorum-allocated-agent-identity)).
+Retirement skips the principal check so that revocation never blocks stopping
+work under the exact revision.
+
+Admitted work, renewal and revocation. After installation the destination
+admits work under the exact installed fence without a quorum read per call,
+until the committed expiry (at most the five-minute lease horizon plus 30
+seconds of clock allowance; managed clients use 30 seconds). Renewal is a new
+committed generation that must be installed through the same online check.
+Releasing the lease, retiring the identity or revoking the authorizing
+principal stops new installs at once; already-installed fences stop admitting
+at their expiry, and an admitted operation keeps its guard to completion. Exact
+retries of an install keep the admitted-work ownership.
+
+Quorum loss, partition and clocks. Without a majority the read fails or times
+out, so a partitioned destination cannot install, renew or retire; it stops new
+admission at the installed expiry. Lease and clock limits are not extended:
+installation still rejects expired proofs and proofs beyond the lease horizon,
+and admission fails if the local clock moves behind the installation time.
+
+Restart, failover and rotation. Fences and retirement tombstones are durable in
+the destination store; identity, ownership and principal state are restored from
+the Raft log and snapshots. A new leader serves the same linearizable view.
+Principal rotation is enrol-new then revoke-old; the revocation takes effect
+for new installs at its commit. Mixed versions refuse rather than downgrade:
+Raft wire version 3 refuses older peers, stores record minimum reader 17, and
+the SDK refuses destinations without the feature.
+
+The CI evidence is in-process: single-voter and three-voter OpenRaft fixtures
+over mTLS, including an isolated leader that cannot complete the read.
+Multi-host partition, latency and clock qualification (#315/#316) is external.
+
+## Quorum-allocated agent identity
+
+In replicated mode a managed agent's identity is allocated by the quorum, not
+by the client or the destination. `ReserveAgentIdentity` commits, in one
+majority entry, a never-used UUID, its tenant scope (`None` for the system
+scope), the verified creating principal, the operation id, the SHA-256 of the
+exact creation request (tenant, name, task, provider, profile and priority),
+and the destination's first ownership lease. A UUID that already has an
+identity or ownership record is refused, so a UUID is allocated once and its
+tenant, creator and digest never change. A tenant principal can reserve only
+in its own tenant; the tenant scope also binds later lease commands.
+
+The record moves `reserved -> active -> retired` or `reserved -> aborted`.
+Aborted and retired identities are permanent tombstones: a later reservation
+or `ClaimOwnership` of that UUID fails closed. A reserved identity cannot renew
+its lease; only publication allows renewal, so a destination admits work for
+an unpublished row for at most the reservation lease.
+
+Creation and publication:
+
+1. An enrolled principal reserves the identity; the client installs the exact
+   destination fence.
+2. `create_agent` with the reserved UUID and fence makes the destination run
+   its own linearizable read and require a `reserved` identity owned by this
+   node whose tenant equals the connection's tenant and whose digest equals the
+   request. Only then is the local row created. The reply carries
+   `creation_receipt`: an Ed25519 signature by the destination's node identity
+   over cluster, agent, tenant, digest and node.
+3. `PublishAgentIdentity` verifies that signature against the replicated
+   member key and requires the reserved destination's active lease before the
+   identity becomes `active`. Republishing the identical receipt is idempotent.
+
+Retries and recovery: an exact creation retry returns the same receipt and
+writes no second row. A local row that does not reproduce the committed tenant
+and digest is refused and never adopted. `get_agent_creation_receipt` re-signs
+only for a local row that matches exactly. `ClusterClient::reconcile_agent_identity`
+publishes such a row, leaves an unexpired reservation pending, or recovers an
+expired reservation to a newer token, checks the destination again, retires
+the fence and aborts the identity. Each crash point leaves one recoverable
+identity: before the reservation commits nothing is allocated; after it, the
+identity is reserved with no row and is aborted after expiry; after local
+creation, the matching row is published by reconciliation; after publication
+it is active.
+
+The transaction boundary is honest: the replicated identity and the
+destination SQLite row are two databases, and publication is a verified,
+reconcilable step after local creation, not a distributed atomic transaction.
+The identity record is part of the replicated authority state, so it survives
+restart, leader failover and snapshot installation under the existing
+snapshot continuity checks. Migration (#310) and multi-host backup/restore,
+partition and side-effect qualification (#315/#316) are not covered by CI.
 
 ## Production ownership invariant
 
@@ -432,11 +688,9 @@ non-migratable.
 
 ## Required implementation sequence
 
-1. Extend the implemented application-node/system-principal delegation to
-   independently verifiable end-user operator/tenant credentials, and decide
-   whether destination authority remains deliberately online or gains an
-   offline quorum certificate. Quorum-versioned voter/transport trust and
-   destination-owned linearizable verification are implemented.
+1. Independent operator/tenant principal proof, the online-only destination
+   contract and quorum-allocated agent identity are implemented; external
+   multi-host qualification of all three remains.
 2. Checkpointed drain/migration with rollback and side-effect classifications.
 3. Cross-node IPC/delegation with end-to-end authorization and audit.
 4. Cluster quota reservations and monotonic policy/package trust epochs.

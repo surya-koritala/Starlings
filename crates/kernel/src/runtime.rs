@@ -45,9 +45,20 @@ impl KernelRuntime {
             self.spawn_scheduler_observer(generation),
             self.spawn_agent_watchdog(generation),
             self.spawn_service_supervisor(generation),
+            self.spawn_ledger_health_poll(generation),
         ];
         if self.kernel.backup_maintenance.config().enabled {
             handles.push(self.spawn_backup_maintenance(generation));
+        }
+        let consolidation = self
+            .kernel
+            .context_manager
+            .memory_config()
+            .consolidation_interval_secs;
+        if consolidation > 0 {
+            handles.push(
+                self.spawn_memory_consolidation(generation, Duration::from_secs(consolidation)),
+            );
         }
         handles
     }
@@ -145,6 +156,35 @@ impl KernelRuntime {
         })
     }
 
+    /// Scheduled memory consolidation (`ksmd`): every `period`, consolidate
+    /// the agents whose memory changed since their last pass. The first pass
+    /// runs one period after start-up.
+    fn spawn_memory_consolidation(
+        &self,
+        generation: u64,
+        period: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let kernel = self.kernel.clone();
+        let running = self.running.clone();
+        let active_generation = self.generation.clone();
+
+        Self::spawn_supervised(self.kernel.clone(), "memory_consolidation", async move {
+            let mut tick = interval_at(Instant::now() + period, period);
+            loop {
+                tick.tick().await;
+                if !running.load(std::sync::atomic::Ordering::SeqCst)
+                    || active_generation.load(std::sync::atomic::Ordering::SeqCst) != generation
+                {
+                    break;
+                }
+                let reports = kernel.run_scheduled_consolidation().await;
+                if !reports.is_empty() {
+                    tracing::info!(agents = reports.len(), "scheduled memory consolidation ran");
+                }
+            }
+        })
+    }
+
     /// Kernel-owned service health and restart loop. A short interval is safe:
     /// each sweep is serialized with public service operations and performs no
     /// work for healthy services beyond bounded state reads.
@@ -162,6 +202,24 @@ impl KernelRuntime {
                 if let Err(error) = kernel.service_supervisor_sweep().await {
                     tracing::error!(error = %error, "service supervisor sweep failed");
                 }
+            }
+        })
+    }
+
+    /// Quota-ledger health poll: once a second, probe durable quota storage
+    /// and accumulate healthy/unhealthy seconds for the release SLO.
+    fn spawn_ledger_health_poll(&self, generation: u64) -> tokio::task::JoinHandle<()> {
+        let kernel = self.kernel.clone();
+        let running = self.running.clone();
+        let active_generation = self.generation.clone();
+
+        Self::spawn_supervised(self.kernel.clone(), "ledger_health_poll", async move {
+            let mut tick = interval(Duration::from_secs(1));
+            while running.load(std::sync::atomic::Ordering::SeqCst)
+                && active_generation.load(std::sync::atomic::Ordering::SeqCst) == generation
+            {
+                tick.tick().await;
+                kernel.observe_ledger_health();
             }
         })
     }
@@ -491,8 +549,8 @@ mod tests {
             source
                 .matches(concat!("Self::spawn_", "supervised("))
                 .count(),
-            4,
-            "expected exactly the four kernel background loops to be supervised"
+            6,
+            "expected exactly the six kernel background loops to be supervised"
         );
         assert_eq!(
             source.matches(concat!("tokio::", "spawn(")).count(),

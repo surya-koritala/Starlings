@@ -1,0 +1,21 @@
+# Frozen release-SLO workload (#326). Its SHA-256 is the observation's
+# environment.dataset_sha256: changing any byte starts a new window.
+schema_version = 1
+suite = "starlings-v1-release-slo-workload"
+# >= 7/min each meets 10,000 control requests and 10,000 turn admissions in
+# 24 hours; every turn is one agent request and at least one provider call.
+control_requests_per_minute = 12
+agent_turns_per_minute = 9
+# >= 0.7/min meets 1,000 tool calls in 24 hours.
+tool_calls_per_minute = 2
+agents = 3
+agent_provider = "local"
+turn_message = "Reply with exactly one word: ok"
+
+[campaign]
+auth_sandbox_probes = 120
+tenant_boundary_probes = 120
+checkpoint_recoveries = 100
+checkpoint_rejections = 20
+pause_message = "Write a numbered list of 200 distinct, one-sentence facts about operating system schedulers."
+pause_after_ms = 500

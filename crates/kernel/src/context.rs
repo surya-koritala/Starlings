@@ -39,8 +39,9 @@ pub use branching::{
 };
 pub(crate) use clone_store::clone_request_digest;
 pub use consolidation::{
-    AppliedChange, ConsolidationJudge, ConsolidationOptions, ConsolidationReport, JudgeVerdict,
-    MemoryProposal, NoJudge, ProposalKind, ProposalStatus,
+    parse_judge_reply, AppliedChange, ConsolidationJudge, ConsolidationOptions,
+    ConsolidationReport, JudgeVerdict, MemoryProposal, ModelJudge, NoJudge, ProposalKind,
+    ProposalStatus,
 };
 pub use memory_store::{
     render_memory_block, MemoryActor, MemoryConfig, MemoryHistoryEntry, MemoryHit, MemoryKind,
@@ -481,6 +482,11 @@ pub const DURABLE_DATA_CATALOG: &[DurableDataClassification] = &[
         table: "cluster_node_control_audit",
         owner: "system",
         deletion: "retain",
+    },
+    DurableDataClassification {
+        table: "cluster_operation_receipts",
+        owner: "system",
+        deletion: "retain completed and unresolved operation tombstones",
     },
     DurableDataClassification {
         table: "cluster_membership_authority",
@@ -1404,13 +1410,16 @@ impl SqliteContextManager {
         )
     }
 
-    /// Name of this store's own managed-workspace directory, derived from
-    /// its immutable identity: `storage_meta.installation_id` plus a digest
-    /// of the canonical database path (see
-    /// [`SandboxManagerImpl::store_root_name`](crate::sandbox::SandboxManagerImpl::store_root_name)).
-    /// The same database at the same path always yields the same name.
-    /// `None` for an in-memory database, which has no durable identity.
-    pub fn workspace_store_name(&self) -> Result<Option<String>, ContextError> {
+    /// This store's durable workspace identity, assigned on first use: an
+    /// opaque store id kept beside the database in `<database>.workspace-store`
+    /// together with the canonical database path it was assigned for. It is
+    /// read or written while this manager holds the database lease. A file
+    /// that names another path came with a copied or moved database, which is
+    /// a different store, so it gets a fresh id and never shares the
+    /// original's workspace namespace. `None` for an in-memory database.
+    pub fn workspace_store_identity(
+        &self,
+    ) -> Result<Option<crate::sandbox::StoreIdentity>, ContextError> {
         let connection = self.conn.lock().map_err(|error| {
             ContextError::StorageError(format!("lock database for store identity: {error}"))
         })?;
@@ -1428,10 +1437,15 @@ impl SqliteContextManager {
                 "schema metadata installation_id is not a UUID".into(),
             ));
         }
-        Ok(Some(crate::sandbox::SandboxManagerImpl::store_root_name(
-            &installation_id,
-            &canonical,
-        )))
+        let database = canonical.to_string_lossy().into_owned();
+        Ok(Some(crate::sandbox::StoreIdentity {
+            store_id: crate::storage::workspace_store_id(&canonical, &database)?,
+            legacy_root_name: Some(crate::sandbox::SandboxManagerImpl::store_root_name(
+                &installation_id,
+                &canonical,
+            )),
+            database,
+        }))
     }
 
     /// Create an in-memory context manager (for testing).
@@ -2120,6 +2134,15 @@ impl SqliteContextManager {
                 profile_json TEXT NOT NULL,
                 reason TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cluster_operation_receipts (
+                operation_id TEXT PRIMARY KEY CHECK (length(operation_id) = 36),
+                actor_digest TEXT NOT NULL CHECK (length(actor_digest) = 64),
+                command_digest TEXT NOT NULL CHECK (length(command_digest) = 64),
+                phase TEXT NOT NULL CHECK (phase IN ('pending', 'complete')),
+                reply_json TEXT CHECK (reply_json IS NULL OR length(CAST(reply_json AS BLOB)) <= 131072),
+                admitted_at TEXT NOT NULL,
+                CHECK ((phase = 'pending' AND reply_json IS NULL) OR (phase = 'complete' AND reply_json IS NOT NULL))
             );
             CREATE TABLE IF NOT EXISTS cluster_node_control_audit (
                 generation INTEGER PRIMARY KEY,
@@ -6131,6 +6154,21 @@ impl SqliteContextManager {
             )
             .map_err(|error| ContextError::PersistenceFailed(error.to_string()))?;
         Ok(())
+    }
+
+    /// The tenant that owns a generation checkpoint in any state, if it exists.
+    pub fn generation_checkpoint_tenant(
+        &self,
+        checkpoint_id: uuid::Uuid,
+    ) -> Result<Option<String>, ContextError> {
+        self.locked_conn()
+            .query_row(
+                "SELECT tenant_id FROM generation_checkpoints WHERE id = ?1",
+                params![checkpoint_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| ContextError::StorageError(error.to_string()))
     }
 
     pub fn delete_generation_checkpoint(
@@ -11534,7 +11572,7 @@ mod tests {
                 crate::schema::CURRENT_SCHEMA_VERSION,
                 "fresh stores record every released schema transition"
             );
-            assert_eq!(cluster_table_count, 15);
+            assert_eq!(cluster_table_count, 16);
         }
 
         let reopened = SqliteContextManager::new(&database.path).unwrap();
@@ -11595,7 +11633,6 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 15);
         assert_eq!(version, crate::schema::CURRENT_SCHEMA_VERSION);
         assert_eq!(migration, "add-session-approval-rules");
         assert_eq!(tables, 2);

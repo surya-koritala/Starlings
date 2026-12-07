@@ -160,6 +160,7 @@ async fn launch(
         execute(LaunchSpec {
             supervisor: &supervisor,
             workspace,
+            working_dir: None,
             program: &probe,
             arguments: &arguments,
             limits,
@@ -172,6 +173,7 @@ async fn launch(
         let container = kernel::process_sandbox::AppContainer::create(workspace)?;
         execute(LaunchSpec {
             container: &container,
+            working_dir: None,
             program: &probe,
             arguments: &arguments,
             limits,

@@ -76,6 +76,9 @@ impl CapabilitySet {
     pub const CAP_EXEC: u64 = 1 << 6;
     pub const CAP_ADMIN: u64 = 1 << 7;
     pub const CAP_SYS_RESOURCE: u64 = 1 << 8;
+    /// Drive an isolated display (screen capture, pointer, keyboard). Only
+    /// `full-access` holds it, through [`CapabilitySet::all`].
+    pub const CAP_COMPUTER_USE: u64 = 1 << 9;
 
     pub fn new(bits: u64) -> Self {
         Self { bits }

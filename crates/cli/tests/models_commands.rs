@@ -225,3 +225,97 @@ async fn models_reports_usage_and_configuration_errors_distinctly() {
 
     assert!(!home.path().join("data").exists());
 }
+
+/// `starlingsctl models PROVIDER_ID` asks a registered provider over the
+/// wire. It needs the system token, and a provider without a listing
+/// endpoint gives a typed error rather than an empty list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starlingsctl_models_prints_a_registered_providers_listing() {
+    use std::sync::Arc;
+
+    let provider = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [{"id": "gpt-4o"}, {"id": "o3"}]
+        })))
+        .mount(&provider)
+        .await;
+    let kernel = Arc::new(kernel::AgentKernelImpl::new().expect("kernel"));
+    kernel
+        .register_provider(Arc::new(
+            adapters::openai::OpenAiAdapter::new("sk-test".into()).with_base_url(provider.uri()),
+        ))
+        .expect("register openai");
+    kernel
+        .register_provider(Arc::new(adapters::azure_openai::AzureOpenAiAdapter::new(
+            provider.uri(),
+            "deployment".into(),
+            "key".into(),
+        )))
+        .expect("register azure");
+    let tenant = kernel.create_tenant("models-tenant").await.expect("tenant");
+    let admin = kernel
+        .register_user(
+            &tenant,
+            "admin",
+            "admin@models.invalid",
+            kernel::auth::Role::Admin,
+        )
+        .await
+        .expect("admin");
+    let tenant_token = kernel.issue_api_key(&admin, "models").await.expect("key");
+    let system_token = "starlingsctl-models-secret";
+    let server = kernel::syscall_server::SyscallServer::bind(Arc::clone(&kernel), "127.0.0.1:0")
+        .await
+        .expect("bind")
+        .with_auth_token(system_token);
+    let address = server.local_addr().expect("address").to_string();
+    let task = tokio::spawn(server.serve());
+    let starlingsctl = |token: &str, args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_starlingsctl"))
+            .args(["--addr", &address, "--token", token])
+            .args(args)
+            .output()
+            .expect("run starlingsctl")
+    };
+
+    let listed = starlingsctl(system_token, &["models", "openai"]);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let models: Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let ids: Vec<&str> = models
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|model| model["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["gpt-4o", "o3"]);
+    assert_eq!(models[0]["source"], "discovered");
+
+    let unsupported = starlingsctl(system_token, &["models", "azure-openai"]);
+    assert!(!unsupported.status.success());
+    assert!(unsupported.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("not supported"));
+
+    let missing = starlingsctl(system_token, &["models", "no-such-provider"]);
+    assert!(!missing.status.success());
+
+    let denied = starlingsctl(&tenant_token, &["models", "openai"]);
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert_eq!(
+        provider.received_requests().await.unwrap().len(),
+        1,
+        "a denied or unsupported lookup must not reach the provider"
+    );
+
+    let usage = starlingsctl(system_token, &["models"]);
+    assert_eq!(usage.status.code(), Some(2));
+    task.abort();
+    let _ = task.await;
+}
