@@ -14,6 +14,8 @@ pub mod acp;
 pub mod cluster;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
+/// `starlings update` and `starlings uninstall` through the built-in installer.
+pub mod installation;
 /// Model and capability listing for the configured provider.
 pub mod models;
 /// Terminal front end for the orchestrator (`--orchestrate`).

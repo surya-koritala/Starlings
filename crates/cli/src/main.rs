@@ -9,6 +9,7 @@
 //!   starlings -c "..." --output json # Newline-delimited JSON events (docs/HEADLESS.md)
 //!   echo "text" | starlings "prompt" # Pipe mode
 //!   starlings acp                    # Agent Client Protocol agent on stdio
+//!   starlings update | uninstall     # Update or remove an installer-made installation
 //!
 //! Every prompt is a turn on the in-process conversation hub
 //! (`harness_server::ConversationHub`), the same runtime `starlings-server`
@@ -53,6 +54,9 @@ USAGE:
   starlings models [--json]          List the provider's models and capabilities
   starlings flock run [OPTIONS] TASK...  A lead writes a skill per task family; followers
                                      run it (starlings flock --help, docs/FLOCK.md)
+  starlings update [--check]         Install the newest release of this installation's
+                                     channel (starlings update --help, docs/INSTALL.md)
+  starlings uninstall [--purge]      Remove what the installer added
 
 OPTIONS:
   -c <COMMAND>                   Run one command and exit
@@ -334,18 +338,34 @@ async fn handle_rewind(input: &str, agent: kernel::AgentId, kernel: &AgentKernel
     true
 }
 
-#[tokio::main]
-async fn main() {
-    // TLS: select the rustls crypto provider before anything builds a config.
-    kernel::crypto::install_default_crypto_provider();
-    // Offline subcommands that don't need a kernel/DB are dispatched before any
-    // initialization. `starlings policy …` validates/dry-runs a declarative policy
-    // document (the SELinux checkpolicy/sesearch analogue) — see docs/POLICY.md.
+fn main() {
+    // Answered before the async runtime, its worker threads and the TLS
+    // provider exist: neither command needs them, and `--version` is the
+    // installer's and scripts' cold-start probe.
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() == 2 && matches!(argv[1].as_str(), "--version" | "-V") {
         println!("starlings {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if matches!(
+        argv.get(1).map(String::as_str),
+        Some("update" | "uninstall")
+    ) {
+        std::process::exit(starlings_cli::installation::run(&argv));
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| fail(format!("failed to start the async runtime: {error}")))
+        .block_on(run(argv));
+}
+
+async fn run(argv: Vec<String>) {
+    // TLS: select the rustls crypto provider before anything builds a config.
+    kernel::crypto::install_default_crypto_provider();
+    // Offline subcommands that don't need a kernel/DB are dispatched before any
+    // initialization. `starlings policy …` validates/dry-runs a declarative policy
+    // document (the SELinux checkpolicy/sesearch analogue) — see docs/POLICY.md.
     // `policy` claims its own arguments first, so `starlings policy --help` reaches
     // the policy usage rather than this one.
     if argv.get(1).map(String::as_str) == Some("policy") {
