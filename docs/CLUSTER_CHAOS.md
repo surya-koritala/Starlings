@@ -20,7 +20,10 @@ During every run a monitor polls each node's local Raft view
 per node claims and renews agent ownership through the quorum and installs the
 exact fence on the owner. An isolated leader keeps its role and holds a
 client's request until it rejoins, so only that node's workload client waits;
-the majority's clients keep committing. Violations fail the scenario: two leaders in one term, a destination
+the majority's clients keep committing. Violations fail the scenario: a node
+whose committed leader goes back (OpenRaft names a leader by term and node id
+and lets the higher node id win a contested term, so two nodes may lead one
+term in turn, but a node's committed vote never moves back), a destination
 whose fencing token goes backwards, a destination admitting a foreign owner,
 and, at the end, any quorum-acknowledged write missing from a node's
 authority event chain (#433).

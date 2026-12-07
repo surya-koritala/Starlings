@@ -883,7 +883,8 @@ pub(crate) async fn cluster(size: u64, voters: u64) -> Option<Box<dyn Faults>> {
 #[derive(Default)]
 struct Ledger {
     violations: Vec<String>,
-    leaders: BTreeMap<u64, u64>,
+    /// Highest committed leader `(term, node)` each node has reported.
+    leaders: BTreeMap<u64, (u64, u64)>,
     acknowledged: BTreeMap<u64, String>,
     owners: BTreeMap<u64, String>,
     fence_tokens: BTreeMap<(u64, String), u64>,
@@ -1046,18 +1047,21 @@ async fn collect_authority(client: &mut KernelClient) -> Option<BTreeMap<u64, St
 
 async fn observe(client: &mut KernelClient, node: &ChaosNode, ledger: &Mutex<Ledger>) {
     if let Ok(metrics) = client.cluster_raft_metrics().await {
-        if metrics.state == "Leader" {
+        // OpenRaft names a leader by (term, node id), and the higher node id
+        // wins a contested term, so two nodes may lead one term in turn. A
+        // node's committed leader is its persisted vote: it never goes back.
+        if let Some(leader) = metrics.current_leader {
+            let seen = (metrics.current_term, leader);
             let mut ledger = ledger.lock().unwrap();
-            let previous = *ledger
-                .leaders
-                .entry(metrics.current_term)
-                .or_insert(node.raft_id);
-            if previous != node.raft_id {
+            let highest = *ledger.leaders.entry(node.raft_id).or_insert(seen);
+            if seen < highest {
                 let violation = format!(
-                    "two leaders in term {}: nodes {previous} and {}",
-                    metrics.current_term, node.raft_id
+                    "node {} went back from leader {} of term {} to leader {} of term {}",
+                    node.raft_id, highest.1, highest.0, seen.1, seen.0
                 );
                 ledger.violations.push(violation);
+            } else {
+                ledger.leaders.insert(node.raft_id, seen);
             }
         }
     }
@@ -1311,7 +1315,7 @@ async fn cluster_chaos_partitions_isolate_the_minority_and_stale_clients() {
         );
 
         // One-way: the majority leader cannot reach one follower, which still
-        // reaches the leader; the cluster keeps one leader per term.
+        // reaches the leader; no node's committed leader goes back.
         faults.heal().await;
         let current = leader(faults.as_ref(), &all).await;
         let follower = rng.pick(
