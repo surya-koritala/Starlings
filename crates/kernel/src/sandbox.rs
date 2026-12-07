@@ -2740,7 +2740,9 @@ impl SandboxManagerImpl {
 
     /// The `cwd` and `background` options of a command call. `cwd` must be
     /// a relative path that names no parent (`..`); `.` and an empty string
-    /// mean the workspace itself.
+    /// mean the workspace itself. The path a contained command sees the
+    /// workspace at ([`WORKSPACE_MOUNT`](crate::process_sandbox::WORKSPACE_MOUNT))
+    /// and paths below it name the workspace too.
     pub(crate) fn process_options(
         parameters: &serde_json::Value,
     ) -> Result<(Option<PathBuf>, bool), SandboxError> {
@@ -2754,6 +2756,12 @@ impl SandboxManagerImpl {
                 if text.len() > 1024 || text.contains('\0') {
                     return Err(invalid("cwd exceeds the supported bound"));
                 }
+                let text = match text.strip_prefix(crate::process_sandbox::WORKSPACE_MOUNT) {
+                    Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                        rest.trim_start_matches('/')
+                    }
+                    _ => text,
+                };
                 let path = Path::new(text);
                 if path.is_absolute()
                     || path.components().any(|part| {
@@ -4054,7 +4062,18 @@ mod tests {
             options(serde_json::json!({"cwd": "."})).unwrap(),
             (None, false)
         );
+        // The path commands see the workspace at is the workspace.
+        assert_eq!(
+            options(serde_json::json!({"cwd": "/workspace"})).unwrap(),
+            (None, false)
+        );
+        assert_eq!(
+            options(serde_json::json!({"cwd": "/workspace/src/app/"})).unwrap(),
+            (Some(PathBuf::from("src/app")), false)
+        );
         for bad in [
+            serde_json::json!({"cwd": "/workspacex"}),
+            serde_json::json!({"cwd": "/workspace/../etc"}),
             serde_json::json!({"cwd": "../outside"}),
             serde_json::json!({"cwd": "src/../../x"}),
             serde_json::json!({"cwd": "/etc"}),

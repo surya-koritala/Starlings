@@ -718,6 +718,20 @@ pub struct ToolRegistry {
     hooks: std::sync::RwLock<Option<Arc<crate::hooks::HookManager>>>,
 }
 
+/// Who is there, in a turn, to make the calls succeed that need someone
+/// ([`ToolRegistry::retain_usable`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnAttendance {
+    /// A user who answers `ask_user`.
+    pub user: bool,
+    /// An orchestrator that answers `ask_parent` and `spawn_agent` and
+    /// passes `ask_user` on.
+    pub supervisor: bool,
+    /// A surface that approves tool calls. A dry-run turn counts as
+    /// attended: it only rehearses its calls.
+    pub approvals: bool,
+}
+
 /// What an agent's sandbox and the operator's settings allow. The registry
 /// consults it to decide what the agent's model is offered and to tell the
 /// gate's approval stage which commands run contained; the gate and the
@@ -1389,11 +1403,42 @@ impl ToolRegistry {
         Ok(prepared)
     }
 
+    /// `arguments` with an empty filesystem target replaced by `.`: an empty
+    /// path names the workspace, as an empty `cwd` does for a command.
+    fn with_workspace_default<'a>(
+        &self,
+        name: &str,
+        arguments: &'a serde_json::Value,
+    ) -> std::borrow::Cow<'a, serde_json::Value> {
+        let argument = self.tools.get(name).and_then(|binding| {
+            match (&binding.resource_type, &binding.security.resource_extractor) {
+                (ResourceType::Filesystem, ResourceExtractor::Argument(argument)) => {
+                    Some(argument.clone())
+                }
+                _ => None,
+            }
+        });
+        match argument {
+            Some(argument)
+                if arguments
+                    .get(&argument)
+                    .and_then(|path| path.as_str())
+                    .is_some_and(|path| path.trim().is_empty()) =>
+            {
+                let mut arguments = arguments.clone();
+                arguments[argument.as_str()] = ".".into();
+                std::borrow::Cow::Owned(arguments)
+            }
+            _ => std::borrow::Cow::Borrowed(arguments),
+        }
+    }
+
     fn prepare_call_locked(
         &self,
         name: &str,
         arguments: &serde_json::Value,
     ) -> Result<PreparedToolCall, String> {
+        let arguments = &*self.with_workspace_default(name, arguments);
         let (security, resource) = self.security_context_locked(name, arguments)?;
         let estimated_tokens = (arguments.to_string().len() as u64 / 4)
             .saturating_add(name.len() as u64 / 4)
@@ -1435,7 +1480,19 @@ impl ToolRegistry {
         }) {
             return Err("VFS tool binding revoked".into());
         }
+        let arguments = &*self.with_workspace_default(name, arguments);
         let authorization = self.prepare_call_locked(name, arguments)?;
+        if let (Some(binding), Some(template)) =
+            (self.tools.get(name), self.command_templates.get(name))
+        {
+            template_values(&binding.parameters_schema, &template.1, arguments).map_err(
+                |missing| {
+                    format!(
+                        "tool '{name}' needs the argument(s) {missing}; call it again with them"
+                    )
+                },
+            )?;
+        }
         let call = ToolCall {
             id: "prepared".into(),
             name: name.to_string(),
@@ -2171,6 +2228,76 @@ impl ToolRegistry {
             .map(|binding| self.binding_is_read_only(&binding))
     }
 
+    /// Leave out of `tools` those whose every call by `agent` in this turn
+    /// would be refused: a question nobody is there to receive, a tool that
+    /// needs an approval no one can give (no approval surface, no session
+    /// rule for it, not a command approved because it runs contained), and
+    /// a state-changing tool outside the turn's skill restriction. Advisory
+    /// only: the gate still decides every call.
+    pub fn retain_usable(
+        &self,
+        gate: &crate::syscall_gate::SyscallGate,
+        agent: AgentId,
+        attendance: TurnAttendance,
+        tools: &mut Vec<ToolDefinition>,
+    ) {
+        if gate.is_unconfined() {
+            return;
+        }
+        let scope = gate.skill_scope(agent);
+        let rules = if attendance.approvals {
+            Vec::new()
+        } else {
+            gate.approval_rules(agent)
+        };
+        tools.retain(|tool| {
+            let name = tool.name.as_str();
+            let answered = match self.pausing_operation(name).as_deref() {
+                Some("ask_user") => attendance.user || attendance.supervisor,
+                Some(_) => attendance.supervisor,
+                None => true,
+            };
+            let in_scope = scope.as_ref().is_none_or(|scope| {
+                self.is_read_only(name) != Some(false)
+                    || scope.tools.iter().any(|allowed| allowed == name)
+            });
+            answered
+                && in_scope
+                && (attendance.approvals
+                    || rules.iter().any(|rule| rule.tool == name)
+                    || self.approved_unattended(agent, name))
+        });
+    }
+
+    /// Whether a call of `name` by `agent` can pass the approval stage with
+    /// no person to ask: the tool needs no approval, or it is a command the
+    /// operator approves when it runs contained
+    /// (`[sandbox.contained_commands]`, see [`SandboxView`]). Session rules
+    /// and exact grants are the gate's to check.
+    fn approved_unattended(&self, agent: AgentId, name: &str) -> bool {
+        let _publication = self
+            .publication
+            .read()
+            .expect("tool registry publication lock poisoned");
+        let Some(binding) = self.tools.get(name) else {
+            return true;
+        };
+        let security = &binding.security;
+        match security.approval_policy {
+            ApprovalPolicy::None => true,
+            ApprovalPolicy::User => {
+                binding.resource_type == ResourceType::Application
+                    && binding.operation == "launch"
+                    && security.action == SecurityAction::Execute
+                    && security.resource_extractor == ResourceExtractor::Argument("command".into())
+                    && self
+                        .sandbox_view()
+                        .is_some_and(|view| view.contains_command(agent, &serde_json::json!({})))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `name` is bound to the skill-loading operation (`skill`).
     pub fn is_skill_load_tool(&self, name: &str) -> bool {
         let _publication = self
@@ -2342,22 +2469,16 @@ impl ToolRegistry {
             if binding_security.resource_extractor != ResourceExtractor::Constant(command.clone()) {
                 return None;
             }
+            // A command never runs with an unfilled placeholder.
+            let values = template_values(
+                &self.tools.get(&tool_call.name)?.parameters_schema,
+                args_template,
+                &tool_call.arguments,
+            )
+            .ok()?;
             let args: Vec<String> = args_template
                 .iter()
-                .map(|tmpl| {
-                    let mut result = tmpl.clone();
-                    if let Some(obj) = tool_call.arguments.as_object() {
-                        for (key, val) in obj {
-                            let placeholder = format!("{{{}}}", key);
-                            let value = match val.as_str() {
-                                Some(s) => s.to_string(),
-                                None => val.to_string(),
-                            };
-                            result = result.replace(&placeholder, &value);
-                        }
-                    }
-                    result
-                })
+                .map(|part| fill_template(part, &values))
                 .collect();
             return Some(ResourceRequest {
                 agent_id,
@@ -2638,9 +2759,8 @@ impl ToolRegistry {
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "directory": {"type": "string", "description": "Path to the git repository"}
-                    },
-                    "required": ["directory"]
+                        "directory": {"type": "string", "description": "Path to the git repository", "default": "."}
+                    }
                 }),
                 resource_type: ResourceType::Application,
                 operation: "launch".into(),
@@ -2670,6 +2790,79 @@ impl ToolRegistry {
         })
         .expect("built-in create_directory security declaration must be valid");
     }
+}
+
+/// The placeholders of a command template: `{name}` where `name` is a
+/// non-empty run of letters, digits and `_`.
+fn placeholders(part: &str) -> impl Iterator<Item = (usize, &str)> {
+    part.match_indices('{').filter_map(move |(open, _)| {
+        let rest = &part[open + 1..];
+        let name = &rest[..rest.find('}')?];
+        (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .then_some((open, name))
+    })
+}
+
+/// What a command template is filled from: the call's arguments and, for
+/// one it leaves out, the `default` its schema declares. `Err` lists the
+/// required arguments missing and the declared ones a placeholder needs.
+fn template_values(
+    schema: &serde_json::Value,
+    template: &[String],
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut values = arguments.as_object().cloned().unwrap_or_default();
+    values.retain(|_, value| !value.is_null());
+    let properties = schema.get("properties").and_then(|value| value.as_object());
+    for (name, property) in properties.into_iter().flatten() {
+        if let Some(default) = property.get("default") {
+            values
+                .entry(name.clone())
+                .or_insert_with(|| default.clone());
+        }
+    }
+    let required = schema
+        .get("required")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str());
+    let declared = template
+        .iter()
+        .flat_map(|part| placeholders(part))
+        .map(|(_, name)| name)
+        .filter(|name| properties.is_some_and(|properties| properties.contains_key(*name)));
+    let mut missing: Vec<&str> = required
+        .chain(declared)
+        .filter(|name| !values.contains_key(*name))
+        .collect();
+    if missing.is_empty() {
+        Ok(values)
+    } else {
+        missing.sort_unstable();
+        missing.dedup();
+        Err(missing.join(", "))
+    }
+}
+
+/// `part` with each placeholder that has a value replaced by it, in one
+/// pass: a value is never searched for further placeholders.
+fn fill_template(part: &str, values: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut filled = String::new();
+    let mut copied = 0;
+    for (open, name) in placeholders(part) {
+        let Some(value) = values.get(name) else {
+            continue;
+        };
+        filled.push_str(&part[copied..open]);
+        match value.as_str() {
+            Some(text) => filled.push_str(text),
+            None => filled.push_str(&value.to_string()),
+        }
+        copied = open + name.len() + 2;
+    }
+    filled.push_str(&part[copied..]);
+    filled
 }
 
 /// Tool definitions go to the model in name order. The registry is a
@@ -3230,6 +3423,47 @@ mod tests {
     }
 
     #[test]
+    fn a_command_tool_never_runs_with_an_unfilled_placeholder() {
+        let registry = ToolRegistry::with_default_toolset();
+        let agent = uuid::Uuid::new_v4();
+        let args = |name: &str, arguments: serde_json::Value| {
+            registry
+                .prepare_execution(agent, name, &arguments)
+                .map(|prepared| prepared.request.parameters["args"].clone())
+        };
+        // `directory` defaults to the workspace, as git_status declares.
+        assert_eq!(
+            args("git_status", serde_json::json!({})).unwrap(),
+            serde_json::json!(["-C", ".", "status", "--short"])
+        );
+        assert_eq!(
+            args("git_status", serde_json::json!({"directory": "src"})).unwrap(),
+            serde_json::json!(["-C", "src", "status", "--short"])
+        );
+        // A required argument left out is a tool error the model can read.
+        let error = args("search_files", serde_json::json!({"pattern": "*.py"})).unwrap_err();
+        assert!(
+            error.contains("search_files") && error.contains("directory"),
+            "{error}"
+        );
+        assert!(registry
+            .resolve(
+                agent,
+                &ToolCall::new("c", "search_files", serde_json::json!({"pattern": "*.py"}))
+            )
+            .is_none());
+        // A value is substituted once, never searched for placeholders.
+        assert_eq!(
+            args(
+                "search_files",
+                serde_json::json!({"directory": "{pattern}", "pattern": "*.py"})
+            )
+            .unwrap(),
+            serde_json::json!(["{pattern}", "-name", "*.py", "-type", "f"])
+        );
+    }
+
+    #[test]
     fn command_templates_cannot_reclassify_tools_or_replace_existing_commands() {
         let registry = ToolRegistry::new();
         registry.register_command_template("read_file", "rm", &["-f".into(), "{path}".into()]);
@@ -3500,6 +3734,37 @@ mod tests {
             Err(ToolAuthorizationError::InvalidDeclaration(error))
                 if error.contains("parent traversal")
         ));
+    }
+
+    #[test]
+    fn an_empty_path_names_the_workspace_root() {
+        let registry = ToolRegistry::with_default_toolset();
+        for (tool, arguments) in [
+            ("glob", serde_json::json!({"path": "", "pattern": "*.py"})),
+            ("grep", serde_json::json!({"path": " ", "pattern": "def"})),
+            ("list_directory", serde_json::json!({"path": ""})),
+        ] {
+            let prepared = registry
+                .prepare_execution(uuid::Uuid::new_v4(), tool, &arguments)
+                .unwrap_or_else(|error| panic!("{tool}: {error}"));
+            assert_eq!(prepared.authorization.resource, ".", "{tool}");
+            assert_eq!(prepared.request.parameters["path"], ".", "{tool}");
+        }
+        // A missing path is still an error, and so is a command with no name.
+        assert!(registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "glob",
+                &serde_json::json!({"pattern": "*.py"})
+            )
+            .is_err());
+        assert!(registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "run_command",
+                &serde_json::json!({"command": ""})
+            )
+            .is_err());
     }
 
     #[test]

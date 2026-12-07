@@ -83,6 +83,41 @@ fn candidates(reply: &str) -> Vec<&str> {
     found
 }
 
+/// A text field read leniently, for `#[serde(deserialize_with)]`: a string
+/// as it is, an array of strings one per line, `null` as empty, and any
+/// other value (an object, a number) as its JSON text. Models now and then
+/// answer a text field with structure; the reply stays usable.
+pub(crate) fn lenient_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Array(items) if items.iter().all(serde_json::Value::is_string) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => serde_json::to_string_pretty(&other).unwrap_or_default(),
+    })
+}
+
+/// A list field read leniently: one item alone is a list of one, `null` is
+/// empty.
+pub(crate) fn lenient_list<'de, D>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Null => Vec::new(),
+        other => vec![other],
+    })
+}
+
 /// Parse a reply into `T`.
 pub fn parse_reply<T: DeserializeOwned>(reply: &str) -> Result<T, StructuredError> {
     let mut last_error = StructuredError::NoJson;

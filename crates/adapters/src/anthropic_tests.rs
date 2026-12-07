@@ -187,4 +187,45 @@ mod tests {
         assert!(!text.contains("cache_control"), "{text}");
         assert!(!text.contains("output_config"), "{text}");
     }
+
+    /// A cached request without tools or a system prompt (the orchestrator's
+    /// triage, a flock lead's planning turn) carries neither field: the API
+    /// answers `tools: null` with a 400 ("Input should be a valid array").
+    #[tokio::test]
+    async fn a_cached_request_without_tools_or_system_sends_neither_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            })))
+            .mount(&server)
+            .await;
+        let adapter = AnthropicAdapter::new("k".into()).with_base_url(server.uri());
+        let options = LlmRequestOptions {
+            prompt_cache: true,
+            ..Default::default()
+        }
+        .resolved_for(&adapter.capabilities());
+        assert!(options.prompt_cache);
+        let session = adapter.create_session().await.unwrap();
+        session
+            .send_with_options(vec![StandardMessage::user("triage this")], &[], options)
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert!(body.get("tools").is_none(), "{body}");
+        assert!(body.get("system").is_none(), "{body}");
+        // No thinking block is replayed: no thinking setting and no beta.
+        assert!(body.get("thinking").is_none(), "{body}");
+        let request = &server.received_requests().await.unwrap()[0];
+        assert!(request.headers.get("anthropic-beta").is_none());
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+    }
 }

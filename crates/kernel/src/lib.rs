@@ -6105,6 +6105,7 @@ impl AgentKernelImpl {
             .await;
         executor.set_turn_observer(Some(audit.observer()));
         let run_result = executor.resume(stored.checkpoint).await;
+        let failed_turn = executor.take_failed_turn();
         executor.set_turn_observer(None);
         audit.finish_resumed(&run_result, executor.provider_id(), executor.model_id());
         self.active_cancellations.remove(&agent_id);
@@ -6203,6 +6204,10 @@ impl AgentKernelImpl {
                 Ok((AgentState::Paused, Some(output), Some(new_id)))
             }
             Err(error) => {
+                if let Some(spent) = failed_turn {
+                    self.record_failed_turn(agent_id, &spent, Some(&baseline))
+                        .await;
+                }
                 self.context_manager
                     .release_generation_checkpoint(checkpoint_id)?;
                 let lifecycle_guard = lifecycle_lock.lock().await;
@@ -6312,6 +6317,34 @@ impl AgentKernelImpl {
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
         self.executors.insert(agent_id, Arc::clone(&executor));
         Ok(executor)
+    }
+
+    /// Record what a turn that ended in an error spent, when it reached a
+    /// provider. `baseline` is the checkpoint a resumed turn started from.
+    /// The turn's own error is what the caller reports, so a failure to
+    /// record is only logged.
+    async fn record_failed_turn(
+        &self,
+        agent_id: AgentId,
+        spent: &AgentOutput,
+        baseline: Option<&crate::execution::GenerationCheckpoint>,
+    ) {
+        let (tokens, tools, usage) = baseline.map_or((0, 0, Default::default()), |baseline| {
+            (
+                baseline.tokens_used,
+                baseline.tool_calls_made,
+                baseline.usage,
+            )
+        });
+        if spent.usage.llm_requests <= usage.llm_requests && spent.tokens_used <= tokens {
+            return;
+        }
+        if let Err(error) = self
+            .record_output_since(agent_id, spent, tokens, tools, usage)
+            .await
+        {
+            tracing::warn!(agent = %agent_id, %error, "the usage of a failed turn was not recorded");
+        }
     }
 
     async fn record_output_since(
@@ -6780,20 +6813,41 @@ impl AgentKernelImpl {
         Ok(())
     }
 
-    /// Names of the tools `agent_id`'s model would be offered: the same
-    /// filter the executor applies before every turn (registered, offered by
-    /// default, visible in the agent's namespace and not statically denied).
+    /// Names of the tools `agent_id`'s model would be offered in its next
+    /// turn: the same filter the executor applies before every turn
+    /// (registered, offered by default, visible in the agent's namespace, not
+    /// statically denied, and usable by whoever is attached to its turns).
     pub async fn agent_offered_tool_names(
         &self,
         agent_id: AgentId,
     ) -> Result<Vec<String>, KernelError> {
+        let interaction = self.agent_interaction(agent_id);
+        let attendance = crate::tools::TurnAttendance {
+            user: self.user_interactive() || interaction.user_questions,
+            supervisor: self.is_supervised(agent_id),
+            approvals: interaction.tool_approvals || self.dry_run(agent_id),
+        };
+        self.agent_tool_names_for(agent_id, attendance).await
+    }
+
+    /// Names of the tools `agent_id`'s model would be offered in a turn
+    /// attended as `attendance` (see
+    /// [`agent_offered_tool_names`](Self::agent_offered_tool_names)).
+    pub async fn agent_tool_names_for(
+        &self,
+        agent_id: AgentId,
+        attendance: crate::tools::TurnAttendance,
+    ) -> Result<Vec<String>, KernelError> {
         if self.agent_manager.get_agent_provider(agent_id).is_none() {
             return Err(AgentError::NotFound(agent_id).into());
         }
-        let mut names: Vec<String> = self
+        let mut tools = self
             .tool_registry
             .offered_definitions_for_agent(&self.syscall_gate, agent_id)
-            .await
+            .await;
+        self.tool_registry
+            .retain_usable(&self.syscall_gate, agent_id, attendance, &mut tools);
+        let mut names: Vec<String> = tools
             .into_iter()
             .map(|definition| definition.name)
             .collect();
@@ -7178,9 +7232,16 @@ impl AgentKernelImpl {
         mut executor: tokio::sync::MutexGuard<'_, AgentExecutor>,
         run_result: Result<TurnResult, KernelError>,
     ) -> Result<AgentOutput, KernelError> {
-        let output = match run_result? {
-            TurnResult::Completed(output) => output,
-            TurnResult::Paused(checkpoint) => {
+        let output = match run_result {
+            Ok(TurnResult::Completed(output)) => output,
+            Err(error) => {
+                if let Some(spent) = executor.take_failed_turn() {
+                    drop(executor);
+                    self.record_failed_turn(agent_id, &spent, None).await;
+                }
+                return Err(error);
+            }
+            Ok(TurnResult::Paused(checkpoint)) => {
                 let question = executor.take_pending_user_question();
                 let provider_id = executor.provider_id().to_string();
                 let model_id = executor.model_id().to_string();

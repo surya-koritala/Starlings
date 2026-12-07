@@ -328,8 +328,10 @@ pub trait KernelPort: Send + Sync {
     }
     /// Names of every registered tool, sorted.
     fn tool_names(&self) -> Vec<String>;
-    /// Names of the tools `agent`'s model is actually offered, sorted: the
-    /// executor's own offer filter. The default is every registered tool.
+    /// Names of the tools `agent`'s model is offered while it works a plan
+    /// step, sorted: the executor's own offer filter, for a turn whose calls
+    /// can be approved (a plan lists the calls it needs approved). The
+    /// default is every registered tool.
     async fn offered_tool_names(&self, agent: AgentId) -> Vec<String> {
         let _ = agent;
         self.tool_names()
@@ -863,7 +865,12 @@ impl KernelPort for InProcessKernel {
     }
 
     async fn offered_tool_names(&self, agent: AgentId) -> Vec<String> {
-        match self.kernel.agent_offered_tool_names(agent).await {
+        let attended = kernel::tools::TurnAttendance {
+            user: true,
+            supervisor: true,
+            approvals: true,
+        };
+        match self.kernel.agent_tool_names_for(agent, attended).await {
             Ok(names) => names,
             Err(_) => self.tool_names(),
         }

@@ -56,6 +56,9 @@ pub fn render_tools_prompt(tools: &[ToolDefinition]) -> String {
     out
 }
 
+/// How the id of a tool call recovered from reply text starts.
+pub const SHIM_CALL_PREFIX: &str = "shim_call_";
+
 /// Recover zero or more tool calls from a plaintext model reply.
 ///
 /// Scans the text for JSON objects shaped like `{"tool":"name","arguments":{...}}`
@@ -65,8 +68,9 @@ pub fn render_tools_prompt(tools: &[ToolDefinition]) -> String {
 /// malformed or non-tool JSON yields no call. Returns an empty vector when none
 /// are found.
 ///
-/// Each recovered call gets a synthetic, stable id (`shim_call_<n>`) since
-/// plaintext replies carry no provider call id.
+/// Each recovered call gets a synthetic id (`shim_call_<n>`, numbered from 0
+/// in each reply) since plaintext replies carry no provider call id. The
+/// agent loop renumbers them so ids stay unique across a turn.
 pub fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
     let mut calls = Vec::new();
     for value in extract_json_objects(text) {
@@ -100,7 +104,11 @@ fn value_to_tool_call(value: &serde_json::Value, index: usize) -> Option<ToolCal
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
 
-    Some(ToolCall::new(format!("shim_call_{index}"), name, arguments))
+    Some(ToolCall::new(
+        format!("{SHIM_CALL_PREFIX}{index}"),
+        name,
+        arguments,
+    ))
 }
 
 /// Extract every top-level JSON object embedded in `text`.

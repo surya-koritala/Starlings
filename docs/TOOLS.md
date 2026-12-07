@@ -27,8 +27,23 @@ it. This page lists the built-in set.
   (`tools::SandboxView`): command tools (`run_command`, the git tools,
   `search_files`) where the sandbox runs no command, network tools where it
   reaches no host, and `web_search` where no search provider is configured or
-  the sandbox cannot reach it. They stay registered; the gate still decides
-  every call.
+  the sandbox cannot reach it. In a turn, tools are also left out when
+  nobody could make them succeed: a tool that needs an approval when no
+  surface can give one (a headless run: `git_commit`, and `run_command`
+  unless `[sandbox.contained_commands] approve` covers it), unless a session
+  rule covers that tool; `ask_user` when no user is attached and no
+  orchestrator supervises the agent (`ask_parent` and `spawn_agent` without
+  a supervisor); and, under a skill restriction (a pinned or loaded
+  restricted skill), every state-changing tool the skill does not declare. A
+  dry-run turn keeps the approval-gated tools, since it only rehearses them.
+  They stay registered; the gate still decides every call.
+- An empty `path` names the workspace root in every file tool (`glob`,
+  `grep`, `list_directory`, ...), as an empty `cwd` does for `run_command`.
+- A command tool's template is filled from the call's arguments, and for
+  one left out, from the `default` its schema declares (`git_status`
+  without `directory` inspects the workspace). A required argument that is
+  missing, or a declared placeholder nothing fills, is a tool error the
+  model sees; the command never runs with `{name}` in it.
 - `git_status` and `git_diff` run a fixed inspection command, and
   `todo_write` only replaces the calling agent's own plan, so they are
   read-only: research mode and a restricted skill allow them.
@@ -340,7 +355,10 @@ after `delegate_task`, the model loads it with `tool_search`.
 - `cwd` starts the program in a workspace subdirectory, given relative to the
   workspace (`src/app`). It must be an existing directory whose real path is
   inside the workspace: `..`, absolute paths, files and symbolic links that
-  lead out are refused before anything runs. Both backends support it.
+  lead out are refused before anything runs. `/workspace`, where a contained
+  command sees the workspace (and so where tracebacks name its files), and
+  paths below it are accepted as the workspace and its subdirectories. Both
+  backends support it.
 - `background: true` starts the program and returns at once with
   `{process_id, background, sandbox}`. Only the native process sandbox runs
   background commands (the container backend refuses them). A background
