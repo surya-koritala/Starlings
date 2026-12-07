@@ -884,6 +884,22 @@ async fn provider_or_model_change_leaves_checkpoint_recoverable() {
     );
 }
 
+/// Poll the scheduler until `state` reports the expected condition. The states
+/// awaited here are stable once reached, so a sparse poll cannot miss them; the
+/// deadline only turns a hang into a failure, so it is generous for loaded runners.
+async fn scheduler_reaches(what: &str, mut state: impl FnMut() -> Result<(), String>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        match state() {
+            Ok(()) => return,
+            Err(observed) if tokio::time::Instant::now() >= deadline => {
+                panic!("{what}; still {observed} after 120 s")
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_multi_agent_pause_resume_releases_permits_and_checkpoints() {
     const AGENTS: usize = 12;
@@ -944,19 +960,19 @@ async fn repeated_multi_agent_pause_resume_releases_permits_and_checkpoints() {
                     .await
             }));
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let metrics = kernel::metrics::MetricsSnapshot::collect(&kernel);
-                if blocked_requests.load(Ordering::SeqCst) - blocked_before == llm_cores
-                    && metrics.llm_requests_in_flight == llm_cores as u64
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
+        scheduler_reaches("the first cohort should occupy every LLM core", || {
+            let blocked = blocked_requests.load(Ordering::SeqCst) - blocked_before;
+            let metrics = kernel::metrics::MetricsSnapshot::collect(&kernel);
+            if blocked == llm_cores && metrics.llm_requests_in_flight == llm_cores as u64 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{blocked} provider calls blocked, {} in flight",
+                    metrics.llm_requests_in_flight
+                ))
             }
         })
-        .await
-        .expect("the first cohort should occupy every LLM core");
+        .await;
 
         for agent_id in agents.iter().skip(llm_cores) {
             let turn_kernel = Arc::clone(&kernel);
@@ -967,19 +983,22 @@ async fn repeated_multi_agent_pause_resume_releases_permits_and_checkpoints() {
                     .await
             }));
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
+        scheduler_reaches(
+            "the second cohort should wait behind the occupied LLM cores",
+            || {
                 let metrics = kernel::metrics::MetricsSnapshot::collect(&kernel);
-                if metrics.active_turns + metrics.waiting_turns == expected_agents
-                    && metrics.llm_requests_waiting == (AGENTS - llm_cores) as u64
-                {
-                    break;
+                let turns = metrics.active_turns + metrics.waiting_turns;
+                let waiting = metrics.llm_requests_waiting;
+                if turns == expected_agents && waiting == (AGENTS - llm_cores) as u64 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{turns} turns admitted, {waiting} waiting for a core"
+                    ))
                 }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the second cohort should wait behind the occupied LLM cores");
+            },
+        )
+        .await;
 
         let mut pauses = Vec::with_capacity(AGENTS);
         for agent_id in agents.iter().skip(llm_cores) {

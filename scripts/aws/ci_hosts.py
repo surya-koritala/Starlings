@@ -186,7 +186,12 @@ chown -R runner:runner /home/runner/actions-runner
 ./bin/installdependencies.sh || true
 sudo -u runner ./config.sh --unattended --replace --url https://github.com/{REPO} --token {q(token)} \
   --name {name} --labels {label} --work _work
-./svc.sh install runner && ./svc.sh start
+./svc.sh install runner
+# The capacity profiles open many sandboxes at once; the systemd default of 1024 open files is too low.
+mkdir -p "/etc/systemd/system/$(cat .service).d"
+printf '[Service]\nLimitNOFILE=65536\n' > "/etc/systemd/system/$(cat .service).d/nofile.conf"
+systemctl daemon-reload
+./svc.sh start
 """
 
 
@@ -214,7 +219,7 @@ curl -fs http://127.0.0.1:11434/api/generate -d '{{"model":"{OLLAMA_MODEL}","pro
 mkdir -p /opt/hf
 docker run -d --name vllm --restart unless-stopped --gpus all -p 127.0.0.1:8000:8000 -v /opt/hf:/root/.cache/huggingface \
   {VLLM_IMAGE} --model {VLLM_MODEL} --api-key {shlex.quote(vllm_key)} --gpu-memory-utilization 0.45 \
-  --max-model-len 8192 --enable-auto-tool-choice --tool-call-parser hermes
+  --max-model-len 32768 --enable-auto-tool-choice --tool-call-parser hermes
 apt-get install -y -q debian-keyring debian-archive-keyring apt-transport-https
 curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
 curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list
