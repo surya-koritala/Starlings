@@ -257,6 +257,7 @@ async fn headless_events(
             progress: &mut progress,
             interrupt: Arc::new(Notify::new()),
             events: Some(&mut events),
+            stream_text: None,
         };
         run_turn(&session.hub, session.thread, input, mode, &mut terminal)
             .await
@@ -295,6 +296,7 @@ async fn interactive(
             progress: &mut progress,
             interrupt: Arc::new(Notify::new()),
             events: None,
+            stream_text: None,
         };
         run_turn(&session.hub, session.thread, input, mode, &mut terminal)
             .await
