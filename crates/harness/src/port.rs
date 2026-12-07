@@ -552,15 +552,19 @@ pub trait KernelPort: Send + Sync {
         let _ = (agent, name);
         Err(PortError::new("this kernel port cannot load skills"))
     }
-    /// Paths sub-agent `child` changed in its private workspace. Call it
-    /// before the child is retired.
+    /// What sub-agent `child` changed in its private workspace: every
+    /// changed file and an `apply_patch` envelope. Call it before the child
+    /// is retired.
     async fn workspace_changes(
         &self,
         parent: AgentId,
         child: AgentId,
-    ) -> Result<Vec<String>, PortError> {
+    ) -> Result<kernel::overlay::WorkspaceChanges, PortError> {
         let _ = (parent, child);
-        Ok(Vec::new())
+        Ok(kernel::overlay::WorkspaceChanges {
+            files: Vec::new(),
+            patch: None,
+        })
     }
     /// Sign a verification record for `agent`'s run with the installation
     /// receipt key.
@@ -1045,13 +1049,11 @@ impl KernelPort for InProcessKernel {
         &self,
         parent: AgentId,
         child: AgentId,
-    ) -> Result<Vec<String>, PortError> {
-        let changes = self
-            .kernel
+    ) -> Result<kernel::overlay::WorkspaceChanges, PortError> {
+        self.kernel
             .subagent_workspace_changes(parent, child)
             .await
-            .map_err(PortError::from_display)?;
-        Ok(changes.files.into_iter().map(|file| file.path).collect())
+            .map_err(PortError::from_display)
     }
 
     async fn answer(

@@ -11,6 +11,7 @@ When you have finished, reply with only this JSON object:
 {
   "status": "done | failed",
   "summary": "what you did, in a few sentences",
+  "answer": "when the task asks a question: the full answer, with what it asks for (values, sources); otherwise empty",
   "deviations": [{"step": "which step of the skill", "what": "what you did instead", "why": "why"}],
   "files_touched": ["relative/path"]
 }

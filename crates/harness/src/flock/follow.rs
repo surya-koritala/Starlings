@@ -19,6 +19,8 @@ use crate::verify::{IndependentVerifier, Verifier, VerifyRequest};
 struct FollowReply {
     #[serde(default)]
     deviations: Vec<serde_json::Value>,
+    #[serde(default)]
+    answer: String,
 }
 
 /// The skill's done-checks as a done-contract for the verifier.
@@ -179,6 +181,8 @@ impl Flock {
             denials: Vec::new(),
             deviations: Vec::new(),
             files_changed: Vec::new(),
+            changes: None,
+            answer: String::new(),
             receipt_ids: Vec::new(),
             record_id: None,
             error: None,
@@ -285,6 +289,7 @@ impl Flock {
             }
         }
         let last = turns.last().map(|turn| turn.content.as_str()).unwrap_or("");
+        evidence.answer = last.trim().to_string();
         match parse_reply::<FollowReply>(last) {
             Ok(reply) => {
                 evidence.deviations = reply
@@ -292,16 +297,19 @@ impl Flock {
                     .iter()
                     .map(deviation_text)
                     .filter(|d| !d.is_empty())
-                    .collect()
+                    .collect();
+                if !reply.answer.trim().is_empty() {
+                    evidence.answer = reply.answer.trim().to_string();
+                }
             }
             Err(error) => evidence
                 .deviations
                 .push(format!("the follower's report could not be read: {error}")),
         }
-        evidence.files_changed = port
-            .workspace_changes(self.root, follower)
-            .await
-            .unwrap_or_default();
+        if let Ok(changes) = port.workspace_changes(self.root, follower).await {
+            evidence.files_changed = changes.files.iter().map(|file| file.path.clone()).collect();
+            evidence.changes = (!changes.is_empty()).then_some(changes);
+        }
 
         let commands_approved = port.plan_approved(follower, 1, &plan_digest);
         let request = VerifyRequest {

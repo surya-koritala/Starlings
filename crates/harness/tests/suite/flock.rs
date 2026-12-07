@@ -383,6 +383,13 @@ async fn followers_run_in_parallel_in_private_workspaces_and_the_verifier_runs_t
     for run in &report.runs {
         assert!(run.passed, "{run:?}");
         assert_eq!(run.files_changed, ["greeting.txt"]);
+        // The private workspace is gone; the change and the reply are kept.
+        let patch = run
+            .changes
+            .as_ref()
+            .and_then(|changes| changes.patch.as_ref());
+        assert_eq!(patch.unwrap()["operations"][0]["path"], "greeting.txt");
+        assert!(run.answer.contains("wrote the greeting"), "{}", run.answer);
         assert_eq!(run.checks.len(), 1);
         assert!(run.record_id.is_some());
         assert!(run.tools_used.contains(&"write_file".to_string()));
