@@ -186,7 +186,12 @@ chown -R runner:runner /home/runner/actions-runner
 ./bin/installdependencies.sh || true
 sudo -u runner ./config.sh --unattended --replace --url https://github.com/{REPO} --token {q(token)} \
   --name {name} --labels {label} --work _work
-./svc.sh install runner && ./svc.sh start
+./svc.sh install runner
+# The capacity profiles open many sandboxes at once; the systemd default of 1024 open files is too low.
+mkdir -p "/etc/systemd/system/$(cat .service).d"
+printf '[Service]\nLimitNOFILE=65536\n' > "/etc/systemd/system/$(cat .service).d/nofile.conf"
+systemctl daemon-reload
+./svc.sh start
 """
 
 
