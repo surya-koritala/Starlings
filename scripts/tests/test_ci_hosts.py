@@ -44,5 +44,14 @@ class CiHostsTest(unittest.TestCase):
         self.assertIn("-p 127.0.0.1:8000:8000", script)  # vLLM is never published directly
 
 
+class IdleGuardTest(unittest.TestCase):
+    def test_guard_script_is_valid_shell_with_the_idle_limit(self):
+        body = ci_hosts.IDLE_GUARD.split("<<'GUARD'\n")[1].split("\nGUARD\n")[0]
+        script = body.replace("IDLE_MINUTES", str(ci_hosts.IDLE_MINUTES))
+        self.assertIn(f"limit=$(({ci_hosts.IDLE_MINUTES} * 60))", script)
+        self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
+        self.assertIn("systemctl enable --now ci-idle-stop.timer", ci_hosts.IDLE_GUARD)
+
+
 if __name__ == "__main__":
     unittest.main()

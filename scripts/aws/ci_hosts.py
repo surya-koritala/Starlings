@@ -61,8 +61,8 @@ class Fail(Exception):
     pass
 
 
-def run(cmd, capture=True, check=True):
-    p = subprocess.run(cmd, capture_output=capture, text=True)
+def run(cmd, capture=True, check=True, input=None):
+    p = subprocess.run(cmd, capture_output=capture, text=True, input=input)
     if check and p.returncode:
         raise Fail(f"{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} failed: {(p.stderr or '').strip()[:400]}")
     return (p.stdout or "").strip()
@@ -139,6 +139,33 @@ def ssh_group():
         aws("ec2", "authorize-security-group-ingress", "--group-id", sg, "--protocol", "tcp", "--port", "22",
             "--cidr", f"{ip}/32")
     return sg
+
+
+IDLE_MINUTES = 30
+IDLE_GUARD = r"""
+# Stop this instance after IDLE_MINUTES with no work, checked every 5 minutes.
+cat > /usr/local/sbin/ci-idle-stop <<'GUARD'
+#!/bin/bash
+state=/run/ci-idle-since limit=$((IDLE_MINUTES * 60)) now=$(date +%s)
+busy() {
+  pgrep '^(cargo|rustc|rsync|Runner\.Worker|starlings.*|pytest|apt-get|dpkg)$' >/dev/null && return 0
+  pgrep -f 'run_experiment\.py' >/dev/null && return 0
+  awk '{exit !($1 >= 0.5)}' /proc/loadavg && return 0
+  if command -v nvidia-smi >/dev/null; then
+    [ "$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits | sort -n | tail -1)" -gt 5 ] && return 0
+  fi
+  return 1
+}
+if busy || [ ! -f "$state" ]; then echo "$now" > "$state"; exit 0; fi
+if (( now - $(cat "$state") >= limit )); then shutdown -h now "idle for IDLE_MINUTES minutes"; fi
+GUARD
+sed -i "s/IDLE_MINUTES/__MINUTES__/g" /usr/local/sbin/ci-idle-stop
+chmod 755 /usr/local/sbin/ci-idle-stop
+printf '[Service]\nType=oneshot\nExecStart=/usr/local/sbin/ci-idle-stop\n' > /etc/systemd/system/ci-idle-stop.service
+printf '[Timer]\nOnBootSec=5min\nOnUnitActiveSec=5min\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/ci-idle-stop.timer
+systemctl daemon-reload
+systemctl enable --now ci-idle-stop.timer
+""".replace("__MINUTES__", str(IDLE_MINUTES))
 
 
 def build_setup():
@@ -322,7 +349,7 @@ def launch(role, user_data, sgs, spec):
                                       f"echo {shlex.quote(key.read_text().strip())} >> /home/ubuntu/.ssh/authorized_keys\n", 1)
     STATE.mkdir(mode=0o700, exist_ok=True)
     ud = STATE / f"user-data-{role}"
-    ud.write_text(user_data)
+    ud.write_text(user_data + IDLE_GUARD)
     ud.chmod(0o600)
     try:
         iid = aws("ec2", "run-instances", "--image-id", ami, "--instance-type", spec["type"],
@@ -419,6 +446,16 @@ def cmd_start(a):
     print(f"{a.name}: starting")
 
 
+def cmd_guard(a):
+    """Install the idle stop on a running host that admits operator SSH (build, providers)."""
+    ip = aws("ec2", "describe-instances", "--instance-ids", one(a.name),
+             query="Reservations[0].Instances[0].PublicIpAddress")
+    key = Path.home() / ".ssh" / "glyd-lambda"
+    run(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-i", str(key), f"ubuntu@{ip}",
+         "sudo bash -s"], input=IDLE_GUARD)
+    print(f"{a.name}: stops itself after {IDLE_MINUTES} idle minutes")
+
+
 def cmd_stop(a):
     aws("ec2", "stop-instances", "--instance-ids", one(a.name))
     print(f"{a.name}: stopping (stays registered; EBS is still billed)")
@@ -452,12 +489,12 @@ def cmd_status(_):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for c in ("up", "start", "stop", "down"):
+    for c in ("up", "start", "stop", "down", "guard"):
         sub.add_parser(c).add_argument("name", choices=sorted(HOSTS))
     sub.add_parser("status")
     a = p.parse_args(argv)
     try:
-        {"up": cmd_up, "start": cmd_start, "stop": cmd_stop, "down": cmd_down, "status": cmd_status}[a.cmd](a)
+        {"up": cmd_up, "start": cmd_start, "stop": cmd_stop, "down": cmd_down, "guard": cmd_guard, "status": cmd_status}[a.cmd](a)
     except Fail as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
