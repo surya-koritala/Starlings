@@ -195,7 +195,10 @@ async fn anthropic_parallel_fragments_and_signed_thinking_replay_are_native() {
     assistant.tool_calls = Some(response.tool_calls);
     assistant.provider_metadata = response.provider_metadata;
     server.reset().await;
-    Mock::given(method("POST")).and(body_partial_json(json!({"messages": [
+    // A replayed thinking block whose conversation changed (the harness
+    // switches system prompt and tools between phases) is dropped by the
+    // API instead of failing the request.
+    Mock::given(method("POST")).and(header("anthropic-beta", "thinking-binding-controls-2026-08-01")).and(body_partial_json(json!({"thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}, "messages": [
         {"role": "assistant", "content": blocks}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "one", "content": "one-result"}, {"type": "tool_result", "tool_use_id": "two", "content": "two-result"}]}
     ]}))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}))).expect(1).mount(&server).await;
     adapter

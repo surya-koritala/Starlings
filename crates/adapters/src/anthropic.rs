@@ -51,6 +51,20 @@ struct AnthropicSession {
 }
 
 impl AnthropicSession {
+    /// A Messages request with the key, the API version and any beta the
+    /// body needs.
+    fn post(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
+        let request = self
+            .client
+            .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01");
+        match protocol::beta_header(body) {
+            Some(beta) => request.header("anthropic-beta", beta),
+            None => request,
+        }
+    }
+
     async fn stream(
         &self,
         messages: Vec<StandardMessage>,
@@ -67,12 +81,7 @@ impl AnthropicSession {
             options,
             true,
         )?;
-        let request = self
-            .client
-            .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
+        let request = self.post(&body).json(&body);
         let state = protocol::AnthropicStream::new(self.provider_id.clone(), self.model.clone());
         crate::streaming::send_native_sse_controlled(
             &self.provider_id,
@@ -116,14 +125,7 @@ impl LlmSession for AnthropicSession {
             false,
         )?;
 
-        let result = self
-            .client
-            .post(format!("{}/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await;
+        let result = self.post(&body).json(&body).send().await;
 
         match result {
             Ok(resp) if resp.status().is_success() => {
@@ -131,6 +133,11 @@ impl LlmSession for AnthropicSession {
                     .json()
                     .await
                     .map_err(|e| ConnectorError::ProtocolError(e.to_string()))?;
+                protocol::log_input_transformations(
+                    &self.provider_id,
+                    &self.model,
+                    &json["input_transformations"],
+                );
                 if let Some(error) =
                     crate::content_filter_error(&self.provider_id, json["stop_reason"].as_str())
                 {

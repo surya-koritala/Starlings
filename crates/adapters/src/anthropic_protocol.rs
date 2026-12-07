@@ -185,7 +185,31 @@ pub(super) fn request(
     if !results.is_empty() {
         output.push(json!({"role": "user", "content": results}));
     }
+    let replays_thinking = output.iter().any(|message| {
+        message["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
+        })
+    });
     let mut body = json!({"model": model, "messages": output, "max_tokens": options.max_output_tokens.unwrap_or(4096).min(4096)});
+    if replays_thinking {
+        // Current models (Claude Opus 5.5, Claude Haiku 5.5 and later) bind
+        // each thinking block to the system prompt, tools and messages
+        // before it, and answer a replay after any of them changed with a
+        // 400. The orchestrator's phases and the flock's lead change the
+        // system prompt and tools within one conversation, so such blocks
+        // are dropped instead (the model reasons again). Only models that
+        // think without being asked return blocks here, and all of them
+        // take adaptive thinking.
+        body["thinking"] = json!({
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+        });
+    }
     if stream {
         body["stream"] = json!(true);
     }
@@ -204,6 +228,35 @@ pub(super) fn request(
         body["output_config"] = json!({"effort": effort.as_str()});
     }
     Ok(body)
+}
+
+/// The `anthropic-beta` value a request body needs: the thinking-binding
+/// controls when it sets what happens to a replayed thinking block whose
+/// conversation changed.
+pub(super) fn beta_header(body: &Value) -> Option<&'static str> {
+    body["thinking"]["block_binding"]
+        .is_object()
+        .then_some("thinking-binding-controls-2026-08-01")
+}
+
+/// Log the replayed thinking blocks the API dropped (a changed system
+/// prompt, tool list or earlier message, or another model's block).
+pub(super) fn log_input_transformations(provider: &str, model: &str, value: &Value) {
+    let Some(entries) = value.as_array().filter(|entries| !entries.is_empty()) else {
+        return;
+    };
+    let reasons: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["reason"].as_str().unwrap_or("unknown"))
+        .collect();
+    tracing::debug!(
+        target: "starlings::thinking",
+        provider,
+        model,
+        dropped = entries.len(),
+        ?reasons,
+        "replayed thinking blocks dropped"
+    );
 }
 
 /// Prompt-cache breakpoints, at most three of the four allowed: the last
@@ -329,6 +382,11 @@ impl crate::streaming::NativeSseProtocol for AnthropicStream {
                     return Err(invalid("duplicate message start"));
                 }
                 self.started = true;
+                log_input_transformations(
+                    &self.provider,
+                    &self.model,
+                    &json["message"]["input_transformations"],
+                );
                 if let Some(usage) = json["message"].get("usage") {
                     self.update_usage(usage)?;
                 }

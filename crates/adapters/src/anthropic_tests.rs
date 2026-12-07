@@ -219,6 +219,10 @@ mod tests {
             serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
         assert!(body.get("tools").is_none(), "{body}");
         assert!(body.get("system").is_none(), "{body}");
+        // No thinking block is replayed: no thinking setting and no beta.
+        assert!(body.get("thinking").is_none(), "{body}");
+        let request = &server.received_requests().await.unwrap()[0];
+        assert!(request.headers.get("anthropic-beta").is_none());
         assert_eq!(
             body["messages"][0]["content"][0]["cache_control"],
             serde_json::json!({"type": "ephemeral"})
