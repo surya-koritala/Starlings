@@ -164,9 +164,3 @@ mod approval_rules;
 
 #[cfg(test)]
 mod thread_authz;
-
-#[cfg(test)]
-mod cluster_chaos;
-
-#[cfg(test)]
-mod cluster_invariants;

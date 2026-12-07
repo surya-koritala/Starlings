@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "integration_tests"
 path = "src/lib.rs"
 
+[[test]]
+name = "cluster_chaos"
+path = "src/cluster_chaos_suite.rs"
+
 [features]
 wasm = ["kernel/wasm"]
 # Browser-control tests against a real Chromium (tests/src/browser_chromium.rs).
