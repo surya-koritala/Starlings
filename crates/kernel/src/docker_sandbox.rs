@@ -246,6 +246,7 @@ impl Drop for CleanupGuard {
 
 /// Execute one command inside a fresh hardened rootless container labelled
 /// with `owner`, the managed-workspace namespace of the calling runtime.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_hardened(
     owner: &str,
     agent_id: AgentId,
@@ -410,6 +411,7 @@ mod tests {
     fn a_working_directory_is_set_inside_the_workspace_mount() {
         let args = hardened_run_args(
             "test-container",
+            "test-owner",
             uuid::Uuid::new_v4(),
             Path::new("/private/workspace"),
             Some(Path::new("src/app")),
