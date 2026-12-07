@@ -3127,12 +3127,22 @@ impl AgentExecutor {
                         let Some(limiter) = self.rate_limiter.clone() else {
                             return Err(error.into());
                         };
-                        tokio::select! {
-                            biased;
-                            _ = self.cancel_token.cancelled() => {
-                                return Err(crate::rate_limit::RateLimitError::Cancelled.into());
+                        // The wait is bounded by `quota_wait`; report the turn
+                        // as alive meanwhile, or the kernel watchdog takes it
+                        // for a hung turn and stops the agent.
+                        let wait = limiter.sleep_until(retry_at_unix_ms);
+                        tokio::pin!(wait);
+                        let mut heartbeat = tokio::time::interval(self.provider_wait_heartbeat);
+                        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = self.cancel_token.cancelled() => {
+                                    return Err(crate::rate_limit::RateLimitError::Cancelled.into());
+                                }
+                                _ = &mut wait => break,
+                                _ = heartbeat.tick() => self.note_activity(),
                             }
-                            _ = limiter.sleep_until(retry_at_unix_ms) => {}
                         }
                         continue;
                     }
@@ -6549,8 +6559,15 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         // A turn that may wait two minutes says it is waiting, sleeps on the
-        // quota clock, and sends the request when the window reopens.
+        // quota clock, and sends the request when the window reopens. It
+        // reports itself alive while it sleeps, so the watchdog leaves it.
         executor.set_quota_wait(Some(std::time::Duration::from_secs(120)));
+        executor.provider_wait_heartbeat = std::time::Duration::from_millis(5);
+        let beats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = beats.clone();
+        executor.set_activity_hook(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
         executor.event_tx = Some(event_tx);
         let reopen = {
@@ -6566,8 +6583,8 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
                 };
                 assert!(reason.contains("quota exhausted"), "{reason}");
                 assert_eq!(retry_at_unix_ms, 60_000);
-                // Let the executor reach its sleep, then open the window.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                // Let the executor sleep a while, then open the window.
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                 clock.set(retry_at_unix_ms);
             })
         };
@@ -6580,6 +6597,10 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
         assert!(response.is_ok(), "{:?}", response.err());
         reopen.await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            beats.load(Ordering::SeqCst) >= 4,
+            "the wait must report the turn as alive"
+        );
 
         // Cancelling the turn ends a wait in progress.
         clock.set(120_000);
