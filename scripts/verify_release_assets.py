@@ -14,6 +14,7 @@ from verify_supported_platforms import _matrix
 
 
 EVIDENCE = "RELEASE-EVIDENCE.md"
+INSTALLERS = ("install.sh", "install.ps1")
 LINUX_SIGNING_KEY = "starlings-release-signing-key.asc"
 OMISSION_REASONS = {
     "desktop": (
@@ -52,6 +53,7 @@ def asset_classes(workflow: str, version: str) -> tuple[dict[str, set[str]], dic
             f"starlings-{version}-container-sandbox.spdx.json",
         },
         "evidence": {EVIDENCE, "SHA256SUMS"},
+        "installer": set(INSTALLERS),
     }
     return required, {"desktop": desktop, "linux-signatures": signatures}
 
@@ -70,7 +72,9 @@ def _archive_failures(path: Path) -> list[str]:
     return []
 
 
-def check(names: set[str], workflow: str, version: str, stable: bool, dist: Path | None = None) -> tuple[list[str], list[str]]:
+def check(
+    names: set[str], workflow: str, version: str, stable: bool, dist: Path | None = None, preview: bool = False
+) -> tuple[list[str], list[str]]:
     """Return (failures, omitted optional classes)."""
     if not names:
         return ["the release has no assets"], []
@@ -96,6 +100,8 @@ def check(names: set[str], workflow: str, version: str, stable: bool, dist: Path
         failures.append("Linux package signatures are present without desktop packages")
     if stable and "desktop" not in omitted and "linux-signatures" in omitted:
         failures.append("a stable release with desktop packages requires Linux GPG signatures")
+    if preview and "desktop" not in omitted:
+        failures.append("a preview build must not carry desktop installers")
     known = set().union(*required.values(), *optional.values())
     for name in sorted(subjects - known):
         failures.append(f"unexpected release asset {name}")
@@ -121,7 +127,9 @@ def main() -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--dist", type=Path, help="assembled release directory")
     source.add_argument("--names", type=Path, help="file with one published asset name per line")
-    parser.add_argument("--stable", action="store_true", help="apply the stable-tag publication rules")
+    channel = parser.add_mutually_exclusive_group()
+    channel.add_argument("--stable", action="store_true", help="apply the stable-tag publication rules")
+    channel.add_argument("--preview", action="store_true", help="apply the preview-tag publication rules")
     parser.add_argument("--notes", type=Path, help="write the omitted-asset section here")
     args = parser.parse_args()
     workflow = (args.root / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -130,7 +138,7 @@ def main() -> int:
     else:
         names = {line.strip() for line in args.names.read_text(encoding="utf-8").splitlines() if line.strip()}
     try:
-        failures, omitted = check(names, workflow, args.version, args.stable, args.dist)
+        failures, omitted = check(names, workflow, args.version, args.stable, args.dist, args.preview)
     except (KeyError, ValueError) as error:
         failures, omitted = [str(error)], []
     for failure in failures:

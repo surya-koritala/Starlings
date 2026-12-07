@@ -2073,6 +2073,53 @@ fn desktop_release_foundation_is_versioned_and_fail_closed() {
 }
 
 #[test]
+fn preview_channel_publishes_a_labelled_prerelease_through_the_stable_gates() {
+    let release = read_workspace_file(".github/workflows/release.yml");
+    for contract in [
+        // Only stable and preview tags publish here; anything else fails.
+        "^v[0-9]+\\.[0-9]+\\.[0-9]+(-preview\\.[0-9]+)?$",
+        // A preview never builds desktop installers and is checked for that.
+        "elif [[ \"$GITHUB_REF_NAME\" == *-preview.* ]]; then\n            # Preview builds never carry desktop installers.\n            desktop=false",
+        "channel=(--preview)",
+        // Published as a labelled prerelease, never as latest.
+        "flags=(--prerelease --latest=false)",
+        "title=\"$GITHUB_REF_NAME (preview)\"",
+        "> **Preview build.**",
+        // The release's own installer installs the final assets on every platform first.
+        "installer-smoke:",
+        "--signature require --provenance require",
+        "-Signature require -Provenance require",
+        "&& needs.installer-smoke.result == 'success'",
+        "needs: [assemble, container-publish, installer-smoke]",
+        "cp scripts/install.sh scripts/install.ps1 dist/",
+    ] {
+        assert!(
+            release.contains(contract),
+            "release workflow lost preview contract {contract:?}"
+        );
+    }
+    // The stable gates stay unconditional: no job is skipped for a preview tag.
+    for gate in [
+        "required-ci:",
+        "wedge:",
+        "release-artifacts:",
+        "container:",
+        "assemble:",
+    ] {
+        let job = release.split(gate).nth(1).expect(gate);
+        let header = &job[..job.find("steps:").unwrap_or(job.len())];
+        assert!(
+            !header.contains("-preview."),
+            "{gate} must run for preview tags exactly as for stable ones"
+        );
+    }
+    let assets = read_workspace_file("scripts/verify_release_assets.py");
+    assert!(assets.contains("a preview build must not carry desktop installers"));
+    let releasing = read_workspace_file("RELEASING.md");
+    assert!(releasing.contains("### Preview builds"));
+}
+
+#[test]
 fn restricted_linux_cli_rc_release_contract_is_fail_closed() {
     let stable = read_workspace_file(".github/workflows/release.yml");
     assert!(

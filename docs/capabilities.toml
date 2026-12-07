@@ -455,7 +455,7 @@ release = "v0.9"
 tracking_issue = 126
 qualification_issue = 127
 kernel_modules = []
-source_paths = ["crates/cli", "crates/sdk/src/lib.rs", "crates/tui", "crates/tauri-app", "docs/ACCESSIBILITY.md", "docs/DESKTOP_DISTRIBUTION.md", "docs/LINUX_CLI_RC.md", "scripts/verify_desktop_release.py", "scripts/build_desktop_update_manifest.py", "scripts/linux_cli_rc_qualification.py", ".github/workflows/release.yml", ".github/workflows/linux-cli-rc.yml"]
+source_paths = ["crates/cli", "crates/sdk/src/lib.rs", "crates/tui", "crates/tauri-app", "docs/ACCESSIBILITY.md", "docs/DESKTOP_DISTRIBUTION.md", "docs/INSTALL.md", "docs/LINUX_CLI_RC.md", "scripts/install.sh", "scripts/install.ps1", "scripts/verify_desktop_release.py", "scripts/build_desktop_update_manifest.py", "scripts/linux_cli_rc_qualification.py", ".github/workflows/release.yml", ".github/workflows/linux-cli-rc.yml", ".github/workflows/installers.yml"]
 public_entry_points = ["crates/cli/src/main.rs", "crates/tui/src/main.rs", "crates/tauri-app/src/main.rs"]
 runtime_call_paths = ["crates/sdk/src/lib.rs::KernelClient"]
 test_evidence = [
@@ -526,6 +526,11 @@ test_evidence = [
   "tests/src/capability_registry.rs::tui_checkpoint_controls_stay_agent_bound_and_on_the_public_wire_boundary",
   "tests/src/capability_registry.rs::desktop_accessibility_baseline_is_explicit_and_honest",
   "tests/src/capability_registry.rs::desktop_release_foundation_is_versioned_and_fail_closed",
+  "tests/src/capability_registry.rs::preview_channel_publishes_a_labelled_prerelease_through_the_stable_gates",
+  "crates/cli/tests/installation.rs::uninstall_removes_the_running_binary_and_its_record",
+  "crates/cli/tests/installation.rs::update_check_follows_the_recorded_channel_and_never_moves_back",
+  "scripts/tests/test_install_sh.py",
+  "scripts/tests/test_install_ps1.py",
 ]
 platforms = ["linux", "macos", "windows"]
 limitations = [
@@ -537,6 +542,7 @@ limitations = [
   "Production Tauri builds do not enable devtools. The desktop targets WCAG 2.2 AA and has blocking compiler, source, Playwright, and axe checks, but exact-artifact keyboard, native-webview, text-scaling, contrast/reflow, Narrator, VoiceOver, and supported-Linux screen-reader qualification has not occurred.",
   "Desktop versions, multi-resolution assets, updater public identity, canonical HTTPS endpoint, Tauri v2 updater artifacts, and strict tag-bound static metadata are synchronized by fail-closed validators. Update metadata is bounded, installation requires exact-version review and reconfirmation, concurrent installs are rejected, and the official updater verifies a mandatory signature before native installation; a real signed fixture rejects tampering.",
   "Linux, macOS, and Windows qualification installers and updater signatures enter the SBOM/checksum/Sigstore/provenance bundle but are not public production artifacts. Protected updater signing secrets, native platform signing, macOS notarization, clean-host install/upgrade/failed-update/operator-led rollback evidence, the supported platform matrix, remaining feature breadth, and manual accessibility qualification remain open under #126.",
+  "The one-line installers (`scripts/install.sh`, `scripts/install.ps1`) and `starlings update`/`uninstall` refuse a checksum mismatch, but verify the Sigstore signature and GitHub provenance only where `cosign` and `gh` are installed (or required by flag). They are exercised offline and against locally built archives in CI; no stable or preview release has published binaries for them to install yet, and Android, musl Linux and Windows on ARM64 have no published build.",
 ]
 
 [[capability]]
