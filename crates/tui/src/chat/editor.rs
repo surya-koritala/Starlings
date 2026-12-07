@@ -71,6 +71,7 @@ impl Editor {
     }
 
     pub fn insert(&mut self, text: &str) {
+        let text = &*super::render::sanitize_lines(text);
         if self.text.len() + text.len() > MAX_BYTES {
             return;
         }

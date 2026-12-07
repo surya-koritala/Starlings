@@ -24,6 +24,7 @@ use tokio::sync::Notify;
 
 use crate::orchestrate::{parse_approval, ApprovalInput, EXIT_APPROVAL_NEEDED};
 use crate::questions::{render_question, resolve_answer};
+use starlings_tui::chat::sanitize_lines;
 
 /// What the user is told when input ends at a question.
 pub const NO_ANSWER: &str = "(the user gave no answer)";
@@ -525,7 +526,9 @@ pub async fn run_compact(hub: &ConversationHub, thread: AgentId, focus: Option<S
 /// One line of progress for an item, or `None` for items shown elsewhere
 /// (message text, reports, requests) or not at all.
 pub fn render_item(item: &TurnItem) -> Option<String> {
-    Some(match item {
+    // Tool names, arguments and errors come from the model and tools: made
+    // inert before they reach the terminal.
+    let line = match item {
         TurnItem::ToolCallStarted { name, .. } => format!("  🔧 {name}"),
         TurnItem::ToolCallCompleted {
             name,
@@ -607,7 +610,8 @@ pub fn render_item(item: &TurnItem) -> Option<String> {
         ),
         TurnItem::Error { message, .. } => format!("  ✗ {message}"),
         _ => return None,
-    })
+    };
+    Some(sanitize_lines(&line).into_owned())
 }
 
 /// The answer to one server request, read from the terminal. `None` means
@@ -626,7 +630,7 @@ fn answer_request(
                 choices: choices.clone(),
                 ..UserQuestion::default()
             };
-            let _ = write!(out, "\n{}", render_question(&question));
+            let _ = write!(out, "\n{}", sanitize_lines(&render_question(&question)));
             loop {
                 let Some(line) = read_line("› ") else {
                     return Some(ServerRequestAnswer::Answer {
@@ -651,14 +655,14 @@ fn answer_request(
             let _ = write!(
                 out,
                 "\n{}",
-                render_tool_approval(
+                sanitize_lines(&render_tool_approval(
                     origin.as_ref().map(|origin| origin.label()).as_deref(),
                     tool,
                     arguments_summary,
                     action.as_deref(),
                     policy,
                     offer,
-                )
+                ))
             );
             loop {
                 // End of input never approves anything.
@@ -727,7 +731,7 @@ fn answer_request(
             let _ = write!(
                 out,
                 "{}",
-                render_plan_approval(report, *plan_version, prompt)
+                sanitize_lines(&render_plan_approval(report, *plan_version, prompt))
             );
             loop {
                 let Some(line) = read_line("approve/changes/reject › ") else {
@@ -804,7 +808,7 @@ pub async fn run_turn(
                     if let TurnItem::AgentMessageDelta { delta } = &item {
                         streamed = true;
                         mid_line = !delta.ends_with('\n');
-                        let _ = write!(text, "{delta}");
+                        let _ = write!(text, "{}", sanitize_lines(delta));
                         let _ = text.flush();
                     }
                     if mid_line
@@ -852,10 +856,12 @@ pub async fn run_turn(
                                 // A refused session rule leaves the request
                                 // waiting: ask again.
                                 Err(refused) if session_rule => {
+                                    let refused = sanitize_lines(&refused.to_string()).into_owned();
                                     let _ = writeln!(terminal.progress, "  ✗ {refused}");
                                     continue;
                                 }
                                 Err(refused) => {
+                                    let refused = sanitize_lines(&refused.to_string()).into_owned();
                                     let _ = writeln!(terminal.progress, "  ✗ {refused}");
                                 }
                             }
@@ -1115,6 +1121,25 @@ mod tests {
             "  ✗ delete_file denied: approval required"
         );
         assert!(render_item(&TurnItem::AgentMessageDelta { delta: "x".into() }).is_none());
+    }
+
+    #[test]
+    fn progress_lines_are_inert() {
+        let failed = TurnItem::ToolCallCompleted {
+            call_id: "c".into(),
+            name: "run_command\x1b[2J".into(),
+            decision: "allowed".into(),
+            reason: None,
+            duration_ms: 1,
+            result_preview: String::new(),
+            arguments_digest: String::new(),
+            result_digest: String::new(),
+            error: Some("\x1b]0;owned\x07".into()),
+        };
+        assert_eq!(
+            render_item(&failed).unwrap(),
+            "  ✗ run_command␛[2J failed: ␛]0;owned␇"
+        );
     }
 
     #[test]

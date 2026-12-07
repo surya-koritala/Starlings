@@ -103,7 +103,7 @@ pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
     .with(Feature::Streaming, Support::Supported)
     .with(
         Feature::Interrupt,
-        Support::Partial("Esc or Ctrl-C in the chat and the REPL; a headless run is stopped by ending the process"),
+        Support::Partial("Esc or Ctrl-C in the chat, Ctrl-C in the line REPL; a headless run is stopped by ending the process"),
     )
     .with(
         Feature::Steering,

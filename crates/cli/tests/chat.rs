@@ -403,3 +403,29 @@ async fn the_line_repl_streams_the_answer_as_it_arrives() {
     assert!(report.streamed);
     assert_eq!(String::from_utf8(text).unwrap(), "one two three\n");
 }
+
+#[tokio::test]
+async fn the_line_repl_prints_escape_sequences_as_inert_text() {
+    use starlings_cli::session::{run_turn, Terminal};
+    let rig =
+        Rig::new(|_| Reply::stream(0, &["safe \x1b[2J\x1b[H", "\x1b]0;title\x07 done"], 1)).await;
+    let mut text = Vec::new();
+    let mut out = Vec::new();
+    let mut progress = Vec::new();
+    let mut read_line = |_: &str| None;
+    {
+        let mut terminal = Terminal {
+            read_line: Some(&mut read_line),
+            out: &mut out,
+            progress: &mut progress,
+            interrupt: Arc::new(tokio::sync::Notify::new()),
+            events: None,
+            stream_text: Some(&mut text),
+        };
+        run_turn(&rig.hub, rig.agent, "go", TurnMode::Direct, &mut terminal)
+            .await
+            .unwrap();
+    }
+    let text = String::from_utf8(text).unwrap();
+    assert_eq!(text, "safe ␛[2J␛[H␛]0;title␇ done\n");
+}

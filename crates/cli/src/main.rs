@@ -29,6 +29,7 @@ use starlings_cli::providers::register_providers;
 use starlings_cli::session::{
     failure_event, output_format, run_turn, OutputFormat, Terminal, TurnReport,
 };
+use starlings_tui::chat::sanitize_lines as inert;
 use tokio::sync::Notify;
 
 mod flock_cmd;
@@ -236,8 +237,9 @@ async fn main() {
     for status in kernel.connect_mcp_servers().await {
         if let Some(error) = &status.last_error {
             eprintln!(
-                "starlings: MCP server '{}' unavailable: {error}",
-                status.name
+                "starlings: MCP server '{}' unavailable: {}",
+                inert(&status.name),
+                inert(error)
             );
         }
     }
@@ -266,7 +268,7 @@ async fn main() {
     )
     .await
     {
-        eprintln!("\x1b[90m{line}\x1b[0m");
+        eprintln!("\x1b[90m{}\x1b[0m", inert(&line));
     }
     // Desktop control likewise: the kernel only ever talks to the helper
     // process this launcher starts, and kills it to stop.
@@ -391,7 +393,7 @@ async fn main() {
                     // A peripheral use in progress is revoked first; the
                     // next Ctrl-C interrupts the turn.
                     match starlings_cli::peripheral::revoke_active(&kernel) {
-                        Some(text) => eprintln!("\n\x1b[33m{text}\x1b[0m"),
+                        Some(text) => eprintln!("\n\x1b[33m{}\x1b[0m", inert(&text)),
                         None => interrupt.notify_one(),
                     }
                 } else {
@@ -445,7 +447,7 @@ async fn main() {
             if report.outcome.stop_reason == StopReason::Failed {
                 eprintln!(
                     "\x1b[31magent: run failed: {}\x1b[0m",
-                    report.error.as_deref().unwrap_or("the turn failed")
+                    inert(report.error.as_deref().unwrap_or("the turn failed"))
                 );
             }
         } else {
@@ -455,7 +457,12 @@ async fn main() {
                     report.error.as_deref().unwrap_or("the turn failed")
                 ));
             }
-            print!("{}", report.headless_text());
+            // Text for a person is made inert; a pipe gets the answer as is.
+            if unsafe { libc::isatty(1) != 0 } {
+                print!("{}", inert(&report.headless_text()));
+            } else {
+                print!("{}", report.headless_text());
+            }
             io::stdout().flush().ok();
         }
         if report.outcome.stop_reason == StopReason::AwaitingApproval {
@@ -530,7 +537,7 @@ async fn main() {
                     Vec::new()
                 };
                 for line in now.iter().filter(|line| !shown.contains(*line)) {
-                    eprintln!("\x1b[33m{line}\x1b[0m");
+                    eprintln!("\x1b[33m{}\x1b[0m", inert(line));
                 }
                 shown = now;
             }
@@ -564,7 +571,7 @@ async fn main() {
                     continue;
                 };
                 for text in &outcome.lines {
-                    eprintln!("\x1b[90m{text}\x1b[0m");
+                    eprintln!("\x1b[90m{}\x1b[0m", inert(text));
                 }
                 match outcome.effect {
                     Effect::None => {}
@@ -575,7 +582,7 @@ async fn main() {
                             eprintln!(
                                 "\x1b[90m  {:>2}. {} — {} · {}{}\x1b[0m",
                                 index + 1,
-                                session.title.chars().take(70).collect::<String>(),
+                                inert(&session.title.chars().take(70).collect::<String>()),
                                 commands::when(&session.updated),
                                 session.thread,
                                 if session.current { " (current)" } else { "" }
@@ -588,8 +595,9 @@ async fn main() {
                             let first = text.lines().next().unwrap_or("");
                             let first: String = first.chars().take(100).collect();
                             eprintln!(
-                                "\x1b[90m  {} {first}\x1b[0m",
-                                if role == "user" { "›" } else { " " }
+                                "\x1b[90m  {} {}\x1b[0m",
+                                if role == "user" { "›" } else { " " },
+                                inert(&first)
                             );
                         }
                     }
@@ -614,7 +622,7 @@ async fn main() {
         in_turn.store(false, Ordering::SeqCst);
         match result {
             Ok(report) => print_turn(&report),
-            Err(e) => eprintln!("\x1b[31m  Error: {e}\x1b[0m\n"),
+            Err(e) => eprintln!("\x1b[31m  Error: {}\x1b[0m\n", inert(&e.to_string())),
         }
     }
     kernel.flush_telemetry().await;
@@ -628,7 +636,7 @@ fn print_turn(report: &TurnReport) {
         StopReason::Failed => {
             eprintln!(
                 "\x1b[31m  Error: {}\x1b[0m\n",
-                report.error.as_deref().unwrap_or("the turn failed")
+                inert(report.error.as_deref().unwrap_or("the turn failed"))
             );
             return;
         }
@@ -643,7 +651,7 @@ fn print_turn(report: &TurnReport) {
         _ => {}
     }
     if !report.streamed {
-        println!("\n\x1b[37m{}\x1b[0m", out.content.trim_end());
+        println!("\n\x1b[37m{}\x1b[0m", inert(out.content.trim_end()));
     }
     if out.usage.tool_calls > 0 {
         // No price is shown: the turn's usage carries tokens, and a figure
@@ -710,7 +718,7 @@ static JSON_OUTPUT: OnceLock<bool> = OnceLock::new();
 
 fn fail_with(thread: Option<kernel::AgentId>, code: i32, msg: impl std::fmt::Display) -> ! {
     tracing::error!("{msg}");
-    eprintln!("\x1b[31magent: {msg}\x1b[0m");
+    eprintln!("\x1b[31magent: {}\x1b[0m", inert(&msg.to_string()));
     if JSON_OUTPUT.get().copied().unwrap_or(false) {
         println!("{}", failure_event(thread, code, &msg.to_string()));
         io::stdout().flush().ok();

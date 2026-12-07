@@ -29,7 +29,9 @@ use crate::conversation::{
 };
 pub use editor::Editor;
 pub use ratatui::crossterm;
-pub use render::{Cursor, Frame, Markdown, Painter, Span, StyledLine, Theme, Tone};
+pub use render::{
+    sanitize, sanitize_lines, Cursor, Frame, Markdown, Painter, Span, StyledLine, Theme, Tone,
+};
 
 /// A key or a paste, as the chat sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]

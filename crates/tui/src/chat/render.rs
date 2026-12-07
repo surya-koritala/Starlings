@@ -5,9 +5,51 @@
 //! written once above the live area and then belong to the terminal's own
 //! scrollback, so a long answer costs the same per frame as a short one.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Text from a model, a tool, a file or a paste made inert for the
+/// terminal. Every character a terminal acts on (ESC and the rest of C0,
+/// DEL, C1) is replaced by a visible stand-in (`␛` for ESC, `\u{FFFD}` for
+/// C1), as are the bidirectional overrides that reorder what is shown, so no
+/// escape sequence in the text reaches the terminal. Tabs become spaces;
+/// line breaks become `␤` (the chat splits lines before it styles them).
+pub fn sanitize(text: &str) -> Cow<'_, str> {
+    inert(text, false)
+}
+
+/// [`sanitize`] keeping line breaks, for text printed line by line (the
+/// line REPL). A carriage return is dropped.
+pub fn sanitize_lines(text: &str) -> Cow<'_, str> {
+    inert(text, true)
+}
+
+fn inert(text: &str, keep_newlines: bool) -> Cow<'_, str> {
+    let acts = |character: char| {
+        (character.is_control() && !(keep_newlines && character == '\n'))
+            || matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    if !text.chars().any(acts) {
+        return Cow::Borrowed(text);
+    }
+    let mut clean = String::with_capacity(text.len() + 16);
+    for character in text.chars() {
+        match character {
+            '\n' if keep_newlines => clean.push('\n'),
+            '\r' if keep_newlines => {}
+            '\t' => clean.push_str("    "),
+            '\u{0}'..='\u{1f}' => {
+                clean.push(char::from_u32(0x2400 + character as u32).unwrap_or('\u{FFFD}'))
+            }
+            '\u{7f}' => clean.push('\u{2421}'),
+            character if acts(character) => clean.push('\u{FFFD}'),
+            character => clean.push(character),
+        }
+    }
+    Cow::Owned(clean)
+}
 
 /// What a piece of text is, for the theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,8 +95,15 @@ impl StyledLine {
         Self::new().push(text, tone)
     }
 
+    /// Append `text` in `tone`, made inert ([`sanitize`]): every span is
+    /// built here or in [`inline`], and painted through
+    /// [`Theme::write_line`], which scrubs again.
     pub fn push(mut self, text: impl Into<String>, tone: Tone) -> Self {
         let text = text.into();
+        let text = match sanitize(&text) {
+            Cow::Borrowed(_) => text,
+            Cow::Owned(clean) => clean,
+        };
         if !text.is_empty() {
             self.spans.push(Span { text, tone });
         }
@@ -161,7 +210,7 @@ pub fn inline(text: &str, base: Tone) -> Vec<Span> {
     let push = |spans: &mut Vec<Span>, text: &str, tone: Tone| {
         if !text.is_empty() {
             spans.push(Span {
-                text: text.to_string(),
+                text: sanitize(text).into_owned(),
                 tone,
             });
         }
@@ -325,11 +374,13 @@ impl Theme {
     /// Write `line` with its styles (no line break).
     pub fn write_line(&self, out: &mut impl Write, line: &StyledLine) -> io::Result<()> {
         for span in &line.spans {
+            // Spans are inert when built; this holds it for any built by hand.
+            let text = sanitize(&span.text);
             let sgr = self.sgr(span.tone);
             if sgr.is_empty() {
-                out.write_all(span.text.as_bytes())?;
+                out.write_all(text.as_bytes())?;
             } else {
-                write!(out, "\x1b[{sgr}m{}\x1b[0m", span.text)?;
+                write!(out, "\x1b[{sgr}m{text}\x1b[0m")?;
             }
         }
         Ok(())
@@ -696,6 +747,35 @@ mod tests {
         // Unbalanced markers are text.
         assert_eq!(inline("a `b", Tone::Plain).len(), 1);
         assert_eq!(inline("2 ** 3", Tone::Plain).len(), 1);
+    }
+
+    #[test]
+    fn control_characters_are_made_visible_and_inert() {
+        assert_eq!(sanitize("plain text"), "plain text");
+        assert!(matches!(sanitize("plain text"), Cow::Borrowed(_)));
+        assert_eq!(sanitize("\x1b[2J\x1b[H"), "␛[2J␛[H");
+        assert_eq!(sanitize("\x1b]0;title\x07"), "␛]0;title␇");
+        assert_eq!(sanitize("a\u{9b}b\u{7f}c"), "a\u{FFFD}b␡c");
+        assert_eq!(sanitize("left\u{202E}right"), "left\u{FFFD}right");
+        assert_eq!(sanitize("tab\there"), "tab    here");
+        assert_eq!(sanitize("two\nlines"), "two␊lines");
+        assert_eq!(sanitize_lines("one\r\ntwo\x1b[A\n"), "one\ntwo␛[A\n");
+        // Every span is inert, however it was built.
+        let line = StyledLine::plain("\x1b[31mred");
+        assert_eq!(line.text(), "␛[31mred");
+        assert!(inline("`\x1b[1m`", Tone::Plain)
+            .iter()
+            .all(|span| !span.text.contains('\x1b')));
+        let mut out = Vec::new();
+        let forged = StyledLine {
+            spans: vec![Span {
+                text: "\x1b]8;;http://x\x1b\\link".into(),
+                tone: Tone::Plain,
+            }],
+            hang: 0,
+        };
+        Theme::PLAIN.write_line(&mut out, &forged).unwrap();
+        assert!(!out.contains(&0x1b), "{:?}", String::from_utf8_lossy(&out));
     }
 
     #[test]

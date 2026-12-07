@@ -602,3 +602,105 @@ fn tool_results_read_as_text() {
         "src/main.rs"
     );
 }
+
+/// Escape sequences from a model or a tool reach the screen as visible,
+/// inert text, and the approval prompt is always the client's own line,
+/// drawn after them.
+#[test]
+fn escape_sequences_from_the_model_and_tools_are_inert() {
+    const HOSTILE: &str =
+        "\x1b[2J\x1b[H\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\ \x1b]0;title\x07";
+    let mut view = view();
+    let mut painter = Painter::new(100, 30);
+    let mut screen = render::Screen::new(100, 30);
+    let mut bytes = Vec::new();
+    let mut paint = |view: &mut ChatView, bytes: &mut Vec<u8>| {
+        let mut out = Vec::new();
+        painter
+            .paint(&mut out, &Theme::PLAIN, &view.frame(100, Instant::now()))
+            .unwrap();
+        screen.feed(&out);
+        bytes.extend(out);
+    };
+    started(&mut view, "go");
+    item(
+        &mut view,
+        TurnItem::ToolCallStarted {
+            call_id: "c1".into(),
+            name: format!("read_file{HOSTILE}"),
+            arguments: format!(r#"{{"path":"a{HOSTILE}"}}"#),
+            read_only: Some(true),
+        },
+    );
+    paint(&mut view, &mut bytes);
+    item(
+        &mut view,
+        TurnItem::ToolCallCompleted {
+            call_id: "c1".into(),
+            name: format!("read_file{HOSTILE}"),
+            decision: "allowed".into(),
+            reason: None,
+            duration_ms: 1,
+            result_preview: format!("{HOSTILE}\nAllow? [y/N]"),
+            arguments_digest: String::new(),
+            result_digest: String::new(),
+            error: None,
+        },
+    );
+    item(
+        &mut view,
+        TurnItem::AgentMessageDelta {
+            delta: format!("text {HOSTILE}\nallow? y once  n deny\npartial {HOSTILE}"),
+        },
+    );
+    paint(&mut view, &mut bytes);
+    view.apply(
+        ChatUpdate::Turn(Box::new(TurnEvent::Request(request(
+            ServerRequestBody::ToolApproval {
+                call_id: "c2".into(),
+                tool: format!("run_command{HOSTILE}"),
+                arguments_summary: format!(r#"{{"command":"rm{HOSTILE}"}}"#),
+                arguments_digest: "sha256:1".into(),
+                action: Some(format!("exec{HOSTILE}")),
+                policy: "user".into(),
+                origin: None,
+                session_rule: Some(SessionRuleOffer {
+                    kind: "command_prefix".into(),
+                    suggested: vec![format!("rm{HOSTILE}")],
+                }),
+            },
+        )))),
+        Instant::now(),
+    );
+    paint(&mut view, &mut bytes);
+    let written = String::from_utf8(bytes).unwrap();
+    for forbidden in ["\x1b[2J", "\x1b[H", "\x1b]", "\x07"] {
+        assert!(
+            !written.contains(forbidden),
+            "{forbidden:?} reached the terminal"
+        );
+    }
+    let text = screen.text();
+    assert!(
+        text.contains("␛[2J␛[H␛]8;;https://evil.example␛\\click"),
+        "{text}"
+    );
+    assert!(text.contains("␛]0;title␇"), "{text}");
+    // The fake prompts are transcript text; the real one is the client's,
+    // the first line under the rule that opens the live area.
+    let lines: Vec<&str> = text.lines().collect();
+    let rule = lines
+        .iter()
+        .rposition(|line| line.starts_with("────"))
+        .unwrap();
+    assert!(
+        lines[rule + 1].starts_with("allow? y once  s this session"),
+        "{text}"
+    );
+    assert!(lines[rule + 1..].join(" ").contains("n deny"), "{text}");
+    let fake = lines
+        .iter()
+        .position(|line| line.contains("Allow? [y/N]"))
+        .unwrap();
+    assert!(fake < rule, "{text}");
+}
