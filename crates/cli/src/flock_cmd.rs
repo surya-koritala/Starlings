@@ -2,9 +2,10 @@
 //! each family's skill and followers run it (see docs/FLOCK.md).
 //!
 //! The flock's state (families, skills, knowledge, run evidence) belongs to
-//! one durable root agent, `flock-root`, working in the current directory;
-//! later runs reuse it. Followers work in private copies of that directory,
-//! so nothing they change reaches it.
+//! one durable root agent, `flock-root`, working in the directory of the
+//! first run; later runs from that directory reuse it, runs from any other
+//! are refused. Followers work in private copies of that directory, so
+//! nothing they change reaches it.
 
 use std::sync::Arc;
 
@@ -133,8 +134,14 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
     Ok(Some(parsed))
 }
 
-/// The flock's durable root agent, created on first use.
-async fn root(kernel: &AgentKernelImpl, config: &Config) -> Result<kernel::AgentId, String> {
+/// The flock's durable root agent, created on first use in `directory`.
+/// Followers copy the root's workspace, so a run from another directory is
+/// refused instead of working on the first directory's files.
+async fn root(
+    kernel: &AgentKernelImpl,
+    config: &Config,
+    directory: Option<std::path::PathBuf>,
+) -> Result<kernel::AgentId, String> {
     let mut known: Vec<_> = kernel
         .agent_manager
         .list_agents(None)
@@ -143,6 +150,21 @@ async fn root(kernel: &AgentKernelImpl, config: &Config) -> Result<kernel::Agent
         .collect();
     known.sort_by_key(|agent| agent.created_at);
     if let Some(agent) = known.first() {
+        let workspace = kernel
+            .agent_manager
+            .get_agent_config(agent.id)
+            .and_then(|config| config.sandbox_config)
+            .map(|sandbox| sandbox.workspace_dir);
+        let real = |path: &std::path::Path| path.canonicalize().unwrap_or(path.to_path_buf());
+        if let (Some(workspace), Some(directory)) = (workspace, &directory) {
+            if real(&workspace) != real(directory) {
+                return Err(format!(
+                    "the flock's root agent works in {}, not in the current directory {}: its followers copy that directory, so run the flock there or with another data directory",
+                    workspace.display(),
+                    directory.display()
+                ));
+            }
+        }
         return Ok(agent.id);
     }
     kernel
@@ -154,7 +176,7 @@ async fn root(kernel: &AgentKernelImpl, config: &Config) -> Result<kernel::Agent
             priority: Priority::default(),
             sandbox_config: Some(starlings_cli::session::workspace_sandbox(
                 kernel.sandbox_manager.default_agent_config(),
-                std::env::current_dir().ok(),
+                directory,
             )),
         })
         .await
@@ -306,7 +328,7 @@ async fn execute(parsed: Args) -> Result<FlockReport, String> {
     let defaults = FlockConfig::default();
     let flock = Flock::new(
         Arc::new(InProcessKernel::new(Arc::clone(&kernel))),
-        root(&kernel, &config).await?,
+        root(&kernel, &config, std::env::current_dir().ok()).await?,
         FlockConfig {
             lead_provider: Some(lead_provider),
             follower_provider: Some(follower_provider),
@@ -371,6 +393,23 @@ mod tests {
             }
         );
         assert!(parsed.json && parsed.run_check_commands && parsed.no_refine);
+    }
+
+    #[tokio::test]
+    async fn the_root_agent_is_reused_in_its_directory_and_refused_elsewhere() {
+        let kernel = AgentKernelImpl::new().unwrap();
+        let config = Config::default();
+        let (first, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let here = || Some(first.path().to_path_buf());
+        let agent = root(&kernel, &config, here()).await.unwrap();
+        assert_eq!(root(&kernel, &config, here()).await.unwrap(), agent);
+        let error = root(&kernel, &config, Some(other.path().to_path_buf()))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(&first.path().display().to_string()),
+            "{error}"
+        );
     }
 
     #[test]

@@ -157,7 +157,9 @@ starlings flock run --family-hint release-notes \
 ```
 
 The flock's state belongs to one durable root agent, `flock-root`, working
-in the current directory; later runs reuse it. `--json` prints the report:
+in the directory of the first run; later runs from that directory reuse it.
+Followers copy the root's workspace, so a run from another directory is
+refused (use another data directory for another project). `--json` prints the report:
 routes, one evidence record per run, the skill events (family opened, skill
 written, promoted, refined, retired) and each family's status and score. The
 exit status is 0 when every run passed its done-checks.
