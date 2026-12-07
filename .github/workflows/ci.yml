@@ -264,6 +264,54 @@ jobs:
           credentials::tests::native_platform_store_round_trip
           --locked -- --ignored --exact
 
+  native-process-sandbox:
+    name: Native process sandbox escape tests (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            platform: macos
+            python: python3
+          - runner: macos-26-intel
+            platform: macos
+            python: python3
+          - runner: windows-latest
+            platform: windows
+            python: python
+    # GitHub's hosted macOS and Windows runners: the Seatbelt and
+    # AppContainer/Job Object backends are proven on the real operating
+    # system, with the backend required (no skip), and the report names the
+    # exact commit. The default workspace clippy runs on Linux only, so the
+    # platform code is linted here.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+          components: clippy
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Kernel warnings on this platform are errors
+        run: cargo clippy -p starlings-kernel --all-targets --locked -- -D warnings
+      - name: Escape, cleanup, and limit tests with the backend required
+        run: >-
+          ${{ matrix.python }} scripts/native_sandbox_qualification.py
+          --platform ${{ matrix.platform }}
+          --output target/qualification/${{ matrix.platform }}-process-sandbox.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: native-process-sandbox-${{ matrix.runner }}-${{ github.sha }}
+          path: target/qualification/${{ matrix.platform }}-process-sandbox.*
+          if-no-files-found: error
+          retention-days: 90
+
   frontend:
     name: Frontend build and vulnerability gate
     needs: changes
@@ -469,6 +517,7 @@ jobs:
       - quality
       - capability-governance
       - rust-platforms
+      - native-process-sandbox
       - desktop-platforms
       - frontend
       - rust-supply-chain
@@ -482,10 +531,11 @@ jobs:
           NEEDS_JSON: ${{ toJson(needs) }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
         run: |
-          # A documentation-only pull request may skip the desktop, frontend,
-          # coverage, memory and container gates, and nothing else.
+          # A documentation-only pull request may skip the native sandbox,
+          # desktop, frontend, coverage, memory and container gates, and
+          # nothing else.
           if [ "$DOCS_ONLY" = true ]; then
-            skippable='["desktop-platforms","frontend","coverage","memory-qualification","container-smoke"]'
+            skippable='["native-process-sandbox","desktop-platforms","frontend","coverage","memory-qualification","container-smoke"]'
           else
             skippable='[]'
           fi
