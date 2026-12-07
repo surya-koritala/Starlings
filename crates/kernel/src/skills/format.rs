@@ -530,6 +530,9 @@ pub enum SkillCheckKind {
     CommandSucceeds,
     /// A test command passes.
     TestsPass,
+    /// The final answer is not empty and cites workspace paths, each of
+    /// which exists and holds the value the answer quotes from it.
+    AnswerCites,
 }
 
 impl SkillCheckKind {
@@ -541,6 +544,7 @@ impl SkillCheckKind {
             Self::FileContains => "file_contains",
             Self::CommandSucceeds => "command_succeeds",
             Self::TestsPass => "tests_pass",
+            Self::AnswerCites => "answer_cites",
         }
     }
 
@@ -551,6 +555,7 @@ impl SkillCheckKind {
             Self::FileContains,
             Self::CommandSucceeds,
             Self::TestsPass,
+            Self::AnswerCites,
         ]
         .into_iter()
         .find(|kind| kind.label() == text)
@@ -607,6 +612,16 @@ impl SkillCheck {
         let fail = |what: &str| Err(invalid(format!("done-check `{id}`: {what}")));
         if !valid_check_id(id) {
             return fail("ids are 1-64 lowercase letters, digits, `-` and `_`");
+        }
+        if self.kind == SkillCheckKind::AnswerCites {
+            if self.path.is_some()
+                || self.pattern.is_some()
+                || self.command.is_some()
+                || !self.args.is_empty()
+            {
+                return fail("`answer_cites` takes no `path`, `pattern`, `command` or `args`");
+            }
+            return Ok(());
         }
         if self.kind.runs_command() {
             let command = self.command.as_deref().unwrap_or_default();

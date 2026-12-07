@@ -355,6 +355,11 @@ impl PhaseReply for DoneReply {
                     (false, false) => None,
                 },
                 CheckKind::StateAssertion => None,
+                CheckKind::AnswerCites => {
+                    return Err(format!(
+                        "{name} is an `answer_cites` check, which only flock skills use; write a `state_assertion` instead"
+                    ))
+                }
             };
             if let Some(missing) = missing {
                 return Err(format!(
@@ -2073,7 +2078,14 @@ impl Orchestrator {
             prompts::REPAIR_STEP,
             &[
                 ("step_id", &step_id),
-                ("role", role),
+                (
+                    "who",
+                    &crate::subagent::who_text(
+                        role,
+                        inline,
+                        "An independent verification of the finished work found that it does not meet the done-contract. Fix exactly what the failing checks show, and report back.",
+                    ),
+                ),
                 ("access", crate::subagent::access_text(false)),
                 ("brief", &brief),
                 ("plan", &plan.body()),
@@ -2264,6 +2276,7 @@ impl Orchestrator {
                 files_source,
                 commands_approved,
                 on_started: &on_started,
+                answer: None,
             };
             self.verifier.verify(&request).await
         };

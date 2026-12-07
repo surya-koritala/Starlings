@@ -2,9 +2,10 @@
 //! each family's skill and followers run it (see docs/FLOCK.md).
 //!
 //! The flock's state (families, skills, knowledge, run evidence) belongs to
-//! one durable root agent, `flock-root`, working in the current directory;
-//! later runs reuse it. Followers work in private copies of that directory,
-//! so nothing they change reaches it.
+//! one durable root agent, `flock-root`, working in the directory of the
+//! first run; later runs from that directory reuse it, runs from any other
+//! are refused. Followers work in private copies of that directory, so
+//! nothing they change reaches it.
 
 use std::sync::Arc;
 
@@ -38,6 +39,13 @@ OPTIONS:
   --follower-provider P      Provider of the followers (default: [provider])
   --follower-model M         Model the followers' provider serves
   --follower-base-url URL    Endpoint of the followers' provider
+  --run-check-commands       Let the verifier run the skill's command and test
+                             done-checks (also needs [orchestrator.verifier]
+                             allow_commands, and a sandbox that runs commands:
+                             [sandbox] isolation = \"process\" or
+                             [sandbox.contained_commands] approve)
+  --no-refine                Keep each skill's first version: no refinement
+                             or retirement from scores
   --json                     Print the report as JSON
   -h, --help                 Print this help
 
@@ -53,6 +61,8 @@ struct Args {
     passes: Option<u32>,
     lead: Role,
     follower: Role,
+    run_check_commands: bool,
+    no_refine: bool,
     json: bool,
 }
 
@@ -105,6 +115,8 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "--follower-provider" => parsed.follower.provider = Some(value()?),
             "--follower-model" => parsed.follower.model = Some(value()?),
             "--follower-base-url" => parsed.follower.base_url = Some(value()?),
+            "--run-check-commands" => parsed.run_check_commands = true,
+            "--no-refine" => parsed.no_refine = true,
             "--json" => parsed.json = true,
             "--help" | "-h" => return Ok(None),
             "--" => {
@@ -124,8 +136,14 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
     Ok(Some(parsed))
 }
 
-/// The flock's durable root agent, created on first use.
-async fn root(kernel: &AgentKernelImpl, config: &Config) -> Result<kernel::AgentId, String> {
+/// The flock's durable root agent, created on first use in `directory`.
+/// Followers copy the root's workspace, so a run from another directory is
+/// refused instead of working on the first directory's files.
+async fn root(
+    kernel: &AgentKernelImpl,
+    config: &Config,
+    directory: Option<std::path::PathBuf>,
+) -> Result<kernel::AgentId, String> {
     let mut known: Vec<_> = kernel
         .agent_manager
         .list_agents(None)
@@ -134,6 +152,21 @@ async fn root(kernel: &AgentKernelImpl, config: &Config) -> Result<kernel::Agent
         .collect();
     known.sort_by_key(|agent| agent.created_at);
     if let Some(agent) = known.first() {
+        let workspace = kernel
+            .agent_manager
+            .get_agent_config(agent.id)
+            .and_then(|config| config.sandbox_config)
+            .map(|sandbox| sandbox.workspace_dir);
+        let real = |path: &std::path::Path| path.canonicalize().unwrap_or(path.to_path_buf());
+        if let (Some(workspace), Some(directory)) = (workspace, &directory) {
+            if real(&workspace) != real(directory) {
+                return Err(format!(
+                    "the flock's root agent works in {}, not in the current directory {}: its followers copy that directory, so run the flock there or with another data directory",
+                    workspace.display(),
+                    directory.display()
+                ));
+            }
+        }
         return Ok(agent.id);
     }
     kernel
@@ -145,7 +178,7 @@ async fn root(kernel: &AgentKernelImpl, config: &Config) -> Result<kernel::Agent
             priority: Priority::default(),
             sandbox_config: Some(starlings_cli::session::workspace_sandbox(
                 kernel.sandbox_manager.default_agent_config(),
-                std::env::current_dir().ok(),
+                directory,
             )),
         })
         .await
@@ -297,12 +330,14 @@ async fn execute(parsed: Args) -> Result<FlockReport, String> {
     let defaults = FlockConfig::default();
     let flock = Flock::new(
         Arc::new(InProcessKernel::new(Arc::clone(&kernel))),
-        root(&kernel, &config).await?,
+        root(&kernel, &config, std::env::current_dir().ok()).await?,
         FlockConfig {
             lead_provider: Some(lead_provider),
             follower_provider: Some(follower_provider),
             required_passes: parsed.passes.unwrap_or(defaults.required_passes),
             max_parallel: parsed.followers.unwrap_or(defaults.max_parallel),
+            run_check_commands: parsed.run_check_commands,
+            refine: !parsed.no_refine,
             harness,
             ..defaults
         },
@@ -342,7 +377,7 @@ mod tests {
     #[test]
     fn run_arguments_parse() {
         let parsed = parse(&argv(
-            "flock run --family-hint notes --followers 3 --passes 2 --lead-provider anthropic --lead-model m1 --follower-provider openai-compatible --follower-base-url http://gpu:8000/v1 --follower-model qwen --json first -- --second",
+            "flock run --family-hint notes --followers 3 --passes 2 --lead-provider anthropic --lead-model m1 --follower-provider openai-compatible --follower-base-url http://gpu:8000/v1 --follower-model qwen --run-check-commands --no-refine --json first -- --second",
         ))
         .unwrap()
         .unwrap();
@@ -359,7 +394,24 @@ mod tests {
                 base_url: Some("http://gpu:8000/v1".into()),
             }
         );
-        assert!(parsed.json);
+        assert!(parsed.json && parsed.run_check_commands && parsed.no_refine);
+    }
+
+    #[tokio::test]
+    async fn the_root_agent_is_reused_in_its_directory_and_refused_elsewhere() {
+        let kernel = AgentKernelImpl::new().unwrap();
+        let config = Config::default();
+        let (first, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let here = || Some(first.path().to_path_buf());
+        let agent = root(&kernel, &config, here()).await.unwrap();
+        assert_eq!(root(&kernel, &config, here()).await.unwrap(), agent);
+        let error = root(&kernel, &config, Some(other.path().to_path_buf()))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(&first.path().display().to_string()),
+            "{error}"
+        );
     }
 
     #[test]

@@ -295,8 +295,11 @@ async fn a_runaway_field_is_sent_back() {
 
 #[tokio::test]
 async fn the_plan_prompt_lists_only_tools_the_agent_is_offered() {
-    let rig =
-        Rig::new(|call| main_phase(call, "full", steps()).unwrap_or_else(|| step_done("ok"))).await;
+    // Commands are offered only where the sandbox can run them.
+    let rig = Rig::with_isolation(kernel::IsolationLevel::Process, |call| {
+        main_phase(call, "full", steps()).unwrap_or_else(|| step_done("ok"))
+    })
+    .await;
     let (mut orchestrator, _events) = rig.orchestrator(HarnessConfig::default()).await;
     orchestrator.handle_request("add a note").await.unwrap();
     let prompt = rig.recorder.prompt_for("plan").unwrap();

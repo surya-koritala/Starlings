@@ -91,7 +91,7 @@ runs_scripts = true
 | `capabilities` | capabilities those tools need; shown to the user, never granted |
 | `network_hosts` | hosts the procedure talks to; shown to the user |
 | `runs_scripts` | whether the bundled scripts are meant to be run |
-| `done_checks` | checks, by id, that say when a run of the procedure is done: `file_exists`, `file_absent`, `file_contains`, `command_succeeds`, `tests_pass` (see [FLOCK.md](FLOCK.md#done-checks)) |
+| `done_checks` | checks, by id, that say when a run of the procedure is done: `file_exists`, `file_absent`, `file_contains`, `command_succeeds`, `tests_pass`, `answer_cites` (see [FLOCK.md](FLOCK.md#done-checks)) |
 
 A skill with no declaration is **instructions-only**: it declares no tools and
 no scripts. `allowed-tools` alone is not a declaration. When a skill has both,

@@ -605,6 +605,19 @@ async fn skill_restriction_is_ordered_like_run_mode_and_never_grants() {
 
     // A declared tool still needs its approval.
     assert!(gate.restrict_to_skill_tools(owner, "deleter", ["delete_file"]));
+    // Inspecting the repository and keeping the agent's own plan change no
+    // state, so a restricted turn may still use them.
+    for (tool, arguments) in [
+        ("git_status", json!({"directory": "."})),
+        ("git_diff", json!({})),
+        (
+            "todo_write",
+            json!({"items": [{"id": "1", "text": "look", "status": "pending"}]}),
+        ),
+    ] {
+        let result = gated(&rig.kernel, owner, tool, arguments).await;
+        assert!(result.is_ok(), "{tool}: {result:?}");
+    }
     let result = gated(&rig.kernel, owner, "delete_file", delete.clone()).await;
     assert!(
         matches!(denial(&result), Some(GateDenial::ApprovalRequired { .. })),

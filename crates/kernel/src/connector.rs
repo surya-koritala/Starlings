@@ -2631,20 +2631,20 @@ impl AgentConnectorImpl {
                             if result.is_ok() {
                                 sink.finish().await;
                             }
-                            if result.is_err()
-                                && sink.has_emitted()
-                                && !matches!(
-                                    result,
-                                    Err(ConnectorError::Cancelled(_)
-                                        | ConnectorError::ContentFiltered(_))
-                                )
-                            {
-                                Err(ConnectorError::PartialStream(
-                                    "provider failed after publishing output; retry and failover were suppressed"
-                                        .into(),
-                                ))
-                            } else {
-                                result
+                            match result {
+                                Err(error)
+                                    if sink.has_emitted()
+                                        && !matches!(
+                                            error,
+                                            ConnectorError::Cancelled(_)
+                                                | ConnectorError::ContentFiltered(_)
+                                        ) =>
+                                {
+                                    Err(ConnectorError::PartialStream(format!(
+                                        "provider failed after publishing output ({error}); retry and failover were suppressed"
+                                    )))
+                                }
+                                result => result,
                             }
                         } else {
                             session
@@ -4269,7 +4269,11 @@ mod tests {
             .await
             .expect_err("visible partial output must stop replay");
 
-        assert!(matches!(error, ConnectorError::PartialStream(_)));
+        // The cause stays in the message.
+        assert!(
+            matches!(&error, ConnectorError::PartialStream(text) if text.contains("transport failed after a visible delta")),
+            "{error}"
+        );
         assert_eq!(
             received.recv().await,
             Some(ProviderStreamEvent::TextDelta("partial".into()))

@@ -1982,7 +1982,6 @@ async fn live_path_research_mode_admits_only_read_only_tools() {
         "git_commit",
         "memory_store",
         "kv_put",
-        "todo_write",
         "send_agent_message",
         "delegate_task",
     ] {

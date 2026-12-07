@@ -6,6 +6,7 @@
 //! `AgentKernelImpl` using only the kernel's public API. A wire- or SDK-backed
 //! implementation can be added without touching the orchestrator.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -552,15 +553,19 @@ pub trait KernelPort: Send + Sync {
         let _ = (agent, name);
         Err(PortError::new("this kernel port cannot load skills"))
     }
-    /// Paths sub-agent `child` changed in its private workspace. Call it
-    /// before the child is retired.
+    /// What sub-agent `child` changed in its private workspace: every
+    /// changed file and an `apply_patch` envelope. Call it before the child
+    /// is retired.
     async fn workspace_changes(
         &self,
         parent: AgentId,
         child: AgentId,
-    ) -> Result<Vec<String>, PortError> {
+    ) -> Result<kernel::overlay::WorkspaceChanges, PortError> {
         let _ = (parent, child);
-        Ok(Vec::new())
+        Ok(kernel::overlay::WorkspaceChanges {
+            files: Vec::new(),
+            patch: None,
+        })
     }
     /// Sign a verification record for `agent`'s run with the installation
     /// receipt key.
@@ -580,6 +585,48 @@ pub trait KernelPort: Send + Sync {
 #[derive(Clone)]
 pub struct InProcessKernel {
     kernel: Arc<AgentKernelImpl>,
+    /// Usage of every turn made through this port (shared by its clones).
+    usage: Arc<std::sync::Mutex<UsageMeter>>,
+}
+
+/// Sums turn usage. A resumed turn reports its usage from the start of the
+/// turn, so the part reported when it paused is taken off.
+#[derive(Default)]
+struct UsageMeter {
+    total: kernel::conversation::TurnUsage,
+    paused: HashMap<AgentId, kernel::conversation::TurnUsage>,
+}
+
+impl UsageMeter {
+    fn record(
+        &mut self,
+        agent: AgentId,
+        turn: kernel::conversation::TurnUsage,
+        resumed: bool,
+        paused: bool,
+    ) {
+        let before = self.paused.remove(&agent).filter(|_| resumed);
+        let before = before.unwrap_or_default();
+        let total = &mut self.total;
+        total.input_tokens = total
+            .input_tokens
+            .saturating_add(turn.input_tokens.saturating_sub(before.input_tokens));
+        total.output_tokens = total
+            .output_tokens
+            .saturating_add(turn.output_tokens.saturating_sub(before.output_tokens));
+        total.total_tokens = total
+            .total_tokens
+            .saturating_add(turn.total_tokens.saturating_sub(before.total_tokens));
+        total.llm_requests = total
+            .llm_requests
+            .saturating_add(turn.llm_requests.saturating_sub(before.llm_requests));
+        total.tool_calls = total
+            .tool_calls
+            .saturating_add(turn.tool_calls.saturating_sub(before.tool_calls));
+        if paused {
+            self.paused.insert(agent, turn);
+        }
+    }
 }
 
 impl InProcessKernel {
@@ -613,7 +660,19 @@ impl InProcessKernel {
 
     /// Wrap an in-process kernel.
     pub fn new(kernel: Arc<AgentKernelImpl>) -> Self {
-        Self { kernel }
+        Self {
+            kernel,
+            usage: Default::default(),
+        }
+    }
+
+    /// Usage of every turn made through this port so far: each agent's
+    /// prompt and completion tokens, model requests and tool calls.
+    pub fn usage(&self) -> kernel::conversation::TurnUsage {
+        self.usage
+            .lock()
+            .map(|meter| meter.total)
+            .unwrap_or_default()
     }
 
     /// The wrapped kernel.
@@ -686,6 +745,15 @@ impl InProcessKernel {
                 approval,
             }
         });
+        if let Ok(mut meter) = self.usage.lock() {
+            // Answers resume a paused turn and carry no request id.
+            meter.record(
+                agent,
+                kernel::conversation::TurnUsage::from_output(&output),
+                request_id.is_empty(),
+                pending.is_some(),
+            );
+        }
         Ok(TurnOutcome {
             content: output.content,
             tool_calls: output.tool_calls_made,
@@ -1045,13 +1113,11 @@ impl KernelPort for InProcessKernel {
         &self,
         parent: AgentId,
         child: AgentId,
-    ) -> Result<Vec<String>, PortError> {
-        let changes = self
-            .kernel
+    ) -> Result<kernel::overlay::WorkspaceChanges, PortError> {
+        self.kernel
             .subagent_workspace_changes(parent, child)
             .await
-            .map_err(PortError::from_display)?;
-        Ok(changes.files.into_iter().map(|file| file.path).collect())
+            .map_err(PortError::from_display)
     }
 
     async fn answer(
@@ -1281,5 +1347,41 @@ impl KernelPort for InProcessKernel {
     async fn retire(&self, agent: AgentId) {
         self.kernel.set_supervised(agent, false);
         let _ = self.kernel.kill_agent(agent).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel::conversation::TurnUsage;
+
+    fn usage(input: u32, output: u32) -> TurnUsage {
+        TurnUsage {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: input + output,
+            llm_requests: 1,
+            tool_calls: 0,
+        }
+    }
+
+    #[test]
+    fn a_resumed_turn_is_counted_once() {
+        let (agent, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut meter = UsageMeter::default();
+        meter.record(agent, usage(10, 2), false, true);
+        meter.record(other, usage(5, 1), false, false);
+        // The resumed turn reports 10 + 30 prompt tokens and 2 + 4 output.
+        meter.record(agent, usage(40, 6), true, false);
+        assert_eq!(
+            (meter.total.input_tokens, meter.total.output_tokens),
+            (45, 7)
+        );
+        assert_eq!(meter.total.total_tokens, 52);
+        assert!(meter.paused.is_empty());
+        // A fresh turn after a pause that was never resumed counts in full.
+        meter.record(other, usage(3, 3), false, true);
+        meter.record(other, usage(4, 4), false, false);
+        assert_eq!(meter.total.input_tokens, 52);
     }
 }

@@ -391,3 +391,29 @@ async fn ollama_malformed_string_arguments_are_flagged_not_fatal() {
     assert_eq!(malformed.raw, "{\"path\":");
     assert!(malformed.error.starts_with("invalid JSON"));
 }
+
+#[tokio::test]
+async fn ollama_reply_with_more_than_64_calls_is_delivered_not_failed() {
+    let server = MockServer::start().await;
+    let limit = 16 * kernel::execution::MAX_TOOL_CALLS_PER_REPLY;
+    let calls: Vec<Value> = (0..limit + 5)
+        .map(|index| json!({"function": {"index": index, "name": "read", "arguments": {"path": format!("f{index}")}}}))
+        .collect();
+    let body = [
+        line(json!({"message": {"tool_calls": calls}, "done": false})),
+        line(json!({"message": {"content": ""}, "done": true, "eval_count": 2})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let adapter = LocalLlmAdapter::new(server.uri(), "fixture".into());
+    let (response, _deltas) = collect(&adapter, &[tool()]).await.unwrap();
+    // Every call up to the bound reaches the executor, which runs the first
+    // MAX_TOOL_CALLS_PER_REPLY and answers the rest; past the bound they drop.
+    assert_eq!(response.tool_calls.len(), limit);
+    assert_eq!(response.tool_calls[70].arguments, json!({"path": "f70"}));
+}

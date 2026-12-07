@@ -13,12 +13,31 @@ use crate::port::{AgentId, ChildSpec, TurnOutcome};
 use crate::prompts;
 use crate::state::{CheckResult, EvidenceKind};
 use crate::structured::parse_reply;
-use crate::verify::{IndependentVerifier, Verifier, VerifyRequest};
+use crate::verify::{Answer, Citation, IndependentVerifier, Verifier, VerifyRequest};
 
 #[derive(Deserialize)]
 struct FollowReply {
     #[serde(default)]
     deviations: Vec<serde_json::Value>,
+    #[serde(default)]
+    answer: String,
+    #[serde(default)]
+    sources: Vec<serde_json::Value>,
+}
+
+/// A cited path, written alone or as `{path, quote}`.
+fn citation(value: &serde_json::Value) -> Option<Citation> {
+    let (path, quote) = match value {
+        serde_json::Value::String(path) => (path.as_str(), None),
+        other => (
+            other.get("path")?.as_str()?,
+            other.get("quote").and_then(|quote| quote.as_str()),
+        ),
+    };
+    (!path.trim().is_empty()).then(|| Citation {
+        path: path.trim().to_string(),
+        quote: quote.map(str::to_string),
+    })
 }
 
 /// The skill's done-checks as a done-contract for the verifier.
@@ -36,7 +55,9 @@ pub(super) fn contract(skill: &SkillRecord) -> DoneContract {
                         .clone()
                         .or(check.command.clone())
                         .unwrap_or_default()
-                ),
+                )
+                .trim_end()
+                .to_string(),
                 verify: "run by the verifier".into(),
                 kind: match check.kind {
                     SkillCheckKind::FileExists => CheckKind::FileExists,
@@ -44,6 +65,7 @@ pub(super) fn contract(skill: &SkillRecord) -> DoneContract {
                     SkillCheckKind::FileContains => CheckKind::FileContains,
                     SkillCheckKind::CommandSucceeds => CheckKind::CommandSucceeds,
                     SkillCheckKind::TestsPass => CheckKind::TestsPass,
+                    SkillCheckKind::AnswerCites => CheckKind::AnswerCites,
                 },
                 manual: false,
                 command: check.command,
@@ -179,6 +201,8 @@ impl Flock {
             denials: Vec::new(),
             deviations: Vec::new(),
             files_changed: Vec::new(),
+            changes: None,
+            answer: String::new(),
             receipt_ids: Vec::new(),
             record_id: None,
             error: None,
@@ -262,8 +286,10 @@ impl Flock {
             ],
         );
         let turns: Vec<TurnOutcome> = self.drive(follower, &page).await.map_err(text)?;
+        // An answered question resumes the same turn, and every outcome counts
+        // the turn's tokens so far: the last one holds them all.
+        evidence.tokens = turns.last().map_or(0, |turn| turn.tokens);
         for turn in &turns {
-            evidence.tokens = evidence.tokens.saturating_add(turn.tokens);
             evidence.tool_calls += turn.tool_events.len();
             for event in &turn.tool_events {
                 match &event.denial {
@@ -285,25 +311,35 @@ impl Flock {
             }
         }
         let last = turns.last().map(|turn| turn.content.as_str()).unwrap_or("");
+        evidence.answer = last.trim().to_string();
+        let mut sources = Vec::new();
         match parse_reply::<FollowReply>(last) {
             Ok(reply) => {
+                sources = reply.sources.iter().filter_map(citation).collect();
                 evidence.deviations = reply
                     .deviations
                     .iter()
                     .map(deviation_text)
                     .filter(|d| !d.is_empty())
-                    .collect()
+                    .collect();
+                if !reply.answer.trim().is_empty() {
+                    evidence.answer = reply.answer.trim().to_string();
+                }
             }
             Err(error) => evidence
                 .deviations
                 .push(format!("the follower's report could not be read: {error}")),
         }
-        evidence.files_changed = port
-            .workspace_changes(self.root, follower)
-            .await
-            .unwrap_or_default();
+        if let Ok(changes) = port.workspace_changes(self.root, follower).await {
+            evidence.files_changed = changes.files.iter().map(|file| file.path.clone()).collect();
+            evidence.changes = (!changes.is_empty()).then_some(changes);
+        }
 
         let commands_approved = port.plan_approved(follower, 1, &plan_digest);
+        let answer = Answer {
+            text: evidence.answer.clone(),
+            sources,
+        };
         let request = VerifyRequest {
             port: &self.port,
             parent: follower,
@@ -317,6 +353,7 @@ impl Flock {
             files_source: "workspace",
             commands_approved,
             on_started: &|_: AgentId| {},
+            answer: Some(&answer),
         };
         let run = IndependentVerifier.verify(&request).await;
         evidence.checks = run

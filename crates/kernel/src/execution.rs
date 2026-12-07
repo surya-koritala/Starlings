@@ -27,6 +27,10 @@ pub const DEFAULT_MAX_STEPS: u32 = 10;
 /// [`AgentExecutor::set_max_malformed_tool_calls`].
 pub const DEFAULT_MAX_MALFORMED_TOOL_CALLS: u32 = 3;
 
+/// Tool calls run from one model reply. Calls past it are answered with a
+/// tool error the model sees, and the turn goes on.
+pub const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
+
 /// Characters of a tool result carried in [`StreamEvent::ToolCallResult`] for
 /// display. The digest in the accompanying receipt covers the full result.
 const TOOL_RESULT_PREVIEW_CHARS: usize = 200;
@@ -2519,13 +2523,23 @@ impl AgentExecutor {
     /// limit, and the wall-clock budget. A budget stop gives every remaining
     /// call an explicit "not executed" result so none can be mistaken for
     /// unfinished checkpoint work. A malformed call is answered with an
-    /// explanatory tool result and never reaches the gate.
+    /// explanatory tool result and never reaches the gate. Calls past
+    /// [`MAX_TOOL_CALLS_PER_REPLY`] are answered with a tool error.
     async fn run_tool_batch(
         &mut self,
         tool_calls: &[crate::connector::ToolCall],
         turn: &mut TurnState,
     ) -> Result<BatchOutcome, KernelError> {
         for (index, tool_call) in tool_calls.iter().enumerate() {
+            if index == MAX_TOOL_CALLS_PER_REPLY {
+                self.skip_tool_calls(
+                    &tool_calls[index..],
+                    &format!(
+                        "one reply may make at most {MAX_TOOL_CALLS_PER_REPLY} tool calls; make this call again in a later reply if it is still needed"
+                    ),
+                );
+                break;
+            }
             // Pause boundary: between tool iterations. The assistant turn is
             // already committed to `messages`; the as-yet-unexecuted call is
             // re-issued on resume (its result simply isn't in `messages`
@@ -3113,12 +3127,22 @@ impl AgentExecutor {
                         let Some(limiter) = self.rate_limiter.clone() else {
                             return Err(error.into());
                         };
-                        tokio::select! {
-                            biased;
-                            _ = self.cancel_token.cancelled() => {
-                                return Err(crate::rate_limit::RateLimitError::Cancelled.into());
+                        // The wait is bounded by `quota_wait`; report the turn
+                        // as alive meanwhile, or the kernel watchdog takes it
+                        // for a hung turn and stops the agent.
+                        let wait = limiter.sleep_until(retry_at_unix_ms);
+                        tokio::pin!(wait);
+                        let mut heartbeat = tokio::time::interval(self.provider_wait_heartbeat);
+                        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = self.cancel_token.cancelled() => {
+                                    return Err(crate::rate_limit::RateLimitError::Cancelled.into());
+                                }
+                                _ = &mut wait => break,
+                                _ = heartbeat.tick() => self.note_activity(),
                             }
-                            _ = limiter.sleep_until(retry_at_unix_ms) => {}
                         }
                         continue;
                     }
@@ -3862,10 +3886,7 @@ impl AgentExecutor {
             && prepared_tool.request.operation == "skill_load";
         let network_tool =
             prepared_tool.request.resource_type == crate::resources::ResourceType::Network;
-        let approval_source = prepared_tool
-            .approval_rule
-            .as_ref()
-            .map(|rule| format!("{}{rule}", crate::syscall_gate::SESSION_RULE_SOURCE_PREFIX));
+        let approval_source = prepared_tool.approval_source.clone();
         let response = crate::file_checkpoints::with_step_scope(
             scope.clone(),
             self.resource_broker.execute(prepared_tool.request),
@@ -6538,8 +6559,15 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         // A turn that may wait two minutes says it is waiting, sleeps on the
-        // quota clock, and sends the request when the window reopens.
+        // quota clock, and sends the request when the window reopens. It
+        // reports itself alive while it sleeps, so the watchdog leaves it.
         executor.set_quota_wait(Some(std::time::Duration::from_secs(120)));
+        executor.provider_wait_heartbeat = std::time::Duration::from_millis(5);
+        let beats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = beats.clone();
+        executor.set_activity_hook(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
         executor.event_tx = Some(event_tx);
         let reopen = {
@@ -6555,8 +6583,8 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
                 };
                 assert!(reason.contains("quota exhausted"), "{reason}");
                 assert_eq!(retry_at_unix_ms, 60_000);
-                // Let the executor reach its sleep, then open the window.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                // Let the executor sleep a while, then open the window.
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                 clock.set(retry_at_unix_ms);
             })
         };
@@ -6569,6 +6597,10 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
         assert!(response.is_ok(), "{:?}", response.err());
         reopen.await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            beats.load(Ordering::SeqCst) >= 4,
+            "the wait must report the turn as alive"
+        );
 
         // Cancelling the turn ends a wait in progress.
         clock.set(120_000);
@@ -7747,6 +7779,35 @@ content: "This is a very long response that exceeds one hundred characters in le
             failure.contains("Permission denied") || failure.contains("sandbox refused"),
             "{failure}"
         );
+    }
+
+    #[tokio::test]
+    async fn calls_past_the_per_reply_limit_are_answered_and_the_turn_goes_on() {
+        let ids: Vec<String> = (0..MAX_TOOL_CALLS_PER_REPLY + 6)
+            .map(|index| format!("call-{index}"))
+            .collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (session, seen) =
+            RecordingSession::new(vec![tool_response(&ids), content_response("finished")]);
+        let mut executor = recording_executor(session);
+
+        let output = executor.run("read many files").await.unwrap();
+
+        assert_eq!(output.content, "finished");
+        assert_eq!(output.tool_calls_made, MAX_TOOL_CALLS_PER_REPLY);
+        let seen = seen.lock().unwrap();
+        let answered: Vec<&StandardMessage> = seen[1]
+            .0
+            .iter()
+            .filter(|message| message.role == "tool")
+            .collect();
+        assert_eq!(answered.len(), ids.len(), "every call has a result");
+        let excess = answered
+            .iter()
+            .filter(|message| message.content.contains("at most 64 tool calls"))
+            .count();
+        assert_eq!(excess, 6);
+        assert!(executor.pending_tool_calls().is_empty());
     }
 
     #[tokio::test]

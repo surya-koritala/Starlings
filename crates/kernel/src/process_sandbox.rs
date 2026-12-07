@@ -85,6 +85,23 @@ pub struct EscalationPolicy {
     pub network_hosts: Vec<String>,
 }
 
+/// Operator policy (`[sandbox.contained_commands]`): a command that runs
+/// contained needs no person. A command is contained when it runs under
+/// process or container isolation, with no network (an empty allow list and
+/// no escalation), in a private workspace (a managed workspace, a
+/// sub-agent's private copy or a verifier's copy) or in one of `workspaces`.
+/// Every other command still needs its approval, and every other stage of
+/// the gate and the cgroup limits apply to all of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContainedCommands {
+    /// Approve contained commands without a person. Off by default.
+    pub approve: bool,
+    /// Workspaces the operator names (with everything below them) where a
+    /// contained command needs no person either.
+    pub workspaces: Vec<PathBuf>,
+}
+
 /// Operator settings for the native process sandbox (`[sandbox]` in the
 /// configuration file).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +132,10 @@ pub struct ProcessSandboxSettings {
     pub supervisor_path: Option<PathBuf>,
     /// Escalations granted without approval.
     pub escalation: EscalationPolicy,
+    /// Commands that need no person because they run contained. When on,
+    /// agents created from the default sandbox use process isolation even
+    /// where `isolation` is `filesystem`.
+    pub contained_commands: ContainedCommands,
     /// Directory that holds managed agent workspaces. Unset means
     /// `<data_dir>/workspaces`, so workspaces live on the same durable volume
     /// as the database and are re-attached after a restart.

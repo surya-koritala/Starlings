@@ -105,6 +105,8 @@ struct ThreadMeta {
 struct OrchestratorSlot {
     orchestrator: Orchestrator,
     events: mpsc::UnboundedReceiver<OrchestratorEvent>,
+    /// The orchestrator's port, which meters every agent turn it makes.
+    port: Arc<InProcessKernel>,
 }
 
 struct ThreadState {
@@ -1611,7 +1613,7 @@ impl TurnDriver {
         }
     }
 
-    fn map_orchestrator_event(&self, event: OrchestratorEvent, usage: &mut TurnUsage) {
+    fn map_orchestrator_event(&self, event: OrchestratorEvent) {
         let item = match event {
             OrchestratorEvent::ModeChosen { mode, reason } => TurnItem::ModeChosen {
                 mode: mode.to_string(),
@@ -1649,20 +1651,14 @@ impl TurnDriver {
                 agent_id: agent.to_string(),
                 read_only,
             },
-            OrchestratorEvent::SubagentFinished { result } => {
-                usage.total_tokens = usage.total_tokens.saturating_add(result.tokens);
-                usage.tool_calls = usage
-                    .tool_calls
-                    .saturating_add(u32::try_from(result.tool_calls).unwrap_or(u32::MAX));
-                TurnItem::SubagentFinished {
-                    step_id: result.step_id,
-                    role: result.role,
-                    status: tag(&result.status),
-                    summary: result.summary,
-                    tool_calls: result.tool_calls as u64,
-                    tokens: u64::from(result.tokens),
-                }
-            }
+            OrchestratorEvent::SubagentFinished { result } => TurnItem::SubagentFinished {
+                step_id: result.step_id,
+                role: result.role,
+                status: tag(&result.status),
+                summary: result.summary,
+                tool_calls: result.tool_calls as u64,
+                tokens: u64::from(result.tokens),
+            },
             OrchestratorEvent::ToolDenied {
                 agent,
                 tool,
@@ -1722,15 +1718,20 @@ impl TurnDriver {
         let mut slot = self.state.orchestrator.lock().await;
         if slot.is_none() {
             let (sender, events) = mpsc::unbounded_channel();
-            let port: Arc<dyn KernelPort> =
-                Arc::new(InProcessKernel::new(Arc::clone(&self.kernel)));
-            match Orchestrator::attach(port, self.thread, config.harness.clone(), Some(sender))
-                .await
+            let port = Arc::new(InProcessKernel::new(Arc::clone(&self.kernel)));
+            match Orchestrator::attach(
+                Arc::clone(&port) as Arc<dyn KernelPort>,
+                self.thread,
+                config.harness.clone(),
+                Some(sender),
+            )
+            .await
             {
                 Ok(orchestrator) => {
                     *slot = Some(OrchestratorSlot {
                         orchestrator,
                         events,
+                        port,
                     })
                 }
                 Err(error) => return self.fail(kernel_error(error)),
@@ -1739,6 +1740,7 @@ impl TurnDriver {
         let Some(OrchestratorSlot {
             orchestrator,
             events,
+            port,
         }) = slot.as_mut()
         else {
             return;
@@ -1771,7 +1773,9 @@ impl TurnDriver {
                 mode: forced,
             }
         };
-        let mut usage = TurnUsage::default();
+        // Every agent the run drives (the thread's own, sub-agents and
+        // verifiers) is metered by the port.
+        let start = port.usage();
         loop {
             let outcome = {
                 let handle = orchestrator.handle(command);
@@ -1779,17 +1783,16 @@ impl TurnDriver {
                 loop {
                     tokio::select! {
                         biased;
-                        Some(event) = events.recv() => {
-                            self.map_orchestrator_event(event, &mut usage)
-                        }
+                        Some(event) = events.recv() => self.map_orchestrator_event(event),
                         outcome = &mut handle => break Some(outcome),
                         _ = self.turn.interrupt.cancelled() => break None,
                     }
                 }
             };
             while let Ok(event) = events.try_recv() {
-                self.map_orchestrator_event(event, &mut usage);
+                self.map_orchestrator_event(event);
             }
+            let usage = usage_since(&start, &port.usage());
             let outcome = match outcome {
                 // Dropping the command leaves the run saved at its last
                 // phase; an empty-input turn resumes it.
@@ -1901,6 +1904,17 @@ impl TurnDriver {
 /// The `tool_approval` request for one paused call of `agent`: the thread's
 /// own agent in a direct turn (`origin` is `None`), or a sub-agent of an
 /// orchestrated run.
+/// What was used between two readings of a metered port.
+fn usage_since(start: &TurnUsage, now: &TurnUsage) -> TurnUsage {
+    TurnUsage {
+        input_tokens: now.input_tokens.saturating_sub(start.input_tokens),
+        output_tokens: now.output_tokens.saturating_sub(start.output_tokens),
+        total_tokens: now.total_tokens.saturating_sub(start.total_tokens),
+        llm_requests: now.llm_requests.saturating_sub(start.llm_requests),
+        tool_calls: now.tool_calls.saturating_sub(start.tool_calls),
+    }
+}
+
 fn tool_approval_body(
     kernel: &AgentKernelImpl,
     agent: AgentId,

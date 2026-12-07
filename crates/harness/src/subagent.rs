@@ -1234,6 +1234,7 @@ impl Shared {
         step: &PlanStep,
         role: &str,
         read_only: bool,
+        inline: bool,
         narrowing: Option<&str>,
     ) -> String {
         let packet = self.workspace.step_packet(&step.id).ok().flatten();
@@ -1272,7 +1273,15 @@ impl Shared {
             prompts::STEP,
             &[
                 ("step_id", &step.id),
-                ("role", role),
+                (
+                    "who",
+                    &who_text(
+                        role,
+                        inline,
+                        "Carry out exactly one step of a larger plan and report back.",
+                    ),
+                ),
+                ("ask", ask_text(inline)),
                 ("access", access_text(read_only)),
                 ("brief", &brief),
                 ("done", &done),
@@ -1301,7 +1310,7 @@ impl Shared {
             step_id: step.id.clone(),
             role: role.to_string(),
             read_only,
-            prompt: self.step_prompt(step, role, read_only, narrowing),
+            prompt: self.step_prompt(step, role, read_only, false, narrowing),
             delegate: executing && !read_only,
             may_escalate: true,
             tools: self.step_tools(step),
@@ -1333,7 +1342,7 @@ impl Shared {
             step_id: step.id.clone(),
             role: role.clone(),
             read_only,
-            prompt: self.step_prompt(step, &role, read_only, Some(&first)),
+            prompt: self.step_prompt(step, &role, read_only, false, Some(&first)),
             delegate: executing && !read_only,
             may_escalate: true,
             tools: self.step_tools(step),
@@ -1349,7 +1358,7 @@ impl Shared {
             step_id: step.id.clone(),
             role: "orchestrator".into(),
             read_only,
-            prompt: self.step_prompt(step, "orchestrator", read_only, None),
+            prompt: self.step_prompt(step, "orchestrator", read_only, true, None),
             delegate: false,
             may_escalate: false,
             tools: None,
@@ -1390,6 +1399,26 @@ const SUPERVISOR_TOOLS: [&str; 2] = ["ask_parent", "spawn_agent"];
 /// the supervisor calls, and questions for the user go through the
 /// orchestrator.
 pub(crate) const COORDINATION_TOOLS: [&str; 3] = ["ask_user", "ask_parent", "spawn_agent"];
+
+/// Who does a step and what they see: a sub-agent on its own page, or, in a
+/// light session, the main agent itself. The main agent's system prompt makes
+/// its phase messages thinking-only, so the inline text says this one is work.
+pub(crate) fn who_text(role: &str, inline: bool, task: &str) -> String {
+    if inline {
+        format!("{task} You do it yourself: the session is light, so no sub-agent is started. It is work, not a thinking phase: use the tools it needs, within the access below.")
+    } else {
+        format!("You are a sub-agent with the role \"{role}\". {task} You have only what is on this page; you do not have the rest of the conversation.")
+    }
+}
+
+/// How a step asks for information it does not have.
+fn ask_text(inline: bool) -> &'static str {
+    if inline {
+        "If you cannot proceed without information you do not have, stop and say what is missing under `open_questions`."
+    } else {
+        "If you cannot proceed without information you do not have, call `ask_parent` with one precise question."
+    }
+}
 
 pub(crate) fn access_text(read_only: bool) -> &'static str {
     if read_only {

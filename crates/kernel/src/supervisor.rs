@@ -219,6 +219,20 @@ impl AgentKernelImpl {
         // A private workspace is a managed workspace (owned and removed by
         // the sandbox manager's lifecycle), filled with a copy below.
         let private = spec.private_workspace && !spec.read_only && verifier.is_none();
+        // Commands of a private copy or a verifier's copy run contained: when
+        // the operator approves contained commands, they run in the process
+        // sandbox even where the parent's isolation runs none.
+        if (private || verifier.is_some())
+            && sandbox_config.isolation_level == crate::IsolationLevel::Filesystem
+            && cfg!(any(target_os = "linux", target_os = "macos", windows))
+            && self
+                .sandbox_manager
+                .process_settings()
+                .contained_commands
+                .approve
+        {
+            sandbox_config.isolation_level = crate::IsolationLevel::Process;
+        }
         let parent_workspace = sandbox_config.workspace_dir.clone();
         let disk_budget = sandbox_config.max_disk_usage_bytes;
         if private {

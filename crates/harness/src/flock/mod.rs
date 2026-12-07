@@ -60,6 +60,9 @@ pub struct FlockConfig {
     pub route_threshold: u32,
     /// When a skill is refined or retired.
     pub rules: ScoreRules,
+    /// Refine and retire skills by `rules`. Off keeps every skill version
+    /// the lead wrote first, whatever its score.
+    pub refine: bool,
     /// Let the verifier run command done-checks: each follower's run is
     /// approved by configuration as its own plan. Needs
     /// `harness.verifier.allow_commands` too; otherwise command checks are
@@ -78,6 +81,7 @@ impl Default for FlockConfig {
             max_parallel: 4,
             route_threshold: 450,
             rules: ScoreRules::default(),
+            refine: true,
             run_check_commands: false,
             harness: HarnessConfig::default(),
         }
@@ -465,7 +469,12 @@ impl Flock {
             .filter(|run| run.skill_digest == now.digest)
             .collect();
         let rules = self.config.rules;
-        match rules.decide(&Score::of(&runs, rules.window), family.refinements) {
+        let decision = if self.config.refine {
+            rules.decide(&Score::of(&runs, rules.window), family.refinements)
+        } else {
+            Decision::Keep
+        };
+        match decision {
             Decision::Keep => {}
             Decision::Refine { reason } => {
                 let start = runs.len().saturating_sub(rules.window.max(1));

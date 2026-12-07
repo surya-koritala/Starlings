@@ -163,6 +163,17 @@ pub trait SandboxManager: Send + Sync {
     }
     fn isolation_level(&self, sandbox_id: SandboxId) -> Result<IsolationLevel, SandboxError>;
     fn get_sandbox_for_agent(&self, agent_id: AgentId) -> Option<SandboxId>;
+    /// Whether the sandbox may reach any network host. A sandbox with an
+    /// empty allow list reaches none.
+    fn reaches_network(&self, _sandbox_id: SandboxId) -> bool {
+        true
+    }
+    /// Whether a command without an escalation runs contained here, and the
+    /// operator approves such commands
+    /// ([`ContainedCommands`](crate::process_sandbox::ContainedCommands)).
+    fn command_contained(&self, _sandbox_id: SandboxId) -> bool {
+        false
+    }
 }
 
 /// An action that may be intercepted by the sandbox.
@@ -605,7 +616,8 @@ impl SandboxManagerImpl {
         let settings = self.process_settings();
         let mut config = self.default_config();
         if cfg!(any(target_os = "linux", target_os = "macos", windows))
-            && settings.isolation == crate::process_sandbox::DefaultIsolation::Process
+            && (settings.isolation == crate::process_sandbox::DefaultIsolation::Process
+                || settings.contained_commands.approve)
         {
             config.isolation_level = IsolationLevel::Process;
         }
@@ -1386,6 +1398,16 @@ impl SandboxManagerImpl {
         ))
     }
 
+    /// Like [`filesystem_error`](Self::filesystem_error) for a lookup of the
+    /// workspace-relative `path`: a missing entry is a plain ENOENT naming it.
+    fn path_error(operation: &str, path: &Path, error: std::io::Error) -> SandboxError {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SandboxError::NotFound(path.display().to_string())
+        } else {
+            Self::filesystem_error(operation, error)
+        }
+    }
+
     fn filesystem_checkpoint(cancellation: Option<&CancellationToken>) -> Result<(), SandboxError> {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(SandboxError::BoundaryViolation(
@@ -1505,7 +1527,7 @@ impl SandboxManagerImpl {
     ) -> Result<cap_std::fs::Metadata, SandboxError> {
         let metadata = workspace
             .symlink_metadata(relative)
-            .map_err(|error| Self::filesystem_error(operation, error))?;
+            .map_err(|error| Self::path_error(operation, relative, error))?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(SandboxError::BoundaryViolation(format!(
                 "sandbox filesystem {operation} requires a regular non-symlink file"
@@ -1537,7 +1559,7 @@ impl SandboxManagerImpl {
         Self::filesystem_checkpoint(cancellation)?;
         let file = workspace
             .open_with(relative, &options)
-            .map_err(|error| Self::filesystem_error(operation, error))?;
+            .map_err(|error| Self::path_error(operation, relative, error))?;
         let metadata = file
             .metadata()
             .map_err(|error| Self::filesystem_error(operation, error))?;
@@ -1624,7 +1646,7 @@ impl SandboxManagerImpl {
             }
             let mut file = workspace
                 .open_with(&temporary, &options)
-                .map_err(|error| Self::filesystem_error("stage", error))?;
+                .map_err(|error| Self::path_error("stage", parent, error))?;
             Self::filesystem_checkpoint(cancellation)?;
             file.write_all(content)
                 .map_err(|error| Self::filesystem_error("stage", error))?;
@@ -1789,7 +1811,7 @@ impl SandboxManagerImpl {
     ) -> Result<serde_json::Value, SandboxError> {
         let metadata = workspace
             .symlink_metadata(relative)
-            .map_err(|error| Self::filesystem_error("list", error))?;
+            .map_err(|error| Self::path_error("list", relative, error))?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(SandboxError::BoundaryViolation(
                 "sandbox filesystem list requires a real directory".into(),
@@ -1797,7 +1819,7 @@ impl SandboxManagerImpl {
         }
         let mut entries = workspace
             .read_dir(relative)
-            .map_err(|error| Self::filesystem_error("list", error))?;
+            .map_err(|error| Self::path_error("list", relative, error))?;
         let mut details = Vec::new();
         for entry in entries.by_ref() {
             Self::filesystem_checkpoint(cancellation)?;
@@ -1852,7 +1874,7 @@ impl SandboxManagerImpl {
                 .map_err(|error| Self::filesystem_error("directory clone", error))?
                 .into_std_file();
             let file = cap_primitives::fs::open_dir_nofollow(&base, Path::new(component))
-                .map_err(|error| Self::filesystem_error("directory open", error))?;
+                .map_err(|error| Self::path_error("directory open", relative, error))?;
             directory = Dir::from_std_file(file);
         }
         Ok(directory)
@@ -1882,7 +1904,7 @@ impl SandboxManagerImpl {
     fn filesystem_stat(workspace: &Dir, relative: &Path) -> Result<WorkspaceStat, SandboxError> {
         let metadata = workspace
             .symlink_metadata(relative)
-            .map_err(|error| Self::filesystem_error("stat", error))?;
+            .map_err(|error| Self::path_error("stat", relative, error))?;
         let kind = if metadata.file_type().is_symlink() {
             return Err(SandboxError::BoundaryViolation(
                 "workspace symlink denied".into(),
@@ -2066,7 +2088,7 @@ impl SandboxManagerImpl {
         Self::filesystem_checkpoint(Some(cancellation))?;
         let mut file = workspace
             .open_with(relative, &options)
-            .map_err(|error| Self::filesystem_error("read open", error))?;
+            .map_err(|error| Self::path_error("read open", relative, error))?;
         let metadata = file
             .metadata()
             .map_err(|error| Self::filesystem_error("read metadata", error))?;
@@ -3388,7 +3410,7 @@ impl SandboxManager for SandboxManagerImpl {
                     IsolationLevel::Container | IsolationLevel::Process
                 ) {
                     return Err(SandboxError::BoundaryViolation(
-                        "host process execution is unavailable for untrusted sandboxes".into(),
+                        "host process execution is unavailable for untrusted sandboxes: commands run only under process or container isolation ([sandbox] isolation = \"process\")".into(),
                     ));
                 }
             }
@@ -3565,6 +3587,38 @@ impl SandboxManager for SandboxManagerImpl {
 
     fn get_sandbox_for_agent(&self, agent_id: AgentId) -> Option<SandboxId> {
         self.agent_sandboxes.get(&agent_id).map(|r| *r.value())
+    }
+
+    fn reaches_network(&self, sandbox_id: SandboxId) -> bool {
+        self.sandboxes.get(&sandbox_id).is_some_and(|state| {
+            state.isolation_level == IsolationLevel::Trusted
+                || !state.allowed_network_hosts.is_empty()
+        })
+    }
+
+    fn command_contained(&self, sandbox_id: SandboxId) -> bool {
+        let policy = self.process_settings().contained_commands;
+        if !policy.approve {
+            return false;
+        }
+        let Some(state) = self.sandboxes.get(&sandbox_id) else {
+            return false;
+        };
+        let named = || {
+            let Ok(workspace) = state.workspace_dir.canonicalize() else {
+                return false;
+            };
+            policy
+                .workspaces
+                .iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .any(|root| workspace.starts_with(root))
+        };
+        matches!(
+            state.isolation_level,
+            IsolationLevel::Process | IsolationLevel::Container
+        ) && state.allowed_network_hosts.is_empty()
+            && (state.managed_workspace || state.verification_view || named())
     }
 }
 
@@ -4502,6 +4556,42 @@ mod tests {
             "1234"
         );
 
+        mgr.destroy_sandbox(sid).unwrap();
+        remove_test_root(&root);
+    }
+
+    #[test]
+    fn a_missing_path_inside_the_workspace_is_enoent_not_a_boundary_violation() {
+        let mgr = SandboxManagerImpl::new();
+        let config = test_config();
+        let root = config.workspace_dir.clone();
+        let sid = mgr.create_sandbox(uuid::Uuid::new_v4(), &config).unwrap();
+        for (operation, path) in [
+            ("read", "src/missing.py"),
+            ("list", "no-such-dir"),
+            ("delete", "gone.txt"),
+        ] {
+            let error = mgr
+                .execute_filesystem(sid, operation, &serde_json::json!({"path": path}))
+                .unwrap_err();
+            assert_eq!(error, SandboxError::NotFound(path.into()), "{operation}");
+            assert_eq!(
+                error.to_string(),
+                format!("file not found: {path} (ENOENT)")
+            );
+        }
+        let error = mgr
+            .execute_filesystem(
+                sid,
+                "write",
+                &serde_json::json!({"path": "new/dir/file.txt", "content": "x"}),
+            )
+            .unwrap_err();
+        assert_eq!(error, SandboxError::NotFound("new/dir".into()));
+        assert!(matches!(
+            mgr.execute_filesystem(sid, "read", &serde_json::json!({"path": "../outside.txt"})),
+            Err(SandboxError::BoundaryViolation(_))
+        ));
         mgr.destroy_sandbox(sid).unwrap();
         remove_test_root(&root);
     }

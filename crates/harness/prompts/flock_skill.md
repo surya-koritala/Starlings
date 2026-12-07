@@ -2,6 +2,8 @@
 
 Write the skill for the task family "{{family}}": a procedure that a smaller model can follow for any task of this family, without the research you did.
 
+The task below is one example; the next tasks will name other commands, files and values. The skill describes the family: its name names the kind of task (never this task's names or values), and its steps say how to find what a task needs (which files to read to learn the project's conventions, where similar work lives, which existing example to copy), how to do it, and how to check it (the project's test or build command). Do not write this task's answer, file names or values into the steps. When you refine from runs, change the skill so that it works for every task of the family, not only for the last run that failed; keep what the passing runs did.
+
 ## A task of this family
 
 {{task}}
@@ -24,17 +26,23 @@ Tools that change state, any of which the procedure may declare: {{tools}}. Read
 
 ## Done-checks
 
-Done-checks are run by an independent verifier after each run, in the follower's workspace. Kinds: `file_exists`, `file_absent` and `file_contains` (`path`, and `pattern` for `file_contains`), `command_succeeds` and `tests_pass` (`command` and `args`). Paths are relative to the workspace. Write checks that hold for every task of the family.
+Done-checks are run by an independent verifier after each run, in the follower's workspace. Every check must hold for every task of the family, so it cannot name a file of this one task.
+
+- `tests_pass` and `command_succeeds` (`command` and `args`): the project's own test or build command. Prefer these.
+- `answer_cites` (no other fields): for tasks that ask a question. The follower's answer must not be empty, must cite workspace paths, and every cited path must exist and hold the value quoted from it.
+- `file_exists`, `file_absent` and `file_contains` (`path`, and `pattern` for `file_contains`): only for a path that every task of the family has (a changelog, a registry file every addition goes into). Give `why`: why every task of the family has this path. A file check without `why`, or with an absolute path, is refused.
+
+Paths are relative to the workspace.
 
 Reply with only this JSON object:
 ```json
 {
-  "skill": "lowercase-words-with-hyphens",
+  "skill": "lowercase-words-with-hyphens naming the kind of task",
   "description": "what the skill does and when to use it",
   "steps": ["one instruction per step"],
   "pitfalls": ["what goes wrong and how to avoid it"],
   "tools": ["state-changing tools the steps use"],
-  "done_checks": [{"id": "c1", "kind": "file_exists", "path": "relative/path"}],
+  "done_checks": [{"id": "tests", "kind": "tests_pass", "command": "program", "args": ["argument"]}, {"id": "c2", "kind": "file_contains", "path": "relative/path", "pattern": "text", "why": "why every task of the family has this path"}],
   "sources": ["ids of the knowledge base entries the skill rests on"]
 }
 ```

@@ -54,14 +54,17 @@ task ──▶ route ──┬── family has a usable skill ──▶ followe
    with the skill loaded into every turn (below). Up to `max_parallel` run at
    once. The lead's own model runs the first task after it writes a skill. A
    follower that cannot follow a step reports a deviation; questions it asks
-   are answered with a refusal, and calls that need an approval are refused.
+   are answered with a refusal, and calls that need an approval are refused
+   (commands that run contained in its private copy need none when
+   `[sandbox.contained_commands] approve` is on; see `docs/SANDBOX.md`).
 4. **Verify.** The independent verifier (`docs/HARNESS.md`) runs the skill's
    done-checks in the follower's workspace. The result is a signed
    verification record naming the skill's digest and done-checks.
 5. **Evidence.** One record per run: family, skill and version, task, the
    follower's provider and model (from its receipt), each check's result,
-   tokens, tool calls, tools used, denied calls, deviations, changed files,
-   receipt ids and the verification record id. The record is kept in the
+   tokens, tool calls, tools used, denied calls, deviations, changed files
+   and the changes themselves (an `apply_patch` envelope), the follower's
+   answer, receipt ids and the verification record id. The record is kept in the
    root agent's storage, and a one-line run result, sourced to the record, in
    the family's knowledge.
 6. **Score.** Per skill version, over its last `window` runs (default 10),
@@ -74,6 +77,8 @@ task ──▶ route ──┬── family has a usable skill ──▶ followe
    - **Retire** when a refinement would be needed after `max_refinements` (2).
      The family goes back to the lead, which writes the next version from
      scratch.
+   - With `refine` off (`--no-refine`) every version the lead wrote first is
+     kept, whatever its score.
 
 ## Skills a flock writes
 
@@ -132,11 +137,30 @@ starlings:
 
 or in `skill.toml` as `[done_checks.<id>]` tables. Kinds: `file_exists`,
 `file_absent`, `file_contains` (`path`, `pattern`, optional `regex`),
-`command_succeeds` and `tests_pass` (`command`, `args`). Paths are relative to
-the workspace and may not contain `..`.
+`command_succeeds` and `tests_pass` (`command`, `args`), and `answer_cites`
+(no fields). Paths are relative to the workspace and may not contain `..`.
 
-Command checks run only when `run_check_commands` and the verifier's
-`allow_commands` are both on: each follower's run is then recorded as a plan
+`answer_cites` is for tasks that ask a question. The follower's report gives
+its answer and the workspace paths it rests on (`sources`, each a path or
+`{path, quote}`); the check passes when the answer is not empty, it cites at
+least one path, every cited path exists, and every quoted value is in the
+file it is quoted from.
+
+A done-check must hold for every task of the family. When the lead writes a
+skill, a file check (`file_exists`, `file_absent`, `file_contains`) with an
+absolute path is refused, and so is one without a `why` saying why every task
+of the family has that path; the reason goes back to the lead, which writes
+the skill again. The lead is asked to prefer the project's own test or build
+command, to name and describe the family rather than the task it researched,
+and, when it refines, to fit the skill to every task of the family rather
+than to the last failing run.
+
+Command checks run only when `run_check_commands` (`--run-check-commands`)
+and the verifier's `allow_commands` (`[orchestrator.verifier]`) are both on,
+in a sandbox that may run programs (`[sandbox] isolation = "process"`, a
+container, or `[sandbox.contained_commands] approve`, which runs followers'
+and verifiers' commands in the process sandbox; the default filesystem
+isolation refuses every command): each follower's run is then recorded as a plan
 (the skill digest and the task) approved by configuration, so the kernel can
 grant the verifier exactly those commands. Otherwise they are reported as not
 verified, and such a run is not a verified pass.
@@ -152,7 +176,9 @@ starlings flock run --family-hint release-notes \
 ```
 
 The flock's state belongs to one durable root agent, `flock-root`, working
-in the current directory; later runs reuse it. `--json` prints the report:
+in the directory of the first run; later runs from that directory reuse it.
+Followers copy the root's workspace, so a run from another directory is
+refused (use another data directory for another project). `--json` prints the report:
 routes, one evidence record per run, the skill events (family opened, skill
 written, promoted, refined, retired) and each family's status and score. The
 exit status is 0 when every run passed its done-checks.
@@ -161,7 +187,9 @@ Each role's provider defaults to `[provider]`; `--lead-*` and `--follower-*`
 register another provider (or another model of the same one) under the ids
 `flock-lead` and `flock-follower`, with keys and endpoints read as in
 `docs/PROVIDERS.md`. Followers' changes stay in their private workspaces,
-which are removed when they finish; the report lists the files each changed.
+which are removed when they finish; each run in the report lists the files it
+changed, carries them as an `apply_patch` envelope the caller may apply, and
+has the follower's answer.
 
 From code (for example a benchmark rig):
 

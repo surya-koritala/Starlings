@@ -4,6 +4,12 @@ use kernel::ConnectorError;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
+/// Native calls kept from one reply. The executor runs the first
+/// `kernel::execution::MAX_TOOL_CALLS_PER_REPLY` and answers the rest with a
+/// tool error; calls past this bound are dropped so a runaway reply stays
+/// bounded without failing the turn.
+const MAX_NATIVE_CALLS: usize = 16 * kernel::execution::MAX_TOOL_CALLS_PER_REPLY;
+
 fn invalid(detail: &str) -> ConnectorError {
     ConnectorError::ProtocolError(format!("Ollama {detail}"))
 }
@@ -67,16 +73,16 @@ impl crate::streaming::NativeSseProtocol for OllamaStream {
                     let index = if let Some(value) = explicit {
                         value
                             .as_u64()
-                            .and_then(|value| usize::try_from(value).ok())
-                            .filter(|value| *value < 64)
                             .ok_or_else(|| invalid("invalid native call index"))?
+                            .try_into()
+                            .unwrap_or(usize::MAX)
                     } else {
                         let index = self.next_index;
-                        self.next_index += 1;
+                        self.next_index = self.next_index.saturating_add(1);
                         index
                     };
-                    if index >= 64 {
-                        return Err(invalid("too many native calls"));
+                    if index >= MAX_NATIVE_CALLS {
+                        continue;
                     }
                     self.next_index = self.next_index.max(index + 1);
                     let name = raw["function"]["name"]

@@ -46,7 +46,12 @@ async fn verdict(
         .authorize_and_acquire_call(&kernel.syscall_gate, agent, tool, arguments)
         .await
     {
-        Ok((prepared, _slot)) => Ok(prepared.approval_rule),
+        // A rule's id, or the source of another approval by policy.
+        Ok((prepared, _slot)) => Ok(prepared.approval_source.map(|source| {
+            source
+                .strip_prefix(kernel::syscall_gate::SESSION_RULE_SOURCE_PREFIX)
+                .map_or(source.clone(), str::to_string)
+        })),
         Err(ToolAuthorizationError::Denied(denial)) => Err(denial),
         Err(other) => panic!("unexpected authorization error: {other}"),
     }
@@ -488,4 +493,118 @@ fn no_tool_reaches_approval_rules() {
         panic!("not an approve_session answer");
     };
     assert!(approved_by.is_empty());
+}
+
+/// `[sandbox.contained_commands]`: with the switch on, a command that runs
+/// contained (process isolation, no network, no escalation, a private or
+/// operator-named workspace) passes the approval stage without a person.
+/// Every other command still needs its approval.
+#[tokio::test]
+async fn a_contained_command_needs_no_person_and_nothing_else_does() {
+    use kernel::process_sandbox::{ContainedCommands, ProcessSandboxSettings};
+    use kernel::syscall_gate::CONTAINED_COMMAND_SOURCE;
+    use kernel::IsolationLevel;
+    let kernel = AgentKernelImpl::new().unwrap();
+    let named = crate::core_tools::temp_workspace("contained-named");
+    let elsewhere = crate::core_tools::temp_workspace("contained-elsewhere");
+    // Everything below a named workspace is named too.
+    let (task_a, task_b) = (named.join("a"), named.join("b"));
+    for task in [&task_a, &task_b] {
+        std::fs::create_dir_all(task).unwrap();
+    }
+    let configure = |approve: bool, hosts: &[&str]| {
+        kernel
+            .sandbox_manager
+            .configure_process_sandbox(ProcessSandboxSettings {
+                contained_commands: ContainedCommands {
+                    approve,
+                    workspaces: vec![named.clone()],
+                },
+                allowed_network_hosts: hosts.iter().map(|host| host.to_string()).collect(),
+                ..ProcessSandboxSettings::default()
+            })
+    };
+    // An agent in the default sandbox (a private, managed workspace), or in
+    // an explicit workspace with the given isolation.
+    let agent_in = |explicit: Option<(&std::path::Path, IsolationLevel)>| {
+        let sandbox_config = explicit.map(|(workspace, isolation)| {
+            let mut sandbox = kernel.sandbox_manager.default_config();
+            sandbox.workspace_dir = workspace.to_path_buf();
+            sandbox.isolation_level = isolation;
+            sandbox
+        });
+        let kernel = &kernel;
+        async move {
+            kernel
+                .create_agent_full(AgentConfig {
+                    sandbox_config,
+                    ..config("worker")
+                })
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let test = command(&["cargo", "test"]);
+    configure(true, &[]);
+    // The default sandbox runs commands in the process sandbox with it on.
+    assert_eq!(
+        kernel
+            .sandbox_manager
+            .default_agent_config()
+            .isolation_level,
+        IsolationLevel::Process
+    );
+    let private = agent_in(None).await;
+    let named_agent = agent_in(Some((&task_a, IsolationLevel::Process))).await;
+    let background =
+        json!({"command": "cargo", "args": ["test"], "cwd": "crate", "background": true});
+    for (agent, arguments) in [
+        (private, &test),
+        (private, &background),
+        (named_agent, &test),
+    ] {
+        assert_eq!(
+            verdict(&kernel, agent, "run_command", arguments).await,
+            Ok(Some(CONTAINED_COMMAND_SOURCE.to_string())),
+            "{arguments}"
+        );
+    }
+    let unnamed = agent_in(Some((&elsewhere, IsolationLevel::Process))).await;
+    let no_commands = agent_in(Some((&task_b, IsolationLevel::Filesystem))).await;
+    configure(true, &["example.com"]);
+    let networked = agent_in(None).await;
+    configure(true, &[]);
+    let escalated = json!({"command": "cargo", "args": ["fetch"],
+        "escalation": {"justification": "x", "wants": [{"network_host": "static.crates.io"}]}});
+    for (agent, arguments) in [
+        (networked, &test),
+        (unnamed, &test),
+        (no_commands, &test),
+        (private, &escalated),
+    ] {
+        assert!(
+            needs_approval(&verdict(&kernel, agent, "run_command", arguments).await),
+            "{arguments} must still need an approval"
+        );
+    }
+    // Off (the default): every command asks again.
+    configure(false, &[]);
+    assert!(needs_approval(
+        &verdict(&kernel, private, "run_command", &test).await
+    ));
+    assert_eq!(
+        kernel
+            .sandbox_manager
+            .default_agent_config()
+            .isolation_level,
+        IsolationLevel::Filesystem
+    );
+    // The policy approves; it never lifts an earlier stage.
+    configure(true, &[]);
+    kernel.enter_research_mode(private, "conversation").unwrap();
+    assert!(matches!(
+        verdict(&kernel, private, "run_command", &test).await,
+        Err(GateDenial::ChangeRequiresPlanApproval { .. })
+    ));
 }

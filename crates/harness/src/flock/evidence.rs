@@ -53,6 +53,15 @@ pub struct Evidence {
     pub deviations: Vec<String>,
     /// Files changed in the follower's private workspace.
     pub files_changed: Vec<String>,
+    /// What the follower changed, with an `apply_patch` envelope of the
+    /// creations and modifications: the private workspace itself is removed
+    /// when the follower finishes. `None` when it changed nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<kernel::overlay::WorkspaceChanges>,
+    /// The follower's answer: the `answer` of its report, or its whole last
+    /// reply when the report has none or could not be read.
+    #[serde(default)]
+    pub answer: String,
     /// Receipt ids of the follower's turns.
     pub receipt_ids: Vec<String>,
     /// The signed verification record, when one was signed.
@@ -276,6 +285,8 @@ mod tests {
                 Vec::new()
             },
             files_changed: Vec::new(),
+            changes: None,
+            answer: String::new(),
             receipt_ids: Vec::new(),
             record_id: None,
             error: None,

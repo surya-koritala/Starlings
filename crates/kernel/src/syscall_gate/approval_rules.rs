@@ -51,6 +51,9 @@ use crate::tools::ApprovalPolicy;
 /// Prefix of a receipt's `approval_source` for a call a rule approved:
 /// `session_rule:<rule id>`.
 pub const SESSION_RULE_SOURCE_PREFIX: &str = "session_rule:";
+/// A receipt's `approval_source` for a command approved because it ran
+/// contained (`[sandbox.contained_commands]`).
+pub const CONTAINED_COMMAND_SOURCE: &str = "policy:contained_command";
 /// Most live rules one thread may hold. Creating one more is refused.
 pub const MAX_RULES_PER_THREAD: usize = 64;
 /// Longest time-to-live a rule may be given (seven days). A rule without a
@@ -210,6 +213,9 @@ pub(crate) struct RuleSubject {
     pub(crate) eligible: bool,
     /// What a matcher compares.
     pub(crate) shape: SubjectShape,
+    /// A command that runs contained, which the operator approves without a
+    /// person (`[sandbox.contained_commands]`).
+    pub(crate) contained: bool,
 }
 
 /// One live rule in the gate.
@@ -556,6 +562,7 @@ mod tests {
             binding: "b".into(),
             eligible: true,
             shape: SubjectShape::Command(tokens(text)),
+            contained: false,
         }
     }
 
@@ -669,6 +676,7 @@ mod tests {
             binding: "b".into(),
             eligible: true,
             shape: SubjectShape::Path("src/lib.rs".into()),
+            contained: false,
         };
         for bad in ["/src", "../src", "C:/src", "lib", "src/lib.rs/x", "."] {
             let request = SessionRuleRequest {
@@ -693,6 +701,7 @@ mod tests {
             binding: "b".into(),
             eligible: false,
             shape: SubjectShape::Other,
+            contained: false,
         };
         assert!(offer_for(&subject).is_none());
         assert!(matcher_for(&SessionRuleRequest::default(), &subject, "d").is_err());
