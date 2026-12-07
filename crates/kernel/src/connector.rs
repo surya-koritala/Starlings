@@ -2450,7 +2450,10 @@ impl AgentConnectorImpl {
                 ));
             }
             let model_id = session.model_id().to_string();
-            validate_provider_history(request.messages, adapter.id(), &model_id)?;
+            // Against the session, which labels the metadata it writes: a
+            // provider registered under another id (a role such as
+            // `flock-follower`) wraps sessions that keep their own id.
+            validate_provider_history(request.messages, session.provider_id(), &model_id)?;
             // Effort and cache breakpoints follow what the serving model
             // reports, so a failover target that lacks them never sees them.
             let options = request.options.resolved_for(&match session.model_info() {
@@ -4546,6 +4549,69 @@ mod tests {
             .unwrap();
         let providers = connector.list_providers();
         assert_eq!(providers.len(), 2);
+    }
+
+    /// A provider registered under another id (a role such as
+    /// `flock-follower` over the configured Anthropic adapter) replays the
+    /// metadata its own sessions wrote, and still refuses another provider's.
+    #[tokio::test]
+    async fn a_renamed_provider_replays_the_metadata_its_sessions_wrote() {
+        struct Renamed;
+        #[async_trait::async_trait]
+        impl LlmProviderAdapter for Renamed {
+            fn id(&self) -> &ProviderId {
+                static ID: std::sync::OnceLock<ProviderId> = std::sync::OnceLock::new();
+                ID.get_or_init(|| "flock-follower".into())
+            }
+            fn name(&self) -> &str {
+                "Renamed"
+            }
+            fn provider_type(&self) -> ProviderType {
+                ProviderType::Cloud
+            }
+            async fn is_available(&self) -> bool {
+                true
+            }
+            async fn create_session(&self) -> Result<Box<dyn LlmSession>, ConnectorError> {
+                Ok(Box::new(MockSession {
+                    provider_id: "anthropic".into(),
+                }))
+            }
+            fn translate_to_provider(&self, msg: &StandardMessage) -> serde_json::Value {
+                serde_json::json!({"role": msg.role, "content": msg.content})
+            }
+            fn translate_from_provider(&self, _: &serde_json::Value) -> Option<StandardMessage> {
+                None
+            }
+        }
+        let connector = fast_connector();
+        connector.register_provider(Arc::new(Renamed)).unwrap();
+        let history = |provider: &str| {
+            let mut earlier = StandardMessage::assistant("earlier");
+            earlier.provider_metadata = Some(
+                ProviderMessageMetadata::new(
+                    provider.into(),
+                    "unspecified".into(),
+                    serde_json::json!({"blocks": []}),
+                )
+                .unwrap(),
+            );
+            vec![
+                StandardMessage::user("first"),
+                earlier,
+                StandardMessage::user("second"),
+            ]
+        };
+        let primary: ProviderId = "flock-follower".into();
+        let out = connector
+            .send_with_failover(&primary, history("anthropic"), &[], SendMode::NonStreaming)
+            .await
+            .expect("the session's own metadata replays");
+        assert_eq!(out.served_by, "flock-follower");
+        assert!(connector
+            .send_with_failover(&primary, history("gemini"), &[], SendMode::NonStreaming)
+            .await
+            .is_err());
     }
 
     #[test]
