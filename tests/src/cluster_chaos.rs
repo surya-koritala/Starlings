@@ -937,6 +937,13 @@ impl Monitor {
     }
 
     pub(crate) async fn wait_for_commits(&self, more: usize, within: Duration) {
+        // Coverage instrumentation (cargo-llvm-cov sets LLVM_PROFILE_FILE) slows
+        // every node several times over; liveness is still required, just slower.
+        let within = if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+            within * 5
+        } else {
+            within
+        };
         let target = self.commits() + more;
         let deadline = Instant::now() + within;
         while self.commits() < target {
