@@ -680,6 +680,25 @@ async fn failing_runs_refine_the_skill_and_refinement_that_does_not_recover_reti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_round_is_counted_once_in_the_runs_tokens() {
+    let setup = setup(Duration::ZERO).await;
+    *setup.behaviour.extra.lock().unwrap() =
+        Some(("ask_user", json!({"question": "Which greeting?"})));
+    let report = setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    let run = &report.runs[0];
+    // write_file, ask_user (the turn pauses and is answered), the report:
+    // three model calls of 10 tokens in one turn.
+    assert!(run.tools_used.contains(&"ask_user".to_string()), "{run:?}");
+    assert_eq!(run.tokens, 30, "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_refinement_failing_runs_keep_the_first_version() {
     let setup = setup(Duration::ZERO).await;
     *setup.behaviour.content.lock().unwrap() = "goodbye".into();

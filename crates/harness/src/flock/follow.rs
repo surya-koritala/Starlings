@@ -266,8 +266,10 @@ impl Flock {
             ],
         );
         let turns: Vec<TurnOutcome> = self.drive(follower, &page).await.map_err(text)?;
+        // An answered question resumes the same turn, and every outcome counts
+        // the turn's tokens so far: the last one holds them all.
+        evidence.tokens = turns.last().map_or(0, |turn| turn.tokens);
         for turn in &turns {
-            evidence.tokens = evidence.tokens.saturating_add(turn.tokens);
             evidence.tool_calls += turn.tool_events.len();
             for event in &turn.tool_events {
                 match &event.denial {

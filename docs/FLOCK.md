@@ -139,7 +139,9 @@ or in `skill.toml` as `[done_checks.<id>]` tables. Kinds: `file_exists`,
 the workspace and may not contain `..`.
 
 Command checks run only when `run_check_commands` (`--run-check-commands`)
-and the verifier's `allow_commands` (`[orchestrator.verifier]`) are both on: each follower's run is then recorded as a plan
+and the verifier's `allow_commands` (`[orchestrator.verifier]`) are both on,
+in a sandbox that may run programs (`[sandbox] isolation = "process"` or a
+container; the default filesystem isolation refuses every command): each follower's run is then recorded as a plan
 (the skill digest and the task) approved by configuration, so the kernel can
 grant the verifier exactly those commands. Otherwise they are reported as not
 verified, and such a run is not a verified pass.
