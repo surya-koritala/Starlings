@@ -113,7 +113,7 @@ Every runner host installs Rust 1.97.1 (with clippy and rustfmt), `python3`,
 as a systemd service running as an unprivileged `runner` user. Instance
 metadata requires IMDSv2. The security group admits no inbound traffic.
 
-The provider host (`Role=providers`, EC2 `g6.xlarge` with an NVIDIA L4) is not
+The provider host (`Role=providers`, EC2 `g6e.xlarge` with an NVIDIA L40S) is not
 a runner. It serves Ollama and vLLM on loopback behind Caddy on an Elastic IP,
 with an automatic certificate for its `sslip.io` name. Only two secret path
 prefixes are proxied; every other path returns 404, and vLLM also requires its

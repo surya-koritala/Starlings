@@ -31,7 +31,7 @@ UBUNTU = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/eb
 DLAMI = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id"
 RUST = "1.97.1"
 # On-demand USD/hour, us-east-1, for the status line only (not a bill).
-PRICE = {"t3.medium": 0.042, "c7i.xlarge": 0.179, "c7i.8xlarge": 1.428, "c7i.2xlarge": 0.357, "c7i.xlarge": 0.179, "t3.large": 0.083, "g6.xlarge": 0.805}
+PRICE = {"t3.medium": 0.042, "c7i.xlarge": 0.179, "c7i.8xlarge": 1.428, "c7i.2xlarge": 0.357, "c7i.xlarge": 0.179, "t3.large": 0.083, "g6.xlarge": 0.805, "g6e.xlarge": 1.861}
 
 # Pinned provider models (recorded in docs/PROVIDER_MATRIX.md once the host has served them).
 OLLAMA_MODEL = "qwen2.5:7b"
@@ -51,7 +51,7 @@ HOSTS = {
                             "profile": "starlings-ci-storage-controller"},
     "storage-victim": {"type": "c7i.xlarge", "disk": 40, "data_disk": 20, "profile": "starlings-ci-storage-victim",
                        "ami": "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id"},
-    "providers": {"type": "g6.xlarge", "disk": 150, "gpu": True, "public_web": True},
+    "providers": {"type": "g6e.xlarge", "disk": 150, "gpu": True, "public_web": True},
     # Remote build/test box for branches (not a runner): SSH from the operator's address only.
     "build": {"type": "c7i.8xlarge", "disk": 400, "ssh": True},
 }
@@ -124,7 +124,7 @@ def web_group():
 
 
 def ssh_group():
-    """SSH from this operator machine's public address only, for the build box."""
+    """SSH from this operator machine's public address only, for the build box and the provider host."""
     vpc = aws("ec2", "describe-vpcs", "--filters", "Name=isDefault,Values=true", query="Vpcs[0].VpcId")
     name = f"{PROJECT}-ssh"
     sg = aws("ec2", "describe-security-groups", "--filters", f"Name=group-name,Values={name}",
@@ -210,7 +210,7 @@ def providers_setup(host, token, vllm_key):
     return base_setup() + f"""
 curl -fsSL https://ollama.com/install.sh | sh
 mkdir -p /etc/systemd/system/ollama.service.d
-printf '[Service]\nEnvironment=OLLAMA_KEEP_ALIVE=-1\n' > /etc/systemd/system/ollama.service.d/keepalive.conf
+printf '[Service]\nEnvironment=OLLAMA_KEEP_ALIVE=-1\nEnvironment=OLLAMA_CONTEXT_LENGTH=32768\nEnvironment=OLLAMA_MAX_LOADED_MODELS=3\n' > /etc/systemd/system/ollama.service.d/keepalive.conf
 systemctl daemon-reload
 systemctl enable --now ollama
 for i in $(seq 1 30); do curl -fs http://127.0.0.1:11434/api/tags && break; sleep 2; done
@@ -296,6 +296,18 @@ def storage_key():
     return key.read_text(), (STATE / "storage-ssh.pub").read_text().strip()
 
 
+def subnet_for(itype):
+    """A default subnet in an availability zone that offers the instance type."""
+    zones = aws("ec2", "describe-instance-type-offerings", "--location-type", "availability-zone",
+                "--filters", f"Name=instance-type,Values={itype}", query="InstanceTypeOfferings[].Location") or []
+    subnets = aws("ec2", "describe-subnets", "--filters", "Name=default-for-az,Values=true",
+                  query="Subnets[].[AvailabilityZone,SubnetId]") or []
+    for zone, subnet in sorted(subnets):
+        if zone in zones:
+            return subnet
+    raise Fail(f"no default subnet in a zone that offers {itype}")
+
+
 def launch(role, user_data, sgs, spec):
     ami = aws("ssm", "get-parameter", "--name", spec.get("ami") or (DLAMI if spec.get("gpu") else UBUNTU),
               query="Parameter.Value")
@@ -314,7 +326,7 @@ def launch(role, user_data, sgs, spec):
     ud.chmod(0o600)
     try:
         iid = aws("ec2", "run-instances", "--image-id", ami, "--instance-type", spec["type"],
-                  "--security-group-ids", *sgs, "--user-data", f"file://{ud}",
+                  "--security-group-ids", *sgs, "--subnet-id", subnet_for(spec["type"]), "--user-data", f"file://{ud}",
                   "--block-device-mappings", json.dumps(disks),
                   "--metadata-options", "HttpTokens=required,HttpEndpoint=enabled",
                   *(["--iam-instance-profile", f"Name={spec['profile']}"] if spec.get("profile") else []),
@@ -333,7 +345,7 @@ def cmd_up(a):
         raise Fail(f"{role} already exists; use start/stop/down")
     sgs = [security_group()]
     if role == "providers":
-        sgs.append(web_group())
+        sgs += [web_group(), ssh_group()]
         alloc = aws("ec2", "allocate-address", "--domain", "vpc", "--tag-specifications",
                     json.dumps([{"ResourceType": "elastic-ip", "Tags": tags(role)}]))
         host = alloc["PublicIp"].replace(".", "-") + ".sslip.io"
