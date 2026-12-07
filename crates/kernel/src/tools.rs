@@ -1436,6 +1436,17 @@ impl ToolRegistry {
             return Err("VFS tool binding revoked".into());
         }
         let authorization = self.prepare_call_locked(name, arguments)?;
+        if let (Some(binding), Some(template)) =
+            (self.tools.get(name), self.command_templates.get(name))
+        {
+            template_values(&binding.parameters_schema, &template.1, arguments).map_err(
+                |missing| {
+                    format!(
+                        "tool '{name}' needs the argument(s) {missing}; call it again with them"
+                    )
+                },
+            )?;
+        }
         let call = ToolCall {
             id: "prepared".into(),
             name: name.to_string(),
@@ -2342,22 +2353,16 @@ impl ToolRegistry {
             if binding_security.resource_extractor != ResourceExtractor::Constant(command.clone()) {
                 return None;
             }
+            // A command never runs with an unfilled placeholder.
+            let values = template_values(
+                &self.tools.get(&tool_call.name)?.parameters_schema,
+                args_template,
+                &tool_call.arguments,
+            )
+            .ok()?;
             let args: Vec<String> = args_template
                 .iter()
-                .map(|tmpl| {
-                    let mut result = tmpl.clone();
-                    if let Some(obj) = tool_call.arguments.as_object() {
-                        for (key, val) in obj {
-                            let placeholder = format!("{{{}}}", key);
-                            let value = match val.as_str() {
-                                Some(s) => s.to_string(),
-                                None => val.to_string(),
-                            };
-                            result = result.replace(&placeholder, &value);
-                        }
-                    }
-                    result
-                })
+                .map(|part| fill_template(part, &values))
                 .collect();
             return Some(ResourceRequest {
                 agent_id,
@@ -2638,9 +2643,8 @@ impl ToolRegistry {
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "directory": {"type": "string", "description": "Path to the git repository"}
-                    },
-                    "required": ["directory"]
+                        "directory": {"type": "string", "description": "Path to the git repository", "default": "."}
+                    }
                 }),
                 resource_type: ResourceType::Application,
                 operation: "launch".into(),
@@ -2670,6 +2674,79 @@ impl ToolRegistry {
         })
         .expect("built-in create_directory security declaration must be valid");
     }
+}
+
+/// The placeholders of a command template: `{name}` where `name` is a
+/// non-empty run of letters, digits and `_`.
+fn placeholders(part: &str) -> impl Iterator<Item = (usize, &str)> {
+    part.match_indices('{').filter_map(move |(open, _)| {
+        let rest = &part[open + 1..];
+        let name = &rest[..rest.find('}')?];
+        (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .then_some((open, name))
+    })
+}
+
+/// What a command template is filled from: the call's arguments and, for
+/// one it leaves out, the `default` its schema declares. `Err` lists the
+/// required arguments missing and the declared ones a placeholder needs.
+fn template_values(
+    schema: &serde_json::Value,
+    template: &[String],
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut values = arguments.as_object().cloned().unwrap_or_default();
+    values.retain(|_, value| !value.is_null());
+    let properties = schema.get("properties").and_then(|value| value.as_object());
+    for (name, property) in properties.into_iter().flatten() {
+        if let Some(default) = property.get("default") {
+            values
+                .entry(name.clone())
+                .or_insert_with(|| default.clone());
+        }
+    }
+    let required = schema
+        .get("required")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str());
+    let declared = template
+        .iter()
+        .flat_map(|part| placeholders(part))
+        .map(|(_, name)| name)
+        .filter(|name| properties.is_some_and(|properties| properties.contains_key(*name)));
+    let mut missing: Vec<&str> = required
+        .chain(declared)
+        .filter(|name| !values.contains_key(*name))
+        .collect();
+    if missing.is_empty() {
+        Ok(values)
+    } else {
+        missing.sort_unstable();
+        missing.dedup();
+        Err(missing.join(", "))
+    }
+}
+
+/// `part` with each placeholder that has a value replaced by it, in one
+/// pass: a value is never searched for further placeholders.
+fn fill_template(part: &str, values: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut filled = String::new();
+    let mut copied = 0;
+    for (open, name) in placeholders(part) {
+        let Some(value) = values.get(name) else {
+            continue;
+        };
+        filled.push_str(&part[copied..open]);
+        match value.as_str() {
+            Some(text) => filled.push_str(text),
+            None => filled.push_str(&value.to_string()),
+        }
+        copied = open + name.len() + 2;
+    }
+    filled.push_str(&part[copied..]);
+    filled
 }
 
 /// Tool definitions go to the model in name order. The registry is a
@@ -3226,6 +3303,47 @@ mod tests {
         assert_eq!(
             ToolRegistry::validate_binding(&binding),
             Err(ToolRegistrationError::MissingSandbox("delete"))
+        );
+    }
+
+    #[test]
+    fn a_command_tool_never_runs_with_an_unfilled_placeholder() {
+        let registry = ToolRegistry::with_default_toolset();
+        let agent = uuid::Uuid::new_v4();
+        let args = |name: &str, arguments: serde_json::Value| {
+            registry
+                .prepare_execution(agent, name, &arguments)
+                .map(|prepared| prepared.request.parameters["args"].clone())
+        };
+        // `directory` defaults to the workspace, as git_status declares.
+        assert_eq!(
+            args("git_status", serde_json::json!({})).unwrap(),
+            serde_json::json!(["-C", ".", "status", "--short"])
+        );
+        assert_eq!(
+            args("git_status", serde_json::json!({"directory": "src"})).unwrap(),
+            serde_json::json!(["-C", "src", "status", "--short"])
+        );
+        // A required argument left out is a tool error the model can read.
+        let error = args("search_files", serde_json::json!({"pattern": "*.py"})).unwrap_err();
+        assert!(
+            error.contains("search_files") && error.contains("directory"),
+            "{error}"
+        );
+        assert!(registry
+            .resolve(
+                agent,
+                &ToolCall::new("c", "search_files", serde_json::json!({"pattern": "*.py"}))
+            )
+            .is_none());
+        // A value is substituted once, never searched for placeholders.
+        assert_eq!(
+            args(
+                "search_files",
+                serde_json::json!({"directory": "{pattern}", "pattern": "*.py"})
+            )
+            .unwrap(),
+            serde_json::json!(["{pattern}", "-name", "*.py", "-type", "f"])
         );
     }
 

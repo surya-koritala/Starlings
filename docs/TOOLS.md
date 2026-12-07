@@ -29,6 +29,11 @@ it. This page lists the built-in set.
   reaches no host, and `web_search` where no search provider is configured or
   the sandbox cannot reach it. They stay registered; the gate still decides
   every call.
+- A command tool's template is filled from the call's arguments, and for
+  one left out, from the `default` its schema declares (`git_status`
+  without `directory` inspects the workspace). A required argument that is
+  missing, or a declared placeholder nothing fills, is a tool error the
+  model sees; the command never runs with `{name}` in it.
 - `git_status` and `git_diff` run a fixed inspection command, and
   `todo_write` only replaces the calling agent's own plan, so they are
   read-only: research mode and a restricted skill allow them.
