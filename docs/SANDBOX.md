@@ -62,7 +62,9 @@ callers can also pass `IsolationLevel::Process` in a `SandboxConfig`. `bwrap`
 is located and probed when a command runs; when it is absent, or the host
 forbids unprivileged user namespaces, the command fails with
 `process sandbox unavailable: …` and nothing is executed. `run_command` still
-requires its own exact, single-use approval at the syscall gate.
+requires its own exact, single-use approval at the syscall gate, unless it
+runs contained and the operator approves such commands (see
+[Commands that need no person](#commands-that-need-no-person)).
 
 The same setting selects the macOS and Windows backends below. On macOS the
 supervisor is found at `sandbox.supervisor_path` (used as given, with no
@@ -71,6 +73,39 @@ executable; it is built with the kernel (`cargo build -p starlings-kernel
 --bin starlings-sandbox-supervisor`). On both platforms the backend proves
 itself once per kernel process with a self-test, and refuses every command
 with `process sandbox unavailable: …` when it cannot.
+
+## Commands that need no person
+
+`run_command` needs a person's approval for every call. An operator can
+approve, by policy, the commands that run contained, so that unattended runs
+(`starlings -c`, `starlings flock run`, a server without a client that
+answers) can build and test:
+
+```toml
+[sandbox.contained_commands]
+approve = true                 # default: false
+workspaces = ["/srv/tasks"]    # operator-named workspaces, with everything below them
+```
+
+A `run_command` call is contained, and passes the gate's approval stage
+without a person, when all of these hold:
+
+- the agent's sandbox runs commands under process or container isolation;
+- the sandbox reaches no network host (an empty allow list) and the call
+  carries no escalation;
+- the command runs in a private workspace (a managed workspace, a sub-agent's
+  private copy, a verifier's copy of the workspace) or in one of
+  `workspaces`.
+
+Every other command still needs its approval, and a contained command still
+passes every earlier stage of the gate (run mode, skill scope, capability,
+MAC, hooks) and the cgroup limits after it. Its receipt records
+`approval_source = "policy:contained_command"`. With `approve` on, agents
+created from the default sandbox (`starlings -c`, the flock's root agent,
+agents created over the wire) and a sub-agent with a private copy or a
+verifier use process isolation even where `isolation` is `filesystem`. The
+current directory of `starlings -c` is contained only when it is in
+`workspaces`.
 
 ## Where workspaces live
 

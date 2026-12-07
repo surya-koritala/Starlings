@@ -29,8 +29,8 @@ pub(crate) use approval_rules::{
     NewApprovalRule, RuleSubject, SubjectShape,
 };
 pub use approval_rules::{
-    ApprovalRule, RuleMatcher, SessionRuleOffer, SessionRuleRequest, MAX_RULES_PER_THREAD,
-    MAX_RULE_TTL_SECONDS, SESSION_RULE_SOURCE_PREFIX,
+    ApprovalRule, RuleMatcher, SessionRuleOffer, SessionRuleRequest, CONTAINED_COMMAND_SOURCE,
+    MAX_RULES_PER_THREAD, MAX_RULE_TTL_SECONDS, SESSION_RULE_SOURCE_PREFIX,
 };
 pub use run_mode::{PlanApprovalError, PlanIdentity, RunMode, RunModeStatus};
 pub use skill_scope::SkillScopeStatus;
@@ -1820,8 +1820,9 @@ impl SyscallGate {
     }
 
     /// Declaration-backed admission using an exact, caller-prepared provider
-    /// contract for approval matching. The last element names the session
-    /// approval rule that approved the call when no exact grant did.
+    /// contract for approval matching. The last element is the receipt's
+    /// approval source when a session rule or the contained-command policy,
+    /// not an exact grant, approved the call.
     pub(crate) async fn authorize_and_acquire_tool_call_declared_contract(
         &self,
         kid: uuid::Uuid,
@@ -1887,14 +1888,14 @@ impl SyscallGate {
             .pending_approval
             .as_ref()
             .map(|(_, required)| *required);
-        let (approval_satisfied, peripheral_activity, approval_rule) = {
+        let (approval_satisfied, peripheral_activity, approval_source) = {
             // Revocation uses the same mutation fence. A call can therefore be
             // observed either as an unconsumed grant or as a cancellable
             // admitted lease, never in an uncancellable gap between the two.
             // Rule revocation shares it too, so a revoked rule approves no
             // call that has not already passed this point.
             let _mutation = self.mutation_lock.lock().unwrap();
-            let mut approval_rule = None;
+            let mut approval_source = None;
             let approval_satisfied = if self.unconfined {
                 true
             } else if let Some((key, required)) = authorized.pending_approval.as_ref() {
@@ -1908,19 +1909,27 @@ impl SyscallGate {
                     _ => {
                         // Session rules come after exact grants. The
                         // registration generation in the key binds the
-                        // rule to this agent lifetime.
-                        approval_rule = rule_subject.and_then(|subject| {
-                            self.matching_approval_rule_locked(
-                                kid,
-                                key.1,
-                                tool_name,
-                                subject,
-                                approval_contract,
-                                *required,
-                                true,
-                            )
-                        });
-                        approval_rule.is_some()
+                        // rule to this agent lifetime. A contained command
+                        // the operator approves by policy comes last.
+                        approval_source = rule_subject
+                            .and_then(|subject| {
+                                self.matching_approval_rule_locked(
+                                    kid,
+                                    key.1,
+                                    tool_name,
+                                    subject,
+                                    approval_contract,
+                                    *required,
+                                    true,
+                                )
+                            })
+                            .map(|rule| format!("{SESSION_RULE_SOURCE_PREFIX}{rule}"))
+                            .or_else(|| {
+                                rule_subject
+                                    .is_some_and(|subject| subject.contained)
+                                    .then(|| CONTAINED_COMMAND_SOURCE.to_string())
+                            });
+                        approval_source.is_some()
                     }
                 }
             } else {
@@ -1936,7 +1945,7 @@ impl SyscallGate {
                         identity,
                     )
                 });
-            (approval_satisfied, peripheral_activity, approval_rule)
+            (approval_satisfied, peripheral_activity, approval_source)
         };
         if let Some(required) = pending_required.filter(|_| !approval_satisfied) {
             self.denied_approval.fetch_add(1, Ordering::Relaxed);
@@ -1979,7 +1988,7 @@ impl SyscallGate {
             approval_satisfied,
             peripheral_activity,
         );
-        Ok((authorized.pid, guard, proof, approval_rule))
+        Ok((authorized.pid, guard, proof, approval_source))
     }
 
     async fn check_tool_call_contract(
@@ -2221,6 +2230,7 @@ impl SyscallGate {
                 .approvals
                 .get(&key)
                 .is_some_and(|entry| (*entry).satisfies(approval_policy))
+                || rule_subject.is_some_and(|subject| subject.contained)
                 || rule_subject.is_some_and(|subject| {
                     // Checked again, and counted, at final admission.
                     self.matching_approval_rule_locked(

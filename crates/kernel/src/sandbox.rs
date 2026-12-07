@@ -163,6 +163,17 @@ pub trait SandboxManager: Send + Sync {
     }
     fn isolation_level(&self, sandbox_id: SandboxId) -> Result<IsolationLevel, SandboxError>;
     fn get_sandbox_for_agent(&self, agent_id: AgentId) -> Option<SandboxId>;
+    /// Whether the sandbox may reach any network host. A sandbox with an
+    /// empty allow list reaches none.
+    fn reaches_network(&self, _sandbox_id: SandboxId) -> bool {
+        true
+    }
+    /// Whether a command without an escalation runs contained here, and the
+    /// operator approves such commands
+    /// ([`ContainedCommands`](crate::process_sandbox::ContainedCommands)).
+    fn command_contained(&self, _sandbox_id: SandboxId) -> bool {
+        false
+    }
 }
 
 /// An action that may be intercepted by the sandbox.
@@ -605,7 +616,8 @@ impl SandboxManagerImpl {
         let settings = self.process_settings();
         let mut config = self.default_config();
         if cfg!(any(target_os = "linux", target_os = "macos", windows))
-            && settings.isolation == crate::process_sandbox::DefaultIsolation::Process
+            && (settings.isolation == crate::process_sandbox::DefaultIsolation::Process
+                || settings.contained_commands.approve)
         {
             config.isolation_level = IsolationLevel::Process;
         }
@@ -3398,7 +3410,7 @@ impl SandboxManager for SandboxManagerImpl {
                     IsolationLevel::Container | IsolationLevel::Process
                 ) {
                     return Err(SandboxError::BoundaryViolation(
-                        "host process execution is unavailable for untrusted sandboxes".into(),
+                        "host process execution is unavailable for untrusted sandboxes: commands run only under process or container isolation ([sandbox] isolation = \"process\")".into(),
                     ));
                 }
             }
@@ -3575,6 +3587,38 @@ impl SandboxManager for SandboxManagerImpl {
 
     fn get_sandbox_for_agent(&self, agent_id: AgentId) -> Option<SandboxId> {
         self.agent_sandboxes.get(&agent_id).map(|r| *r.value())
+    }
+
+    fn reaches_network(&self, sandbox_id: SandboxId) -> bool {
+        self.sandboxes.get(&sandbox_id).is_some_and(|state| {
+            state.isolation_level == IsolationLevel::Trusted
+                || !state.allowed_network_hosts.is_empty()
+        })
+    }
+
+    fn command_contained(&self, sandbox_id: SandboxId) -> bool {
+        let policy = self.process_settings().contained_commands;
+        if !policy.approve {
+            return false;
+        }
+        let Some(state) = self.sandboxes.get(&sandbox_id) else {
+            return false;
+        };
+        let named = || {
+            let Ok(workspace) = state.workspace_dir.canonicalize() else {
+                return false;
+            };
+            policy
+                .workspaces
+                .iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .any(|root| workspace.starts_with(root))
+        };
+        matches!(
+            state.isolation_level,
+            IsolationLevel::Process | IsolationLevel::Container
+        ) && state.allowed_network_hosts.is_empty()
+            && (state.managed_workspace || state.verification_view || named())
     }
 }
 

@@ -1981,6 +1981,8 @@ impl AgentKernelImpl {
             .expect("built-in browser provider registration must be unique");
         resource_broker.mark_browser_confined();
         tool_registry.set_call_assessor(browser.clone());
+        let sandbox_view = Arc::downgrade(&resource_broker);
+        tool_registry.set_sandbox_view(sandbox_view);
         // Image attachments (screenshots a tool returns, images sent to a
         // vision model) are digest-addressed blobs beside the database.
         let attachments = Arc::new(match context_manager.database_directory() {

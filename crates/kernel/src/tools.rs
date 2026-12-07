@@ -469,9 +469,11 @@ pub struct PreparedToolExecution {
     /// Side-effect classification of the bound operation, taken from the same
     /// registry snapshot as the request. The gate's run-mode stage uses it.
     pub read_only: bool,
-    /// Set after admission when a session approval rule, not an exact grant,
-    /// approved the call: the rule's id.
-    pub approval_rule: Option<String>,
+    /// Set after admission when a session approval rule or the
+    /// contained-command policy, not an exact grant, approved the call: the
+    /// receipt's `approval_source` (`session_rule:<id>`,
+    /// `policy:contained_command`).
+    pub approval_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -704,11 +706,29 @@ pub struct ToolRegistry {
     offer_computer_use: std::sync::atomic::AtomicBool,
     /// Per-call classifier for browser element actions.
     call_assessor: std::sync::OnceLock<Arc<dyn CallAssessor>>,
+    /// What agents' sandboxes allow: tools that cannot succeed are not
+    /// offered, and contained commands are marked for the approval stage.
+    /// Weak: the resource broker that answers owns providers that hold this
+    /// registry.
+    sandbox_view: std::sync::OnceLock<std::sync::Weak<dyn SandboxView>>,
     /// Per-call classifier for desktop actions.
     desktop_assessor: std::sync::OnceLock<Arc<dyn CallAssessor>>,
     /// Operator hooks consulted between the MAC and approval stages
     /// (see [`crate::hooks`]).
     hooks: std::sync::RwLock<Option<Arc<crate::hooks::HookManager>>>,
+}
+
+/// What an agent's sandbox and the operator's settings allow. The registry
+/// consults it to decide what the agent's model is offered and to tell the
+/// gate's approval stage which commands run contained; the gate and the
+/// sandbox still decide every call.
+pub trait SandboxView: Send + Sync {
+    /// `false` when every call of `binding` by `agent` would fail.
+    fn available(&self, agent: AgentId, binding: &ToolBinding) -> bool;
+    /// Whether a command call with these parameters runs contained and the
+    /// operator approves such commands without a person
+    /// ([`ContainedCommands`](crate::process_sandbox::ContainedCommands)).
+    fn contains_command(&self, agent: AgentId, parameters: &serde_json::Value) -> bool;
 }
 
 /// The built-in tools offered to a model by default (25). Every other built-in
@@ -780,6 +800,7 @@ impl ToolRegistry {
             offer_desktop: std::sync::atomic::AtomicU8::new(0),
             offer_computer_use: std::sync::atomic::AtomicBool::new(false),
             call_assessor: std::sync::OnceLock::new(),
+            sandbox_view: std::sync::OnceLock::new(),
             desktop_assessor: std::sync::OnceLock::new(),
             hooks: std::sync::RwLock::new(None),
         };
@@ -1232,6 +1253,10 @@ impl ToolRegistry {
     /// but not offered, which keeps the default set small; see
     /// [`set_offer_all_builtin_tools`](Self::set_offer_all_builtin_tools).
     ///
+    /// Tools that cannot succeed in this configuration ([`SandboxView`]:
+    /// a command where the sandbox runs none, a fetch where it reaches no
+    /// host, a search that is not configured) are not offered either.
+    ///
     /// Tools that only need an approval, and tools whose MAC verdict depends on
     /// the resource argument, stay offered. The filter is advisory: it changes
     /// what the model is shown, never what
@@ -1255,6 +1280,9 @@ impl ToolRegistry {
                 .filter(|binding| {
                     self.offered_by_default(binding.key())
                         && gate.tool_visible_to_agent(agent_id, binding.key())
+                        && self
+                            .sandbox_view()
+                            .is_none_or(|view| view.available(agent_id, binding.value()))
                 })
                 .map(|binding| {
                     (
@@ -1528,7 +1556,7 @@ impl ToolRegistry {
             request,
             approval_contract_digest,
             read_only,
-            approval_rule: None,
+            approval_source: None,
         })
     }
 
@@ -1602,7 +1630,7 @@ impl ToolRegistry {
             rule_subject.as_ref(),
         )
         .await?;
-        let (_, guard, proof, approval_rule) = gate
+        let (_, guard, proof, approval_source) = gate
             .authorize_and_acquire_tool_call_declared_contract(
                 agent_id,
                 name,
@@ -1630,7 +1658,7 @@ impl ToolRegistry {
                 ToolAuthorizationError::Denied(denial)
             })?;
         prepared.request.gate_admission = Some(proof);
-        prepared.approval_rule = approval_rule;
+        prepared.approval_source = approval_source;
         Ok((prepared, guard))
     }
 
@@ -1740,8 +1768,8 @@ impl ToolRegistry {
         Ok((prepared, request_identity))
     }
 
-    /// The call as the gate's session approval rules see it, or `None` when
-    /// the tool needs no approval. Computed from the prepared request, so
+    /// The call as the gate's approval stage sees it (session rules and the
+    /// contained-command policy), or `None` when the tool needs no approval. Computed from the prepared request, so
     /// paths are normalized and the browser and desktop assessments have
     /// already raised the approval level where they apply.
     pub(crate) fn approval_rule_subject(
@@ -1789,10 +1817,17 @@ impl ToolRegistry {
             security.resource_extractor == ResourceExtractor::Argument(argument.to_string())
         };
         let mut eligible = !always_ask;
+        let mut contained = false;
         let shape = if request.resource_type == ResourceType::Application
             && request.operation == "launch"
             && extracted("command")
         {
+            // A command that runs contained needs no person when the
+            // operator says so; a sandbox escalation never runs contained.
+            contained = !always_ask
+                && self
+                    .sandbox_view()
+                    .is_some_and(|view| view.contains_command(request.agent_id, parameters));
             // A call that asks for a sandbox escalation, another working
             // directory (it changes what relative arguments name) or a
             // background job needs its own grant.
@@ -1839,6 +1874,7 @@ impl ToolRegistry {
             binding,
             eligible,
             shape,
+            contained,
         })
     }
 
@@ -2057,6 +2093,15 @@ impl ToolRegistry {
     /// target. Only the first installation takes effect.
     pub fn set_call_assessor(&self, assessor: Arc<dyn CallAssessor>) {
         let _ = self.call_assessor.set(assessor);
+    }
+
+    /// Install the view of agents' sandboxes (see [`SandboxView`]).
+    pub fn set_sandbox_view(&self, view: std::sync::Weak<dyn SandboxView>) {
+        let _ = self.sandbox_view.set(view);
+    }
+
+    fn sandbox_view(&self) -> Option<Arc<dyn SandboxView>> {
+        self.sandbox_view.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// Offer the browser tools to models (in addition to the core set).

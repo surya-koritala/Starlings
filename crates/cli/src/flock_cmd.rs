@@ -41,7 +41,9 @@ OPTIONS:
   --follower-base-url URL    Endpoint of the followers' provider
   --run-check-commands       Let the verifier run the skill's command and test
                              done-checks (also needs [orchestrator.verifier]
-                             allow_commands)
+                             allow_commands, and a sandbox that runs commands:
+                             [sandbox] isolation = \"process\" or
+                             [sandbox.contained_commands] approve)
   --no-refine                Keep each skill's first version: no refinement
                              or retirement from scores
   --json                     Print the report as JSON

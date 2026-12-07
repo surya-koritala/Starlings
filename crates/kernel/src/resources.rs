@@ -984,7 +984,7 @@ impl ResourceBrokerImpl {
                 })?;
             let resolved = manager
                 .resolve_file_path(actual, std::path::Path::new(supplied_path))
-                .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
+                .map_err(sandbox_denied)?;
             let resolved = resolved.to_str().ok_or_else(|| {
                 ResourceError::OperationFailed("sandbox path is not valid UTF-8".into())
             })?;
@@ -995,9 +995,7 @@ impl ResourceBrokerImpl {
                 "path".into(),
                 serde_json::Value::String(resolved.to_string()),
             );
-            let isolation = manager
-                .isolation_level(actual)
-                .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
+            let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
             Ok(Some((actual, isolation)))
         } else if request.resource_type == ResourceType::Mcp {
             // An MCP server never runs in the agent's sandbox. It is confined
@@ -1005,18 +1003,14 @@ impl ResourceBrokerImpl {
             // state directory and the server's egress allow-list (stdio), or
             // the server's egress allow-list (HTTP), behind the gate's
             // capability, MAC and approval stages.
-            let isolation = manager
-                .isolation_level(actual)
-                .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
+            let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
             Ok(Some((actual, isolation)))
         } else if request.resource_type == ResourceType::Desktop {
             // Desktop control is by definition outside the agent's sandbox.
             // It is confined by the desktop subsystem: the application
             // allow-list, the action classifier, the seat and the helper
             // process, all behind the gate's `desktop` MAC action.
-            let isolation = manager
-                .isolation_level(actual)
-                .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
+            let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
             Ok(Some((actual, isolation)))
         } else if request.resource_type == ResourceType::Browser {
             // The browser is confined by the browser subsystem itself: a
@@ -1024,9 +1018,7 @@ impl ResourceBrokerImpl {
             // that applies the browser domain policy to all of its traffic.
             // The sandbox's own URL allowlist (ports 80/443, per-request
             // pinning) is for the kernel's HTTP client and does not apply.
-            let isolation = manager
-                .isolation_level(actual)
-                .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
+            let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
             Ok(Some((actual, isolation)))
         } else {
             let action = if request.resource_type == ResourceType::Network
@@ -1049,18 +1041,68 @@ impl ResourceBrokerImpl {
             if request.resource_type.is_operator_granted() {
                 manager
                     .intercept_action_with_operator_grant(actual, &action, approval_satisfied)
-                    .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
+                    .map_err(sandbox_denied)?;
             } else {
                 manager
                     .intercept_action(actual, &action)
-                    .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
+                    .map_err(sandbox_denied)?;
             }
-            let isolation = manager
-                .isolation_level(actual)
-                .map_err(|_| ResourceError::OperationFailed("Sandbox denied".into()))?;
+            let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
             Ok(Some((actual, isolation)))
         }
     }
+}
+
+impl crate::tools::SandboxView for ResourceBrokerImpl {
+    fn available(&self, agent: AgentId, binding: &crate::tools::ToolBinding) -> bool {
+        let Some(manager) = &self.sandbox_manager else {
+            return true;
+        };
+        let Some(sandbox) = manager.get_sandbox_for_agent(agent) else {
+            return true;
+        };
+        match (&binding.resource_type, binding.operation.as_str()) {
+            (ResourceType::Application, "launch") => manager
+                .intercept_action(sandbox, &SandboxAction::ProcessExec(String::new()))
+                .is_ok(),
+            (ResourceType::Network, "search") => {
+                use crate::web::SearchBackend as _;
+                self.web
+                    .search_backend()
+                    .and_then(|backend| backend.request_url("probe", 1))
+                    .is_ok_and(|url| {
+                        manager
+                            .intercept_action(sandbox, &SandboxAction::NetworkAccess(url))
+                            .is_ok()
+                    })
+            }
+            (ResourceType::Network, _) => manager.reaches_network(sandbox),
+            _ => true,
+        }
+    }
+
+    fn contains_command(&self, agent: AgentId, parameters: &serde_json::Value) -> bool {
+        let escalated = parameters
+            .get("escalation")
+            .is_some_and(|value| !value.is_null());
+        !escalated
+            && self.sandbox_manager.as_ref().is_some_and(|manager| {
+                manager
+                    .get_sandbox_for_agent(agent)
+                    .is_some_and(|sandbox| manager.command_contained(sandbox))
+            })
+    }
+}
+
+/// A sandbox refusal, with its cause.
+fn sandbox_denied(error: crate::SandboxError) -> ResourceError {
+    let cause = match error {
+        crate::SandboxError::BoundaryViolation(cause)
+        | crate::SandboxError::CreationFailed(cause)
+        | crate::SandboxError::DestructionFailed(cause) => cause,
+        other => other.to_string(),
+    };
+    ResourceError::OperationFailed(format!("Sandbox denied: {cause}"))
 }
 
 pub(crate) struct WorkspaceBrokerResponse {

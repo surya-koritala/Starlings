@@ -3876,10 +3876,7 @@ impl AgentExecutor {
             && prepared_tool.request.operation == "skill_load";
         let network_tool =
             prepared_tool.request.resource_type == crate::resources::ResourceType::Network;
-        let approval_source = prepared_tool
-            .approval_rule
-            .as_ref()
-            .map(|rule| format!("{}{rule}", crate::syscall_gate::SESSION_RULE_SOURCE_PREFIX));
+        let approval_source = prepared_tool.approval_source.clone();
         let response = crate::file_checkpoints::with_step_scope(
             scope.clone(),
             self.resource_broker.execute(prepared_tool.request),

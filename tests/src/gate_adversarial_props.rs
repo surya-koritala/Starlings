@@ -1268,7 +1268,7 @@ proptest! {
                 .tool_registry
                 .authorize_and_acquire_call(&world.kernel.syscall_gate, agent, "run_command", &arguments)
                 .await
-                .map(|(prepared, _slot)| prepared.approval_rule.is_some())
+                .map(|(prepared, _slot)| prepared.approval_source.is_some())
         });
         let covered = same_thread && argv.len() >= 2 && argv[0] == "git" && argv[1] == "status";
         match result {

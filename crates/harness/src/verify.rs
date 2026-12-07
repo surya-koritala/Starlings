@@ -482,9 +482,9 @@ impl IndependentVerifier {
                 outcome.refs.push(reference);
                 outcome
             }
-            Ok(ToolOutcome::Failed(error)) => not_run(format!(
-                "the command could not be run (no usable command backend): {error}"
-            )),
+            Ok(ToolOutcome::Failed(error)) => {
+                not_run(format!("the command could not be run: {error}"))
+            }
             Ok(ToolOutcome::Denied(reason)) => {
                 not_run(format!("the command was refused by the kernel: {reason}"))
             }

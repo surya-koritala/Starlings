@@ -54,7 +54,9 @@ task ──▶ route ──┬── family has a usable skill ──▶ followe
    with the skill loaded into every turn (below). Up to `max_parallel` run at
    once. The lead's own model runs the first task after it writes a skill. A
    follower that cannot follow a step reports a deviation; questions it asks
-   are answered with a refusal, and calls that need an approval are refused.
+   are answered with a refusal, and calls that need an approval are refused
+   (commands that run contained in its private copy need none when
+   `[sandbox.contained_commands] approve` is on; see `docs/SANDBOX.md`).
 4. **Verify.** The independent verifier (`docs/HARNESS.md`) runs the skill's
    done-checks in the follower's workspace. The result is a signed
    verification record naming the skill's digest and done-checks.
@@ -140,8 +142,10 @@ the workspace and may not contain `..`.
 
 Command checks run only when `run_check_commands` (`--run-check-commands`)
 and the verifier's `allow_commands` (`[orchestrator.verifier]`) are both on,
-in a sandbox that may run programs (`[sandbox] isolation = "process"` or a
-container; the default filesystem isolation refuses every command): each follower's run is then recorded as a plan
+in a sandbox that may run programs (`[sandbox] isolation = "process"`, a
+container, or `[sandbox.contained_commands] approve`, which runs followers'
+and verifiers' commands in the process sandbox; the default filesystem
+isolation refuses every command): each follower's run is then recorded as a plan
 (the skill digest and the task) approved by configuration, so the kernel can
 grant the verifier exactly those commands. Otherwise they are reported as not
 verified, and such a run is not a verified pass.

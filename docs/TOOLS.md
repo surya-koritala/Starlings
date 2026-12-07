@@ -23,6 +23,15 @@ it. This page lists the built-in set.
   needs with `tool_search` (below).
   `ToolRegistry::set_offer_all_builtin_tools(true)` offers everything. Tools
   from MCP servers, packages and `tools.toml` are always offered.
+- A tool that cannot succeed in the agent's configuration is not offered
+  (`tools::SandboxView`): command tools (`run_command`, the git tools,
+  `search_files`) where the sandbox runs no command, network tools where it
+  reaches no host, and `web_search` where no search provider is configured or
+  the sandbox cannot reach it. They stay registered; the gate still decides
+  every call.
+- `git_status` and `git_diff` run a fixed inspection command, and
+  `todo_write` only replaces the calling agent's own plan, so they are
+  read-only: research mode and a restricted skill allow them.
 
 The table is generated from the registry. After changing a declaration run:
 

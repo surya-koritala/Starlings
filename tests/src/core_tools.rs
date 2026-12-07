@@ -1195,3 +1195,62 @@ mod ask_user {
         assert!(result["guidance"].as_str().unwrap().contains("assumption"));
     }
 }
+
+/// A tool that cannot succeed in the agent's configuration is not offered to
+/// its model: commands where the sandbox runs none, fetches where it reaches
+/// no host, and a search that is not configured.
+#[tokio::test]
+async fn tools_that_cannot_succeed_are_not_offered() {
+    let kernel = AgentKernelImpl::new().unwrap();
+    let offered = |agent| {
+        let kernel = &kernel;
+        async move { kernel.agent_offered_tool_names(agent).await.unwrap() }
+    };
+    let closed = kernel
+        .create_agent_full(agent_config(
+            "closed",
+            "standard",
+            &temp_workspace("closed"),
+            IsolationLevel::Filesystem,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let mut config = agent_config(
+        "open",
+        "standard",
+        &temp_workspace("open"),
+        IsolationLevel::Process,
+    );
+    config
+        .sandbox_config
+        .as_mut()
+        .unwrap()
+        .allowed_network_hosts = Some(vec!["search.example.org".into()]);
+    let open = kernel.create_agent_full(config).await.unwrap().id;
+
+    let names = offered(closed).await;
+    assert!(names.contains(&"read_file".to_string()), "{names:?}");
+    for tool in [
+        "run_command",
+        "git_status",
+        "git_diff",
+        "git_commit",
+        "web_fetch",
+        "web_search",
+    ] {
+        assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
+    }
+    let names = offered(open).await;
+    for tool in ["run_command", "git_status", "git_diff", "web_fetch"] {
+        assert!(names.contains(&tool.to_string()), "{tool} not in {names:?}");
+    }
+    assert!(!names.contains(&"web_search".to_string()), "not configured");
+
+    kernel
+        .resource_broker
+        .web_config()
+        .set_search_url(Some("https://search.example.org/search".into()));
+    assert!(offered(open).await.contains(&"web_search".to_string()));
+    assert!(!offered(closed).await.contains(&"web_search".to_string()));
+}

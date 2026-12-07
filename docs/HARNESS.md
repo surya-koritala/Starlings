@@ -207,7 +207,8 @@ believing them.
   (a headless client) the sub-agent's turn does not pause and the kernel
   refuses the call; the step's report and the final report list the
   refusal. Unattended runs are pre-authorised only by policy configuration
-  (a tool's declared approval policy), never by plan text alone (see the
+  (a tool's declared approval policy, or commands that run contained:
+  `[sandbox.contained_commands]` in `docs/SANDBOX.md`), never by plan text alone (see the
   next item for calls a person approves with the plan). Tests:
   `crates/harness/tests/suite/approvals.rs`,
   `crates/harness-server/tests/wire.rs`
