@@ -583,13 +583,18 @@ mod launcher {
         let report = match parse(std::env::args_os().skip(1)) {
             Err(error) => format!("failed {error}"),
             Ok((profile, mode)) => {
-                // SAFETY: the handler only stores to an atomic.
-                unsafe {
-                    libc::signal(
-                        libc::SIGTERM,
-                        request_stop as extern "C" fn(c_int) as libc::sighandler_t,
-                    )
-                };
+                // A hang-up (an orphaned, stopped process group gets one) or
+                // an interrupt stops the sandbox like SIGTERM instead of
+                // killing the supervisor and leaving its members behind.
+                for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+                    // SAFETY: the handler only stores to an atomic.
+                    unsafe {
+                        libc::signal(
+                            signal,
+                            request_stop as extern "C" fn(c_int) as libc::sighandler_t,
+                        )
+                    };
+                }
                 match apply_profile(&profile) {
                     Err(error) => format!("failed sandbox_init: {error}"),
                     Ok(()) => match mode {

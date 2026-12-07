@@ -1066,6 +1066,7 @@ fn crash_orphan_is_reaped_by_startup_reconciliation() {
     let scratch = Scratch::new();
     let workspace = scratch.dir("ws");
     let file = workspace.join("held.json");
+    let ready = workspace.join("ready");
     let mut kernel = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1077,7 +1078,7 @@ fn crash_orphan_is_reaped_by_startup_reconciliation() {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
-    while !file.exists() {
+    while !ready.exists() {
         assert!(
             Instant::now() < deadline,
             "the crashing kernel never ran its command"
@@ -1094,23 +1095,38 @@ fn crash_orphan_is_reaped_by_startup_reconciliation() {
 
     #[cfg(target_os = "macos")]
     {
-        // Freeze the supervisor so it cannot react to the kernel's death:
-        // only start-up reconciliation can stop it now.
+        // The crashing kernel leaked its descriptors, the supervisor's control
+        // pipe included, into a process that outlives it: the supervisor is
+        // orphaned but never sees the pipe close, so only start-up
+        // reconciliation can stop it.
         let supervisor = held["identity"]["ppid"].as_u64().unwrap() as libc::pid_t;
-        // SAFETY: signals the supervisor this test's child started.
-        unsafe { libc::kill(supervisor, libc::SIGSTOP) };
+        let holder: libc::pid_t = std::fs::read_to_string(workspace.join("holder.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
         kernel.kill().unwrap();
         kernel.wait().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !bsd_info(supervisor).is_some_and(|info| info.pbi_ppid == 1) {
-            assert!(Instant::now() < deadline, "the supervisor was not orphaned");
+            assert!(
+                Instant::now() < deadline,
+                "the supervisor was not orphaned: {:?}",
+                bsd_info(supervisor).map(|info| (info.pbi_ppid, info.pbi_status))
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
+        std::thread::sleep(Duration::from_millis(500));
         for pid in &pids {
             assert!(alive(*pid), "process {pid} died before reconciliation");
         }
         let reaped = kernel::process_sandbox::reconcile_orphans();
-        assert!(reaped >= 1, "no orphaned supervisor was found");
+        // SAFETY: the holder this test's child forked.
+        unsafe { libc::kill(holder, libc::SIGKILL) };
+        assert!(
+            reaped >= 1,
+            "no orphaned supervisor was found; supervisor {supervisor} alive {}",
+            alive(supervisor as u64)
+        );
         assert!(
             !alive(supervisor as u64),
             "the orphaned supervisor survived"
@@ -1151,12 +1167,27 @@ fn crash_child(workspace: &Path) {
             .unwrap();
         let probe = install_probe(workspace);
         let file = workspace.join("held.json");
-        let result = manager
-            .execute_process(
-                sandbox,
-                &json!({"command": probe, "args": ["hold", file.to_str().unwrap(), "300"]}),
-            )
-            .await;
+        let arguments = json!({"command": probe, "args": ["hold", file.to_str().unwrap(), "300"]});
+        let mut call = Box::pin(manager.execute_process(sandbox, &arguments));
+        tokio::select! {
+            result = &mut call => panic!("the held command ended: {result:?}"),
+            () = wait_for(&file) => {}
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: the forked child only calls pause(2), which is
+            // async-signal-safe, and keeps every inherited descriptor open.
+            let holder = unsafe { libc::fork() };
+            if holder == 0 {
+                loop {
+                    // SAFETY: as above.
+                    unsafe { libc::pause() };
+                }
+            }
+            std::fs::write(workspace.join("holder.pid"), holder.to_string()).unwrap();
+        }
+        std::fs::write(workspace.join("ready"), "").unwrap();
+        let result = call.await;
         panic!("the held command ended: {result:?}");
     });
 }

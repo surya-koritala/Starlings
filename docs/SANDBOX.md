@@ -196,7 +196,10 @@ Details and the design decision are in
   is granted the workspace and nothing else: inside it everything below the
   workspace is usable, the workspace directory itself cannot have entries
   deleted or renamed through it, and existing protected entries carry a deny
-  entry for the container (writes, deletes and access-list changes).
+  entry for the container (writes, deletes and access-list changes). Because
+  AppContainer processes run at low integrity, the workspace tree carries a
+  low integrity label while the container exists and gets the default label
+  back when it is deleted.
 - **Job Object:** each command runs in a fresh job created suspended: no
   breakaway, at most `max_processes` (64) active processes, the memory budget
   per process and for the whole job, one processor's worth of CPU rate (hard
