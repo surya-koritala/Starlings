@@ -34,7 +34,8 @@ jobs:
       - name: Collect complete and intentionally incomplete histories
         shell: bash
         env:
-          STARLINGS_AUDIT_ARTIFACT_DIR: target/qualification/audit
+          # Absolute: cargo runs the test binary from the crate directory.
+          STARLINGS_AUDIT_ARTIFACT_DIR: ${{ github.workspace }}/target/qualification/audit
         run: |
           mkdir -p target/qualification/audit
           git rev-parse HEAD > target/qualification/audit/source-commit.txt
