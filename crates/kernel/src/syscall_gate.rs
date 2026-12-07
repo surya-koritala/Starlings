@@ -895,6 +895,11 @@ impl SyscallGate {
         gate
     }
 
+    /// Whether this is the unconfined test gate, which admits every call.
+    pub(crate) fn is_unconfined(&self) -> bool {
+        self.unconfined
+    }
+
     /// Install the audit sink. The kernel passes its observability engine so
     /// MAC `audit` decisions are recorded in the agent activity log.
     pub fn set_audit_sink(&self, sink: std::sync::Arc<dyn AuditSink>) {

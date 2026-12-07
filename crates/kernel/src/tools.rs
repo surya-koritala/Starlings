@@ -718,6 +718,20 @@ pub struct ToolRegistry {
     hooks: std::sync::RwLock<Option<Arc<crate::hooks::HookManager>>>,
 }
 
+/// Who is there, in a turn, to make the calls succeed that need someone
+/// ([`ToolRegistry::retain_usable`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnAttendance {
+    /// A user who answers `ask_user`.
+    pub user: bool,
+    /// An orchestrator that answers `ask_parent` and `spawn_agent` and
+    /// passes `ask_user` on.
+    pub supervisor: bool,
+    /// A surface that approves tool calls. A dry-run turn counts as
+    /// attended: it only rehearses its calls.
+    pub approvals: bool,
+}
+
 /// What an agent's sandbox and the operator's settings allow. The registry
 /// consults it to decide what the agent's model is offered and to tell the
 /// gate's approval stage which commands run contained; the gate and the
@@ -2180,6 +2194,76 @@ impl ToolRegistry {
         self.tools
             .get(name)
             .map(|binding| self.binding_is_read_only(&binding))
+    }
+
+    /// Leave out of `tools` those whose every call by `agent` in this turn
+    /// would be refused: a question nobody is there to receive, a tool that
+    /// needs an approval no one can give (no approval surface, no session
+    /// rule for it, not a command approved because it runs contained), and
+    /// a state-changing tool outside the turn's skill restriction. Advisory
+    /// only: the gate still decides every call.
+    pub fn retain_usable(
+        &self,
+        gate: &crate::syscall_gate::SyscallGate,
+        agent: AgentId,
+        attendance: TurnAttendance,
+        tools: &mut Vec<ToolDefinition>,
+    ) {
+        if gate.is_unconfined() {
+            return;
+        }
+        let scope = gate.skill_scope(agent);
+        let rules = if attendance.approvals {
+            Vec::new()
+        } else {
+            gate.approval_rules(agent)
+        };
+        tools.retain(|tool| {
+            let name = tool.name.as_str();
+            let answered = match self.pausing_operation(name).as_deref() {
+                Some("ask_user") => attendance.user || attendance.supervisor,
+                Some(_) => attendance.supervisor,
+                None => true,
+            };
+            let in_scope = scope.as_ref().is_none_or(|scope| {
+                self.is_read_only(name) != Some(false)
+                    || scope.tools.iter().any(|allowed| allowed == name)
+            });
+            answered
+                && in_scope
+                && (attendance.approvals
+                    || rules.iter().any(|rule| rule.tool == name)
+                    || self.approved_unattended(agent, name))
+        });
+    }
+
+    /// Whether a call of `name` by `agent` can pass the approval stage with
+    /// no person to ask: the tool needs no approval, or it is a command the
+    /// operator approves when it runs contained
+    /// (`[sandbox.contained_commands]`, see [`SandboxView`]). Session rules
+    /// and exact grants are the gate's to check.
+    fn approved_unattended(&self, agent: AgentId, name: &str) -> bool {
+        let _publication = self
+            .publication
+            .read()
+            .expect("tool registry publication lock poisoned");
+        let Some(binding) = self.tools.get(name) else {
+            return true;
+        };
+        let security = &binding.security;
+        match security.approval_policy {
+            ApprovalPolicy::None => true,
+            ApprovalPolicy::User => {
+                binding.resource_type == ResourceType::Application
+                    && binding.operation == "launch"
+                    && security.action == SecurityAction::Execute
+                    && security.resource_extractor == ResourceExtractor::Argument("command".into())
+                    && self
+                        .sandbox_view()
+                        .is_some_and(|view| view.contains_command(agent, &serde_json::json!({})))
+            }
+            _ => false,
+        }
     }
 
     /// Whether `name` is bound to the skill-loading operation (`skill`).

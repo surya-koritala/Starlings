@@ -2463,6 +2463,7 @@ impl AgentExecutor {
         if let Some(limit) = &limit {
             tools.retain(|tool| limit.contains(&tool.name));
         }
+        self.retain_usable_tools(&mut tools);
         // Once part of the conversation is in a context spill, offer the
         // read-only `kv_get` tool so the agent can page the exact text back in.
         if self.messages.iter().any(compaction::names_a_spill) {
@@ -2499,8 +2500,10 @@ impl AgentExecutor {
             // Steering boundary: after the previous round's tool results,
             // before the next model call.
             self.apply_steering().await;
-            // Tools loaded by the previous round's `tool_search`.
+            // Tools loaded by the previous round's `tool_search`; a skill
+            // loaded in that round may have narrowed what can succeed.
             self.offer_loaded_tools(&mut tools, limit.as_deref()).await;
+            self.retain_usable_tools(&mut tools);
 
             // Page out old context to keep the active window within the token
             // budget before each LLM call (no-op when the budget is 0).
@@ -2667,6 +2670,18 @@ impl AgentExecutor {
             next += 1;
         }
         self.next_shim_call = next;
+    }
+
+    /// Leave out tools whose every call in this turn would be refused
+    /// ([`ToolRegistry::retain_usable`]).
+    fn retain_usable_tools(&self, tools: &mut Vec<crate::connector::ToolDefinition>) {
+        let attendance = crate::tools::TurnAttendance {
+            user: self.user_interactive,
+            supervisor: self.supervised,
+            approvals: self.approval_interactive || self.dry_run,
+        };
+        self.tool_registry
+            .retain_usable(&self.syscall_gate, self.agent_id, attendance, tools);
     }
 
     /// Offer `kv_get`, which reads context spills, unless it is offered
@@ -8369,6 +8384,7 @@ content: "This is a very long response that exceeds one hundred characters in le
             gate.clone(),
             "test".into(),
         );
+        executor.set_approval_interactive(true);
 
         executor.run("what can you do").await.unwrap();
 
@@ -8380,7 +8396,16 @@ content: "This is a very long response that exceeds one hundred characters in le
         );
         assert!(
             offered.iter().any(|tool| tool == "delete_file"),
-            "an approval-gated tool the agent could be granted stays offered"
+            "an approval-gated tool a person could approve stays offered"
+        );
+        // With nobody to approve it, it could only be refused.
+        executor.set_approval_interactive(false);
+        executor.run("and now").await.unwrap();
+        let offered = seen.lock().unwrap()[1].1.clone();
+        assert!(offered.iter().any(|tool| tool == "read_file"));
+        assert!(
+            !offered.iter().any(|tool| tool == "delete_file"),
+            "{offered:?}"
         );
         // Hiding the tool changes nothing about enforcement.
         let before = gate.stats();
@@ -8394,6 +8419,74 @@ content: "This is a very long response that exceeds one hundred characters in le
         assert!(denied.contains("denied by kernel"), "{denied}");
         assert!(matches!(decision, ToolGateDecision::Denied { .. }));
         assert_eq!(gate.stats().denied_capability, before.denied_capability + 1);
+    }
+
+    #[tokio::test]
+    async fn tools_that_cannot_succeed_unattended_or_under_a_skill_are_not_offered() {
+        use crate::agent_struct::CapabilitySet;
+        use crate::cgroups::CgroupManager;
+        use crate::syscall_gate::SyscallGate;
+
+        let agent_id = uuid::Uuid::new_v4();
+        let gate = Arc::new(SyscallGate::with_mac(
+            Arc::new(CgroupManager::new()),
+            false,
+            Vec::new(),
+        ));
+        gate.register_agent(agent_id, CapabilitySet::all(), None);
+        let registry = Arc::new(ToolRegistry::with_default_toolset());
+        let (session, seen) = RecordingSession::new(Vec::new());
+        let mut executor = AgentExecutor::new(
+            agent_id,
+            Box::new(session),
+            mock_broker(),
+            registry,
+            mock_context_manager(),
+            gate.clone(),
+            "test".into(),
+        );
+        let offered = |index: usize| seen.lock().unwrap()[index].1.clone();
+        let has = |offered: &[String], name: &str| offered.iter().any(|tool| tool == name);
+
+        // Headless: no approval surface, no user, no supervisor.
+        executor.run("work").await.unwrap();
+        let headless = offered(0);
+        assert!(has(&headless, "write_file") && has(&headless, "memory_store"));
+        for gone in ["git_commit", "run_command", "ask_user"] {
+            assert!(!has(&headless, gone), "{gone} in {headless:?}");
+        }
+
+        // Someone to approve and to answer.
+        executor.set_approval_interactive(true);
+        executor.set_user_interactive(true);
+        executor.run("work").await.unwrap();
+        let attended = offered(1);
+        for back in ["git_commit", "run_command", "ask_user"] {
+            assert!(has(&attended, back), "{back} missing from {attended:?}");
+        }
+
+        // A skill restriction leaves the state-changing tools it does not
+        // declare out, and every read-only tool in.
+        executor.syscall_gate.restrict_to_skill_tools(
+            agent_id,
+            "pinned",
+            ["write_file".to_string()],
+        );
+        let mut tools = registry_tools(&executor).await;
+        executor.retain_usable_tools(&mut tools);
+        let names: Vec<String> = tools.into_iter().map(|tool| tool.name).collect();
+        assert!(has(&names, "write_file") && has(&names, "read_file"));
+        assert!(
+            !has(&names, "memory_store") && !has(&names, "edit_file"),
+            "{names:?}"
+        );
+    }
+
+    async fn registry_tools(executor: &AgentExecutor) -> Vec<ToolDefinition> {
+        executor
+            .tool_registry
+            .offered_definitions_for_agent(&executor.syscall_gate, executor.agent_id)
+            .await
     }
 
     #[tokio::test]

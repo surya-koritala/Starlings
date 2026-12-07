@@ -39,7 +39,8 @@ from 0, as on the wire. The items include:
   gate allowed the call but the tool, sandbox or resource policy failed it;
 - `server_request` (a headless client declares no capabilities, so none is
   normally raised: questions go unanswered and calls that need approval are
-  refused, as in text mode; commands that run contained can be approved by
+  refused, as in text mode, so `ask_user` and tools that need an approval are
+  not offered to the model; commands that run contained can be approved by
   policy instead, see [SANDBOX.md](SANDBOX.md#commands-that-need-no-person));
 - the orchestrator's items for `--orchestrate` (`report`, `verification`, ...);
 - `error`, and `turn_completed` with the stop reason, content and `usage`

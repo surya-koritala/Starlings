@@ -6815,7 +6815,8 @@ impl AgentKernelImpl {
 
     /// Names of the tools `agent_id`'s model would be offered: the same
     /// filter the executor applies before every turn (registered, offered by
-    /// default, visible in the agent's namespace and not statically denied).
+    /// default, visible in the agent's namespace, not statically denied, and
+    /// usable by whoever is attached to its turns).
     pub async fn agent_offered_tool_names(
         &self,
         agent_id: AgentId,
@@ -6823,10 +6824,19 @@ impl AgentKernelImpl {
         if self.agent_manager.get_agent_provider(agent_id).is_none() {
             return Err(AgentError::NotFound(agent_id).into());
         }
-        let mut names: Vec<String> = self
+        let mut tools = self
             .tool_registry
             .offered_definitions_for_agent(&self.syscall_gate, agent_id)
-            .await
+            .await;
+        let interaction = self.agent_interaction(agent_id);
+        let attendance = crate::tools::TurnAttendance {
+            user: self.user_interactive() || interaction.user_questions,
+            supervisor: self.is_supervised(agent_id),
+            approvals: interaction.tool_approvals || self.dry_run(agent_id),
+        };
+        self.tool_registry
+            .retain_usable(&self.syscall_gate, agent_id, attendance, &mut tools);
+        let mut names: Vec<String> = tools
             .into_iter()
             .map(|definition| definition.name)
             .collect();

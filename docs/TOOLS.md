@@ -27,8 +27,16 @@ it. This page lists the built-in set.
   (`tools::SandboxView`): command tools (`run_command`, the git tools,
   `search_files`) where the sandbox runs no command, network tools where it
   reaches no host, and `web_search` where no search provider is configured or
-  the sandbox cannot reach it. They stay registered; the gate still decides
-  every call.
+  the sandbox cannot reach it. In a turn, tools are also left out when
+  nobody could make them succeed: a tool that needs an approval when no
+  surface can give one (a headless run: `git_commit`, and `run_command`
+  unless `[sandbox.contained_commands] approve` covers it), unless a session
+  rule covers that tool; `ask_user` when no user is attached and no
+  orchestrator supervises the agent (`ask_parent` and `spawn_agent` without
+  a supervisor); and, under a skill restriction (a pinned or loaded
+  restricted skill), every state-changing tool the skill does not declare. A
+  dry-run turn keeps the approval-gated tools, since it only rehearses them.
+  They stay registered; the gate still decides every call.
 - A command tool's template is filled from the call's arguments, and for
   one left out, from the `default` its schema declares (`git_status`
   without `directory` inspects the workspace). A required argument that is
