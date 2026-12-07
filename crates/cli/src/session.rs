@@ -132,6 +132,9 @@ pub struct Terminal<'a> {
     /// `--output json`: every item of the turn is written here as one
     /// [`HEADLESS_SCHEMA`] line (see [`item_event`]).
     pub events: Option<&'a mut dyn Write>,
+    /// Where the agent's text goes as it streams (the line REPL); `None`
+    /// leaves it to the caller, from the turn's outcome.
+    pub stream_text: Option<&'a mut dyn Write>,
 }
 
 /// The `schema` field of every line `--output json` writes. A consumer
@@ -225,6 +228,8 @@ pub struct TurnReport {
     pub error: Option<String>,
     /// Input ended at a plan approval: the plan stays unapproved.
     pub undecided: bool,
+    /// The answer was already written as it streamed.
+    pub streamed: bool,
 }
 
 impl TurnReport {
@@ -766,6 +771,8 @@ pub async fn run_turn(
     let mut report: Option<Report> = None;
     let mut error = None;
     let mut undecided = false;
+    let mut streamed = false;
+    let mut mid_line = false;
     loop {
         let event = tokio::select! {
             event = turn.next() => event,
@@ -793,6 +800,23 @@ pub async fn run_turn(
         }
         match event {
             LocalEvent::Item(item) => {
+                if let Some(text) = terminal.stream_text.as_mut() {
+                    if let TurnItem::AgentMessageDelta { delta } = &item {
+                        streamed = true;
+                        mid_line = !delta.ends_with('\n');
+                        let _ = write!(text, "{delta}");
+                        let _ = text.flush();
+                    }
+                    if mid_line
+                        && matches!(
+                            item,
+                            TurnItem::ToolCallStarted { .. } | TurnItem::TurnCompleted { .. }
+                        )
+                    {
+                        mid_line = false;
+                        let _ = writeln!(text);
+                    }
+                }
                 if let Some(line) = render_item(&item) {
                     let _ = writeln!(terminal.progress, "\x1b[90m{line}\x1b[0m");
                 }
@@ -858,6 +882,7 @@ pub async fn run_turn(
         report,
         error,
         undecided,
+        streamed,
     })
 }
 
@@ -1142,6 +1167,7 @@ mod tests {
             report: None,
             error: None,
             undecided: false,
+            streamed: false,
         };
         assert_eq!(report(StopReason::Completed, None).exit_code(), 0);
         assert_eq!(

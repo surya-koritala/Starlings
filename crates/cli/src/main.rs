@@ -1,7 +1,8 @@
 //! Starlings — CLI (headless terminal agent)
 //!
 //! Usage:
-//!   starlings                        # Interactive session
+//!   starlings                        # Interactive chat (full screen on a terminal)
+//!   starlings --plain                # Interactive line REPL
 //!   starlings --version              # Print the exact build version and exit
 //!   starlings --conversation ID      # Resume conversation
 //!   starlings -c "do something"      # One-shot command
@@ -22,12 +23,9 @@ use harness_server::{ConversationHub, HubConfig};
 use kernel::config::Config;
 use kernel::connector::AgentConnector;
 use kernel::conversation::{StopReason, TurnMode};
-use kernel::file_checkpoints::RewindOptions;
-use kernel::{AgentConfig, AgentKernelImpl, Priority};
+use kernel::AgentKernelImpl;
+use starlings_cli::commands::{self, Chat, Effect};
 use starlings_cli::providers::register_providers;
-use starlings_cli::rewind::{
-    latest_turn_start, parse as parse_rewind, render_checkpoints, render_report, RewindCommand,
-};
 use starlings_cli::session::{
     failure_event, output_format, run_turn, OutputFormat, Terminal, TurnReport,
 };
@@ -42,7 +40,7 @@ const USAGE: &str = "\
 Starlings — headless terminal agent.
 
 USAGE:
-  starlings                          Interactive session
+  starlings                          Interactive chat (the line REPL when not on a terminal)
   starlings \"prompt\"                 One-shot prompt (also reads piped stdin)
   starlings -c \"do something\"        One-shot command
   starlings --conversation ID        Resume a conversation (the ID printed by /id)
@@ -70,6 +68,7 @@ OPTIONS:
                                  where it supports a setting (default: [provider]
                                  reasoning_effort, else the provider's own)
   --no-project-instructions      Do not add AGENTS.md / CLAUDE.md files to the prompt
+  --plain                        Use the line REPL instead of the full-screen chat
   -h, --help                     Print this help and exit
   -V, --version                  Print the exact build version and exit
 
@@ -80,8 +79,9 @@ canonical operator client for an already-running kernel.";
 /// Options `starlings` understands. Anything else beginning with `-` is a usage
 /// error: without this the argument fell through and was treated as a prompt,
 /// so a typo booted the kernel and persisted an agent row.
-const KNOWN_FLAGS: [&str; 11] = [
+const KNOWN_FLAGS: [&str; 12] = [
     "-c",
+    "--plain",
     "--conversation",
     "--output",
     "--reasoning-effort",
@@ -136,202 +136,6 @@ fn reasoning_effort_flag(argv: &[String]) -> Option<kernel::connector::Reasoning
             std::process::exit(2);
         }
     }
-}
-
-/// Handle slash commands. Returns true if handled.
-async fn handle_slash(
-    cmd: &str,
-    thread: kernel::AgentId,
-    hub: &ConversationHub,
-    kernel: &AgentKernelImpl,
-) -> bool {
-    match cmd.split_whitespace().next().unwrap_or("") {
-        "/quit" | "/exit" => {
-            kernel.flush_telemetry().await;
-            std::process::exit(0)
-        }
-        "/id" => {
-            println!("\x1b[90m{thread}\x1b[0m");
-            true
-        }
-        "/history" => {
-            let threads = hub.threads().await.unwrap_or_default();
-            println!("\x1b[90mConversations ({}):\x1b[0m", threads.len());
-            for info in threads.iter().rev().take(10) {
-                println!("  {} {} ({})", info.thread_id, info.title, info.created_at);
-            }
-            true
-        }
-        "/usage" => {
-            let (tokens, cost) = kernel.context_manager.get_total_usage();
-            let stats = kernel.rate_limiter.stats();
-            println!(
-                "\x1b[90mTokens: {} | Cost: ${:.4} | RPM: {}/{}\x1b[0m",
-                tokens, cost, stats.requests_this_minute, stats.rpm_limit
-            );
-            let cache = kernel.prompt_cache_totals();
-            println!(
-                "\x1b[90mPrompt cache: {} read, {} written of {} input tokens ({:.0}% read)\x1b[0m",
-                cache.cache_read_tokens,
-                cache.cache_write_tokens,
-                cache.input_tokens,
-                cache.hit_ratio() * 100.0
-            );
-            true
-        }
-        "/desktop" => {
-            // The operator's kill switch and its release. Nothing an agent
-            // can call reaches either.
-            match cmd.split_whitespace().nth(1) {
-                Some("stop") => {
-                    kernel.desktop_stop("operator command /desktop stop").await;
-                    println!(
-                        "\x1b[90mDesktop control stopped. /desktop resume re-enables it.\x1b[0m"
-                    );
-                }
-                Some("resume") => {
-                    kernel.desktop_resume();
-                    println!("\x1b[90mDesktop control resumed.\x1b[0m");
-                }
-                _ => {
-                    let state = match kernel.desktop().availability() {
-                        Ok(()) => "available".to_string(),
-                        Err(reason) => reason,
-                    };
-                    println!("\x1b[90m{state}\nUse: /desktop stop | /desktop resume\x1b[0m");
-                }
-            }
-            true
-        }
-        "/receipt" => {
-            print!(
-                "\x1b[90m{}\x1b[0m",
-                starlings_cli::session::receipt_report(
-                    kernel,
-                    thread,
-                    cmd.split_whitespace().nth(1)
-                )
-            );
-            true
-        }
-        "/peripheral" => {
-            if let Some(text) = starlings_cli::peripheral::run(kernel, cmd, atty_is_terminal()) {
-                println!("\x1b[90m{text}\x1b[0m");
-            }
-            true
-        }
-        "/compact" => {
-            if let Some(focus) = starlings_cli::session::parse_compact(cmd) {
-                let text = starlings_cli::session::run_compact(hub, thread, focus).await;
-                println!("\x1b[90m{text}\x1b[0m");
-            }
-            true
-        }
-        "/help" => {
-            println!("\x1b[90mCommands:");
-            println!("  /quit /exit  Exit");
-            println!("  /id          Show the conversation ID (resume with --conversation)");
-            println!("  /history     List saved conversations");
-            println!("  /usage       Show token usage and cost");
-            println!("  /receipt [ID]");
-            println!(
-                "               Show the signed receipt of the latest turn (or ID), with its sub-agents'"
-            );
-            println!("  /compact [FOCUS]");
-            println!(
-                "               Summarise older messages now (the exact text stays in the spill)"
-            );
-            println!("  /resume      Continue an interrupted orchestrated run (--orchestrate)");
-            println!("  /checkpoints List file checkpoints of this conversation");
-            println!("  /rewind [ID] [--files|--conversation|--both] [--force]");
-            println!("               Restore files and/or fork the conversation to before step ID");
-            println!("               (default: the start of the latest turn, both)");
-            println!("  /undo        Undo the last changing step (files)");
-            println!("  /desktop stop|resume");
-            println!("               Kill switch for desktop control, and its release");
-            println!("  /peripheral [list] | approve ID | revoke ID");
-            println!("               Grant or revoke an agent's camera, microphone, printer,");
-            println!(
-                "               device or display call (shown by target identity); during a turn,"
-            );
-            println!("               Ctrl-C revokes a peripheral use in progress");
-            println!("  /help        This message\x1b[0m");
-            true
-        }
-        _ if cmd.starts_with('/') => {
-            println!("\x1b[90mUnknown command. Type /help\x1b[0m");
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Handle `/checkpoints`, `/rewind` and `/undo`. Returns true if handled.
-///
-/// These call the kernel's rewind API as the operator; they are not tools
-/// and never pass through the model.
-async fn handle_rewind(input: &str, agent: kernel::AgentId, kernel: &AgentKernelImpl) -> bool {
-    let command = match parse_rewind(input) {
-        Ok(Some(command)) => command,
-        Ok(None) => return false,
-        Err(usage) => {
-            println!("\x1b[90m{usage}\x1b[0m");
-            return true;
-        }
-    };
-    let conversation = match kernel.agent_conversation_id(agent).await {
-        Ok(conversation) => conversation,
-        Err(error) => {
-            eprintln!("\x1b[31m  Rewind failed: {error}\x1b[0m");
-            return true;
-        }
-    };
-    let checkpoints = kernel.list_checkpoints(agent, Some(&conversation));
-    let result = match command {
-        RewindCommand::List => {
-            print!("\x1b[90m{}\x1b[0m", render_checkpoints(&checkpoints));
-            return true;
-        }
-        RewindCommand::Undo { force } => {
-            kernel
-                .undo_last_step(
-                    agent,
-                    Some(&conversation),
-                    RewindOptions {
-                        force,
-                        preview: false,
-                    },
-                )
-                .await
-        }
-        RewindCommand::Rewind { to, scope, force } => {
-            let Some(to) = to.or_else(|| latest_turn_start(&checkpoints)) else {
-                println!("\x1b[90mNo checkpoints in this conversation.\x1b[0m");
-                return true;
-            };
-            kernel
-                .rewind(
-                    agent,
-                    &conversation,
-                    to,
-                    scope,
-                    RewindOptions {
-                        force,
-                        preview: false,
-                    },
-                )
-                .await
-        }
-    };
-    match result {
-        Ok(report) => {
-            // The kernel owns the agent's executor and has already moved it
-            // onto the forked conversation when one was made.
-            print!("\x1b[90m{}\x1b[0m", render_report(&report));
-        }
-        Err(error) => eprintln!("\x1b[31m  Rewind failed: {error}\x1b[0m"),
-    }
-    true
 }
 
 #[tokio::main]
@@ -545,42 +349,34 @@ async fn main() {
                 .await
                 .unwrap_or_else(|e| fail(format!("failed to resume conversation {id}: {e}")));
             eprintln!("\x1b[90mResumed: {}\x1b[0m", info.thread_id);
+            // Fail fast when the provider is unreachable, before the first prompt.
+            AgentConnector::connect(&*kernel.connector, agent, &config.llm_provider)
+                .await
+                .unwrap_or_else(|e| {
+                    fail(format!(
+                        "failed to connect to LLM provider '{}': {e}\n  (check the API key and provider settings in your config/env)",
+                        config.llm_provider
+                    ))
+                });
             agent
         }
-        None => {
-            // The agent works in the directory `starlings` was started in:
-            // the kernel's sandbox defaults, with that directory as the
-            // workspace its file tools and commands are confined to.
-            let handle = kernel
-                .create_agent_full(AgentConfig {
-                    name: "cli-agent".into(),
-                    task: "interactive assistant".into(),
-                    llm_provider: config.llm_provider.clone(),
-                    permission_profile: config.permission_profile.clone(),
-                    priority: Priority::default(),
-                    sandbox_config: Some(starlings_cli::session::workspace_sandbox(
-                        kernel.sandbox_manager.default_agent_config(),
-                        std::env::current_dir().ok(),
-                    )),
-                })
-                .await
-                .unwrap_or_else(|e| fail(format!("failed to create agent: {e}")));
-            hub.start_thread(Some(handle.id), Some("cli-agent".into()))
-                .await
-                .unwrap_or_else(|e| fail(format!("failed to start the conversation: {e}")));
-            handle.id
-        }
-    };
-
-    // Fail fast when the provider is unreachable, before the first prompt.
-    AgentConnector::connect(&*kernel.connector, thread, &config.llm_provider)
+        // The agent works in the directory `starlings` was started in: the
+        // kernel's sandbox defaults, with that directory as the workspace its
+        // file tools and commands are confined to.
+        None => commands::new_conversation(
+            &kernel,
+            &hub,
+            &config,
+            &config.llm_provider,
+            std::env::current_dir().ok(),
+        )
         .await
-        .unwrap_or_else(|e| {
+        .unwrap_or_else(|error| {
             fail(format!(
-                "failed to connect to LLM provider '{}': {e}\n  (check the API key and provider settings in your config/env)",
-                config.llm_provider
+                "{error}\n  (check the API key and provider settings in your config/env)"
             ))
-        });
+        }),
+    };
 
     // Ctrl-C interrupts the running turn; at the prompt it exits.
     let interrupt = Arc::new(Notify::new());
@@ -635,6 +431,7 @@ async fn main() {
             progress: &mut io::stderr(),
             interrupt: Arc::clone(&interrupt),
             events: json.then_some(&mut events as &mut dyn Write),
+            stream_text: None,
         };
         let report = match run_turn(&hub, thread, &prompt, mode, &mut terminal).await {
             Ok(report) => report,
@@ -668,15 +465,57 @@ async fn main() {
         kernel.flush_telemetry().await;
         std::process::exit(report.exit_code());
     }
-    // Interactive mode
+    // Interactive mode. An interactive user can approve desktop actions, so
+    // the current session may be controlled; headless modes are limited to an
+    // isolated one.
+    kernel.set_desktop_attended(true);
+    let mut chat = Chat {
+        kernel: Arc::clone(&kernel),
+        hub: hub.clone(),
+        config: config.clone(),
+        thread,
+        provider: kernel
+            .agent_manager
+            .get_agent_provider(thread)
+            .unwrap_or_else(|| config.llm_provider.clone()),
+        model: commands::configured_model(&config),
+        orchestrated,
+        dry_run,
+        workspace: std::env::current_dir().ok(),
+    };
+    chat.refresh_model();
+    // A resumed orchestrated conversation shows a plan left waiting again.
+    let continue_run = orchestrated && conversation_id.is_some();
+    let full_screen = !args.iter().any(|argument| argument == "--plain")
+        && atty_is_terminal()
+        && unsafe { libc::isatty(1) != 0 }
+        && std::env::var("TERM").map_or(true, |term| term != "dumb");
+    if full_screen {
+        // The chat owns the terminal: log lines go to a file meanwhile.
+        let _ = logging::redirect_to_file(&config.data_dir.join("starlings.log"));
+        let options = starlings_cli::chat::Options {
+            version: env!("CARGO_PKG_VERSION"),
+            mode,
+            history: Some(config.data_dir.join("input_history")),
+            continue_run,
+            theme: starlings_tui::chat::Theme::default(),
+        };
+        let chat = starlings_cli::chat::run_terminal(chat, options)
+            .await
+            .unwrap_or_else(|error| fail(format!("the terminal failed: {error}")));
+        kernel.flush_telemetry().await;
+        eprintln!(
+            "\x1b[90mSaved. Continue with: starlings --conversation {}\x1b[0m",
+            chat.thread
+        );
+        return;
+    }
+
     eprintln!(
         "\x1b[36m⚡ Starlings\x1b[0m \x1b[90m({}{})\x1b[0m",
         config.llm_provider,
         if orchestrated { ", orchestrated" } else { "" }
     );
-    // An interactive user can approve desktop actions, so the current
-    // session may be controlled; headless modes are limited to an isolated one.
-    kernel.set_desktop_attended(true);
     // The peripheral in-use indicator: shown when a use starts, during turns.
     {
         let kernel = Arc::clone(&kernel);
@@ -699,7 +538,7 @@ async fn main() {
     }
     eprintln!("\x1b[90mConversation: {thread} | /help for commands\x1b[0m");
     if orchestrated {
-        eprintln!("\x1b[90mResearch runs; changes wait for your approval. /resume continues an interrupted run.\x1b[0m");
+        eprintln!("\x1b[90mResearch runs; changes wait for your approval. /continue continues an interrupted run.\x1b[0m");
     }
     eprintln!();
 
@@ -709,8 +548,7 @@ async fn main() {
         let mut line = String::new();
         (io::stdin().lock().read_line(&mut line).unwrap_or(0) != 0).then_some(line)
     };
-    // A resumed orchestrated conversation shows a plan left waiting again.
-    let mut pending_input = (orchestrated && conversation_id.is_some()).then(String::new);
+    let mut pending_input = continue_run.then(String::new);
 
     loop {
         let input = match pending_input.take() {
@@ -721,28 +559,57 @@ async fn main() {
                 if line.is_empty() {
                     continue;
                 }
-                if orchestrated && line == "/resume" {
-                    String::new()
-                } else if handle_rewind(&line, thread, &kernel).await
-                    || handle_slash(&line, thread, &hub, &kernel).await
-                {
+                let Some(outcome) = chat.run(&line).await else {
+                    pending_input = Some(line);
                     continue;
-                } else {
-                    line
+                };
+                for text in &outcome.lines {
+                    eprintln!("\x1b[90m{text}\x1b[0m");
                 }
+                match outcome.effect {
+                    Effect::None => {}
+                    Effect::Exit => break,
+                    Effect::Turn(input) => pending_input = Some(input),
+                    Effect::Pick(sessions) => {
+                        for (index, session) in sessions.iter().enumerate() {
+                            eprintln!(
+                                "\x1b[90m  {:>2}. {} — {} · {}{}\x1b[0m",
+                                index + 1,
+                                session.title.chars().take(70).collect::<String>(),
+                                commands::when(&session.updated),
+                                session.thread,
+                                if session.current { " (current)" } else { "" }
+                            );
+                        }
+                        eprintln!("\x1b[90m  /resume N switches to one\x1b[0m");
+                    }
+                    Effect::Switched { history, .. } => {
+                        for (role, text) in history {
+                            let first = text.lines().next().unwrap_or("");
+                            let first: String = first.chars().take(100).collect();
+                            eprintln!(
+                                "\x1b[90m  {} {first}\x1b[0m",
+                                if role == "user" { "›" } else { " " }
+                            );
+                        }
+                    }
+                }
+                continue;
             }
         };
 
         in_turn.store(true, Ordering::SeqCst);
         let result = {
+            let mut stdout = io::stdout();
             let mut terminal = Terminal {
                 read_line: Some(&mut read_line),
                 out: &mut io::stderr(),
                 progress: &mut io::stderr(),
                 interrupt: Arc::clone(&interrupt),
                 events: None,
+                stream_text: Some(&mut stdout),
             };
-            run_turn(&hub, thread, &input, mode, &mut terminal).await
+            run_turn(&hub, chat.thread, &input, mode, &mut terminal).await
         };
         in_turn.store(false, Ordering::SeqCst);
         match result {
@@ -751,7 +618,7 @@ async fn main() {
         }
     }
     kernel.flush_telemetry().await;
-    eprintln!("\n\x1b[90mSaved: {thread}\x1b[0m");
+    eprintln!("\n\x1b[90mSaved: {}\x1b[0m", chat.thread);
 }
 
 /// Print the end of an interactive turn.
@@ -766,7 +633,7 @@ fn print_turn(report: &TurnReport) {
             return;
         }
         StopReason::Interrupted if report.undecided => {
-            eprintln!("\x1b[90m  The run is saved; /resume continues it.\x1b[0m\n");
+            eprintln!("\x1b[90m  The run is saved; /continue continues it.\x1b[0m\n");
             return;
         }
         StopReason::Interrupted => {
@@ -775,7 +642,9 @@ fn print_turn(report: &TurnReport) {
         }
         _ => {}
     }
-    println!("\n\x1b[37m{}\x1b[0m", out.content.trim_end());
+    if !report.streamed {
+        println!("\n\x1b[37m{}\x1b[0m", out.content.trim_end());
+    }
     if out.usage.tool_calls > 0 {
         // No price is shown: the turn's usage carries tokens, and a figure
         // derived from a fixed rate would be wrong for almost every model.
@@ -847,38 +716,4 @@ fn fail_with(thread: Option<kernel::AgentId>, code: i32, msg: impl std::fmt::Dis
         io::stdout().flush().ok();
     }
     std::process::exit(code);
-}
-
-#[cfg(test)]
-mod tests {
-    /// `/help` names every command the REPL accepts, and the removed `/plan`
-    /// and `/learn` (which once printed success without doing anything) are
-    /// not accepted: they reach the "Unknown command" arm.
-    #[test]
-    fn help_lists_every_accepted_slash_command() {
-        let source = include_str!("main.rs");
-        let start = source.find("async fn handle_slash(").unwrap();
-        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
-        let help = &body[body.find("\"/help\" =>").unwrap()..];
-        let mut accepted: Vec<&str> = body
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("\"/") && line.contains("=>"))
-            .flat_map(|line| line.split("=>").next().unwrap().split('|'))
-            .map(|command| command.trim().trim_matches('"'))
-            .collect();
-        // Handled before handle_slash: orchestrated resume and rewind.
-        accepted.extend(["/resume", "/checkpoints", "/rewind", "/undo"]);
-        assert!(accepted.len() >= 12, "parsed arms: {accepted:?}");
-        for command in &accepted {
-            assert!(
-                help.contains(&format!(" {command} ")) || help.contains(&format!(" {command}\"")),
-                "/help does not list {command}"
-            );
-        }
-        for removed in ["/plan", "/learn", "/unlearn"] {
-            assert!(!accepted.contains(&removed), "{removed} is accepted again");
-            assert_eq!(starlings_cli::rewind::parse(removed), Ok(None));
-        }
-    }
 }

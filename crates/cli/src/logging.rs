@@ -9,7 +9,50 @@
 //! Shared by both `main.rs` (the `starlings` CLI) and `bin/starlings-server.rs` via a
 //! `#[path]` include, so the two entry points initialize logging identically.
 
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
+
 use tracing_subscriber::EnvFilter;
+
+/// When set, log lines go to this file instead of standard error (the
+/// full-screen chat owns the terminal while it runs).
+static REDIRECT: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+/// Send every later log line to `path` (appended) instead of standard error.
+#[allow(dead_code)]
+pub fn redirect_to_file(path: &std::path::Path) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let _ = REDIRECT.set(Mutex::new(file));
+    Ok(())
+}
+
+/// Standard error, or the redirect file once one is set.
+struct Stderr;
+
+impl Write for Stderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match REDIRECT.get() {
+            Some(file) => file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write(buf),
+            None => std::io::stderr().write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match REDIRECT.get() {
+            Some(file) => file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush(),
+            None => std::io::stderr().flush(),
+        }
+    }
+}
 
 /// Install the global tracing subscriber. Idempotent-safe to call once at
 /// startup; a second call is ignored (so it never panics if something already
@@ -39,14 +82,14 @@ fn init(stderr: bool) {
             .with_env_filter(filter)
             .with_current_span(true)
             .with_span_list(true)
-            .with_writer(std::io::stderr)
+            .with_writer(|| Stderr)
             .try_init();
     } else if stderr {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_target(false)
             .with_ansi(false)
-            .with_writer(std::io::stderr)
+            .with_writer(|| Stderr)
             .try_init();
     } else if json {
         let _ = tracing_subscriber::fmt()
