@@ -444,6 +444,7 @@ async fn replicated_authority(
             kernel::cluster_principal::AuthorityCommandClass::Membership,
             kernel::cluster_principal::AuthorityCommandClass::Ownership,
             kernel::cluster_principal::AuthorityCommandClass::PrincipalAdmin,
+            kernel::cluster_principal::AuthorityCommandClass::TransportAdmin,
         ]
         .into_iter()
         .collect(),
@@ -831,6 +832,8 @@ async fn run(server: &Server, ca: &std::path::Path, values: &[String]) -> Value 
                 | "cert-abort"
                 | "cert-finalize"
                 | "member-state"
+                | "reconfigure-voters"
+                | "reconfigure-trust"
         )
     ) {
         if let Some((cluster_id, id, path)) = &server.principal {
@@ -861,6 +864,160 @@ async fn run(server: &Server, ca: &std::path::Path, values: &[String]) -> Value 
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actual_cli_reconfigures_live_voters_and_trust_without_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let issuer = ca();
+    let ca_path = root.path().join("ca.pem");
+    std::fs::write(&ca_path, issuer.pem()).unwrap();
+    let mut authority = Server::start(
+        &root.path().join("authority.db"),
+        "authority.starlings.test",
+        &issuer,
+    )
+    .await;
+    let runtime = replicated_authority(root.path(), &mut authority, &issuer).await;
+    let status = run(
+        &authority,
+        &ca_path,
+        &args(&["cluster", "reconfiguration-status"]),
+    )
+    .await;
+    assert_eq!(
+        status["voter_set_generation"],
+        runtime.voter_set_generation()
+    );
+    assert_eq!(status["voter_ids"], json!(runtime.voter_ids()));
+    assert_eq!(
+        status["transport_trust_generation"],
+        runtime.transport_trust_generation()
+    );
+    assert_eq!(status["transport_trust_overlap_not_after"], Value::Null);
+    assert_eq!(
+        status["transport_catalog_sha256"],
+        runtime.transport_catalog_sha256()
+    );
+    assert_eq!(status["settled"], true);
+
+    let operation = Uuid::new_v4().to_string();
+    let voters = args(&[
+        "cluster",
+        "reconfigure-voters",
+        "--voters",
+        "1",
+        "--expected-generation",
+        "0",
+        "--reason",
+        "live voter generation",
+        "--operation-id",
+        &operation,
+    ]);
+    let changed = run(&authority, &ca_path, &voters).await;
+    assert_eq!(changed["operation_id"], operation);
+    assert_eq!(changed["record"]["voter_set_generation"], 1);
+    assert_eq!(changed["record"]["settled"], true);
+    assert_eq!(runtime.voter_set_generation(), 1, "no restart was needed");
+    let replayed = run(&authority, &ca_path, &voters).await;
+    assert_eq!(replayed["record"], changed["record"]);
+
+    let (cluster_id, principal_id, key) = authority.principal.clone().unwrap();
+    let skipped = binary(
+        &authority.address,
+        TOKEN,
+        Some(&ca_path),
+        Some(&authority.hostname),
+        &args(&[
+            "cluster",
+            "reconfigure-voters",
+            "--voters",
+            "1",
+            "--expected-generation",
+            "7",
+            "--reason",
+            "skip",
+            "--principal-id",
+            &principal_id,
+            "--principal-generation",
+            "1",
+            "--principal-cluster-id",
+            &cluster_id,
+            "--principal-key",
+            key.to_str().unwrap(),
+        ]),
+    )
+    .await;
+    assert!(!skipped.success);
+    assert!(
+        String::from_utf8_lossy(&skipped.stderr).contains("reconfiguration generation skip"),
+        "{}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+
+    let mut catalog: serde_json::Map<String, Value> =
+        serde_json::from_value(changed["record"]["members"].clone()).unwrap();
+    let ca_fingerprint = ring::digest::digest(&ring::digest::SHA256, issuer.der())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut learner = catalog["1"].clone();
+    learner["endpoint"] = json!("127.0.0.1:9");
+    learner["server_name"] = json!("learner.starlings.test");
+    learner["tls_certificate_sha256"] = json!("a".repeat(64));
+    learner["tls_client_certificate_sha256"] = json!("b".repeat(64));
+    learner["identity_public_key"] = json!("c".repeat(64));
+    catalog.insert("2".into(), learner);
+    for entry in catalog.values_mut() {
+        entry["transport_peer_ca_sha256"] = json!([ca_fingerprint]);
+    }
+    let catalog_path = root.path().join("catalog.json");
+    std::fs::write(&catalog_path, Value::Object(catalog.clone()).to_string()).unwrap();
+    let added = run(
+        &authority,
+        &ca_path,
+        &args(&[
+            "cluster",
+            "reconfigure-trust",
+            "--catalog",
+            catalog_path.to_str().unwrap(),
+            "--expected-generation",
+            "0",
+            "--reason",
+            "add a non-voter learner",
+        ]),
+    )
+    .await;
+    let record = &added["record"];
+    assert_eq!(record["transport_trust_generation"], 1);
+    assert_eq!(record["voter_ids"], json!([1]));
+    assert!(record["members"].get("2").is_some());
+    assert_eq!(
+        record["transport_catalog_sha256"],
+        runtime.transport_catalog_sha256()
+    );
+    catalog.remove("2");
+    std::fs::write(&catalog_path, Value::Object(catalog).to_string()).unwrap();
+    let removed = run(
+        &authority,
+        &ca_path,
+        &args(&[
+            "cluster",
+            "reconfigure-trust",
+            "--catalog",
+            catalog_path.to_str().unwrap(),
+            "--expected-generation",
+            "1",
+            "--reason",
+            "remove the learner",
+        ]),
+    )
+    .await;
+    assert_eq!(removed["record"]["transport_trust_generation"], 2);
+    assert!(removed["record"]["members"].get("2").is_none());
+    runtime.shutdown().await.unwrap();
+    authority.close().await;
 }
 
 #[tokio::test]
@@ -900,7 +1057,7 @@ async fn cluster_help_and_dependency_failures_are_offline_and_honest() {
         assert!(text.contains(name), "missing help command {name}");
     }
     for (name, dependency) in [
-        ("reconfigure-voters", "#306"),
+        ("reconfigure-voters", "principal signing options"),
         ("drain-node", "#314"),
         ("migrate-agent", "#310"),
     ] {

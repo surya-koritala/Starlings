@@ -399,6 +399,9 @@ pub struct ClusterRaftConfig {
     pub election_timeout_max_ms: u64,
     pub install_snapshot_timeout_ms: u64,
     pub max_payload_entries: u64,
+    /// Bind outbound peer connections to the `listen_addr` IP so host
+    /// firewalls can identify the source peer. Off by default.
+    pub bind_outbound_to_listen_ip: bool,
 }
 
 impl Default for ClusterRaftConfig {
@@ -433,6 +436,7 @@ impl Default for ClusterRaftConfig {
             election_timeout_max_ms: 1_000,
             install_snapshot_timeout_ms: 10_000,
             max_payload_entries: 300,
+            bind_outbound_to_listen_ip: false,
         }
     }
 }

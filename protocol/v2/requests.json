@@ -593,6 +593,59 @@
     "op": "get_cluster_membership"
   },
   {
+    "expected_generation": 1,
+    "op": "propose_cluster_voter_change",
+    "operation_id": "fixture",
+    "principal_proof": {
+      "cluster_id": "00000000-0000-0000-0000-000000000005",
+      "command_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expires_at": "2026-01-01T00:00:30Z",
+      "issued_at": "2026-01-01T00:00:00Z",
+      "operation_id": "00000000-0000-0000-0000-000000000006",
+      "principal_generation": 1,
+      "principal_id": "00000000-0000-0000-0000-000000000007",
+      "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "version": 1
+    },
+    "reason": "fixture",
+    "target_voter_ids": []
+  },
+  {
+    "expected_generation": 1,
+    "op": "propose_cluster_trust_change",
+    "operation_id": "fixture",
+    "overlap_not_after": null,
+    "principal_proof": {
+      "cluster_id": "00000000-0000-0000-0000-000000000005",
+      "command_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expires_at": "2026-01-01T00:00:30Z",
+      "issued_at": "2026-01-01T00:00:00Z",
+      "operation_id": "00000000-0000-0000-0000-000000000006",
+      "principal_generation": 1,
+      "principal_id": "00000000-0000-0000-0000-000000000007",
+      "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "version": 1
+    },
+    "reason": "fixture",
+    "target_catalog": {}
+  },
+  {
+    "op": "get_cluster_reconfiguration_status"
+  },
+  {
+    "op": "get_cluster_raft_metrics"
+  },
+  {
+    "after_sequence": 1,
+    "limit": 1,
+    "op": "list_cluster_audit_events"
+  },
+  {
+    "after_sequence": 1,
+    "limit": 1,
+    "op": "list_cluster_authority_audit_events"
+  },
+  {
     "limit": 1,
     "op": "list_cluster_membership_audit"
   },
@@ -687,6 +740,7 @@
       "op": "pause_agent"
     },
     "op": "fenced_agent_mutation",
+    "operation_id": "fixture",
     "proof": {
       "authority_generation": 1,
       "authority_term": 1,

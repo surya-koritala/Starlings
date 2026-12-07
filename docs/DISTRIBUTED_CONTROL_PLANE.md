@@ -31,8 +31,9 @@ The node inherits the authority's verified TLS CA profile. Use `--node-ca` and
 when the node uses a different credential. The full challenged admission checks
 the node information, negotiated protocol and live signature before registration;
 an identity change during that sequence fails closed with a distinct diagnostic.
-The commands do not configure Raft voters, peer transport trust or bootstrap;
-those remain governed by the existing startup configuration.
+Joining does not change Raft voters or peer transport trust; those change live
+through `reconfigure-voters` and `reconfigure-trust` (see [To change
+voters](#to-change-voters)), and bootstrap stays in startup configuration.
 
 Node availability and profile changes require the reviewed `--generation`:
 
@@ -82,12 +83,13 @@ a separate control-plane requirement.
 
 `draining` already rejects new work at the destination and in placement. It
 does not relocate existing agents, report completed drain, or prove safe stop.
-`reconfigure-voters`, `reconfigure-trust` and `reconfiguration-status` remain
-unavailable under #306; `migrate-agent` under #310; and `drain-node`,
-`upgrade-node` and `remove-node` under #314, which depends on #306 and #310.
-They are listed in help and fail with a nonzero exit until their kernels exist.
-Issue #307 retains that complete dependency scope and must not close merely
-because the currently backed commands can land first.
+`reconfiguration-status`, `reconfigure-voters` and `reconfigure-trust` are
+backed by the live reconfiguration syscalls (#306). `migrate-agent` remains
+unavailable under #310, and `drain-node`, `upgrade-node` and `remove-node`
+under #314, which depends on #310. They are listed in help and fail with a
+nonzero exit until their kernels exist. Issue #307 retains that complete
+dependency scope and must not close merely because the currently backed
+commands can land first.
 
 ## Current maturity and authority model
 
@@ -396,36 +398,99 @@ Startup compares the immutable seed and complete application catalog with the
 replicated quorum state before any Raft membership mutation; a missing, extra,
 forged, or stale application identity fails closed.
 
-To change voters inside the existing catalog, set the same target
-`voter_ids` on every participating process and increment
-`voter_set_generation` from the currently durable value by one. Restart enough
-current voters with that identical configuration at the same time for one of
-them to obtain leadership inside the bounded startup window. This slice is a
-coordinated config-driven startup operation, not a zero-downtime live
-administration endpoint; a sequential rolling edit can time out while only the
-old-configuration leader is active. The target-configured leader persists the
-intent before learner catch-up and joint consensus; a crash at either stage is
-resumed only for that exact target. A removed voter remains a trusted learner
-and continues receiving replicated authority state. Do not remove a peer from
-`members` or change its endpoint, identity, certificate fingerprints, server
-name, or CA in the same operation. Those require a separate transport-trust
-generation.
+### To change voters
 
-To change transport trust, keep `voter_ids` and `voter_set_generation` exactly
-at their durable values, set the same complete target `members` catalog on
-every participating process, and increment `transport_trust_generation` by
-one. Restart enough current voters with the exact target configuration for a
-leader to form. The leader commits `ReplaceAllNodes`; OpenRaft rejects a target
-that omits a current voter. A newly added node must not be in `voter_ids`; it
-starts with an empty store, never bootstraps a second cluster, and waits for the
-leader to replicate it as a learner. Before adding that transport peer, admit
-its challenged application identity through the existing quorum, retain the
-original seed in `authority_genesis_members`, and put the complete resulting
-durable membership in `authority_members`; every non-pristine node preflights
-those exact catalogs before changing Raft membership. Remove a node from voting
-in a prior voter generation before removing it from the trust catalog. Keep its
-durable application record in `authority_members` until a separate challenged
-application-membership protocol has removed it from the replicated authority.
+The primary path is live. An enrolled operator principal with the
+`transport_admin` class signs the change; no node restarts:
+
+```sh
+starlingsctl --addr 10.0.0.11:7443 cluster reconfiguration-status
+starlingsctl --addr 10.0.0.11:7443 cluster reconfigure-voters --voters 1,2 \
+  --expected-generation 0 --reason "retire node 3 from voting" \
+  --principal-id UUID --principal-generation N --principal-cluster-id UUID \
+  --principal-key PATH
+```
+
+`--expected-generation` is the durable voter generation from
+`reconfiguration-status`. The node submits one signed `ReconfigureRaft`
+authority command (`propose_cluster_voter_change` on the wire). The replicated
+state machine admits it deterministically against the applied OpenRaft
+membership: a stale expected generation (`reconfiguration generation
+mismatch`), a skipped one (`reconfiguration generation skip`), a generation
+already authorized for a different target (`reconfiguration generation
+reuse`), and a change while another voter or trust change has not settled
+(`concurrent voter and trust reconfiguration`) are distinct `conflict` errors.
+Every node then derives the identical target from the authorization and the
+durable membership; the current leader runs the unchanged intent, learner
+catch-up and joint-consensus path, and a new leader resumes the exact
+authorized target after failover. A removed voter remains a trusted learner
+and continues receiving replicated authority state; if the removed voter was
+the leader, a remaining voter takes over by election. The reply is the node's
+status once the change has settled, or `settled: false` while the leader is
+still executing it. A retry with the same `--operation-id` replays the
+retained quorum receipt and never authorizes a second change.
+
+Live administration never rewrites `config.toml`. Before the next restart of
+any node, set its `voter_ids` and `voter_set_generation` to the converged
+values that `reconfiguration-status` reports. A node restarted with the
+pre-change generation fails startup ("configured voter-set generation is
+stale"), exactly as after a configuration-driven change.
+
+Configuration remains the bootstrap path. Pristine generation-zero clusters
+start from it, and the earlier coordinated restart still works: set the same
+target `voter_ids` on every participating process, increment
+`voter_set_generation` by one and restart enough current voters together for
+one of them to lead. Do not remove a peer from `members` or change its
+endpoint, identity, certificate fingerprints, server name, or CA in the same
+operation; those require a separate transport-trust generation.
+
+### To change transport trust
+
+The primary path is live as well:
+
+```sh
+starlingsctl --addr 10.0.0.11:7443 cluster reconfigure-trust \
+  --catalog catalog.json --expected-generation 0 \
+  --reason "add node 4 as a learner" [--overlap-not-after RFC3339] \
+  --principal-id UUID --principal-generation N --principal-cluster-id UUID \
+  --principal-key PATH
+```
+
+`catalog.json` is the complete target: a JSON object from Raft node id to its
+transport entry (`endpoint`, `server_name`, `tls_certificate_sha256`,
+`tls_client_certificate_sha256`, their `_overlap` lists,
+`identity_public_key` and `transport_peer_ca_sha256`). Start from the
+`members` of `reconfiguration-status`. Generation, overlap expiry, catalog
+digest and voter metadata are derived exactly as configuration derives them,
+so the pinned digest is the same either way. The quorum rejects a target that
+omits a current voter, replaces a retained node's identity, or breaks leaf or
+CA continuity, with the same rules as the configuration path; then the leader
+commits `ReplaceAllNodes`. A newly added node starts pristine with the target
+catalog as its configuration, is not in `voter_ids`, and waits for the leader
+to replicate it as a learner; admit its challenged application identity
+first. Remove a node from voting in a prior voter generation before removing
+it from the catalog.
+
+Live trust changes change what each node accepts. Key material is still read
+at process start: install a new CA bundle or leaf files, then restart nodes
+one at a time with the converged configuration (a rolling restart keeps the
+quorum because the generation does not change). Update every node's
+`config.toml` to the converged catalog and `transport_trust_generation`
+before its next restart; a node restarted with the pre-change generation
+fails startup ("configured transport-trust generation is stale").
+
+For the configuration path, keep `voter_ids` and `voter_set_generation`
+exactly at their durable values, set the same complete target `members`
+catalog on every participating process, and increment
+`transport_trust_generation` by one. Restart enough current voters with the
+exact target configuration for a leader to form. Before adding a transport
+peer, admit its challenged application identity through the existing quorum,
+retain the original seed in `authority_genesis_members`, and put the complete
+resulting durable membership in `authority_members`; every non-pristine node
+preflights those exact catalogs before changing Raft membership. Keep a
+removed node's durable application record in `authority_members` until a
+separate challenged application-membership protocol has removed it from the
+replicated authority.
 
 Rotate Raft leaves or CAs in two transport-trust generations:
 
@@ -439,14 +504,15 @@ Rotate Raft leaves or CAs in two transport-trust generations:
    transport-trust generation, remove the old leaves, old CA, overlap lists, and
    expiration. The exact final catalog then rejects the retired credentials.
 
-Trust changes are coordinated config-driven startup operations, not a
-zero-downtime administration API. Trust and voter generations cannot advance
-together, generations cannot be skipped or reused for a different digest, and
+Live and configured trust changes share the same rules. Trust and voter
+generations cannot advance together, generations cannot be skipped or reused
+for a different digest, and
 retained peers must preserve an application identity, server/client leaf, and
 (after generation zero) CA continuity bridge. An expired overlap configuration
 cannot start. Successful daemon startup
 prints the converged voter generation, transport-trust generation, optional
-overlap expiration, exact voter IDs, and pinned catalog digest.
+overlap expiration, exact voter IDs, and pinned catalog digest;
+`get_cluster_reconfiguration_status` returns the same values live.
 
 `starlings-server` reads the platform config path by default. A service manager may
 set `STARLINGS_SERVER_CONFIG` to an explicit absolute `config.toml` path; relative
@@ -456,7 +522,7 @@ paths are rejected.
 
 | Object | System of record now | Current consistency | Production requirement |
 |---|---|---|---|
-| Cluster identity and membership | Replicated authority state when `[cluster_raft]` is enabled; designated SQLite authority otherwise | Enabled mode commits mutations through a majority, requires independent principal key proof plus short-lived application-node delegation, binds the machine to the authenticated Raft source and active membership, and uses linearizable reads; principal enroll/revoke is quorum-backed; application leaves use bounded prepare/activate/finalize trust generations; voter changes use learner catch-up and joint consensus; separate digest-pinned transport-trust generations add/remove learners and rotate exact peer leaves/CA roots | Live administration, independently qualified compromised-host isolation, and external partition/clock qualification |
+| Cluster identity and membership | Replicated authority state when `[cluster_raft]` is enabled; designated SQLite authority otherwise | Enabled mode commits mutations through a majority, requires independent principal key proof plus short-lived application-node delegation, binds the machine to the authenticated Raft source and active membership, and uses linearizable reads; principal enroll/revoke is quorum-backed; application leaves use bounded prepare/activate/finalize trust generations; voter changes use learner catch-up and joint consensus; separate digest-pinned transport-trust generations add/remove learners and rotate exact peer leaves/CA roots; both change live through operator-signed, quorum-admitted syscalls | Independently qualified compromised-host isolation and external partition/clock qualification |
 | Node identity | Node-local Ed25519 key plus authority membership certificate fingerprint | Stable across restart; fresh challenges sign application-listener prepare and activation; candidate and previous leaf acceptance expire against replicated time; Raft peer leaves and roots use separately bounded trust epochs | Independent compromised-node and multi-host partition/clock qualification |
 | Node availability and placement profile | Node-local SQLite database | Generation-fenced on one node; discovery reads a point-in-time value | Signed or quorum-observed liveness/capacity with staleness bounds |
 | Agent identity | Replicated identity record when `[cluster_raft]` is enabled, plus the owning-node SQLite row | A majority allocates each UUID once and binds tenant, creating principal, operation and creation digest immutably; the destination verifies the exact reservation online before creating and returns a signed receipt that publication verifies; aborted/retired identities are permanent tombstones; exact retries return the same receipt and a mismatched local row is never adopted | Migration-aware placement record (#310) and external multi-host backup/restore and partition qualification (#315/#316) |
@@ -465,14 +531,67 @@ paths are rejected.
 | Package metadata and trust roots | Node-local package registry and policy | Transactional per node; no cluster convergence guarantee | Versioned trust epoch distributed atomically or by a documented monotonic convergence protocol |
 | Authorization policy | Node-local kernel configuration and durable policy state | Enforced consistently across local entry points; not synchronized cluster-wide | Tenant policy epoch included in placement and mutation admission |
 | Quotas and accounting | Node-local durable quota ledger | Restart-safe per node; the same tenant can consume limits independently on several nodes | Cluster-wide reservation/commit protocol or conservatively partitioned quota grants |
-| Audit | Node-local audit stores; membership audit on the authority | Durable and ordered only within its store | Globally attributable event identity, node/authority terms, durable collection, and gap detection |
+| Audit | Each node's signed, hash-chained audit outbox; the replicated authority's retained receipts | Node events commit in the transaction of the mutation they describe and carry node id, process incarnation, sequence and an Ed25519 signature; authority events carry quorum sequence, leader term and log index, verified principal and tenant; tenant callers see other tenants' events redacted to identity and chain; collectors report gaps, retention floors, divergence, restarts and unreachable sources | External multi-host collection qualification (#315/#316) and audit coverage of further node-local mutations |
 | IPC and delegation | Owning-node kernel | Authorized locally; no cross-node delivery protocol | End-to-end principal/namespace propagation, ordering scope, idempotency key, and delivery guarantee |
+
+## Cluster audit events
+
+Every cluster audit event has an immutable, globally attributable identity
+(#433). Two streams exist:
+
+- **Node events.** Each node appends to its `cluster_audit_events` outbox
+  inside the same SQLite transaction as the mutation the event describes:
+  process start (`node_started`), node availability/profile changes
+  (`node_control`) and destination fence installation/retirement
+  (`fence_installed`, `fence_retired`). The id is
+  `<node_id>/<incarnation>/<sequence>`: the sequence is durable and monotonic,
+  and the incarnation is a fresh UUID per process start, so a database
+  restored from backup that reuses a sequence still yields a new id. Each event
+  chains the previous event's SHA-256 and is signed by the node's durable
+  Ed25519 identity key, which is independent of TLS leaf and CA rotation.
+  Free-text reasons are recorded only as `reason_sha256`; no secret, prompt or
+  tool payload is stored. A rolled-back mutation leaves no event, and the
+  crash-injection regression proves the event shares the mutation's commit.
+  The newest 65,536 events are retained; pages report `retained_from`, so
+  pruning appears to a collector as an explicit retention gap.
+- **Authority events.** The replicated state machine commits each accepted
+  external authority command and its receipt in one transaction. The event id
+  is `<cluster_id>/authority/<sequence>`; the dense quorum sequence, OpenRaft
+  leader term and log index, verified principal, tenant scope and command
+  digest are chained in sequence order. Every replica serves the identical
+  chain, so a lying member is visible as a mismatch.
+
+`list_cluster_audit_events` and `list_cluster_authority_audit_events` page the
+two streams by `after_sequence` (read-only access; the authority stream first
+passes a linearizable barrier). A tenant caller receives other tenants' events
+with identity, chain digests and signature but no kind, subject, actor or
+detail, so the chain stays verifiable without disclosure.
+
+The SDK `cluster_audit::AuditCollector` is the user-space collector. It
+verifies every node event against the node key from current authority
+membership (an unknown, left or revoked source, a key mismatch, a forged event
+or a broken authority chain is refused without changing state), ignores exact
+duplicates, accepts late events that fill a gap, and persists its cursors
+atomically. Its report is `complete` only when every expected source was
+reached and verified to its reported head with no missing interval, retention
+gap or divergence. Restarts are listed; a source whose head falls behind the
+cursor or whose new events do not chain to collected history (for example a
+backup restore) is reported as divergence. A failed pull marks the source
+unreachable. Collection never blocks or rolls back a committed mutation: the
+outbox is the durable evidence, and a collector outage only delays collection.
+
+Collected evidence is retained by the collector; a node's outbox keeps the
+newest 65,536 events. Backups and restores copy the outbox with the rest of the
+node database, and a restore is detectable as divergence as described above.
+The CI job `cluster-audit-evidence` keeps one complete and one intentionally
+incomplete collection report as artifacts. They are in-process evidence;
+multi-host collection is qualified with the chaos harness (#315).
 
 The [destination authority contract #432](https://github.com/surya-koritala/Starlings/issues/432)
 (online-only) and [quorum-allocated immutable agent identity #434](https://github.com/surya-koritala/Starlings/issues/434)
-are implemented with in-process CI evidence; their external multi-host
-qualification and [globally attributable durable audit #433](https://github.com/surya-koritala/Starlings/issues/433)
-remain open. Neither these nor independent principal proof complete epic #122.
+are implemented with in-process CI evidence, as is [globally attributable
+durable audit #433](https://github.com/surya-koritala/Starlings/issues/433);
+their external multi-host qualification remains open. Neither these nor independent principal proof complete epic #122.
 
 ## Current operation semantics
 
@@ -530,13 +649,13 @@ remain open. Neither these nor independent principal proof complete epic #122.
 
 | Event | Required current behavior | What remains before production |
 |---|---|---|
-| Membership authority loss | Enabled mode elects a replacement while a majority remains; a minority or isolated old leader rejects authority writes and linearizable reads; exact voter and transport-trust changes are restart-safe | Live administration plus externally qualified partition/latency behavior |
+| Membership authority loss | Enabled mode elects a replacement while a majority remains; a minority or isolated old leader rejects authority writes and linearizable reads; exact voter and transport-trust changes are restart-safe, and a new leader resumes the exact quorum-authorized live change | Externally qualified partition/latency behavior |
 | Workload node loss | Calls to that node fail; another node must not recreate or resume its agents automatically; authority leases expire but workload state stays on the failed node | Durable replica/checkpoint and explicit recovery policy |
 | Network partition | Only the authority majority can mutate membership/ownership. Fence installation/retirement requires a linearizable quorum read; after installation a destination admits only its exact installed term/generation/token/expiry and stops new admission at expiry; an already-admitted operation retains its guard through completion | The online-only contract is chosen and enforced; external multi-host partition, delay, and clock qualification remains |
 | Duplicate agent ownership | Reconciliation compares every node with the durable authority directory, returns a conflict, and publishes neither arbitrary copy | Quorum-backed repair procedure and replicated workload evidence |
 | Stale route | In enabled mode a managed client receives a linearizable authority ownership read before each mutation, rejects released/expired/different ownership, propagates the committed authority term and same-owner renewal generation/expiry, and requires exact destination agreement before use; explicit reconciliation repairs exact same-owner evidence | Durable owner request identity and external partition qualification |
 | Client retry before visible output | Authority mutations accept a caller-stable UUID and return the original retained successful quorum result for an exact retry; reusing that retained ID for a different command fails closed. Rejections are not retained and never count as success. Local workload APIs remain safe only where their contract documents idempotency | Durable request identity and deduplication at each workload owner |
-| Retry after a side effect or partial model/tool output | Must not happen automatically; the result is terminal unless the operation contract proves idempotency | Side-effect journal and explicit at-most-once or at-least-once contract per operation |
+| Retry after a side effect or partial model/tool output | Must not happen automatically. Every wire operation declares a delivery contract ([DELIVERY_CONTRACTS.md](DELIVERY_CONTRACTS.md)); a fenced agent mutation with a caller-stable `operation_id` is journaled at the destination under its fence guard, so a retry replays the recorded outcome, a pending entry is refused, and a fence handoff never re-executes it | Journaled side effects across migration (#310) and external effects beyond the destination (tool-level idempotency keys); multi-host qualification of the journal (#315/#316) |
 | Clock skew | Join challenge and ownership expiry use authority time. Destination installation permits at most the five-minute lease horizon plus 30 seconds, rejects already-expired proofs, fails on rollback behind installation, and stops admission at the exact stored expiry | Supported-host clock discipline, alerting, and external skew/jump qualification |
 | Authority restart | Each voter restores its log, snapshots, immutable genesis, membership, ownership, receipts, and audit; a quorum elects a leader and catches up a restarted node | Cross-host disaster-recovery procedure and external qualification |
 | Workload restart | The same node database restores its agents and highest-token/retired destination tombstones; managed reconstruction recovers exact same-owner leases/fences and rejects ambiguous evidence | Checkpoint replication and quorum takeover publication |
@@ -697,6 +816,12 @@ non-migratable.
 5. Rolling upgrades, partition/clock-skew chaos qualification, and disaster
    recovery. Application-listener and Raft peer trust rotation now have bounded
    generation-fenced sequencing.
+
+[The cluster chaos harness](CLUSTER_CHAOS.md) (#315) runs real server
+processes over mTLS with kill/restart, partition, one-way partition, latency,
+clock skew/jump, live certificate revocation and stale-client faults, in
+process on Linux or against provisioned hosts. Its in-process runs are
+evidence for the harness; multi-host qualification is a run of hosts mode.
 
 The unchecked criteria in issue #122 remain unchecked until their implementation
 and exact-commit evidence exist. Documentation, a client-side route map, or a

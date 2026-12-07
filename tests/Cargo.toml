@@ -10,6 +10,10 @@ description = "Property-based and end-to-end tests for the Starlings workspace; 
 name = "integration_tests"
 path = "src/lib.rs"
 
+[[test]]
+name = "cluster_chaos"
+path = "src/cluster_chaos_suite.rs"
+
 [features]
 wasm = ["kernel/wasm"]
 # Browser-control tests against a real Chromium (tests/src/browser_chromium.rs).
@@ -46,7 +50,10 @@ coding-agent = { path = "../crates/coding-agent", version = "=0.4.0-rc.1" }
 proptest = { workspace = true }
 wiremock = { workspace = true }
 futures = "0.3"
+rcgen = { workspace = true }
+ring = { workspace = true }
 rusqlite = { workspace = true }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 png = { workspace = true }

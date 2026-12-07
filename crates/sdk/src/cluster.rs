@@ -219,6 +219,25 @@ impl AuthoritySigner {
     }
 }
 
+impl AuthoritySigner {
+    /// Wrap `command` in this principal's `Authorized` envelope.
+    pub fn sign_command(
+        &self,
+        command: AuthorityCommand,
+        cluster_id: &str,
+    ) -> Result<AuthorityCommand, SdkError> {
+        kernel::cluster_principal::sign_authority_principal(
+            command,
+            cluster_id,
+            &self.principal_id,
+            self.generation,
+            chrono::Utc::now(),
+            |payload| Ok((self.sign)(payload)),
+        )
+        .map_err(|error| SdkError::Configuration(error.to_string()))
+    }
+}
+
 const IDENTITY_RESERVATION_REASON: &str = "cluster client identity reservation";
 
 impl ClusterAuthority {

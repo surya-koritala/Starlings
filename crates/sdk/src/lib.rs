@@ -48,7 +48,13 @@ pub use conversation::{
 };
 pub use kernel::auth::{ApiKeyDescriptor, IssuedApiKey, Role, Tenant, User};
 pub use kernel::cloning::CloneResult;
-pub use kernel::cluster_consensus::{AuthorityCommand, AuthorityResponse};
+pub use kernel::cluster_audit::{
+    AuthorityAuditEvent, AuthorityAuditPage, ClusterAuditEvent, ClusterAuditPage,
+};
+pub use kernel::cluster_consensus::{
+    AuthorityCommand, AuthorityResponse, ClusterRaftNode, RaftReconfiguration,
+    RaftReconfigurationChange,
+};
 pub use kernel::cluster_control::{
     AgentMutationFence, AgentMutationFenceAudit, AgentMutationFenceState, ClusterAgentOwnership,
     ClusterAgentOwnershipAudit, ClusterCertificateRollout, ClusterCertificateRolloutAudit,
@@ -62,6 +68,9 @@ pub use kernel::cluster_identity::{
 pub use kernel::cluster_principal::{
     sign_authority_principal, AuthorityCommandClass, AuthorityPrincipal, AuthorityPrincipalKind,
     AuthorityPrincipalProof, PrincipalProofError,
+};
+pub use kernel::cluster_runtime::{
+    raft_reconfiguration_command, ClusterRaftObservation, ClusterReconfigurationStatus,
 };
 /// Environment lookups that still honour the pre-rename `AGENTOS_*` /
 /// `AGENT_SERVER_*` names, with a one-time deprecation warning.
@@ -158,6 +167,7 @@ pub struct ReservedAgentIdentity {
 }
 
 pub mod cluster;
+pub mod cluster_audit;
 pub mod conversation;
 pub mod parity;
 pub mod patterns;
@@ -918,6 +928,7 @@ impl KernelClient {
             agent_id,
             proof,
             mutation: Box::new(mutation),
+            operation_id: None,
         })
         .await
     }
@@ -1291,6 +1302,7 @@ impl KernelClient {
                 agent_id,
                 message: message.into(),
             }),
+            operation_id: None,
         };
         self.send_message_stream_call(request_id, call, on_event)
             .await
@@ -2508,6 +2520,173 @@ impl KernelClient {
             SyscallReply::ClusterMembership { membership } => Ok(membership),
             other => Err(unexpected("ClusterMembership", &other)),
         }
+    }
+
+    /// This node's local Raft role, term, leader and log position.
+    pub async fn cluster_raft_metrics(&mut self) -> Result<ClusterRaftObservation, SdkError> {
+        match self.call(Syscall::GetClusterRaftMetrics).await? {
+            SyscallReply::ClusterRaftMetrics { metrics } => Ok(metrics),
+            other => Err(unexpected("ClusterRaftMetrics", &other)),
+        }
+    }
+
+    /// One page of this node's signed audit outbox after `after_sequence`.
+    pub async fn cluster_audit_events(
+        &mut self,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<ClusterAuditPage, SdkError> {
+        match self
+            .call(Syscall::ListClusterAuditEvents {
+                after_sequence,
+                limit,
+            })
+            .await?
+        {
+            SyscallReply::ClusterAuditEvents { page } => Ok(page),
+            other => Err(unexpected("ClusterAuditEvents", &other)),
+        }
+    }
+
+    /// One page of the quorum authority event stream after `after_sequence`.
+    pub async fn cluster_authority_audit_events(
+        &mut self,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<AuthorityAuditPage, SdkError> {
+        match self
+            .call(Syscall::ListClusterAuthorityAuditEvents {
+                after_sequence,
+                limit,
+            })
+            .await?
+        {
+            SyscallReply::ClusterAuthorityAuditEvents { page } => Ok(page),
+            other => Err(unexpected("ClusterAuthorityAuditEvents", &other)),
+        }
+    }
+
+    /// Live Raft voter/trust target, generations, catalog digest and whether
+    /// durable membership has settled on it (#306).
+    pub async fn cluster_reconfiguration_status(
+        &mut self,
+    ) -> Result<ClusterReconfigurationStatus, SdkError> {
+        match self.call(Syscall::GetClusterReconfigurationStatus).await? {
+            SyscallReply::ClusterReconfigurationStatus {
+                reconfiguration: status,
+            } => Ok(status),
+            other => Err(unexpected("ClusterReconfigurationStatus", &other)),
+        }
+    }
+
+    /// Propose a live voter-set or transport-trust change signed by the
+    /// caller's operator principal. Reuse `operation_id` to replay an
+    /// ambiguous attempt; the quorum receipt returns the original admission.
+    /// The reply is the node's status once settled, or `settled: false` if
+    /// the leader is still executing the change after the server's wait.
+    pub async fn propose_cluster_reconfiguration_with_operation_id(
+        &mut self,
+        operation_id: &str,
+        change: RaftReconfigurationChange,
+        expected_generation: u64,
+        reason: &str,
+        cluster_id: &str,
+        signer: &AuthoritySigner,
+    ) -> Result<ClusterReconfigurationStatus, SdkError> {
+        let node_id = self
+            .node_info()
+            .await?
+            .control
+            .ok_or_else(|| SdkError::Configuration("node lacks a durable identity".into()))?
+            .identity
+            .node_id;
+        let command = raft_reconfiguration_command(
+            operation_id.to_owned(),
+            change.clone(),
+            expected_generation,
+            &node_id,
+            reason.to_owned(),
+        );
+        let AuthorityCommand::Authorized {
+            principal_proof, ..
+        } = signer.sign_command(command, cluster_id)?
+        else {
+            unreachable!("sign_authority_principal returns an Authorized envelope");
+        };
+        let call = match change {
+            RaftReconfigurationChange::Voters { target_voter_ids } => {
+                Syscall::ProposeClusterVoterChange {
+                    operation_id: operation_id.to_owned(),
+                    target_voter_ids,
+                    expected_generation,
+                    reason: reason.to_owned(),
+                    principal_proof,
+                }
+            }
+            RaftReconfigurationChange::TransportTrust {
+                target_catalog,
+                overlap_not_after,
+            } => Syscall::ProposeClusterTrustChange {
+                operation_id: operation_id.to_owned(),
+                target_catalog,
+                expected_generation,
+                overlap_not_after,
+                reason: reason.to_owned(),
+                principal_proof,
+            },
+        };
+        match self.call(call).await? {
+            SyscallReply::ClusterReconfigurationStatus {
+                reconfiguration: status,
+            } => Ok(status),
+            other => Err(unexpected("ClusterReconfigurationStatus", &other)),
+        }
+    }
+
+    /// [`Self::propose_cluster_reconfiguration_with_operation_id`] for a new
+    /// voter set, with a fresh operation id.
+    pub async fn propose_cluster_voter_change(
+        &mut self,
+        target_voter_ids: std::collections::BTreeSet<u64>,
+        expected_generation: u64,
+        reason: &str,
+        cluster_id: &str,
+        signer: &AuthoritySigner,
+    ) -> Result<ClusterReconfigurationStatus, SdkError> {
+        self.propose_cluster_reconfiguration_with_operation_id(
+            &uuid::Uuid::new_v4().to_string(),
+            RaftReconfigurationChange::Voters { target_voter_ids },
+            expected_generation,
+            reason,
+            cluster_id,
+            signer,
+        )
+        .await
+    }
+
+    /// [`Self::propose_cluster_reconfiguration_with_operation_id`] for a
+    /// complete replacement transport catalog, with a fresh operation id.
+    pub async fn propose_cluster_trust_change(
+        &mut self,
+        target_catalog: std::collections::BTreeMap<u64, ClusterRaftNode>,
+        overlap_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        expected_generation: u64,
+        reason: &str,
+        cluster_id: &str,
+        signer: &AuthoritySigner,
+    ) -> Result<ClusterReconfigurationStatus, SdkError> {
+        self.propose_cluster_reconfiguration_with_operation_id(
+            &uuid::Uuid::new_v4().to_string(),
+            RaftReconfigurationChange::TransportTrust {
+                target_catalog,
+                overlap_not_after,
+            },
+            expected_generation,
+            reason,
+            cluster_id,
+            signer,
+        )
+        .await
     }
 
     /// Submit a caller-signed command. The caller retains its own private key;

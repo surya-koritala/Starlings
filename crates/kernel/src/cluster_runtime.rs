@@ -39,7 +39,7 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, ClientWriteResponse, InstallSnapshotRequest,
     InstallSnapshotResponse, VoteRequest, VoteResponse,
 };
-use openraft::{ChangeMembers, Config as OpenRaftConfig, Raft, RaftMetrics};
+use openraft::{ChangeMembers, Config as OpenRaftConfig, Raft, RaftMetrics, StoredMembership};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -53,8 +53,9 @@ use zeroize::Zeroizing;
 use crate::cluster_consensus::open_cluster_raft_storage;
 use crate::cluster_consensus::{
     read_cluster_raft_membership, read_replicated_authority_view, AuthorityCommand,
-    AuthorityGenesis, AuthorityGenesisMember, AuthorityResponse, ClusterRaftNode,
-    ClusterRaftNodeId, ClusterRaftTypeConfig, ReplicatedAuthorityView,
+    AuthorityGenesis, AuthorityGenesisMember, AuthorityRejection, AuthorityResponse,
+    ClusterRaftNode, ClusterRaftNodeId, ClusterRaftTypeConfig, RaftReconfiguration,
+    RaftReconfigurationChange, ReplicatedAuthorityView,
 };
 use crate::config::ClusterRaftConfig;
 use crate::context::SqliteContextManager;
@@ -122,7 +123,8 @@ fn authority_command_actor(command: &AuthorityCommand) -> Option<&str> {
         | AuthorityCommand::ReserveAgentIdentity { actor, .. }
         | AuthorityCommand::PublishAgentIdentity { actor, .. }
         | AuthorityCommand::AbortAgentIdentity { actor, .. }
-        | AuthorityCommand::RetireAgentIdentity { actor, .. } => Some(actor),
+        | AuthorityCommand::RetireAgentIdentity { actor, .. }
+        | AuthorityCommand::ReconfigureRaft { actor, .. } => Some(actor),
         AuthorityCommand::Authorized { .. }
         | AuthorityCommand::Initialize { .. }
         | AuthorityCommand::Barrier { .. }
@@ -560,6 +562,9 @@ pub struct ClusterRaftTransportLimits {
     pub inbound_request_timeout: Duration,
     pub max_frame_bytes: usize,
     pub max_in_flight_connections: usize,
+    /// Bind outbound peer connections to this local address, so a host
+    /// firewall (or the chaos harness) can tell peers apart by source.
+    pub outbound_source_ip: Option<std::net::IpAddr>,
 }
 
 impl Default for ClusterRaftTransportLimits {
@@ -569,6 +574,7 @@ impl Default for ClusterRaftTransportLimits {
             inbound_request_timeout: DEFAULT_INBOUND_TIMEOUT,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_in_flight_connections: DEFAULT_MAX_IN_FLIGHT,
+            outbound_source_ip: None,
         }
     }
 }
@@ -623,7 +629,355 @@ impl fmt::Debug for ClusterRaftRuntimeConfig {
     }
 }
 
+/// Exact Raft membership target: the generation-fenced transport catalog plus
+/// the voter intent. Startup takes it from configuration; a live change
+/// derives it from the quorum-authorized reconfiguration and durable
+/// membership, so every node computes the same target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterRaftPlan {
+    pub members: BTreeMap<ClusterRaftNodeId, ClusterRaftNode>,
+    pub transport_catalog_sha256: String,
+    pub transport_trust_generation: u64,
+    pub transport_trust_overlap_not_after: Option<chrono::DateTime<chrono::Utc>>,
+    pub voter_ids: BTreeSet<ClusterRaftNodeId>,
+    pub voter_set_generation: u64,
+    pub voter_set_sha256: String,
+}
+
+impl ClusterRaftPlan {
+    /// The plan recorded in durable OpenRaft membership. Voters are the
+    /// latest configuration, so a joint or intent stage is not settled.
+    fn durable(stored: &StoredMembership<ClusterRaftNodeId, ClusterRaftNode>) -> Option<Self> {
+        stored.log_id().as_ref()?;
+        let members = stored
+            .nodes()
+            .map(|(node_id, node)| (*node_id, node.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let first = members.values().next()?.clone();
+        Some(Self {
+            members,
+            transport_catalog_sha256: first.transport_catalog_sha256,
+            transport_trust_generation: first.transport_trust_generation,
+            transport_trust_overlap_not_after: first.transport_trust_overlap_not_after,
+            voter_ids: stored.membership().get_joint_config().last()?.clone(),
+            voter_set_generation: first.voter_set_generation,
+            voter_set_sha256: first.voter_set_sha256,
+        })
+    }
+
+    /// Apply one authorized change at `generation`, deriving every digest
+    /// and per-node metadata field exactly as operator configuration does.
+    pub fn with_change(&self, change: &RaftReconfigurationChange, generation: u64) -> Self {
+        let mut plan = self.clone();
+        match change {
+            RaftReconfigurationChange::Voters { target_voter_ids } => {
+                plan.voter_ids = target_voter_ids.clone();
+                plan.voter_set_generation = generation;
+                plan.voter_set_sha256 = configured_voter_set_sha256(generation, target_voter_ids);
+                for member in plan.members.values_mut() {
+                    member.voter_set_generation = generation;
+                    member.voter_set_sha256.clone_from(&plan.voter_set_sha256);
+                }
+            }
+            RaftReconfigurationChange::TransportTrust {
+                target_catalog,
+                overlap_not_after,
+            } => {
+                let sorted = |values: &[String]| {
+                    let mut values = values.to_vec();
+                    values.sort();
+                    values
+                };
+                plan.members = target_catalog
+                    .iter()
+                    .map(|(node_id, node)| {
+                        (
+                            *node_id,
+                            ClusterRaftNode {
+                                tls_certificate_sha256_overlap: sorted(
+                                    &node.tls_certificate_sha256_overlap,
+                                ),
+                                tls_client_certificate_sha256_overlap: sorted(
+                                    &node.tls_client_certificate_sha256_overlap,
+                                ),
+                                transport_peer_ca_sha256: sorted(&node.transport_peer_ca_sha256),
+                                transport_catalog_sha256: String::new(),
+                                transport_trust_generation: generation,
+                                transport_trust_overlap_not_after: *overlap_not_after,
+                                voter_set_generation: self.voter_set_generation,
+                                voter_set_sha256: self.voter_set_sha256.clone(),
+                                ..node.clone()
+                            },
+                        )
+                    })
+                    .collect();
+                plan.transport_trust_generation = generation;
+                plan.transport_trust_overlap_not_after = *overlap_not_after;
+                plan.transport_catalog_sha256 = configured_transport_catalog_sha256(&plan.members);
+                for member in plan.members.values_mut() {
+                    member
+                        .transport_catalog_sha256
+                        .clone_from(&plan.transport_catalog_sha256);
+                }
+            }
+        }
+        plan
+    }
+
+    fn generation(&self, voters: bool) -> u64 {
+        if voters {
+            self.voter_set_generation
+        } else {
+            self.transport_trust_generation
+        }
+    }
+
+    fn voters_settled(&self) -> bool {
+        self.voter_set_sha256
+            == configured_voter_set_sha256(self.voter_set_generation, &self.voter_ids)
+    }
+
+    fn validate_shape(&self) -> io::Result<()> {
+        if self.members.is_empty() || self.members.len() > 31 {
+            return Err(invalid_input("Raft membership must contain 1 to 31 nodes"));
+        }
+        if self.voter_ids.is_empty() {
+            return Err(invalid_input("Raft voter set cannot be empty"));
+        }
+        if self
+            .voter_ids
+            .iter()
+            .any(|voter_id| !self.members.contains_key(voter_id))
+        {
+            return Err(invalid_input(
+                "Raft voter set contains a node absent from the trusted catalog",
+            ));
+        }
+        let expected_voter_set_sha256 =
+            configured_voter_set_sha256(self.voter_set_generation, &self.voter_ids);
+        if self.voter_set_sha256 != expected_voter_set_sha256 {
+            return Err(invalid_input(
+                "Raft voter-set digest does not match its generation and voter ids",
+            ));
+        }
+        let expected_transport_catalog_sha256 = configured_transport_catalog_sha256(&self.members);
+        if self.transport_catalog_sha256 != expected_transport_catalog_sha256 {
+            return Err(invalid_input(
+                "Raft transport-catalog digest does not match its trusted members",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_members(&self, now: chrono::DateTime<chrono::Utc>) -> io::Result<()> {
+        let mut endpoints = BTreeSet::new();
+        let mut server_fingerprints = BTreeSet::new();
+        let mut client_fingerprints = BTreeSet::new();
+        let mut certificate_owners = BTreeMap::new();
+        let mut identity_keys = BTreeSet::new();
+        let expected_peer_ca_sha256 = self
+            .members
+            .values()
+            .next()
+            .map(|node| node.transport_peer_ca_sha256.as_slice())
+            .unwrap_or_default();
+        for (node_id, node) in &self.members {
+            if *node_id == 0 {
+                return Err(invalid_input("Raft node id 0 is reserved"));
+            }
+            validate_endpoint(&node.endpoint)?;
+            ServerName::try_from(node.server_name.clone()).map_err(invalid_input)?;
+            validate_sha256(&node.tls_certificate_sha256, "server certificate")?;
+            validate_sha256(&node.tls_client_certificate_sha256, "client certificate")?;
+            if node.tls_certificate_sha256_overlap.len() > 7
+                || node.tls_client_certificate_sha256_overlap.len() > 7
+            {
+                return Err(invalid_input(
+                    "Raft transport certificate overlap cannot contain more than 7 additional leaves",
+                ));
+            }
+            if node.transport_trust_generation == 0
+                && (!node.tls_certificate_sha256_overlap.is_empty()
+                    || !node.tls_client_certificate_sha256_overlap.is_empty()
+                    || !node.transport_peer_ca_sha256.is_empty()
+                    || node.transport_trust_overlap_not_after.is_some())
+            {
+                return Err(invalid_input(
+                    "Raft generation-zero transport trust cannot contain overlap leaves, CA fingerprints, or an overlap expiration",
+                ));
+            }
+            if node.transport_trust_generation > 0
+                && (node.transport_peer_ca_sha256.is_empty()
+                    || node.transport_peer_ca_sha256.len() > 32)
+            {
+                return Err(invalid_input(
+                    "versioned Raft transport trust must contain 1 to 32 CA fingerprints",
+                ));
+            }
+            if node.transport_peer_ca_sha256.as_slice() != expected_peer_ca_sha256 {
+                return Err(invalid_input(
+                    "Raft trusted catalog contains inconsistent peer CA fingerprints",
+                ));
+            }
+            if !node
+                .transport_peer_ca_sha256
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+                || !node
+                    .tls_certificate_sha256_overlap
+                    .windows(2)
+                    .all(|pair| pair[0] < pair[1])
+                || !node
+                    .tls_client_certificate_sha256_overlap
+                    .windows(2)
+                    .all(|pair| pair[0] < pair[1])
+            {
+                return Err(invalid_input(
+                    "Raft transport trust fingerprint lists must be sorted and unique",
+                ));
+            }
+            let has_overlap = !node.tls_certificate_sha256_overlap.is_empty()
+                || !node.tls_client_certificate_sha256_overlap.is_empty()
+                || node.transport_peer_ca_sha256.len() > 1;
+            match (has_overlap, node.transport_trust_overlap_not_after) {
+                (true, Some(not_after))
+                    if not_after > now && not_after <= now + chrono::Duration::days(30) => {}
+                (true, Some(_)) => {
+                    return Err(invalid_input(
+                        "Raft transport trust overlap expiration must be in the next 30 days",
+                    ))
+                }
+                (true, None) => {
+                    return Err(invalid_input(
+                        "Raft transport trust overlap requires an absolute expiration",
+                    ))
+                }
+                (false, Some(_)) => return Err(invalid_input(
+                    "Raft transport trust overlap expiration exists without overlap credentials",
+                )),
+                (false, None) => {}
+            }
+            let mut member_server_fingerprints = BTreeSet::new();
+            for fingerprint in std::iter::once(&node.tls_certificate_sha256)
+                .chain(node.tls_certificate_sha256_overlap.iter())
+            {
+                validate_sha256(fingerprint, "server certificate")?;
+                if !member_server_fingerprints.insert(fingerprint) {
+                    return Err(invalid_input(
+                        "duplicate Raft peer server certificate fingerprint",
+                    ));
+                }
+            }
+            let mut member_client_fingerprints = BTreeSet::new();
+            for fingerprint in std::iter::once(&node.tls_client_certificate_sha256)
+                .chain(node.tls_client_certificate_sha256_overlap.iter())
+            {
+                validate_sha256(fingerprint, "client certificate")?;
+                if !member_client_fingerprints.insert(fingerprint) {
+                    return Err(invalid_input(
+                        "duplicate Raft peer client certificate fingerprint",
+                    ));
+                }
+            }
+            let mut ca_fingerprints = BTreeSet::new();
+            for fingerprint in &node.transport_peer_ca_sha256 {
+                validate_sha256(fingerprint, "peer CA certificate")?;
+                if !ca_fingerprints.insert(fingerprint) {
+                    return Err(invalid_input(
+                        "duplicate Raft peer CA certificate fingerprint",
+                    ));
+                }
+            }
+            if node.identity_public_key.len() != 64
+                || !node
+                    .identity_public_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(invalid_input(
+                    "Raft member identity public key must be 64 lowercase hexadecimal characters",
+                ));
+            }
+            if !endpoints.insert(node.endpoint.clone()) {
+                return Err(invalid_input("duplicate Raft peer endpoint"));
+            }
+            for fingerprint in member_server_fingerprints {
+                if !server_fingerprints.insert(fingerprint.clone()) {
+                    return Err(invalid_input(
+                        "duplicate Raft peer server certificate fingerprint",
+                    ));
+                }
+                if certificate_owners
+                    .insert(fingerprint.clone(), *node_id)
+                    .is_some_and(|owner| owner != *node_id)
+                {
+                    return Err(invalid_input(
+                        "Raft certificate fingerprint is assigned to multiple node identities",
+                    ));
+                }
+            }
+            for fingerprint in member_client_fingerprints {
+                if !client_fingerprints.insert(fingerprint.clone()) {
+                    return Err(invalid_input(
+                        "duplicate Raft peer client certificate fingerprint",
+                    ));
+                }
+                if certificate_owners
+                    .insert(fingerprint.clone(), *node_id)
+                    .is_some_and(|owner| owner != *node_id)
+                {
+                    return Err(invalid_input(
+                        "Raft certificate fingerprint is assigned to multiple node identities",
+                    ));
+                }
+            }
+            if !identity_keys.insert(node.identity_public_key.clone()) {
+                return Err(invalid_input("duplicate Raft peer identity public key"));
+            }
+            if node.voter_set_generation != self.voter_set_generation
+                || node.voter_set_sha256 != self.voter_set_sha256
+            {
+                return Err(invalid_input(
+                    "Raft trusted catalog contains inconsistent voter-set intent metadata",
+                ));
+            }
+            if node.transport_catalog_sha256 != self.transport_catalog_sha256 {
+                return Err(invalid_input(
+                    "Raft trusted catalog contains inconsistent transport-catalog metadata",
+                ));
+            }
+            if node.transport_trust_generation != self.transport_trust_generation
+                || node.transport_trust_overlap_not_after != self.transport_trust_overlap_not_after
+            {
+                return Err(invalid_input(
+                    "Raft trusted catalog contains inconsistent transport-trust metadata",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Full catalog validation at `now` (authority time inside the state
+    /// machine, wall-clock time for configuration).
+    pub fn validate(&self, now: chrono::DateTime<chrono::Utc>) -> io::Result<()> {
+        self.validate_shape()?;
+        self.validate_members(now)
+    }
+}
+
 impl ClusterRaftRuntimeConfig {
+    pub fn plan(&self) -> ClusterRaftPlan {
+        ClusterRaftPlan {
+            members: self.members.clone(),
+            transport_catalog_sha256: self.transport_catalog_sha256.clone(),
+            transport_trust_generation: self.transport_trust_generation,
+            transport_trust_overlap_not_after: self.transport_trust_overlap_not_after,
+            voter_ids: self.voter_ids.clone(),
+            voter_set_generation: self.voter_set_generation,
+            voter_set_sha256: self.voter_set_sha256.clone(),
+        }
+    }
+
     /// Load and validate one enabled operator configuration.
     ///
     /// Private keys must be regular owner-only files on Unix. All PEM inputs
@@ -815,6 +1169,16 @@ impl ClusterRaftRuntimeConfig {
                 inbound_request_timeout: Duration::from_millis(config.inbound_request_timeout_ms),
                 max_frame_bytes: config.max_frame_bytes,
                 max_in_flight_connections: config.max_in_flight_connections,
+                outbound_source_ip: config
+                    .bind_outbound_to_listen_ip
+                    .then(|| {
+                        config
+                            .listen_addr
+                            .parse::<SocketAddr>()
+                            .map(|addr| addr.ip())
+                    })
+                    .transpose()
+                    .map_err(invalid_input)?,
             },
         };
         runtime.validate()?;
@@ -825,34 +1189,8 @@ impl ClusterRaftRuntimeConfig {
         if self.node_id == 0 {
             return Err(invalid_input("Raft node id 0 is reserved"));
         }
-        if self.members.is_empty() || self.members.len() > 31 {
-            return Err(invalid_input("Raft membership must contain 1 to 31 nodes"));
-        }
-        if self.voter_ids.is_empty() {
-            return Err(invalid_input("Raft voter set cannot be empty"));
-        }
-        if self
-            .voter_ids
-            .iter()
-            .any(|voter_id| !self.members.contains_key(voter_id))
-        {
-            return Err(invalid_input(
-                "Raft voter set contains a node absent from the trusted catalog",
-            ));
-        }
-        let expected_voter_set_sha256 =
-            configured_voter_set_sha256(self.voter_set_generation, &self.voter_ids);
-        if self.voter_set_sha256 != expected_voter_set_sha256 {
-            return Err(invalid_input(
-                "Raft voter-set digest does not match its generation and voter ids",
-            ));
-        }
-        let expected_transport_catalog_sha256 = configured_transport_catalog_sha256(&self.members);
-        if self.transport_catalog_sha256 != expected_transport_catalog_sha256 {
-            return Err(invalid_input(
-                "Raft transport-catalog digest does not match its trusted members",
-            ));
-        }
+        let plan = self.plan();
+        plan.validate_shape()?;
         validate_authority_genesis(&self.authority_genesis)?;
         validate_authority_genesis(&self.configured_authority)?;
         validate_authority_genesis(&self.transport_authority)?;
@@ -925,191 +1263,7 @@ impl ClusterRaftRuntimeConfig {
             ));
         }
 
-        let mut endpoints = BTreeSet::new();
-        let mut server_fingerprints = BTreeSet::new();
-        let mut client_fingerprints = BTreeSet::new();
-        let mut certificate_owners = BTreeMap::new();
-        let mut identity_keys = BTreeSet::new();
-        let expected_peer_ca_sha256 = self
-            .members
-            .values()
-            .next()
-            .map(|node| node.transport_peer_ca_sha256.as_slice())
-            .unwrap_or_default();
-        for (node_id, node) in &self.members {
-            if *node_id == 0 {
-                return Err(invalid_input("Raft node id 0 is reserved"));
-            }
-            validate_endpoint(&node.endpoint)?;
-            ServerName::try_from(node.server_name.clone()).map_err(invalid_input)?;
-            validate_sha256(&node.tls_certificate_sha256, "server certificate")?;
-            validate_sha256(&node.tls_client_certificate_sha256, "client certificate")?;
-            if node.tls_certificate_sha256_overlap.len() > 7
-                || node.tls_client_certificate_sha256_overlap.len() > 7
-            {
-                return Err(invalid_input(
-                    "Raft transport certificate overlap cannot contain more than 7 additional leaves",
-                ));
-            }
-            if node.transport_trust_generation == 0
-                && (!node.tls_certificate_sha256_overlap.is_empty()
-                    || !node.tls_client_certificate_sha256_overlap.is_empty()
-                    || !node.transport_peer_ca_sha256.is_empty()
-                    || node.transport_trust_overlap_not_after.is_some())
-            {
-                return Err(invalid_input(
-                    "Raft generation-zero transport trust cannot contain overlap leaves, CA fingerprints, or an overlap expiration",
-                ));
-            }
-            if node.transport_trust_generation > 0
-                && (node.transport_peer_ca_sha256.is_empty()
-                    || node.transport_peer_ca_sha256.len() > 32)
-            {
-                return Err(invalid_input(
-                    "versioned Raft transport trust must contain 1 to 32 CA fingerprints",
-                ));
-            }
-            if node.transport_peer_ca_sha256.as_slice() != expected_peer_ca_sha256 {
-                return Err(invalid_input(
-                    "Raft trusted catalog contains inconsistent peer CA fingerprints",
-                ));
-            }
-            if !node
-                .transport_peer_ca_sha256
-                .windows(2)
-                .all(|pair| pair[0] < pair[1])
-                || !node
-                    .tls_certificate_sha256_overlap
-                    .windows(2)
-                    .all(|pair| pair[0] < pair[1])
-                || !node
-                    .tls_client_certificate_sha256_overlap
-                    .windows(2)
-                    .all(|pair| pair[0] < pair[1])
-            {
-                return Err(invalid_input(
-                    "Raft transport trust fingerprint lists must be sorted and unique",
-                ));
-            }
-            let has_overlap = !node.tls_certificate_sha256_overlap.is_empty()
-                || !node.tls_client_certificate_sha256_overlap.is_empty()
-                || node.transport_peer_ca_sha256.len() > 1;
-            match (has_overlap, node.transport_trust_overlap_not_after) {
-                (true, Some(not_after))
-                    if not_after > now && not_after <= now + chrono::Duration::days(30) => {}
-                (true, Some(_)) => {
-                    return Err(invalid_input(
-                        "Raft transport trust overlap expiration must be in the next 30 days",
-                    ))
-                }
-                (true, None) => {
-                    return Err(invalid_input(
-                        "Raft transport trust overlap requires an absolute expiration",
-                    ))
-                }
-                (false, Some(_)) => return Err(invalid_input(
-                    "Raft transport trust overlap expiration exists without overlap credentials",
-                )),
-                (false, None) => {}
-            }
-            let mut member_server_fingerprints = BTreeSet::new();
-            for fingerprint in std::iter::once(&node.tls_certificate_sha256)
-                .chain(node.tls_certificate_sha256_overlap.iter())
-            {
-                validate_sha256(fingerprint, "server certificate")?;
-                if !member_server_fingerprints.insert(fingerprint) {
-                    return Err(invalid_input(
-                        "duplicate Raft peer server certificate fingerprint",
-                    ));
-                }
-            }
-            let mut member_client_fingerprints = BTreeSet::new();
-            for fingerprint in std::iter::once(&node.tls_client_certificate_sha256)
-                .chain(node.tls_client_certificate_sha256_overlap.iter())
-            {
-                validate_sha256(fingerprint, "client certificate")?;
-                if !member_client_fingerprints.insert(fingerprint) {
-                    return Err(invalid_input(
-                        "duplicate Raft peer client certificate fingerprint",
-                    ));
-                }
-            }
-            let mut ca_fingerprints = BTreeSet::new();
-            for fingerprint in &node.transport_peer_ca_sha256 {
-                validate_sha256(fingerprint, "peer CA certificate")?;
-                if !ca_fingerprints.insert(fingerprint) {
-                    return Err(invalid_input(
-                        "duplicate Raft peer CA certificate fingerprint",
-                    ));
-                }
-            }
-            if node.identity_public_key.len() != 64
-                || !node
-                    .identity_public_key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
-                return Err(invalid_input(
-                    "Raft member identity public key must be 64 lowercase hexadecimal characters",
-                ));
-            }
-            if !endpoints.insert(node.endpoint.clone()) {
-                return Err(invalid_input("duplicate Raft peer endpoint"));
-            }
-            for fingerprint in member_server_fingerprints {
-                if !server_fingerprints.insert(fingerprint.clone()) {
-                    return Err(invalid_input(
-                        "duplicate Raft peer server certificate fingerprint",
-                    ));
-                }
-                if certificate_owners
-                    .insert(fingerprint.clone(), *node_id)
-                    .is_some_and(|owner| owner != *node_id)
-                {
-                    return Err(invalid_input(
-                        "Raft certificate fingerprint is assigned to multiple node identities",
-                    ));
-                }
-            }
-            for fingerprint in member_client_fingerprints {
-                if !client_fingerprints.insert(fingerprint.clone()) {
-                    return Err(invalid_input(
-                        "duplicate Raft peer client certificate fingerprint",
-                    ));
-                }
-                if certificate_owners
-                    .insert(fingerprint.clone(), *node_id)
-                    .is_some_and(|owner| owner != *node_id)
-                {
-                    return Err(invalid_input(
-                        "Raft certificate fingerprint is assigned to multiple node identities",
-                    ));
-                }
-            }
-            if !identity_keys.insert(node.identity_public_key.clone()) {
-                return Err(invalid_input("duplicate Raft peer identity public key"));
-            }
-            if node.voter_set_generation != self.voter_set_generation
-                || node.voter_set_sha256 != self.voter_set_sha256
-            {
-                return Err(invalid_input(
-                    "Raft trusted catalog contains inconsistent voter-set intent metadata",
-                ));
-            }
-            if node.transport_catalog_sha256 != self.transport_catalog_sha256 {
-                return Err(invalid_input(
-                    "Raft trusted catalog contains inconsistent transport-catalog metadata",
-                ));
-            }
-            if node.transport_trust_generation != self.transport_trust_generation
-                || node.transport_trust_overlap_not_after != self.transport_trust_overlap_not_after
-            {
-                return Err(invalid_input(
-                    "Raft trusted catalog contains inconsistent transport-trust metadata",
-                ));
-            }
-        }
-        Ok(())
+        plan.validate_members(now)
     }
 }
 
@@ -1707,15 +1861,32 @@ impl RpcRequest {
     }
 }
 
+/// Accepted Raft transport catalogs, shared by outbound and inbound peers.
+#[derive(Debug, Default)]
+struct TransportTrust {
+    /// Configured at startup, or adopted from a quorum-authorized live change.
+    members: BTreeMap<ClusterRaftNodeId, ClusterRaftNode>,
+    /// The complete digest-verified durable catalog the target replaces.
+    prior: BTreeMap<ClusterRaftNodeId, ClusterRaftNode>,
+}
+
+type SharedTrust = Arc<std::sync::RwLock<TransportTrust>>;
+
+fn read_trust(trust: &SharedTrust) -> std::sync::RwLockReadGuard<'_, TransportTrust> {
+    trust
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[derive(Clone)]
 struct ClusterNetworkFactory {
     source: ClusterRaftNodeId,
     cluster_name: Arc<str>,
-    members: Arc<BTreeMap<ClusterRaftNodeId, ClusterRaftNode>>,
-    prior_members: Arc<BTreeMap<ClusterRaftNodeId, ClusterRaftNode>>,
+    trust: SharedTrust,
     client_config: Arc<rustls::ClientConfig>,
     handshake_timeout: Duration,
     max_frame_bytes: usize,
+    source_ip: Option<std::net::IpAddr>,
 }
 
 struct ClusterNetwork {
@@ -1726,6 +1897,7 @@ struct ClusterNetwork {
     client_config: Arc<rustls::ClientConfig>,
     handshake_timeout: Duration,
     max_frame_bytes: usize,
+    source_ip: Option<std::net::IpAddr>,
     invalid_target: Option<String>,
 }
 
@@ -1737,11 +1909,12 @@ impl RaftNetworkFactory<ClusterRaftTypeConfig> for ClusterNetworkFactory {
         target: ClusterRaftNodeId,
         node: &ClusterRaftNode,
     ) -> Self::Network {
-        let configured = self.members.get(&target);
+        let trust = read_trust(&self.trust);
+        let configured = trust.members.get(&target);
         let matches_configured =
             configured.is_some_and(|trusted| same_transport_trust_entry(trusted, node));
-        let matches_exact_prior = self
-            .prior_members
+        let matches_exact_prior = trust
+            .prior
             .get(&target)
             .is_some_and(|prior| same_transport_trust_entry(prior, node));
         let invalid_target = match configured {
@@ -1749,14 +1922,17 @@ impl RaftNetworkFactory<ClusterRaftTypeConfig> for ClusterNetworkFactory {
             Some(_) => Some("OpenRaft membership differs from trusted peer configuration".into()),
             None => Some("OpenRaft target is absent from trusted peer configuration".into()),
         };
+        let target_node = configured.cloned().unwrap_or_else(|| node.clone());
+        drop(trust);
         ClusterNetwork {
             source: self.source,
             target,
-            target_node: configured.cloned().unwrap_or_else(|| node.clone()),
+            target_node,
             cluster_name: self.cluster_name.clone(),
             client_config: self.client_config.clone(),
             handshake_timeout: self.handshake_timeout,
             max_frame_bytes: self.max_frame_bytes,
+            source_ip: self.source_ip,
             invalid_target,
         }
     }
@@ -1802,7 +1978,7 @@ impl ClusterNetwork {
     async fn call_inner(&self, body: RpcRequest) -> Result<RpcResponse, RpcCallError> {
         let tcp = tokio::time::timeout(
             self.handshake_timeout,
-            TcpStream::connect(self.target_node.endpoint.as_str()),
+            connect_from(self.source_ip, self.target_node.endpoint.as_str()),
         )
         .await
         .map_err(|_| RpcCallError::Unreachable("TCP connect timed out".into()))?
@@ -1855,6 +2031,37 @@ impl ClusterNetwork {
         }
         Ok(response.body)
     }
+}
+
+async fn connect_from(
+    source_ip: Option<std::net::IpAddr>,
+    endpoint: &str,
+) -> io::Result<TcpStream> {
+    let Some(source_ip) = source_ip else {
+        return TcpStream::connect(endpoint).await;
+    };
+    let mut last_error = None;
+    for target in tokio::net::lookup_host(endpoint).await? {
+        if target.is_ipv4() != source_ip.is_ipv4() {
+            continue;
+        }
+        let socket = if target.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        socket.bind(SocketAddr::new(source_ip, 0))?;
+        match socket.connect(target).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no peer address matches the outbound source address family",
+        )
+    }))
 }
 
 enum RpcCallError {
@@ -1977,6 +2184,7 @@ pub struct ClusterAuthorityHandle {
     context: Arc<SqliteContextManager>,
     network: ClusterNetworkFactory,
     forward_timeout: Duration,
+    live: LiveReconfiguration,
 }
 
 impl fmt::Debug for ClusterAuthorityHandle {
@@ -1993,10 +2201,10 @@ impl ClusterAuthorityHandle {
         mut command: AuthorityCommand,
         delegation: DelegatedAuthorityProof,
     ) -> io::Result<AuthorityResponse> {
-        let source = self
-            .network
+        let source = read_trust(&self.network.trust)
             .members
             .get(&self.network.source)
+            .cloned()
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -2008,7 +2216,7 @@ impl ClusterAuthorityHandle {
             &command,
             &delegation,
             self.network.source,
-            source,
+            &source,
             &view,
             chrono::Utc::now(),
         )?;
@@ -2096,6 +2304,71 @@ impl ClusterAuthorityHandle {
 
     pub fn local_view(&self) -> io::Result<Option<ReplicatedAuthorityView>> {
         read_replicated_authority_view(&self.context)
+    }
+
+    pub fn raft_observation(&self) -> ClusterRaftObservation {
+        let metrics = self.raft.metrics().borrow().clone();
+        ClusterRaftObservation {
+            node_id: metrics.id,
+            state: format!("{:?}", metrics.state),
+            current_term: metrics.current_term,
+            current_leader: metrics.current_leader,
+            last_log_index: metrics.last_log_index,
+            last_applied_index: metrics.last_applied.map(|log_id| log_id.index),
+            voter_ids: metrics.membership_config.membership().voter_ids().collect(),
+        }
+    }
+
+    /// Quorum-ordered authority audit events after a linearizable barrier.
+    pub async fn authority_audit_events(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+        tenant: Option<&str>,
+    ) -> io::Result<crate::cluster_audit::AuthorityAuditPage> {
+        self.linearizable_view().await?;
+        crate::cluster_consensus::read_authority_audit_events(
+            &self.context,
+            after_sequence,
+            limit,
+            tenant,
+        )?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "replicated authority is not initialized",
+            )
+        })
+    }
+
+    /// Live reconfiguration target and settlement after a quorum barrier.
+    pub async fn reconfiguration_status(&self) -> io::Result<ClusterReconfigurationStatus> {
+        self.linearizable_view().await?;
+        self.live.status()
+    }
+
+    /// Wait until this node observes `reconfiguration` settled, or return the
+    /// unsettled status at `timeout`; the leader keeps executing it.
+    pub async fn wait_for_reconfiguration(
+        &self,
+        reconfiguration: &RaftReconfiguration,
+        timeout: Duration,
+    ) -> io::Result<ClusterReconfigurationStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.live.status()?;
+            let generation = if reconfiguration.change.is_voters() {
+                status.voter_set_generation
+            } else {
+                status.transport_trust_generation
+            };
+            if (status.settled && generation >= reconfiguration.generation)
+                || Instant::now() >= deadline
+            {
+                return Ok(status);
+            }
+            tokio::time::sleep(LIVE_RECONFIGURATION_POLL).await;
+        }
     }
 
     async fn wait_for_local_apply(
@@ -2233,15 +2506,8 @@ fn rpc_call_error_message(error: &RpcCallError) -> &str {
 pub struct ClusterRaftRuntime {
     node_id: ClusterRaftNodeId,
     local_addr: SocketAddr,
-    /// Generation-fenced transport catalog. It may include non-voter
-    /// learners, but every durable OpenRaft node must match one entry.
-    members: BTreeMap<ClusterRaftNodeId, ClusterRaftNode>,
-    transport_catalog_sha256: String,
-    transport_trust_generation: u64,
-    transport_trust_overlap_not_after: Option<chrono::DateTime<chrono::Utc>>,
-    voter_ids: BTreeSet<ClusterRaftNodeId>,
-    voter_set_generation: u64,
-    voter_set_sha256: String,
+    /// Current target plan and the shared accepted transport catalogs.
+    live: LiveReconfiguration,
     authority_genesis: AuthorityGenesis,
     configured_authority: AuthorityGenesis,
     transport_authority: AuthorityGenesis,
@@ -2251,6 +2517,7 @@ pub struct ClusterRaftRuntime {
     raft: Raft<ClusterRaftTypeConfig>,
     shutdown_tx: watch::Sender<bool>,
     listener_task: Option<JoinHandle<io::Result<()>>>,
+    reconfiguration_task: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for ClusterRaftRuntime {
@@ -2259,23 +2526,264 @@ impl fmt::Debug for ClusterRaftRuntime {
             .debug_struct("ClusterRaftRuntime")
             .field("node_id", &self.node_id)
             .field("local_addr", &self.local_addr)
-            .field("members", &self.members)
-            .field("transport_catalog_sha256", &self.transport_catalog_sha256)
-            .field(
-                "transport_trust_generation",
-                &self.transport_trust_generation,
-            )
-            .field(
-                "transport_trust_overlap_not_after",
-                &self.transport_trust_overlap_not_after,
-            )
-            .field("voter_ids", &self.voter_ids)
-            .field("voter_set_generation", &self.voter_set_generation)
-            .field("voter_set_sha256", &self.voter_set_sha256)
+            .field("plan", &self.live.plan())
             .field("authority_genesis", &self.authority_genesis)
             .field("configured_authority", &self.configured_authority)
             .field("transport_authority", &self.transport_authority)
             .finish_non_exhaustive()
+    }
+}
+
+/// Values `starlings-server` prints after startup, read live (#306).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterReconfigurationStatus {
+    pub node_id: ClusterRaftNodeId,
+    pub voter_set_generation: u64,
+    pub voter_ids: BTreeSet<ClusterRaftNodeId>,
+    pub transport_trust_generation: u64,
+    pub transport_trust_overlap_not_after: Option<chrono::DateTime<chrono::Utc>>,
+    pub transport_catalog_sha256: String,
+    /// Durable OpenRaft membership equals the target above.
+    pub settled: bool,
+    /// Complete target transport catalog; the base for a trust change.
+    #[serde(with = "crate::cluster_consensus::node_id_map")]
+    pub members: BTreeMap<ClusterRaftNodeId, ClusterRaftNode>,
+    /// Latest quorum-authorized live change, if any.
+    pub last_authorized: Option<RaftReconfiguration>,
+}
+
+/// Local Raft state without a quorum round trip, like `/proc`: what this node
+/// believes now. Chaos invariants compare it across nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterRaftObservation {
+    pub node_id: ClusterRaftNodeId,
+    pub state: String,
+    pub current_term: u64,
+    pub current_leader: Option<ClusterRaftNodeId>,
+    pub last_log_index: Option<u64>,
+    pub last_applied_index: Option<u64>,
+    pub voter_ids: BTreeSet<ClusterRaftNodeId>,
+}
+
+const LIVE_RECONFIGURATION_POLL: Duration = Duration::from_millis(100);
+
+/// The target plan shared by the runtime, its authority handle and the
+/// background task that adopts quorum-authorized live changes.
+#[derive(Clone)]
+struct LiveReconfiguration {
+    node_id: ClusterRaftNodeId,
+    raft: Raft<ClusterRaftTypeConfig>,
+    context: Arc<SqliteContextManager>,
+    plan: Arc<std::sync::RwLock<ClusterRaftPlan>>,
+    trust: SharedTrust,
+}
+
+impl LiveReconfiguration {
+    fn plan(&self) -> ClusterRaftPlan {
+        self.plan
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Adopt the latest authorized change once it is ahead of the target.
+    /// The plan derives from the applied durable membership, exactly as the
+    /// state machine derived it when it admitted the change.
+    fn adopt(&self) -> io::Result<Option<RaftReconfiguration>> {
+        let Some(intent) = read_replicated_authority_view(&self.context)?
+            .and_then(|view| view.raft_reconfiguration)
+        else {
+            return Ok(None);
+        };
+        if intent.generation <= self.plan().generation(intent.change.is_voters()) {
+            return Ok(Some(intent));
+        }
+        let base = ClusterRaftPlan::durable(&read_cluster_raft_membership(&self.context)?)
+            .ok_or_else(|| invalid_data("durable Raft membership is not initialized"))?;
+        let target = base.with_change(&intent.change, intent.generation);
+        target.validate(intent.authorized_at)?;
+        {
+            let mut trust = self
+                .trust
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !intent.change.is_voters() {
+                trust.prior = base.members;
+            }
+            trust.members.clone_from(&target.members);
+        }
+        *self
+            .plan
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
+        Ok(Some(intent))
+    }
+
+    fn status(&self) -> io::Result<ClusterReconfigurationStatus> {
+        let last_authorized = self.adopt()?;
+        let plan = self.plan();
+        let settled = matches!(
+            inspect_plan(&self.raft.metrics().borrow(), &plan),
+            Ok(DurableMembershipProgress::Settled)
+        );
+        Ok(ClusterReconfigurationStatus {
+            node_id: self.node_id,
+            voter_set_generation: plan.voter_set_generation,
+            voter_ids: plan.voter_ids,
+            transport_trust_generation: plan.transport_trust_generation,
+            transport_trust_overlap_not_after: plan.transport_trust_overlap_not_after,
+            transport_catalog_sha256: plan.transport_catalog_sha256,
+            settled,
+            members: plan.members,
+            last_authorized,
+        })
+    }
+
+    /// One leader step toward the target; followers do nothing.
+    async fn step(&self) -> Option<String> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.current_leader != Some(self.node_id) {
+            return None;
+        }
+        let plan = self.plan();
+        match inspect_plan(&metrics, &plan) {
+            Ok(DurableMembershipProgress::Settled | DurableMembershipProgress::Pristine) => None,
+            Ok(progress) => {
+                advance_membership(
+                    &self.raft,
+                    &plan,
+                    progress,
+                    Instant::now() + MEMBERSHIP_SETTLE_TIMEOUT,
+                )
+                .await
+            }
+            Err(error) => Some(error.to_string()),
+        }
+    }
+
+    /// OpenRaft keeps a leader that removed itself from the voters leading
+    /// while it still heartbeats, so no voter becomes leader. A settled voter
+    /// that follows such a leader starts an election to take over.
+    async fn replace_removed_leader(&self) {
+        let metrics = self.raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        let voters = membership.voter_ids().collect::<BTreeSet<_>>();
+        let leader = metrics.vote.leader_id().voted_for();
+        if membership.get_joint_config().len() == 1
+            && voters.contains(&self.node_id)
+            && leader.is_some_and(|leader| !voters.contains(&leader))
+        {
+            let _ = self.raft.trigger().elect().await;
+        }
+    }
+
+    async fn run(self, mut shutdown: watch::Receiver<bool>) {
+        let mut last_failure = None;
+        loop {
+            self.replace_removed_leader().await;
+            let failure = match self.adopt() {
+                Err(error) => Some(error.to_string()),
+                Ok(_) => self.step().await,
+            };
+            if failure.is_some() && failure != last_failure {
+                tracing::warn!(
+                    node_id = self.node_id,
+                    failure = failure.as_deref().unwrap_or_default(),
+                    "live Raft reconfiguration did not advance"
+                );
+            }
+            last_failure = failure;
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(LIVE_RECONFIGURATION_POLL) => {}
+            }
+        }
+    }
+}
+
+fn membership_failure<T, E: fmt::Display>(
+    label: &str,
+    result: Result<Result<T, E>, tokio::time::error::Elapsed>,
+) -> Option<String> {
+    match result {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(format!("{label}: {error}")),
+        Err(_) => Some(format!("{label} timed out")),
+    }
+}
+
+/// Execute one membership transition toward `plan` on the current leader:
+/// catalog/intent commit, transport-trust replacement, learner catch-up plus
+/// joint consensus, or the final joint commit.
+async fn advance_membership(
+    raft: &Raft<ClusterRaftTypeConfig>,
+    plan: &ClusterRaftPlan,
+    progress: DurableMembershipProgress,
+    deadline: Instant,
+) -> Option<String> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    match progress {
+        DurableMembershipProgress::Pristine | DurableMembershipProgress::Settled => None,
+        DurableMembershipProgress::NeedsCatalog | DurableMembershipProgress::NeedsIntent => {
+            let label = if progress == DurableMembershipProgress::NeedsCatalog {
+                "commit trusted transport catalog"
+            } else {
+                "commit voter reconfiguration intent"
+            };
+            membership_failure(
+                label,
+                tokio::time::timeout(
+                    remaining(),
+                    raft.change_membership(ChangeMembers::SetNodes(plan.members.clone()), true),
+                )
+                .await,
+            )
+        }
+        DurableMembershipProgress::NeedsTransportTrust => membership_failure(
+            "commit Raft transport-trust epoch",
+            tokio::time::timeout(
+                remaining(),
+                raft.change_membership(ChangeMembers::ReplaceAllNodes(plan.members.clone()), false),
+            )
+            .await,
+        ),
+        DurableMembershipProgress::IntentCommitted => {
+            for voter_id in &plan.voter_ids {
+                let node = plan
+                    .members
+                    .get(voter_id)
+                    .expect("validated voter is in trusted catalog")
+                    .clone();
+                let failure = membership_failure(
+                    &format!("catch up incoming voter {voter_id}"),
+                    tokio::time::timeout(remaining(), raft.add_learner(*voter_id, node, true))
+                        .await,
+                );
+                if failure.is_some() {
+                    return failure;
+                }
+            }
+            membership_failure(
+                "commit joint voter reconfiguration",
+                tokio::time::timeout(
+                    remaining(),
+                    raft.change_membership(plan.voter_ids.clone(), true),
+                )
+                .await,
+            )
+        }
+        DurableMembershipProgress::Joint => membership_failure(
+            "finish joint voter reconfiguration",
+            tokio::time::timeout(
+                remaining(),
+                raft.change_membership(plan.voter_ids.clone(), true),
+            )
+            .await,
+        ),
     }
 }
 
@@ -2297,19 +2805,19 @@ impl ClusterRaftRuntime {
     ) -> io::Result<Self> {
         config.validate()?;
         let local_addr = listener.local_addr()?;
-        let members = Arc::new(config.members.clone());
-        let prior_members = Arc::new(validated_durable_transport_catalog(
-            &context,
-            &config.members,
-        )?);
+        let plan = config.plan();
+        let trust: SharedTrust = Arc::new(std::sync::RwLock::new(TransportTrust {
+            members: config.members.clone(),
+            prior: validated_durable_transport_catalog(&context, &config.members)?,
+        }));
         let network = ClusterNetworkFactory {
             source: config.node_id,
             cluster_name: Arc::from(config.raft.cluster_name.as_str()),
-            members: members.clone(),
-            prior_members,
+            trust: trust.clone(),
             client_config: config.tls.client_config.clone(),
             handshake_timeout: config.transport.handshake_timeout,
             max_frame_bytes: config.transport.max_frame_bytes,
+            source_ip: config.transport.outbound_source_ip,
         };
         let authority_network = network.clone();
         let authority_forward_timeout = config.transport.inbound_request_timeout;
@@ -2357,15 +2865,7 @@ impl ClusterRaftRuntime {
             }
         }
         let initial_metrics = metrics.borrow().clone();
-        if let Err(error) = inspect_durable_membership(
-            &initial_metrics,
-            &config.members,
-            &config.transport_catalog_sha256,
-            config.transport_trust_generation,
-            &config.voter_ids,
-            config.voter_set_generation,
-            &config.voter_set_sha256,
-        ) {
+        if let Err(error) = inspect_plan(&initial_metrics, &plan) {
             let _ = raft.shutdown().await;
             return Err(error);
         }
@@ -2375,7 +2875,7 @@ impl ClusterRaftRuntime {
             ListenerContext {
                 local_node_id: config.node_id,
                 cluster_name: Arc::from(config.raft.cluster_name.as_str()),
-                members,
+                trust: trust.clone(),
                 server_config: config.tls.server_config.clone(),
                 raft: raft.clone(),
                 context: context.clone(),
@@ -2386,13 +2886,13 @@ impl ClusterRaftRuntime {
         Ok(Self {
             node_id: config.node_id,
             local_addr,
-            members: config.members,
-            transport_catalog_sha256: config.transport_catalog_sha256,
-            transport_trust_generation: config.transport_trust_generation,
-            transport_trust_overlap_not_after: config.transport_trust_overlap_not_after,
-            voter_ids: config.voter_ids,
-            voter_set_generation: config.voter_set_generation,
-            voter_set_sha256: config.voter_set_sha256,
+            live: LiveReconfiguration {
+                node_id: config.node_id,
+                raft: raft.clone(),
+                context: context.clone(),
+                plan: Arc::new(std::sync::RwLock::new(plan)),
+                trust,
+            },
             authority_genesis: config.authority_genesis,
             configured_authority: config.configured_authority,
             transport_authority: config.transport_authority,
@@ -2402,6 +2902,7 @@ impl ClusterRaftRuntime {
             raft,
             shutdown_tx,
             listener_task: Some(listener_task),
+            reconfiguration_task: None,
         })
     }
 
@@ -2413,29 +2914,34 @@ impl ClusterRaftRuntime {
         self.local_addr
     }
 
-    /// Exact configured voter set after startup convergence.
-    pub fn voter_ids(&self) -> &BTreeSet<ClusterRaftNodeId> {
-        &self.voter_ids
+    /// Current target plan: configuration, or an adopted live change.
+    pub fn plan(&self) -> ClusterRaftPlan {
+        self.live.plan()
+    }
+
+    /// Exact target voter set.
+    pub fn voter_ids(&self) -> BTreeSet<ClusterRaftNodeId> {
+        self.plan().voter_ids
     }
 
     /// Durable operator generation for [`Self::voter_ids`].
     pub fn voter_set_generation(&self) -> u64 {
-        self.voter_set_generation
+        self.plan().voter_set_generation
     }
 
     /// Digest pinning the complete generation-fenced transport-trust catalog.
-    pub fn transport_catalog_sha256(&self) -> &str {
-        &self.transport_catalog_sha256
+    pub fn transport_catalog_sha256(&self) -> String {
+        self.plan().transport_catalog_sha256
     }
 
     /// Durable generation of the peer catalog and accepted transport trust.
     pub fn transport_trust_generation(&self) -> u64 {
-        self.transport_trust_generation
+        self.plan().transport_trust_generation
     }
 
     /// Absolute expiration of any current overlap credentials.
     pub fn transport_trust_overlap_not_after(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.transport_trust_overlap_not_after
+        self.plan().transport_trust_overlap_not_after
     }
 
     pub fn metrics(&self) -> watch::Receiver<RaftMetrics<ClusterRaftNodeId, ClusterRaftNode>> {
@@ -2448,6 +2954,17 @@ impl ClusterRaftRuntime {
             context: self.context.clone(),
             network: self.authority_network.clone(),
             forward_timeout: self.authority_forward_timeout,
+            live: self.live.clone(),
+        }
+    }
+
+    /// Start adopting and, as leader, executing quorum-authorized live voter
+    /// and transport-trust changes. Startup calls this after convergence.
+    pub fn start_live_reconfiguration(&mut self) {
+        if self.reconfiguration_task.is_none() {
+            self.reconfiguration_task = Some(tokio::spawn(
+                self.live.clone().run(self.shutdown_tx.subscribe()),
+            ));
         }
     }
 
@@ -2468,13 +2985,14 @@ impl ClusterRaftRuntime {
         &self,
     ) -> Result<(), RaftError<ClusterRaftNodeId, InitializeError<ClusterRaftNodeId, ClusterRaftNode>>>
     {
-        let voters: BTreeMap<ClusterRaftNodeId, ClusterRaftNode> = self
+        let plan = self.plan();
+        let voters: BTreeMap<ClusterRaftNodeId, ClusterRaftNode> = plan
             .voter_ids
             .iter()
             .map(|node_id| {
                 (
                     *node_id,
-                    self.members
+                    plan.members
                         .get(node_id)
                         .expect("validated voter is in trusted catalog")
                         .clone(),
@@ -2496,25 +3014,19 @@ impl ClusterRaftRuntime {
     /// OpenRaft joint consensus. A restarted leader resumes only that exact
     /// persisted intent or joint configuration.
     pub async fn ensure_configured_membership(&self, bootstrap: bool) -> io::Result<()> {
+        let plan = self.plan();
         let mut metrics = self.metrics();
         let deadline = Instant::now() + MEMBERSHIP_SETTLE_TIMEOUT;
         let mut last_failure = None;
         let mut bootstrap_attempted = false;
         loop {
-            let progress = inspect_durable_membership(
-                &metrics.borrow(),
-                &self.members,
-                &self.transport_catalog_sha256,
-                self.transport_trust_generation,
-                &self.voter_ids,
-                self.voter_set_generation,
-                &self.voter_set_sha256,
-            )?;
+            let progress = inspect_plan(&metrics.borrow(), &plan)?;
+            let leader = metrics.borrow().current_leader == Some(self.node_id);
             match progress {
                 DurableMembershipProgress::Settled => return Ok(()),
                 DurableMembershipProgress::Pristine => {
                     if !bootstrap {
-                        if self.voter_ids.contains(&self.node_id) {
+                        if plan.voter_ids.contains(&self.node_id) {
                             return Err(invalid_input(
                                 "Raft voter storage is pristine; set cluster_raft.bootstrap = true only for the initial generation-zero cluster start",
                             ));
@@ -2524,7 +3036,7 @@ impl ClusterRaftRuntime {
                         // as a learner. It must never initialize a second
                         // cluster from its empty local store.
                     } else {
-                        if self.voter_set_generation != 0 || self.transport_trust_generation != 0 {
+                        if plan.voter_set_generation != 0 || plan.transport_trust_generation != 0 {
                             return Err(invalid_input(
                                 "a pristine Raft cluster must bootstrap voter and transport-trust generation 0",
                             ));
@@ -2548,146 +3060,14 @@ impl ClusterRaftRuntime {
                         }
                     }
                 }
-                DurableMembershipProgress::NeedsCatalog
-                    if metrics.borrow().current_leader == Some(self.node_id) =>
-                {
-                    match tokio::time::timeout(
-                        deadline.saturating_duration_since(Instant::now()),
-                        self.raft
-                            .change_membership(ChangeMembers::SetNodes(self.members.clone()), true),
-                    )
-                    .await
+                progress if leader => {
+                    if let Some(failure) =
+                        advance_membership(&self.raft, &plan, progress, deadline).await
                     {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => {
-                            last_failure =
-                                Some(format!("commit trusted transport catalog: {error}"));
-                        }
-                        Err(_) => {
-                            last_failure =
-                                Some("commit trusted transport catalog timed out".into());
-                        }
+                        last_failure = Some(failure);
                     }
                 }
-                DurableMembershipProgress::NeedsTransportTrust
-                    if metrics.borrow().current_leader == Some(self.node_id) =>
-                {
-                    match tokio::time::timeout(
-                        deadline.saturating_duration_since(Instant::now()),
-                        self.raft.change_membership(
-                            ChangeMembers::ReplaceAllNodes(self.members.clone()),
-                            false,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => {
-                            last_failure =
-                                Some(format!("commit Raft transport-trust epoch: {error}"));
-                        }
-                        Err(_) => {
-                            last_failure =
-                                Some("commit Raft transport-trust epoch timed out".into());
-                        }
-                    }
-                }
-                DurableMembershipProgress::NeedsIntent
-                    if metrics.borrow().current_leader == Some(self.node_id) =>
-                {
-                    match tokio::time::timeout(
-                        deadline.saturating_duration_since(Instant::now()),
-                        self.raft
-                            .change_membership(ChangeMembers::SetNodes(self.members.clone()), true),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => {
-                            last_failure =
-                                Some(format!("commit voter reconfiguration intent: {error}"));
-                        }
-                        Err(_) => {
-                            last_failure =
-                                Some("commit voter reconfiguration intent timed out".into());
-                        }
-                    }
-                }
-                DurableMembershipProgress::IntentCommitted
-                    if metrics.borrow().current_leader == Some(self.node_id) =>
-                {
-                    let mut failed = false;
-                    for voter_id in &self.voter_ids {
-                        let node = self
-                            .members
-                            .get(voter_id)
-                            .expect("validated voter is in trusted catalog")
-                            .clone();
-                        match tokio::time::timeout(
-                            deadline.saturating_duration_since(Instant::now()),
-                            self.raft.add_learner(*voter_id, node, true),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(error)) => {
-                                last_failure =
-                                    Some(format!("catch up incoming voter {voter_id}: {error}"));
-                                failed = true;
-                                break;
-                            }
-                            Err(_) => {
-                                last_failure =
-                                    Some(format!("catch up incoming voter {voter_id} timed out"));
-                                failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !failed {
-                        match tokio::time::timeout(
-                            deadline.saturating_duration_since(Instant::now()),
-                            self.raft.change_membership(self.voter_ids.clone(), true),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(error)) => {
-                                last_failure =
-                                    Some(format!("commit joint voter reconfiguration: {error}"));
-                            }
-                            Err(_) => {
-                                last_failure =
-                                    Some("commit joint voter reconfiguration timed out".into());
-                            }
-                        }
-                    }
-                }
-                DurableMembershipProgress::Joint
-                    if metrics.borrow().current_leader == Some(self.node_id) =>
-                {
-                    match tokio::time::timeout(
-                        deadline.saturating_duration_since(Instant::now()),
-                        self.raft.change_membership(self.voter_ids.clone(), true),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => {
-                            last_failure =
-                                Some(format!("finish joint voter reconfiguration: {error}"));
-                        }
-                        Err(_) => {
-                            last_failure =
-                                Some("finish joint voter reconfiguration timed out".into());
-                        }
-                    }
-                }
-                DurableMembershipProgress::NeedsCatalog
-                | DurableMembershipProgress::NeedsTransportTrust
-                | DurableMembershipProgress::NeedsIntent
-                | DurableMembershipProgress::IntentCommitted
-                | DurableMembershipProgress::Joint => {}
+                _ => {}
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
@@ -2798,6 +3178,9 @@ impl ClusterRaftRuntime {
 
     pub async fn shutdown(mut self) -> io::Result<()> {
         let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.reconfiguration_task.take() {
+            let _ = task.await;
+        }
         if let Some(task) = self.listener_task.take() {
             match task.await {
                 Ok(result) => result?,
@@ -2841,7 +3224,41 @@ fn inspect_durable_membership(
             "OpenRaft is not running while membership is validated: {error}"
         ))
     })?;
-    let stored = metrics.membership_config.as_ref();
+    inspect_stored_membership(
+        metrics.membership_config.as_ref(),
+        trusted,
+        desired_transport_catalog_sha256,
+        desired_transport_trust_generation,
+        desired_voters,
+        desired_generation,
+        desired_sha256,
+    )
+}
+
+fn inspect_plan(
+    metrics: &RaftMetrics<ClusterRaftNodeId, ClusterRaftNode>,
+    plan: &ClusterRaftPlan,
+) -> io::Result<DurableMembershipProgress> {
+    inspect_durable_membership(
+        metrics,
+        &plan.members,
+        &plan.transport_catalog_sha256,
+        plan.transport_trust_generation,
+        &plan.voter_ids,
+        plan.voter_set_generation,
+        &plan.voter_set_sha256,
+    )
+}
+
+fn inspect_stored_membership(
+    stored: &StoredMembership<ClusterRaftNodeId, ClusterRaftNode>,
+    trusted: &BTreeMap<ClusterRaftNodeId, ClusterRaftNode>,
+    desired_transport_catalog_sha256: &str,
+    desired_transport_trust_generation: u64,
+    desired_voters: &BTreeSet<ClusterRaftNodeId>,
+    desired_generation: u64,
+    desired_sha256: &str,
+) -> io::Result<DurableMembershipProgress> {
     let nodes = stored
         .nodes()
         .map(|(node_id, node)| (*node_id, node.clone()))
@@ -3162,6 +3579,137 @@ fn inspect_durable_membership(
     Ok(DurableMembershipProgress::NeedsIntent)
 }
 
+/// The `ReconfigureRaft` command an operator principal signs for a live
+/// change submitted to `delegating_node_id`. Client and server build it from
+/// the same syscall fields; `proposed_at` is outside the signed digest.
+pub fn raft_reconfiguration_command(
+    operation_id: String,
+    change: RaftReconfigurationChange,
+    expected_generation: u64,
+    delegating_node_id: &str,
+    reason: String,
+) -> AuthorityCommand {
+    AuthorityCommand::ReconfigureRaft {
+        operation_id,
+        change,
+        expected_generation,
+        actor: authority_system_actor(delegating_node_id),
+        reason,
+        proposed_at: chrono::Utc::now(),
+    }
+}
+
+/// Deterministic quorum admission of one live reconfiguration (#306).
+///
+/// `membership` is the applied OpenRaft membership at this log position; it is
+/// `None` only while retained history is replayed, which reproduces earlier
+/// successful admissions without re-deriving them. Reuse of an authorized
+/// generation, a concurrent change, a stale or skipping expected generation,
+/// and an invalid target are distinct rejections.
+pub(crate) fn authorize_raft_reconfiguration(
+    previous: Option<&RaftReconfiguration>,
+    change: &RaftReconfigurationChange,
+    expected_generation: u64,
+    membership: Option<&StoredMembership<ClusterRaftNodeId, ClusterRaftNode>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), (AuthorityRejection, String)> {
+    let reject = |reason, message: String| Err((reason, message));
+    let voters = change.is_voters();
+    let kind = change.kind();
+    let Some(generation) = expected_generation.checked_add(1) else {
+        return reject(
+            AuthorityRejection::InvalidCommand,
+            format!("{kind} generation is exhausted"),
+        );
+    };
+    if let Some(previous) =
+        previous.filter(|p| p.change.is_voters() == voters && p.generation == generation)
+    {
+        return if previous.change == *change {
+            reject(
+                AuthorityRejection::Conflict,
+                format!(
+                    "{kind} generation {generation} is already authorized for this target by operation {}",
+                    previous.operation_id
+                ),
+            )
+        } else {
+            reject(
+                AuthorityRejection::GenerationReuse,
+                format!(
+                    "{kind} generation {generation} is already authorized for a different target"
+                ),
+            )
+        };
+    }
+    let Some(stored) = membership else {
+        return Ok(());
+    };
+    let durable = ClusterRaftPlan::durable(stored);
+    let joint = stored.membership().get_joint_config().len() > 1;
+    let pending = |dimension: bool| match &durable {
+        None => dimension,
+        Some(plan) => {
+            (dimension && (joint || !plan.voters_settled()))
+                || previous.is_some_and(|p| {
+                    p.change.is_voters() == dimension && p.generation > plan.generation(dimension)
+                })
+        }
+    };
+    if pending(!voters) {
+        return reject(
+            AuthorityRejection::ConcurrentReconfiguration,
+            "voter-set and transport-trust changes cannot proceed at the same time".into(),
+        );
+    }
+    if pending(voters) {
+        return reject(
+            AuthorityRejection::ConcurrentReconfiguration,
+            format!("a {kind} change is still in progress"),
+        );
+    }
+    let durable = durable.expect("settled durable membership");
+    let current = durable.generation(voters);
+    if expected_generation < current {
+        return reject(
+            AuthorityRejection::GenerationMismatch,
+            format!("expected {kind} generation {expected_generation} is stale; the durable generation is {current}"),
+        );
+    }
+    if expected_generation > current {
+        return reject(
+            AuthorityRejection::GenerationSkip,
+            format!("expected {kind} generation {expected_generation} skips the durable generation {current}"),
+        );
+    }
+    let target = durable.with_change(change, generation);
+    target
+        .validate(now)
+        .map_err(|error| (AuthorityRejection::InvalidCommand, error.to_string()))?;
+    let progress = inspect_stored_membership(
+        stored,
+        &target.members,
+        &target.transport_catalog_sha256,
+        target.transport_trust_generation,
+        &target.voter_ids,
+        target.voter_set_generation,
+        &target.voter_set_sha256,
+    )
+    .map_err(|error| (AuthorityRejection::InvalidCommand, error.to_string()))?;
+    let expected = if voters {
+        DurableMembershipProgress::NeedsIntent
+    } else {
+        DurableMembershipProgress::NeedsTransportTrust
+    };
+    if progress != expected {
+        return reject(
+            AuthorityRejection::InvalidCommand,
+            format!("{kind} target does not advance durable membership ({progress:?})"),
+        );
+    }
+    Ok(())
+}
+
 /// Start the operator-configured runtime and establish its exact voter plan.
 ///
 /// Disabled configuration returns `Ok(None)`. Any certificate, bind,
@@ -3174,7 +3722,7 @@ pub async fn start_configured_cluster_runtime(
     let Some(runtime_config) = ClusterRaftRuntimeConfig::from_operator_config(config)? else {
         return Ok(None);
     };
-    let runtime = ClusterRaftRuntime::start(context, runtime_config).await?;
+    let mut runtime = ClusterRaftRuntime::start(context, runtime_config).await?;
     if let Err(error) = runtime.preflight_local_authority_configuration() {
         let shutdown_error = runtime.shutdown().await.err();
         return Err(match shutdown_error {
@@ -3211,6 +3759,7 @@ pub async fn start_configured_cluster_runtime(
             None => error,
         });
     }
+    runtime.start_live_reconfiguration();
     Ok(Some(runtime))
 }
 
@@ -3220,6 +3769,9 @@ impl Drop for ClusterRaftRuntime {
         if let Some(task) = &self.listener_task {
             task.abort();
         }
+        if let Some(task) = &self.reconfiguration_task {
+            task.abort();
+        }
     }
 }
 
@@ -3227,7 +3779,7 @@ impl Drop for ClusterRaftRuntime {
 struct ListenerContext {
     local_node_id: ClusterRaftNodeId,
     cluster_name: Arc<str>,
-    members: Arc<BTreeMap<ClusterRaftNodeId, ClusterRaftNode>>,
+    trust: SharedTrust,
     server_config: Arc<rustls::ServerConfig>,
     raft: Raft<ClusterRaftTypeConfig>,
     context: Arc<SqliteContextManager>,
@@ -3292,7 +3844,7 @@ async fn handle_connection(
     let ListenerContext {
         local_node_id,
         cluster_name,
-        members,
+        trust,
         server_config: _,
         raft,
         context,
@@ -3329,13 +3881,17 @@ async fn handle_connection(
             "Raft request envelope identity mismatch",
         ));
     }
-    let source = members.get(&request.source).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Raft source is absent from trusted membership",
-        )
-    })?;
-    if !accepts_client_certificate(source, &peer_fingerprint, chrono::Utc::now()) {
+    let source = read_trust(&trust)
+        .members
+        .get(&request.source)
+        .cloned()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Raft source is absent from trusted membership",
+            )
+        })?;
+    if !accepts_client_certificate(&source, &peer_fingerprint, chrono::Utc::now()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Raft client leaf does not match trusted membership",
@@ -3368,7 +3924,7 @@ async fn handle_connection(
                 &command,
                 &delegation,
                 request.source,
-                source,
+                &source,
                 &view,
                 chrono::Utc::now(),
             )?;
@@ -3446,7 +4002,8 @@ fn normalize_forwarded_authority_command(command: &mut AuthorityCommand) -> io::
         | AuthorityCommand::ReserveAgentIdentity { proposed_at, .. }
         | AuthorityCommand::PublishAgentIdentity { proposed_at, .. }
         | AuthorityCommand::AbortAgentIdentity { proposed_at, .. }
-        | AuthorityCommand::RetireAgentIdentity { proposed_at, .. } => proposed_at,
+        | AuthorityCommand::RetireAgentIdentity { proposed_at, .. }
+        | AuthorityCommand::ReconfigureRaft { proposed_at, .. } => proposed_at,
         AuthorityCommand::Authorized { .. }
         | AuthorityCommand::Initialize { .. }
         | AuthorityCommand::Barrier { .. }
@@ -3645,6 +4202,7 @@ mod tests {
             ownerships: Vec::new(),
             ownership_audit: Vec::new(),
             logical_time: now,
+            raft_reconfiguration: None,
         };
         let source_node = ClusterRaftNode {
             identity_public_key: peer.application_identity_public_key.clone(),
@@ -3883,6 +4441,7 @@ mod tests {
             ownerships: Vec::new(),
             ownership_audit: Vec::new(),
             logical_time: now,
+            raft_reconfiguration: None,
         };
         let mut candidate_config = genesis.clone();
         candidate_config.members[0].tls_server_certificate_fingerprint = Some(next_tls.clone());
@@ -5257,15 +5816,7 @@ mod tests {
             let settled = reconfigured.iter().all(|runtime| {
                 runtime.as_ref().is_some_and(|runtime| {
                     matches!(
-                        inspect_durable_membership(
-                            &runtime.metrics().borrow(),
-                            &runtime.members,
-                            &runtime.transport_catalog_sha256,
-                            runtime.transport_trust_generation,
-                            &runtime.voter_ids,
-                            runtime.voter_set_generation,
-                            &runtime.voter_set_sha256,
-                        ),
+                        inspect_plan(&runtime.metrics().borrow(), &runtime.plan()),
                         Ok(DurableMembershipProgress::Settled)
                     )
                 })
@@ -5393,6 +5944,671 @@ mod tests {
                 .contains("reuses a durable trust generation"),
             "{transport_drift}"
         );
+    }
+
+    #[test]
+    fn live_reconfiguration_admission_rejects_each_conflict_distinctly() {
+        let voters = BTreeSet::from([1, 2, 3]);
+        let at = |configs: Vec<BTreeSet<ClusterRaftNodeId>>, generation, members_voters| {
+            StoredMembership::new(
+                Some(LogId::new(CommittedLeaderId::new(1, 1), 10)),
+                Membership::new(configs, synthetic_members(generation, members_voters)),
+            )
+        };
+        let settled = at(vec![voters.clone()], 0, &voters);
+        let now = chrono::Utc::now();
+        let to_two = RaftReconfigurationChange::Voters {
+            target_voter_ids: BTreeSet::from([1, 2]),
+        };
+        let rejection = |result: Result<(), (AuthorityRejection, String)>| {
+            result.expect_err("live change must be rejected").0
+        };
+        authorize_raft_reconfiguration(None, &to_two, 0, Some(&settled), now)
+            .expect("advance the voter generation by one");
+        assert_eq!(
+            rejection(authorize_raft_reconfiguration(
+                None,
+                &to_two,
+                1,
+                Some(&settled),
+                now
+            )),
+            AuthorityRejection::GenerationSkip
+        );
+        let later = at(vec![voters.clone()], 2, &voters);
+        assert_eq!(
+            rejection(authorize_raft_reconfiguration(
+                None,
+                &to_two,
+                1,
+                Some(&later),
+                now
+            )),
+            AuthorityRejection::GenerationMismatch
+        );
+        let authorized = RaftReconfiguration {
+            operation_id: Uuid::new_v4().to_string(),
+            change: to_two.clone(),
+            generation: 1,
+            authorized_by: "principal:fixture".into(),
+            reason: "fixture".into(),
+            authorized_at: now,
+        };
+        let to_other = RaftReconfigurationChange::Voters {
+            target_voter_ids: BTreeSet::from([1, 3]),
+        };
+        assert_eq!(
+            rejection(authorize_raft_reconfiguration(
+                Some(&authorized),
+                &to_other,
+                0,
+                Some(&settled),
+                now
+            )),
+            AuthorityRejection::GenerationReuse
+        );
+        assert_eq!(
+            rejection(authorize_raft_reconfiguration(
+                Some(&authorized),
+                &to_two,
+                0,
+                Some(&settled),
+                now
+            )),
+            AuthorityRejection::Conflict,
+            "an identical target under a new operation id is a duplicate, not a reuse"
+        );
+        let trust = RaftReconfigurationChange::TransportTrust {
+            target_catalog: synthetic_members(0, &voters),
+            overlap_not_after: None,
+        };
+        assert_eq!(
+            rejection(authorize_raft_reconfiguration(
+                Some(&authorized),
+                &trust,
+                0,
+                Some(&settled),
+                now
+            )),
+            AuthorityRejection::ConcurrentReconfiguration,
+            "a pending voter generation blocks a trust change"
+        );
+        let joint = at(
+            vec![voters.clone(), BTreeSet::from([1, 2])],
+            1,
+            &BTreeSet::from([1, 2]),
+        );
+        assert_eq!(
+            rejection(authorize_raft_reconfiguration(
+                None,
+                &trust,
+                0,
+                Some(&joint),
+                now
+            )),
+            AuthorityRejection::ConcurrentReconfiguration
+        );
+        let removes_voter = RaftReconfigurationChange::TransportTrust {
+            target_catalog: synthetic_members(0, &voters)
+                .into_iter()
+                .filter(|(node_id, _)| *node_id != 3)
+                .collect(),
+            overlap_not_after: None,
+        };
+        assert_eq!(
+            rejection(authorize_raft_reconfiguration(
+                None,
+                &removes_voter,
+                0,
+                Some(&settled),
+                now
+            )),
+            AuthorityRejection::InvalidCommand,
+            "a trust catalog must preserve every current voter"
+        );
+        authorize_raft_reconfiguration(Some(&authorized), &to_other, 5, None, now)
+            .expect("history replay reproduces admissions without membership");
+    }
+
+    struct LiveCluster {
+        tempdir: TempDir,
+        ca: CertifiedIssuer<'static, KeyPair>,
+        peers: Vec<TestPeer>,
+        configs: Vec<ClusterRaftRuntimeConfig>,
+        contexts: Vec<Arc<SqliteContextManager>>,
+        runtimes: Vec<Option<ClusterRaftRuntime>>,
+    }
+
+    /// Three bootstrapped voters with an initialized authority and the live
+    /// reconfiguration task running on every node.
+    async fn live_cluster(name: &str) -> LiveCluster {
+        crate::crypto::install_default_crypto_provider();
+        let ca = test_ca();
+        let peers = (1..=3)
+            .map(|node_id| test_peer(&ca, node_id))
+            .collect::<Vec<_>>();
+        let bound = listeners(3).await;
+        let members = member_map(&peers, &bound);
+        let configs = peers
+            .iter()
+            .zip(&bound)
+            .map(|(peer, listener)| runtime_config(peer, listener, &members, name))
+            .collect::<Vec<_>>();
+        let tempdir = TempDir::new().expect("tempdir");
+        let contexts = (1..=3)
+            .map(|node_id| context(&tempdir, node_id))
+            .collect::<Vec<_>>();
+        let mut runtimes = Vec::new();
+        for ((config, listener), context) in configs.iter().cloned().zip(bound).zip(&contexts) {
+            runtimes.push(Some(
+                ClusterRaftRuntime::start_on_listener(context.clone(), config, listener)
+                    .await
+                    .expect("start live voter"),
+            ));
+        }
+        let (first, second, third) = tokio::join!(
+            runtimes[0]
+                .as_ref()
+                .unwrap()
+                .ensure_configured_membership(true),
+            runtimes[1]
+                .as_ref()
+                .unwrap()
+                .ensure_configured_membership(true),
+            runtimes[2]
+                .as_ref()
+                .unwrap()
+                .ensure_configured_membership(true),
+        );
+        first
+            .and(second)
+            .and(third)
+            .expect("bootstrap three voters");
+        let leader = wait_for_leader(&runtimes, None).await;
+        runtimes[(leader - 1) as usize]
+            .as_ref()
+            .unwrap()
+            .ensure_authority_initialized()
+            .await
+            .expect("initialize authority");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !runtimes
+            .iter()
+            .flatten()
+            .all(|runtime| runtime.authority_handle().local_view().unwrap().is_some())
+        {
+            assert!(Instant::now() < deadline, "authority did not replicate");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for runtime in runtimes.iter_mut().flatten() {
+            runtime.start_live_reconfiguration();
+        }
+        LiveCluster {
+            tempdir,
+            ca,
+            peers,
+            configs,
+            contexts,
+            runtimes,
+        }
+    }
+
+    impl LiveCluster {
+        /// Commit an operator-signed live change through node `source`'s
+        /// authority handle, as the syscall does.
+        async fn propose(
+            &self,
+            source: usize,
+            change: RaftReconfigurationChange,
+            expected_generation: u64,
+        ) -> AuthorityResponse {
+            let command = crate::cluster_principal::fixture_signed(
+                raft_reconfiguration_command(
+                    Uuid::new_v4().to_string(),
+                    change,
+                    expected_generation,
+                    &self.peers[source].application_node_id,
+                    "live reconfiguration fixture".into(),
+                ),
+                crate::cluster_principal::FIXTURE_CLUSTER_ID,
+            );
+            let delegation = test_authority_delegation(&self.peers[source], &command);
+            let handle = self.runtimes[source].as_ref().unwrap().authority_handle();
+            // A removed leader is replaced by an election; retry the exact
+            // command, as an SDK caller retries with its operation id.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match handle.commit(command.clone(), delegation.clone()).await {
+                    Ok(response) => return response,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::ConnectionRefused
+                            && Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(error) => panic!("commit live change: {error}"),
+                }
+            }
+        }
+
+        async fn settle(
+            &self,
+            source: usize,
+            response: AuthorityResponse,
+        ) -> ClusterReconfigurationStatus {
+            let AuthorityResponse::RaftReconfigurationAuthorized {
+                reconfiguration, ..
+            } = response
+            else {
+                panic!("live change was not authorized: {response:?}");
+            };
+            let status = self.runtimes[source]
+                .as_ref()
+                .unwrap()
+                .authority_handle()
+                .wait_for_reconfiguration(&reconfiguration, Duration::from_secs(20))
+                .await
+                .expect("read live status");
+            assert!(
+                status.settled,
+                "live change did not settle: {status:?}; metrics: {:?}",
+                self.runtimes
+                    .iter()
+                    .flatten()
+                    .map(|runtime| {
+                        let metrics = runtime.metrics().borrow().clone();
+                        (
+                            metrics.id,
+                            metrics.current_leader,
+                            metrics.state,
+                            metrics.membership_config,
+                            inspect_plan(&runtime.metrics().borrow(), &runtime.plan())
+                                .map_err(|error| error.to_string()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            // Every node converges and follows a leader that is a voter (a
+            // leader removed from voting is replaced by election).
+            while !self.runtimes.iter().flatten().all(|runtime| {
+                let plan = runtime.plan();
+                plan == self.runtimes[source].as_ref().unwrap().plan()
+                    && matches!(
+                        inspect_plan(&runtime.metrics().borrow(), &plan),
+                        Ok(DurableMembershipProgress::Settled)
+                    )
+                    && runtime
+                        .metrics()
+                        .borrow()
+                        .current_leader
+                        .is_some_and(|leader| plan.voter_ids.contains(&leader))
+            }) {
+                assert!(
+                    Instant::now() < deadline,
+                    "live change did not reach every node"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            status
+        }
+
+        async fn shutdown(&mut self) {
+            for runtime in self.runtimes.iter_mut().filter_map(Option::take) {
+                runtime.shutdown().await.expect("shutdown live node");
+            }
+        }
+    }
+
+    fn rejection(response: AuthorityResponse) -> AuthorityRejection {
+        match response {
+            AuthorityResponse::Rejected { reason, .. } => reason,
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_voter_change_completes_without_restart_and_is_generation_fenced() {
+        let mut cluster = live_cluster("live-voter-change-test").await;
+        let status = cluster.runtimes[1]
+            .as_ref()
+            .unwrap()
+            .authority_handle()
+            .reconfiguration_status()
+            .await
+            .expect("initial status");
+        let started = &cluster.runtimes[1].as_ref().unwrap();
+        assert_eq!(status.voter_set_generation, started.voter_set_generation());
+        assert_eq!(status.voter_ids, started.voter_ids());
+        assert_eq!(
+            status.transport_trust_generation,
+            started.transport_trust_generation()
+        );
+        assert_eq!(
+            status.transport_trust_overlap_not_after,
+            started.transport_trust_overlap_not_after()
+        );
+        assert_eq!(
+            status.transport_catalog_sha256,
+            started.transport_catalog_sha256()
+        );
+        assert!(status.settled && status.last_authorized.is_none());
+
+        let to_two = RaftReconfigurationChange::Voters {
+            target_voter_ids: BTreeSet::from([1, 2]),
+        };
+        let response = cluster.propose(2, to_two.clone(), 0).await;
+        let status = cluster.settle(2, response).await;
+        assert_eq!(status.voter_set_generation, 1);
+        assert_eq!(status.voter_ids, BTreeSet::from([1, 2]));
+        for runtime in cluster.runtimes.iter().flatten() {
+            let metrics = runtime.metrics().borrow().clone();
+            assert_eq!(
+                metrics
+                    .membership_config
+                    .voter_ids()
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([1, 2])
+            );
+            assert!(
+                metrics
+                    .membership_config
+                    .nodes()
+                    .any(|(node_id, _)| *node_id == 3),
+                "the removed voter remains a replicated learner"
+            );
+        }
+
+        assert_eq!(
+            rejection(cluster.propose(0, to_two.clone(), 5).await),
+            AuthorityRejection::GenerationSkip
+        );
+        let to_all = RaftReconfigurationChange::Voters {
+            target_voter_ids: BTreeSet::from([1, 2, 3]),
+        };
+        let response = cluster.propose(0, to_all.clone(), 1).await;
+        let status = cluster.settle(0, response).await;
+        assert_eq!(status.voter_set_generation, 2);
+        assert_eq!(status.voter_ids, BTreeSet::from([1, 2, 3]));
+        assert_eq!(
+            rejection(cluster.propose(0, to_two.clone(), 1).await),
+            AuthorityRejection::GenerationReuse
+        );
+        assert_eq!(
+            rejection(cluster.propose(1, to_two, 0).await),
+            AuthorityRejection::GenerationMismatch
+        );
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn authority_audit_events_are_quorum_ordered_and_identical_on_every_replica() {
+        let mut cluster = live_cluster("authority-audit-test").await;
+        let response = cluster
+            .propose(
+                1,
+                RaftReconfigurationChange::Voters {
+                    target_voter_ids: BTreeSet::from([1, 2]),
+                },
+                0,
+            )
+            .await;
+        cluster.settle(1, response).await;
+        let mut pages = Vec::new();
+        for runtime in cluster.runtimes.iter().flatten() {
+            pages.push(
+                runtime
+                    .authority_handle()
+                    .authority_audit_events(0, 100, None)
+                    .await
+                    .expect("authority events"),
+            );
+        }
+        assert!(pages.windows(2).all(|pair| pair[0] == pair[1]));
+        let page = &pages[0];
+        assert_eq!(page.head_sequence, page.events.len() as u64);
+        let mut previous = crate::cluster_audit::GENESIS_SHA256.to_string();
+        for (index, event) in page.events.iter().enumerate() {
+            assert_eq!(event.sequence, index as u64 + 1);
+            assert_eq!(event.previous_sha256, previous);
+            assert_eq!(
+                crate::cluster_audit::authority_event_sha256(&previous, event),
+                event.event_sha256
+            );
+            assert!(event.authority_term >= 1 && event.log_index >= 1);
+            previous.clone_from(&event.event_sha256);
+        }
+        let change = page.events.last().unwrap();
+        assert_eq!(change.command, "ReconfigureRaft");
+        assert_eq!(
+            change.principal_id.as_deref(),
+            Some(
+                crate::cluster_principal::fixture_operator()
+                    .principal_id
+                    .as_str()
+            )
+        );
+        let tail = cluster.runtimes[2]
+            .as_ref()
+            .unwrap()
+            .authority_handle()
+            .authority_audit_events(change.sequence - 1, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(tail.events, vec![change.clone()]);
+        let tenant = cluster.runtimes[0]
+            .as_ref()
+            .unwrap()
+            .authority_handle()
+            .authority_audit_events(0, 100, Some("00000000-0000-0000-0000-00000000aaaa"))
+            .await
+            .unwrap();
+        for (redacted, full) in tenant.events.iter().zip(&page.events) {
+            assert!(redacted.redacted && redacted.principal_id.is_none());
+            assert_eq!(redacted.event_sha256, full.event_sha256);
+        }
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_trust_change_replaces_the_catalog_and_preserves_voters() {
+        let mut cluster = live_cluster("live-trust-change-test").await;
+        let learner = test_peer(&cluster.ca, 4);
+        let learner_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind learner");
+        let base = cluster.runtimes[0].as_ref().unwrap().plan().members;
+        let peer_ca_sha256 =
+            certificate_fingerprints_from_pem(cluster.ca.pem().as_bytes()).expect("CA");
+        let mut target_catalog = base.clone();
+        target_catalog.insert(
+            4,
+            member_map(
+                std::slice::from_ref(&learner),
+                std::slice::from_ref(&learner_listener),
+            )
+            .remove(&4)
+            .expect("learner entry"),
+        );
+        for node in target_catalog.values_mut() {
+            node.transport_peer_ca_sha256.clone_from(&peer_ca_sha256);
+        }
+        let without_voter = target_catalog
+            .iter()
+            .filter(|(node_id, _)| **node_id != 3)
+            .map(|(node_id, node)| (*node_id, node.clone()))
+            .collect();
+        assert_eq!(
+            rejection(
+                cluster
+                    .propose(
+                        1,
+                        RaftReconfigurationChange::TransportTrust {
+                            target_catalog: without_voter,
+                            overlap_not_after: None,
+                        },
+                        0,
+                    )
+                    .await
+            ),
+            AuthorityRejection::InvalidCommand,
+            "a live trust catalog must keep every current voter"
+        );
+        // The new node starts pristine from the target catalog and catches up
+        // as a learner; it never bootstraps a second cluster.
+        let addition = RaftReconfigurationChange::TransportTrust {
+            target_catalog: target_catalog.clone(),
+            overlap_not_after: None,
+        };
+        let expected = cluster.configs[0].plan().with_change(&addition, 1);
+        let mut learner_config = runtime_config(
+            &learner,
+            &learner_listener,
+            &expected.members,
+            "live-trust-change-test",
+        );
+        learner_config.voter_ids = expected.voter_ids.clone();
+        learner_config.transport_trust_generation = 1;
+        learner_config
+            .transport_catalog_sha256
+            .clone_from(&expected.transport_catalog_sha256);
+        learner_config.authority_genesis = cluster.configs[0].authority_genesis.clone();
+        learner_config.configured_authority = cluster.configs[0].configured_authority.clone();
+        learner_config.transport_authority = cluster.configs[0].transport_authority.clone();
+        assert_eq!(learner_config.plan(), expected);
+        let learner_runtime = ClusterRaftRuntime::start_on_listener(
+            context(&cluster.tempdir, 4),
+            learner_config,
+            learner_listener,
+        )
+        .await
+        .expect("start learner");
+        let (status, learner_settled) = tokio::join!(
+            async {
+                cluster
+                    .settle(1, cluster.propose(1, addition, 0).await)
+                    .await
+            },
+            learner_runtime.ensure_configured_membership(false),
+        );
+        learner_settled.expect("learner catches up");
+        assert_eq!(status.transport_trust_generation, 1);
+        assert_eq!(status.voter_ids, BTreeSet::from([1, 2, 3]));
+        assert_eq!(
+            status.transport_catalog_sha256,
+            expected.transport_catalog_sha256
+        );
+        assert_eq!(
+            status.transport_catalog_sha256,
+            configured_transport_catalog_sha256(&status.members),
+            "the live catalog uses the same digest pinning as configuration"
+        );
+        for runtime in cluster.runtimes.iter().flatten() {
+            let metrics = runtime.metrics().borrow().clone();
+            assert_eq!(
+                metrics
+                    .membership_config
+                    .voter_ids()
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([1, 2, 3])
+            );
+            assert!(metrics
+                .membership_config
+                .nodes()
+                .all(|(_, node)| node.transport_catalog_sha256 == status.transport_catalog_sha256));
+        }
+        assert!(learner_runtime
+            .metrics()
+            .borrow()
+            .membership_config
+            .nodes()
+            .any(|(node_id, _)| *node_id == 4));
+        learner_runtime.shutdown().await.expect("stop learner");
+
+        let response = cluster
+            .propose(
+                2,
+                RaftReconfigurationChange::TransportTrust {
+                    target_catalog: target_catalog
+                        .into_iter()
+                        .filter(|(node_id, _)| *node_id != 4)
+                        .collect(),
+                    overlap_not_after: None,
+                },
+                1,
+            )
+            .await;
+        let status = cluster.settle(2, response).await;
+        assert_eq!(status.transport_trust_generation, 2);
+        assert!(!status.members.contains_key(&4));
+        for runtime in cluster.runtimes.iter().flatten() {
+            assert!(!runtime
+                .metrics()
+                .borrow()
+                .membership_config
+                .nodes()
+                .any(|(node_id, _)| *node_id == 4));
+        }
+        assert_eq!(
+            rejection(
+                cluster
+                    .propose(
+                        0,
+                        RaftReconfigurationChange::Voters {
+                            target_voter_ids: BTreeSet::from([1, 2]),
+                        },
+                        3,
+                    )
+                    .await
+            ),
+            AuthorityRejection::GenerationSkip
+        );
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_config_restart_after_a_live_change_fails_closed() {
+        let mut cluster = live_cluster("live-stale-restart-test").await;
+        let response = cluster
+            .propose(
+                0,
+                RaftReconfigurationChange::Voters {
+                    target_voter_ids: BTreeSet::from([1, 2]),
+                },
+                0,
+            )
+            .await;
+        cluster.settle(0, response).await;
+        let converged = cluster.runtimes[0].as_ref().unwrap().plan();
+        cluster.shutdown().await;
+
+        let unchanged = cluster.configs[0].clone();
+        let listener = rebind_test_listener(unchanged.listen_addr, "stale restart").await;
+        let stale = ClusterRaftRuntime::start_on_listener(
+            cluster.contexts[0].clone(),
+            unchanged.clone(),
+            listener,
+        )
+        .await
+        .expect_err("the unchanged pre-change voter generation must fail closed");
+        assert!(
+            stale.to_string().contains("voter-set generation is stale"),
+            "{stale}"
+        );
+
+        let mut updated = unchanged;
+        set_voter_plan(&mut updated, 1, BTreeSet::from([1, 2]));
+        assert_eq!(
+            updated.plan(),
+            converged,
+            "operators restart with the converged plan"
+        );
+        let listener = rebind_test_listener(updated.listen_addr, "converged restart").await;
+        let restarted =
+            ClusterRaftRuntime::start_on_listener(cluster.contexts[0].clone(), updated, listener)
+                .await
+                .expect("restart with the converged configuration");
+        restarted.shutdown().await.expect("stop restarted node");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5957,11 +7173,14 @@ mod tests {
         let mut factory = ClusterNetworkFactory {
             source: 2,
             cluster_name: Arc::from("spoof-test"),
-            members: Arc::new(members.clone()),
-            prior_members: Arc::new(members.clone()),
+            trust: Arc::new(std::sync::RwLock::new(TransportTrust {
+                members: members.clone(),
+                prior: members.clone(),
+            })),
             client_config: peers[0].tls.client_config.clone(),
             handshake_timeout: Duration::from_secs(3),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            source_ip: None,
         };
         let mut network = factory
             .new_client(2, members.get(&2).expect("node 2"))
@@ -6006,11 +7225,14 @@ mod tests {
         let mut factory = ClusterNetworkFactory {
             source: 1,
             cluster_name: Arc::from("embedded-vote-test"),
-            members: Arc::new(members.clone()),
-            prior_members: Arc::new(members.clone()),
+            trust: Arc::new(std::sync::RwLock::new(TransportTrust {
+                members: members.clone(),
+                prior: members.clone(),
+            })),
             client_config: peers[0].tls.client_config.clone(),
             handshake_timeout: Duration::from_secs(3),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            source_ip: None,
         };
         let mut network = factory
             .new_client(2, members.get(&2).expect("node 2"))
@@ -6057,11 +7279,14 @@ mod tests {
         let mut factory = ClusterNetworkFactory {
             source: 1,
             cluster_name: Arc::from("leaf-test"),
-            members: Arc::new(tampered_members.clone()),
-            prior_members: Arc::new(tampered_members.clone()),
+            trust: Arc::new(std::sync::RwLock::new(TransportTrust {
+                members: tampered_members.clone(),
+                prior: tampered_members.clone(),
+            })),
             client_config: peers[0].tls.client_config.clone(),
             handshake_timeout: Duration::from_secs(3),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            source_ip: None,
         };
         let mut network = factory
             .new_client(2, tampered_members.get(&2).expect("node 2"))
@@ -6180,16 +7405,8 @@ mod tests {
                 .expect("restart exact configured runtime")
                 .expect("enabled runtime");
         assert_eq!(
-            inspect_durable_membership(
-                &restarted.metrics().borrow(),
-                &restarted.members,
-                &restarted.transport_catalog_sha256,
-                restarted.transport_trust_generation,
-                &restarted.voter_ids,
-                restarted.voter_set_generation,
-                &restarted.voter_set_sha256,
-            )
-            .expect("validate restart membership"),
+            inspect_plan(&restarted.metrics().borrow(), &restarted.plan())
+                .expect("validate restart membership"),
             DurableMembershipProgress::Settled
         );
         restarted.shutdown().await.expect("shutdown restart");

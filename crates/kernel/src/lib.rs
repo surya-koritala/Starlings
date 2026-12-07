@@ -12,6 +12,7 @@ pub mod budget;
 pub mod cfs;
 pub mod cgroups;
 pub mod cloning;
+pub mod cluster_audit;
 pub mod cluster_consensus;
 pub mod cluster_control;
 pub mod cluster_identity;

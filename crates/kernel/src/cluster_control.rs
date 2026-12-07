@@ -472,10 +472,13 @@ const fn default_authority_term() -> u64 {
 pub struct ClusterControl {
     store: Arc<SqliteContextManager>,
     identity: NodeIdentity,
+    /// Fresh per process start; attributes audit events to one incarnation.
+    incarnation: String,
 }
 
 impl ClusterControl {
     pub fn new(store: Arc<SqliteContextManager>) -> Result<Self, ContextError> {
+        let incarnation = uuid::Uuid::new_v4().to_string();
         let identity = {
             let mut connection = store
                 .conn
@@ -556,12 +559,51 @@ impl ClusterControl {
             if initialized_authority == 1 {
                 crash_cluster_mutation_after_step_for_test("membership_authority.initialize");
             }
+            crate::cluster_audit::append(
+                &transaction,
+                &identity.node_id,
+                &incarnation,
+                crate::cluster_audit::NewClusterEvent {
+                    kind: "node_started",
+                    subject: &identity.node_id,
+                    tenant_id: None,
+                    actor: "system",
+                    detail: serde_json::json!({"server_version": env!("CARGO_PKG_VERSION")}),
+                },
+            )?;
             transaction
                 .commit()
                 .map_err(|error| storage_error(format!("commit cluster identity: {error}")))?;
             identity
         };
-        Ok(Self { store, identity })
+        Ok(Self {
+            store,
+            identity,
+            incarnation,
+        })
+    }
+
+    /// Current process incarnation recorded on every audit event.
+    pub fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
+    /// Bounded page of this node's signed audit outbox (#433). A tenant
+    /// caller receives other tenants' events redacted to identity and chain.
+    pub fn audit_events(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+        tenant: Option<&str>,
+    ) -> Result<crate::cluster_audit::ClusterAuditPage, ContextError> {
+        crate::cluster_audit::page(
+            &self.store,
+            &self.identity,
+            &self.incarnation,
+            after_sequence,
+            limit,
+            tenant,
+        )
     }
 
     pub fn identity(&self) -> &NodeIdentity {
@@ -724,6 +766,24 @@ impl ClusterControl {
                 ],
             )
             .map_err(|error| storage_error(format!("audit node control: {error}")))?;
+        crate::cluster_audit::append(
+            &transaction,
+            &self.identity.node_id,
+            &self.incarnation,
+            crate::cluster_audit::NewClusterEvent {
+                kind: "node_control",
+                subject: &self.identity.node_id,
+                tenant_id: None,
+                actor,
+                detail: serde_json::json!({
+                    "generation": next_generation,
+                    "previous_availability": previous.as_str(),
+                    "availability": next.as_str(),
+                    "profile": next_profile,
+                    "reason_sha256": sha256_hex(reason.as_bytes()),
+                }),
+            },
+        )?;
         crash_cluster_mutation_after_step_for_test("node_control.audit");
         transaction
             .commit()
@@ -1955,6 +2015,21 @@ impl ClusterControl {
             reason,
             now,
         )?;
+        self.audit_fence(
+            &transaction,
+            agent_id,
+            AgentMutationFenceState::Active,
+            actor,
+            serde_json::json!({
+                "cluster_id": cluster_id,
+                "owner_node_id": owner_node_id,
+                "authority_term": authority_term,
+                "authority_generation": authority_generation,
+                "fencing_token": fencing_token,
+                "proof_expires_at": proof_expires_at,
+                "reason_sha256": sha256_hex(reason.as_bytes()),
+            }),
+        )?;
         transaction
             .commit()
             .map_err(|error| storage_error(format!("commit agent mutation fence: {error}")))?;
@@ -2031,6 +2106,21 @@ impl ClusterControl {
             actor,
             reason,
             now,
+        )?;
+        self.audit_fence(
+            &transaction,
+            agent_id,
+            AgentMutationFenceState::Retired,
+            actor,
+            serde_json::json!({
+                "cluster_id": cluster_id,
+                "owner_node_id": owner_node_id,
+                "authority_term": authority_term,
+                "authority_generation": authority_generation,
+                "fencing_token": fencing_token,
+                "proof_expires_at": proof_expires_at,
+                "reason_sha256": sha256_hex(reason.as_bytes()),
+            }),
         )?;
         transaction
             .commit()
@@ -2229,6 +2319,43 @@ impl ClusterControl {
             .lock()
             .map_err(|_| storage_error("SQLite connection mutex is poisoned"))?;
         load_member(&connection, node_id)
+    }
+
+    /// Record one fence transition in the same transaction, scoped to the
+    /// local agent's tenant when the row exists.
+    fn audit_fence(
+        &self,
+        transaction: &rusqlite::Connection,
+        agent_id: &str,
+        state: AgentMutationFenceState,
+        actor: &str,
+        detail: serde_json::Value,
+    ) -> Result<(), ContextError> {
+        let tenant: Option<String> = transaction
+            .query_row(
+                "SELECT tenant_id FROM agents WHERE id = ?1",
+                [agent_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| storage_error(format!("read fenced agent tenant: {error}")))?;
+        let tenant = tenant.filter(|tenant| tenant != crate::context::DEFAULT_TENANT);
+        crate::cluster_audit::append(
+            transaction,
+            &self.identity.node_id,
+            &self.incarnation,
+            crate::cluster_audit::NewClusterEvent {
+                kind: match state {
+                    AgentMutationFenceState::Active => "fence_installed",
+                    AgentMutationFenceState::Retired => "fence_retired",
+                },
+                subject: agent_id,
+                tenant_id: tenant.as_deref(),
+                actor,
+                detail,
+            },
+        )?;
+        Ok(())
     }
 
     /// Sign an operator-provided nonce so discovery can prove possession of the
@@ -3062,6 +3189,10 @@ mod tests {
         "cluster_agent_ownership_audit",
         "cluster_agent_mutation_fences",
         "cluster_agent_mutation_fence_audit",
+        // Events share their mutation's transaction; a node start appends its
+        // own committed event, so it is outside the per-mutation comparison.
+        "(SELECT kind, subject, tenant_id, actor, detail_json FROM cluster_audit_events
+          WHERE kind <> 'node_started')",
     ];
 
     struct ClusterCrashDatabase {
