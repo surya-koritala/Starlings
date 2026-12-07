@@ -239,6 +239,9 @@ pub enum CheckKind {
     TestsPass,
     /// A statement about the resulting state, for a verifier to judge.
     StateAssertion,
+    /// The final answer is not empty, cites workspace paths, and every cited
+    /// path exists and holds the value quoted from it (flock answer tasks).
+    AnswerCites,
 }
 
 /// Where a check stands.
@@ -314,6 +317,7 @@ impl Check {
             }
             CheckKind::FileContains => present(&self.path) && present(&self.pattern),
             CheckKind::StateAssertion => false,
+            CheckKind::AnswerCites => true,
         }
     }
 

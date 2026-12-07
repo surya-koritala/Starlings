@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use harness::docs::CheckStatus;
 use harness::flock::{Flock, FlockConfig, FlockEvent, FlockReport, FlockTask, ScoreRules};
 use harness::port::ToolOutcome;
 use harness::KernelPort;
@@ -23,6 +24,12 @@ struct Behaviour {
     extra: Mutex<Option<(&'static str, Value)>>,
     deviate: AtomicBool,
     delay: Duration,
+    /// The lead's done-checks.
+    checks: Mutex<Value>,
+    /// The follower's `answer` and `sources`, when it answers a question.
+    answer: Mutex<Option<Value>>,
+    /// The lead's done-checks when it is asked to repair its skill.
+    repaired: Mutex<Option<Value>>,
 }
 
 impl Behaviour {
@@ -33,6 +40,12 @@ impl Behaviour {
             extra: Mutex::new(None),
             deviate: AtomicBool::new(false),
             delay,
+            checks: Mutex::new(json!([{
+                "id": "greeting", "kind": "file_contains", "path": "greeting.txt", "pattern": "hello",
+                "why": "the guide puts every greeting in greeting.txt"
+            }])),
+            answer: Mutex::new(None),
+            repaired: Mutex::new(None),
         })
     }
 }
@@ -56,6 +69,18 @@ fn run_ids(prompt: &str) -> Vec<String> {
         .collect()
 }
 
+fn skill_reply(behaviour: &Behaviour, call: &Call, checks: Value) -> Reply {
+    json_reply(json!({
+        "skill": SKILL,
+        "description": "Write a greeting note into greeting.txt",
+        "steps": ["Read guide.md", "Write greeting.txt and start it with hello"],
+        "pitfalls": ["Write nothing else"],
+        "tools": *behaviour.tools.lock().unwrap(),
+        "done_checks": checks,
+        "sources": entry_ids(&call.prompt),
+    }))
+}
+
 fn script(behaviour: Arc<Behaviour>) -> impl Fn(&Call) -> Reply + Send + Sync + 'static {
     move |call| match (call.phase.as_str(), call.round()) {
         ("flock-research", 0) => Reply::Tool("read_file", json!({"path": "guide.md"})),
@@ -73,15 +98,13 @@ fn script(behaviour: Arc<Behaviour>) -> impl Fn(&Call) -> Reply + Send + Sync + 
             }
             json_reply(json!({ "findings": findings }))
         }
-        ("flock-skill", _) => json_reply(json!({
-            "skill": SKILL,
-            "description": "Write a greeting note into greeting.txt",
-            "steps": ["Read guide.md", "Write greeting.txt and start it with hello"],
-            "pitfalls": ["Write nothing else"],
-            "tools": *behaviour.tools.lock().unwrap(),
-            "done_checks": [{"id": "greeting", "kind": "file_contains", "path": "greeting.txt", "pattern": "hello"}],
-            "sources": entry_ids(&call.prompt),
-        })),
+        ("flock-skill", _) => {
+            skill_reply(&behaviour, call, behaviour.checks.lock().unwrap().clone())
+        }
+        ("repair", _) if behaviour.repaired.lock().unwrap().is_some() => {
+            let checks = behaviour.repaired.lock().unwrap().clone().unwrap();
+            skill_reply(&behaviour, call, checks)
+        }
         ("flock-follow", 0) => Reply::After(
             behaviour.delay,
             Box::new(Reply::Tool(
@@ -93,15 +116,21 @@ fn script(behaviour: Arc<Behaviour>) -> impl Fn(&Call) -> Reply + Send + Sync + 
             let (tool, arguments) = behaviour.extra.lock().unwrap().clone().unwrap();
             Reply::Tool(tool, arguments)
         }
-        ("flock-follow", _) => json_reply(json!({
-            "status": "done", "summary": "wrote the greeting",
-            "deviations": if behaviour.deviate.load(Ordering::SeqCst) {
-                json!([{"step": "1", "what": "skipped the guide", "why": "it was known"}])
-            } else {
-                json!([])
-            },
-            "files_touched": ["greeting.txt"],
-        })),
+        ("flock-follow", _) => {
+            let mut reply = json!({
+                "status": "done", "summary": "wrote the greeting",
+                "deviations": if behaviour.deviate.load(Ordering::SeqCst) {
+                    json!([{"step": "1", "what": "skipped the guide", "why": "it was known"}])
+                } else {
+                    json!([])
+                },
+                "files_touched": ["greeting.txt"],
+            });
+            if let Some(Value::Object(answer)) = behaviour.answer.lock().unwrap().clone() {
+                reply.as_object_mut().unwrap().extend(answer);
+            }
+            json_reply(reply)
+        }
         _ => Reply::Text("ok".into()),
     }
 }
@@ -840,4 +869,102 @@ async fn an_agent_cannot_join_a_flock_or_pin_a_skill_with_its_own_tools() {
         .kernel
         .record_flock_trial(agent, FLOCK, SKILL, &setup.signed(agent, None))
         .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_done_check_on_one_tasks_file_is_sent_back_to_the_lead() {
+    let setup = setup(Duration::ZERO).await;
+    *setup.behaviour.checks.lock().unwrap() = json!([
+        {"id": "made", "kind": "file_exists", "path": "notes/alice.txt"},
+        {"id": "abs", "kind": "file_exists", "path": "/tmp/greeting.txt", "why": "always there"},
+    ]);
+    *setup.behaviour.repaired.lock().unwrap() = Some(json!([
+        {"id": "greeting", "kind": "file_contains", "path": "greeting.txt", "pattern": "hello",
+         "why": "the guide puts every greeting in greeting.txt"},
+    ]));
+    let report = setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(
+        events(&report),
+        ["opened greetings", "written 1.0.0"],
+        "{report:?}"
+    );
+    // The reason reaches the lead, which writes checks for the family.
+    let repair = setup.lead.transcripts_for("repair");
+    let asked = repair.last().expect("a repair request");
+    assert!(
+        asked.contains("done-check made checks notes/alice.txt"),
+        "{asked}"
+    );
+    assert!(asked.contains("every task of the family"), "{asked}");
+    let skill = setup.skill();
+    assert_eq!(
+        skill.done_checks().into_keys().collect::<Vec<_>>(),
+        ["greeting"]
+    );
+    let body = setup
+        .rig
+        .port
+        .kv_get(setup.rig.agent, "flock:skill-body:greetings")
+        .unwrap()
+        .unwrap();
+    assert!(
+        body.contains("greeting.txt (the guide puts every greeting in greeting.txt)"),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_check_passes_only_when_every_cited_path_holds_its_quote() {
+    let setup = setup(Duration::ZERO).await;
+    *setup.behaviour.checks.lock().unwrap() = json!([{"id": "cited", "kind": "answer_cites"}]);
+    let mut seen = Vec::new();
+    for sources in [
+        json!([{"path": "guide.md", "quote": "start with hello"}]),
+        json!(["./guide.md"]),
+        json!([{"path": "guide.md", "quote": "start with goodbye"}]),
+        json!(["missing.md"]),
+        json!([]),
+    ] {
+        *setup.behaviour.answer.lock().unwrap() = Some(json!({
+            "answer": "Greetings start with hello (guide.md).",
+            "sources": sources,
+        }));
+        let report = setup
+            .run(
+                FlockConfig {
+                    refine: false,
+                    ..config(50)
+                },
+                &["What does a greeting start with?"],
+                Some("greetings"),
+            )
+            .await;
+        let run = report.runs.last().unwrap();
+        assert_eq!(run.checks.len(), 1, "{run:?}");
+        seen.push((run.checks[0].status, run.checks[0].evidence.clone()));
+    }
+    let statuses: Vec<CheckStatus> = seen.iter().map(|(status, _)| *status).collect();
+    assert_eq!(
+        statuses,
+        [
+            CheckStatus::Passed,
+            CheckStatus::Passed,
+            CheckStatus::Failed,
+            CheckStatus::Failed,
+            CheckStatus::Failed
+        ],
+        "{seen:?}"
+    );
+    assert!(
+        seen[2].1.contains("does not contain the cited value"),
+        "{seen:?}"
+    );
+    assert!(seen[3].1.contains("missing.md does not exist"), "{seen:?}");
+    assert!(seen[4].1.contains("cites no workspace path"), "{seen:?}");
 }

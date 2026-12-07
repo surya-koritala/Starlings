@@ -13,7 +13,7 @@ use crate::port::{AgentId, ChildSpec, TurnOutcome};
 use crate::prompts;
 use crate::state::{CheckResult, EvidenceKind};
 use crate::structured::parse_reply;
-use crate::verify::{IndependentVerifier, Verifier, VerifyRequest};
+use crate::verify::{Answer, Citation, IndependentVerifier, Verifier, VerifyRequest};
 
 #[derive(Deserialize)]
 struct FollowReply {
@@ -21,6 +21,23 @@ struct FollowReply {
     deviations: Vec<serde_json::Value>,
     #[serde(default)]
     answer: String,
+    #[serde(default)]
+    sources: Vec<serde_json::Value>,
+}
+
+/// A cited path, written alone or as `{path, quote}`.
+fn citation(value: &serde_json::Value) -> Option<Citation> {
+    let (path, quote) = match value {
+        serde_json::Value::String(path) => (path.as_str(), None),
+        other => (
+            other.get("path")?.as_str()?,
+            other.get("quote").and_then(|quote| quote.as_str()),
+        ),
+    };
+    (!path.trim().is_empty()).then(|| Citation {
+        path: path.trim().to_string(),
+        quote: quote.map(str::to_string),
+    })
 }
 
 /// The skill's done-checks as a done-contract for the verifier.
@@ -38,7 +55,9 @@ pub(super) fn contract(skill: &SkillRecord) -> DoneContract {
                         .clone()
                         .or(check.command.clone())
                         .unwrap_or_default()
-                ),
+                )
+                .trim_end()
+                .to_string(),
                 verify: "run by the verifier".into(),
                 kind: match check.kind {
                     SkillCheckKind::FileExists => CheckKind::FileExists,
@@ -46,6 +65,7 @@ pub(super) fn contract(skill: &SkillRecord) -> DoneContract {
                     SkillCheckKind::FileContains => CheckKind::FileContains,
                     SkillCheckKind::CommandSucceeds => CheckKind::CommandSucceeds,
                     SkillCheckKind::TestsPass => CheckKind::TestsPass,
+                    SkillCheckKind::AnswerCites => CheckKind::AnswerCites,
                 },
                 manual: false,
                 command: check.command,
@@ -292,8 +312,10 @@ impl Flock {
         }
         let last = turns.last().map(|turn| turn.content.as_str()).unwrap_or("");
         evidence.answer = last.trim().to_string();
+        let mut sources = Vec::new();
         match parse_reply::<FollowReply>(last) {
             Ok(reply) => {
+                sources = reply.sources.iter().filter_map(citation).collect();
                 evidence.deviations = reply
                     .deviations
                     .iter()
@@ -314,6 +336,10 @@ impl Flock {
         }
 
         let commands_approved = port.plan_approved(follower, 1, &plan_digest);
+        let answer = Answer {
+            text: evidence.answer.clone(),
+            sources,
+        };
         let request = VerifyRequest {
             port: &self.port,
             parent: follower,
@@ -327,6 +353,7 @@ impl Flock {
             files_source: "workspace",
             commands_approved,
             on_started: &|_: AgentId| {},
+            answer: Some(&answer),
         };
         let run = IndependentVerifier.verify(&request).await;
         evidence.checks = run

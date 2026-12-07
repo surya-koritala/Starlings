@@ -73,6 +73,23 @@ fn skill_body_key(family: &str) -> String {
     format!("flock:skill-body:{family}")
 }
 
+/// A file check must name a path that every task of the family has: never
+/// an absolute path, and only with the reason every task has it.
+fn family_path(id: &str, path: &str, explained: bool) -> Result<(), String> {
+    let path = path.trim();
+    if path.starts_with(['/', '\\', '~']) || path.get(1..2) == Some(":") {
+        return Err(format!(
+            "done-check {id} names the absolute path {path}: checks run in each follower's own copy of the workspace, so use a workspace-relative path that every task of the family has, or a `tests_pass` / `command_succeeds` check"
+        ));
+    }
+    if !explained {
+        return Err(format!(
+            "done-check {id} checks {path}, a file of this one task, but a done-check must hold for every task of the family: prefer `tests_pass` or `command_succeeds` with the project's own test command (or `answer_cites` for questions), and keep a file check only for a path every task of the family has, with `why` saying why"
+        ));
+    }
+    Ok(())
+}
+
 fn render_runs(runs: &[Evidence]) -> String {
     if runs.is_empty() {
         return "_none_\n".into();
@@ -337,15 +354,25 @@ impl Flock {
             return Err(invalid("the skill has no steps".into()));
         }
         let mut done_checks = BTreeMap::new();
+        let mut reasons = BTreeMap::new();
         for raw in reply.done_checks {
             let mut raw = raw;
-            let id = raw
-                .as_object_mut()
-                .and_then(|object| object.remove("id"))
-                .and_then(|id| id.as_str().map(str::to_string))
-                .unwrap_or_else(|| format!("c{}", done_checks.len() + 1));
+            let mut take = |key: &str| {
+                raw.as_object_mut()
+                    .and_then(|object| object.remove(key))
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .filter(|value| !value.trim().is_empty())
+            };
+            let id = take("id").unwrap_or_else(|| format!("c{}", done_checks.len() + 1));
+            let why = take("why");
             let check: SkillCheck = serde_json::from_value(raw)
                 .map_err(|error| invalid(format!("done-check {id}: {error}")))?;
+            if let Some(path) = check.path.as_deref() {
+                family_path(&id, path, why.is_some()).map_err(invalid)?;
+            }
+            if let Some(why) = why {
+                reasons.insert(id.clone(), one_line(&why, 300));
+            }
             done_checks.insert(id, check);
         }
         let mut declared: Vec<String> = reply
@@ -401,8 +428,12 @@ impl Flock {
                         .map(|command| format!("{command} {}", check.args.join(" ")))
                 })
                 .unwrap_or_default();
+            let why = reasons
+                .get(id)
+                .map(|why| format!(" ({why})"))
+                .unwrap_or_default();
             body.push_str(&format!(
-                "- {id}: {} {}\n",
+                "- {id}: {} {}{why}\n",
                 check.kind.label(),
                 target.trim()
             ));

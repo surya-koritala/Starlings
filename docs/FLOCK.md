@@ -137,8 +137,23 @@ starlings:
 
 or in `skill.toml` as `[done_checks.<id>]` tables. Kinds: `file_exists`,
 `file_absent`, `file_contains` (`path`, `pattern`, optional `regex`),
-`command_succeeds` and `tests_pass` (`command`, `args`). Paths are relative to
-the workspace and may not contain `..`.
+`command_succeeds` and `tests_pass` (`command`, `args`), and `answer_cites`
+(no fields). Paths are relative to the workspace and may not contain `..`.
+
+`answer_cites` is for tasks that ask a question. The follower's report gives
+its answer and the workspace paths it rests on (`sources`, each a path or
+`{path, quote}`); the check passes when the answer is not empty, it cites at
+least one path, every cited path exists, and every quoted value is in the
+file it is quoted from.
+
+A done-check must hold for every task of the family. When the lead writes a
+skill, a file check (`file_exists`, `file_absent`, `file_contains`) with an
+absolute path is refused, and so is one without a `why` saying why every task
+of the family has that path; the reason goes back to the lead, which writes
+the skill again. The lead is asked to prefer the project's own test or build
+command, to name and describe the family rather than the task it researched,
+and, when it refines, to fit the skill to every task of the family rather
+than to the last failing run.
 
 Command checks run only when `run_check_commands` (`--run-check-commands`)
 and the verifier's `allow_commands` (`[orchestrator.verifier]`) are both on,

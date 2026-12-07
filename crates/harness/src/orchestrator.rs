@@ -355,6 +355,11 @@ impl PhaseReply for DoneReply {
                     (false, false) => None,
                 },
                 CheckKind::StateAssertion => None,
+                CheckKind::AnswerCites => {
+                    return Err(format!(
+                        "{name} is an `answer_cites` check, which only flock skills use; write a `state_assertion` instead"
+                    ))
+                }
             };
             if let Some(missing) = missing {
                 return Err(format!(
@@ -2264,6 +2269,7 @@ impl Orchestrator {
                 files_source,
                 commands_approved,
                 on_started: &on_started,
+                answer: None,
             };
             self.verifier.verify(&request).await
         };

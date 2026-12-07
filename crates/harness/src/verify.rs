@@ -77,6 +77,26 @@ pub struct VerifyRequest<'a> {
     pub commands_approved: bool,
     /// Called once with the verifier agent when it has been started.
     pub on_started: &'a (dyn Fn(AgentId) + Send + Sync),
+    /// The final answer, for `answer_cites` checks.
+    pub answer: Option<&'a Answer>,
+}
+
+/// A final answer and the workspace paths it cites.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    /// The answer as given.
+    pub text: String,
+    /// The paths it cites.
+    pub sources: Vec<Citation>,
+}
+
+/// One workspace path an answer cites, with the value it quotes from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Citation {
+    /// Workspace-relative path.
+    pub path: String,
+    /// Text the answer takes from the file, when it quotes a value.
+    pub quote: Option<String>,
 }
 
 /// The verifier agent that ran.
@@ -203,6 +223,14 @@ pub(crate) async fn file_fingerprint(
     if !exists {
         return Ok(crate::docs::ABSENT_BASELINE.to_string());
     }
+    read_text(port, agent, path)
+        .await
+        .map(|content| crate::digest(content.as_bytes()))
+}
+
+/// The text of `path` as `agent` reads it through the gate. `Err` carries why
+/// it could not be read.
+async fn read_text(port: &dyn KernelPort, agent: AgentId, path: &str) -> Result<String, String> {
     match port
         .call_tool(agent, "read_file", serde_json::json!({"path": path}))
         .await
@@ -210,7 +238,7 @@ pub(crate) async fn file_fingerprint(
         Ok(ToolOutcome::Success(data)) => data
             .get("content")
             .and_then(|content| content.as_str())
-            .map(|content| crate::digest(content.as_bytes()))
+            .map(str::to_string)
             .ok_or_else(|| format!("{path} was read but returned no text")),
         Ok(ToolOutcome::Failed(error)) => Err(format!("{path} could not be read: {error}")),
         Ok(ToolOutcome::Denied(reason)) => {
@@ -325,42 +353,9 @@ impl IndependentVerifier {
                     outcome.refs.push(file_ref(digest));
                     return outcome;
                 }
-                let content = match port
-                    .call_tool(verifier, "read_file", serde_json::json!({"path": path}))
-                    .await
-                {
-                    Ok(ToolOutcome::Success(data)) => data
-                        .get("content")
-                        .and_then(|content| content.as_str())
-                        .map(str::to_string),
-                    Ok(ToolOutcome::Failed(error)) => {
-                        return result(
-                            check,
-                            CheckStatus::NotVerified,
-                            format!("{path} could not be read: {error}"),
-                        )
-                    }
-                    Ok(ToolOutcome::Denied(reason)) => {
-                        return result(
-                            check,
-                            CheckStatus::NotVerified,
-                            format!("read_file was refused by the kernel: {reason}"),
-                        )
-                    }
-                    Err(error) => {
-                        return result(
-                            check,
-                            CheckStatus::NotVerified,
-                            format!("read_file could not be called: {error}"),
-                        )
-                    }
-                };
-                let Some(content) = content else {
-                    return result(
-                        check,
-                        CheckStatus::NotVerified,
-                        format!("{path} was read but returned no text"),
-                    );
+                let content = match read_text(port, verifier, &path).await {
+                    Ok(content) => content,
+                    Err(reason) => return result(check, CheckStatus::NotVerified, reason),
                 };
                 let pattern = check.pattern.clone().unwrap_or_default();
                 let found = if check.regex {
@@ -400,6 +395,91 @@ impl IndependentVerifier {
                 outcome
             }
         }
+    }
+
+    /// `answer_cites`: the final answer is not empty, cites at least one
+    /// workspace path, every cited path exists and every quoted value is in
+    /// the file it is quoted from.
+    async fn answer_check(
+        port: &dyn KernelPort,
+        verifier: AgentId,
+        answer: Option<&Answer>,
+        check: &Check,
+    ) -> CheckResult {
+        let Some(answer) = answer else {
+            return result(
+                check,
+                CheckStatus::NotVerified,
+                "no final answer was given to the verifier",
+            );
+        };
+        if answer.text.trim().is_empty() {
+            return result(check, CheckStatus::Failed, "the final answer is empty");
+        }
+        if answer.sources.is_empty() {
+            return result(
+                check,
+                CheckStatus::Failed,
+                "the answer cites no workspace path",
+            );
+        }
+        let mut refs = Vec::new();
+        for citation in &answer.sources {
+            let path = normal_path(&citation.path).to_string();
+            let file_ref = |digest: String| EvidenceRef {
+                kind: EvidenceKind::File,
+                reference: path.clone(),
+                digest: Some(digest),
+            };
+            let digest = match Self::exists(port, verifier, &path).await {
+                Err(reason) => return result(check, CheckStatus::NotVerified, reason),
+                Ok((false, digest)) => {
+                    let mut outcome = result(
+                        check,
+                        CheckStatus::Failed,
+                        format!("the cited path {path} does not exist"),
+                    );
+                    outcome.refs.push(file_ref(digest));
+                    return outcome;
+                }
+                Ok((true, digest)) => digest,
+            };
+            let Some(quote) = citation
+                .quote
+                .as_deref()
+                .filter(|quote| !quote.trim().is_empty())
+            else {
+                refs.push(file_ref(digest));
+                continue;
+            };
+            let content = match read_text(port, verifier, &path).await {
+                Ok(content) => content,
+                Err(reason) => return result(check, CheckStatus::NotVerified, reason),
+            };
+            refs.push(file_ref(crate::digest(content.as_bytes())));
+            if !content.contains(quote.trim()) {
+                let mut outcome = result(
+                    check,
+                    CheckStatus::Failed,
+                    format!(
+                        "{path} does not contain the cited value `{}`",
+                        tail(quote, 120)
+                    ),
+                );
+                outcome.refs = refs;
+                return outcome;
+            }
+        }
+        let mut outcome = result(
+            check,
+            CheckStatus::Passed,
+            format!(
+                "the answer cites {} workspace path(s); all exist and hold what is quoted",
+                answer.sources.len()
+            ),
+        );
+        outcome.refs = refs;
+        outcome
     }
 
     async fn command_check(
@@ -867,6 +947,8 @@ impl Verifier for IndependentVerifier {
                     CheckStatus::NotVerified,
                     "the check does not say what to run",
                 ))
+            } else if check.kind == CheckKind::AnswerCites {
+                Some(Self::answer_check(port, verifier, request.answer, check).await)
             } else if check.runs_command() {
                 Some(Self::command_check(request, verifier, &granted, check).await)
             } else {
