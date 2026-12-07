@@ -37,6 +37,8 @@ it. This page lists the built-in set.
   restricted skill), every state-changing tool the skill does not declare. A
   dry-run turn keeps the approval-gated tools, since it only rehearses them.
   They stay registered; the gate still decides every call.
+- An empty `path` names the workspace root in every file tool (`glob`,
+  `grep`, `list_directory`, ...), as an empty `cwd` does for `run_command`.
 - A command tool's template is filled from the call's arguments, and for
   one left out, from the `default` its schema declares (`git_status`
   without `directory` inspects the workspace). A required argument that is

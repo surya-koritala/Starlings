@@ -1403,11 +1403,42 @@ impl ToolRegistry {
         Ok(prepared)
     }
 
+    /// `arguments` with an empty filesystem target replaced by `.`: an empty
+    /// path names the workspace, as an empty `cwd` does for a command.
+    fn with_workspace_default<'a>(
+        &self,
+        name: &str,
+        arguments: &'a serde_json::Value,
+    ) -> std::borrow::Cow<'a, serde_json::Value> {
+        let argument = self.tools.get(name).and_then(|binding| {
+            match (&binding.resource_type, &binding.security.resource_extractor) {
+                (ResourceType::Filesystem, ResourceExtractor::Argument(argument)) => {
+                    Some(argument.clone())
+                }
+                _ => None,
+            }
+        });
+        match argument {
+            Some(argument)
+                if arguments
+                    .get(&argument)
+                    .and_then(|path| path.as_str())
+                    .is_some_and(|path| path.trim().is_empty()) =>
+            {
+                let mut arguments = arguments.clone();
+                arguments[argument.as_str()] = ".".into();
+                std::borrow::Cow::Owned(arguments)
+            }
+            _ => std::borrow::Cow::Borrowed(arguments),
+        }
+    }
+
     fn prepare_call_locked(
         &self,
         name: &str,
         arguments: &serde_json::Value,
     ) -> Result<PreparedToolCall, String> {
+        let arguments = &*self.with_workspace_default(name, arguments);
         let (security, resource) = self.security_context_locked(name, arguments)?;
         let estimated_tokens = (arguments.to_string().len() as u64 / 4)
             .saturating_add(name.len() as u64 / 4)
@@ -1449,6 +1480,7 @@ impl ToolRegistry {
         }) {
             return Err("VFS tool binding revoked".into());
         }
+        let arguments = &*self.with_workspace_default(name, arguments);
         let authorization = self.prepare_call_locked(name, arguments)?;
         if let (Some(binding), Some(template)) =
             (self.tools.get(name), self.command_templates.get(name))
@@ -3702,6 +3734,37 @@ mod tests {
             Err(ToolAuthorizationError::InvalidDeclaration(error))
                 if error.contains("parent traversal")
         ));
+    }
+
+    #[test]
+    fn an_empty_path_names_the_workspace_root() {
+        let registry = ToolRegistry::with_default_toolset();
+        for (tool, arguments) in [
+            ("glob", serde_json::json!({"path": "", "pattern": "*.py"})),
+            ("grep", serde_json::json!({"path": " ", "pattern": "def"})),
+            ("list_directory", serde_json::json!({"path": ""})),
+        ] {
+            let prepared = registry
+                .prepare_execution(uuid::Uuid::new_v4(), tool, &arguments)
+                .unwrap_or_else(|error| panic!("{tool}: {error}"));
+            assert_eq!(prepared.authorization.resource, ".", "{tool}");
+            assert_eq!(prepared.request.parameters["path"], ".", "{tool}");
+        }
+        // A missing path is still an error, and so is a command with no name.
+        assert!(registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "glob",
+                &serde_json::json!({"pattern": "*.py"})
+            )
+            .is_err());
+        assert!(registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "run_command",
+                &serde_json::json!({"command": ""})
+            )
+            .is_err());
     }
 
     #[test]
