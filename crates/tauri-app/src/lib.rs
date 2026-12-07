@@ -1052,34 +1052,37 @@ impl Drop for DesktopUpdateInstallGuard<'_> {
 /// What the desktop app can do, for the parity matrix (`docs/PARITY.md`).
 pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
     use starlings_sdk::parity::{Feature, Support, SurfaceCapabilities, UnbuiltReasons};
-    const NOT_WIRED: &str = "the Rust commands and event forwarding exist, but the desktop shell was not compiled where they were written and the Svelte UI does not call them yet";
     SurfaceCapabilities::new(
         "desktop",
         "tauri-app",
-        "the Tauri app; only `DesktopClient` (the library half) is compiled and tested in the default workspace run",
+        "the Tauri app: its chat view drives turns through `start_turn`, `answer_server_request`, `steer_turn` and `interrupt_turn`; covered by `crates/harness-server/tests/desktop.rs` (`DesktopClient` against a real server) and by the Svelte reducer and rendered tests in `crates/tauri-app/ui` against a scripted backend; not run in a desktop window",
     )
-    .with(Feature::Streaming, Support::Partial(NOT_WIRED))
-    .with(Feature::Interrupt, Support::Partial(NOT_WIRED))
-    .with(Feature::Steering, Support::Partial(NOT_WIRED))
-    .with(Feature::UserQuestions, Support::Partial(NOT_WIRED))
-    .with(Feature::ToolApprovals, Support::Partial(NOT_WIRED))
-    .with(Feature::PlanMode, Support::Partial(NOT_WIRED))
+    .with(Feature::Streaming, Support::Supported)
+    .with(Feature::Interrupt, Support::Supported)
     .with(
-        Feature::SubagentVisibility,
-        Support::Partial("sub-agent items are forwarded as turn events; no view renders them yet"),
+        Feature::Steering,
+        Support::Partial("direct turns only, as on the server"),
     )
+    .with(Feature::UserQuestions, Support::Supported)
+    .with(Feature::ToolApprovals, Support::Supported)
+    .with(Feature::PlanMode, Support::Supported)
+    .with(Feature::SubagentVisibility, Support::Supported)
     .with(
         Feature::MemoryCommands,
         Support::Pending("no memory commands in the desktop backend"),
     )
     .with(
         Feature::Receipts,
-        Support::Partial("a turn's receipt id is returned to the UI; there is no list or verify view"),
+        Support::Partial("a turn's receipt id is shown in the chat view; there is no list or verify view"),
     )
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
     .with(
+        Feature::SessionApprovalRules,
+        Support::Partial("\"Allow for this session\" installs the rule the server suggests; the prefix cannot be edited and rules are not listed or revoked"),
+    )
+    .with(
         Feature::Compaction,
-        Support::Pending("automatic compaction applies to its turns, but no desktop command calls `thread_compact` and no view shows compaction items"),
+        Support::Partial("automatic compaction is shown as a note in the chat view; no desktop command calls `thread_compact`"),
     )
 }
 

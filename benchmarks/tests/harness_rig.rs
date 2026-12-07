@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use os_benchmark::harness_rig::cli;
+use os_benchmark::harness_rig::prices::{load_price, ModelPrice};
 use os_benchmark::harness_rig::report::{
     compare, read_summary, FailureClass, Status, TaskResult, ToolOutcome,
 };
 use os_benchmark::harness_rig::runner::{
-    host_of, outcome_of, run_all, run_task, ApiStyle, RunOptions,
+    host_of, outcome_of, process_sandbox_available, run_all, run_task, unmet_requirement, ApiStyle,
+    Mode, RunOptions,
 };
 use os_benchmark::harness_rig::task::{
     default_tasks_dir, load_task_set, registered_tool_names, Task, TaskSet,
@@ -129,6 +131,8 @@ fn options(server: &MockServer) -> RunOptions {
         base_url: format!("{}/v1", server.uri()),
         model: "scripted-model".to_string(),
         api_style: ApiStyle::OpenAiChat,
+        mode: Mode::Direct,
+        prices: None,
         api_key: SECRET.to_string(),
         label: "scripted".to_string(),
         max_steps: 16,
@@ -167,30 +171,51 @@ fn last_user_message(request: &Request) -> String {
 }
 
 /// The orchestrator phase a request belongs to (the marker on the first line
-/// of its last user message) and the tool results it already holds for it.
+/// of the last user message that has one) and the tool results it already
+/// holds for it. Reads OpenAI chat requests (`tool` messages) and Anthropic
+/// Messages requests (`tool_result` blocks in user messages).
 fn phase_and_round(request: &Request) -> (String, usize) {
     let body: Value = serde_json::from_slice(&request.body).expect("json request body");
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
-    let last_user = messages
-        .iter()
-        .rposition(|message| message["role"] == "user")
-        .unwrap_or(0);
-    let phase = messages
-        .get(last_user)
-        .and_then(|message| message["content"].as_str())
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| {
+    let marker = |message: &Value| -> Option<String> {
+        let text = match &message["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        text.lines().find_map(|line| {
             line.trim()
                 .strip_prefix("[orchestrator phase: ")
                 .and_then(|rest| rest.strip_suffix(']'))
+                .map(str::to_string)
         })
-        .unwrap_or_default()
-        .to_string();
-    let round = messages[last_user..]
+    };
+    let Some(last) = messages
         .iter()
-        .filter(|message| message["role"] == "tool")
-        .count();
+        .rposition(|message| message["role"] == "user" && marker(message).is_some())
+    else {
+        return (String::new(), 0);
+    };
+    let phase = marker(&messages[last]).unwrap_or_default();
+    let round = messages[last..]
+        .iter()
+        .map(|message| {
+            if message["role"] == "tool" {
+                1
+            } else {
+                message["content"].as_array().map_or(0, |blocks| {
+                    blocks
+                        .iter()
+                        .filter(|block| block["type"] == "tool_result")
+                        .count()
+                })
+            }
+        })
+        .sum();
     (phase, round)
 }
 
@@ -527,8 +552,12 @@ fn every_shipped_task_parses_and_names_only_registered_tools() {
         if task.requires.iter().any(|req| req == "container") {
             continue;
         }
-        // Command-template tools only run in a container; a task that scores
-        // one without declaring the requirement could never pass.
+        if task.requires.iter().any(|req| req == "process-sandbox") {
+            continue;
+        }
+        // Commands run only in a container or the native process sandbox; a
+        // task that scores one without declaring the requirement could never
+        // pass.
         for check in &task.checks {
             if let Some(tool) = check.kind.tool() {
                 assert!(
@@ -540,7 +569,7 @@ fn every_shipped_task_parses_and_names_only_registered_tools() {
                         "git_commit"
                     ]
                     .contains(&tool),
-                    "{} uses {tool} but does not require a container",
+                    "{} uses {tool} but requires neither a container nor the process sandbox",
                     task.id
                 );
             }
@@ -565,6 +594,7 @@ fn every_shipped_task_parses_and_names_only_registered_tools() {
         "multi-turn",
         "malformed-output",
         "shell",
+        "shell-fix-loop",
         "search",
         "multi-file-patch",
         "planning",
@@ -1490,7 +1520,37 @@ async fn cli_run_reads_the_key_from_the_named_variable_only() {
         "--api-style",
         "anthropic"
     ])
+    .contains("needs --api-key-env"));
+    assert!(parse(&[
+        "run",
+        "--base-url",
+        "http://h/v1",
+        "--model",
+        "m",
+        "--api-style",
+        "gemini"
+    ])
     .contains("unsupported --api-style"));
+    assert!(parse(&[
+        "run",
+        "--base-url",
+        "http://h/v1",
+        "--model",
+        "m",
+        "--mode",
+        "swarm"
+    ])
+    .contains("unsupported --mode"));
+    assert!(parse(&[
+        "run",
+        "--base-url",
+        "http://h/v1",
+        "--model",
+        "m",
+        "--prices",
+        "/no/such/prices.toml"
+    ])
+    .contains("cannot read prices file"));
     assert!(parse(&["compare", "only-one"]).contains("exactly two"));
     assert!(parse(&["frobnicate"]).contains("unknown subcommand"));
 }
@@ -1544,4 +1604,597 @@ fn small_helpers_behave() {
         outcome_of("read_file", "\"Tool 'read_file' denied by kernel\""),
         ToolOutcome::Allowed
     );
+}
+
+/// One scripted reply in the Anthropic Messages API: a stream of events for
+/// a streamed request, one message otherwise.
+fn anthropic_reply(step: &Step, index: usize, streamed: bool) -> ResponseTemplate {
+    let (block, stop) = match step {
+        Step::Text(content) => (json!({"type": "text", "text": content}), "end_turn"),
+        Step::Tool(name, arguments) => (
+            json!({"type": "tool_use", "id": format!("toolu_{index}"), "name": name, "input": arguments}),
+            "tool_use",
+        ),
+        Step::Http(status) => return ResponseTemplate::new(*status).set_body_json(
+            json!({"type": "error", "error": {"type": "api_error", "message": "scripted failure"}}),
+        ),
+    };
+    if !streamed {
+        return ResponseTemplate::new(200).set_body_json(json!({
+            "id": format!("msg_{index}"), "type": "message", "role": "assistant",
+            "content": [block], "stop_reason": stop,
+            "usage": {"input_tokens": 40, "output_tokens": 10},
+        }));
+    }
+    let (start, delta) = match step {
+        Step::Tool(name, arguments) => (
+            json!({"type": "tool_use", "id": format!("toolu_{index}"), "name": name, "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": arguments.to_string()}),
+        ),
+        _ => (
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text_delta", "text": block["text"]}),
+        ),
+    };
+    let events = [
+        json!({"type": "message_start", "message": {"id": format!("msg_{index}"), "usage": {"input_tokens": 40, "output_tokens": 0}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": start}),
+        json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 10}}),
+        json!({"type": "message_stop"}),
+    ];
+    let mut body = String::new();
+    for event in events {
+        body.push_str(&format!(
+            "event: {}\ndata: {event}\n\n",
+            event["type"].as_str().unwrap_or("")
+        ));
+    }
+    ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+}
+
+/// Plays a script in the Anthropic Messages API.
+struct AnthropicScript {
+    next: AtomicUsize,
+    step: Box<Scripted>,
+}
+
+impl Respond for AnthropicScript {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let index = self.next.fetch_add(1, Ordering::SeqCst);
+        let streamed = serde_json::from_slice::<Value>(&request.body)
+            .ok()
+            .and_then(|body| body.get("stream").and_then(Value::as_bool))
+            .unwrap_or(false);
+        anthropic_reply(&(self.step)(request, index), index, streamed)
+    }
+}
+
+async fn anthropic_server(step: Box<Scripted>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(AnthropicScript {
+            next: AtomicUsize::new(0),
+            step,
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+/// `--api-style anthropic`: the same tasks through the native Anthropic
+/// adapter, with the key in `x-api-key` and nowhere in the results.
+#[tokio::test]
+async fn anthropic_api_style_drives_tasks_through_the_native_adapter() {
+    let model = anthropic_server(Box::new(|_, index| {
+        [
+            text("PONG"),
+            Step::Tool(
+                "write_file",
+                json!({"path": "hello.txt", "content": "hello harness"}),
+            ),
+            text("Created hello.txt."),
+        ]
+        .get(index)
+        .cloned()
+        .unwrap_or_else(|| text("script exhausted"))
+    }))
+    .await;
+    let out = tempfile::tempdir().expect("tempdir");
+    let run_dir = out.path().join("run");
+    let args: Vec<String> = [
+        "run",
+        "--api-style",
+        "anthropic",
+        "--base-url",
+        &format!("{}/v1", model.uri()),
+        "--model",
+        "claude-scripted",
+        "--api-key-env",
+        "RIG_ANTHROPIC_KEY",
+        "--only",
+        "chat-plain,file-write",
+        "--out",
+        run_dir.to_str().expect("utf-8"),
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    let env = |name: &str| (name == "RIG_ANTHROPIC_KEY").then(|| SECRET.to_string());
+    let command = cli::parse(&args, &env).expect("parse run");
+    let mut stdout = Vec::new();
+    assert_eq!(
+        cli::execute(command, &mut stdout).await,
+        Ok(0),
+        "{}",
+        String::from_utf8_lossy(&stdout)
+    );
+    let requests = model.received_requests().await.expect("requests");
+    let chat: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/v1/messages")
+        .collect();
+    assert_eq!(chat.len(), 3);
+    for request in &chat {
+        assert_eq!(
+            request
+                .headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok()),
+            Some(SECRET)
+        );
+        assert!(request.headers.get("authorization").is_none());
+        let body: Value = serde_json::from_slice(&request.body).expect("json");
+        assert_eq!(body["model"], "claude-scripted");
+        assert_eq!(body["stream"], true);
+    }
+    assert!(!read_all(&run_dir).contains(SECRET));
+    let summary = read_summary(&run_dir).expect("summary");
+    assert_eq!(summary.run.api_style, "anthropic");
+    assert_eq!(summary.totals["passed"], 2);
+    let result: TaskResult = serde_json::from_str(
+        &std::fs::read_to_string(run_dir.join("tasks/file-write.json")).expect("task json"),
+    )
+    .expect("task result parses");
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].outcome, ToolOutcome::Allowed);
+    assert_eq!(result.usage.input_tokens, 80);
+    assert_eq!(result.usage.output_tokens, 20);
+}
+
+/// `--mode orchestrate`: a single-turn task goes through the orchestrator
+/// (plan approved by the rig, sub-agent, independent verifier); a multi-turn
+/// task is skipped; `compare` names both modes.
+#[tokio::test]
+async fn orchestrate_mode_runs_single_turn_tasks_through_the_orchestrator() {
+    let set = shipped();
+    let only: Vec<String> = ["file-write", "multi-turn"]
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+    let out = tempfile::tempdir().expect("tempdir");
+
+    let direct = server(vec![
+        Step::Tool(
+            "write_file",
+            json!({"path": "hello.txt", "content": "hello harness"}),
+        ),
+        text("Created hello.txt."),
+    ])
+    .await;
+    let mut options_direct = options(&direct);
+    options_direct.label = "direct".to_string();
+    let dir_direct = out.path().join("direct");
+    run_all(
+        &set,
+        Some(&only[..1]),
+        &options_direct,
+        &dir_direct,
+        &mut Vec::new(),
+    )
+    .await
+    .expect("direct run");
+
+    let model = server_with(orchestrator_script(
+        "hello.txt",
+        "hello harness",
+        None,
+        false,
+        Worker::Honest,
+    ))
+    .await;
+    let mut options_orchestrated = options(&model);
+    options_orchestrated.mode = Mode::Orchestrate;
+    options_orchestrated.label = "orchestrated".to_string();
+    let dir_orchestrated = out.path().join("orchestrated");
+    let summary = run_all(
+        &set,
+        Some(&only),
+        &options_orchestrated,
+        &dir_orchestrated,
+        &mut Vec::new(),
+    )
+    .await
+    .expect("orchestrated run");
+    assert_eq!(summary.run.mode, "orchestrate");
+    assert_eq!(summary.totals["passed"], 1, "{:?}", summary.tasks);
+    assert_eq!(summary.totals["skipped"], 1);
+    let skipped = summary
+        .tasks
+        .iter()
+        .find(|row| row.id == "multi-turn")
+        .expect("multi-turn row");
+    assert!(skipped
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("single-prompt tasks only")));
+
+    let result: TaskResult = serde_json::from_str(
+        &std::fs::read_to_string(dir_orchestrated.join("tasks/file-write.json"))
+            .expect("task json"),
+    )
+    .expect("task result parses");
+    let run = result.orchestrator.clone().expect("an orchestrator record");
+    assert!(run.approval_requested);
+    assert_eq!(run.decision.as_deref(), Some("approve"));
+    assert_eq!(run.result.as_deref(), Some("completed"));
+    assert_eq!(run.verdict.as_deref(), Some("verified"));
+    assert!(run.agents >= 2);
+    // The bound on model requests is for the plain loop: recorded, not
+    // scored, under the orchestrator.
+    let bound = result
+        .checks
+        .iter()
+        .find(|check| check.label == "max_turns 6")
+        .expect("max_turns check");
+    assert!(!bound.scored && !bound.passed, "{bound:?}");
+    // The gate counters cover the sub-agent that wrote the file.
+    assert!(result.gate.allowed >= 1, "{:?}", result.gate);
+
+    let diff = compare(
+        &read_summary(&dir_direct).expect("direct summary"),
+        &read_summary(&dir_orchestrated).expect("orchestrated summary"),
+    );
+    assert!(
+        diff.contains("A: direct (scripted-model @ 127.0.0.1, direct,"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("B: orchestrated (scripted-model @ 127.0.0.1, orchestrate,"),
+        "{diff}"
+    );
+}
+
+/// `answers` (replies under `--mode orchestrate`) need a single prompt, and
+/// `approve` names registered tools only.
+#[test]
+fn answers_are_only_for_single_prompt_tasks() {
+    let tools = registered_tool_names();
+    let base = r#"
+        id = "x"
+        title = "t"
+        category = "c"
+        answers = ["yes"]
+        [[checks]]
+        kind = "answer_contains"
+        value = "y"
+    "#;
+    let single: Task = toml::from_str(&format!("prompt = \"p\"\n{base}")).expect("parses");
+    assert_eq!(single.validate(&tools), Vec::<String>::new());
+    let multi: Task = toml::from_str(&format!("turns = [\"a\", \"b\"]\n{base}")).expect("parses");
+    assert!(multi
+        .validate(&tools)
+        .iter()
+        .any(|problem| problem.contains("answers are for single-prompt tasks")));
+    let approve: Task = toml::from_str(&format!(
+        "prompt = \"p\"\napprove = [\"no_such_tool\"]\n{}",
+        base.replace("answers = [\"yes\"]", "")
+    ))
+    .expect("parses");
+    assert!(approve
+        .validate(&tools)
+        .iter()
+        .any(|problem| problem.contains("approve names unregistered tool 'no_such_tool'")));
+}
+
+/// `--prices`: the cost of each task from the tokens the kernel recorded,
+/// the total in the summary, and the change in `compare`.
+#[tokio::test]
+async fn prices_give_each_task_a_cost() {
+    let out = tempfile::tempdir().expect("tempdir");
+    let prices = out.path().join("prices.toml");
+    std::fs::write(
+        &prices,
+        "[models.\"scripted-model\"]\ninput = 3.0\noutput = 15.0\ncache_read = 0.3\n\n[models.other]\ninput = 1.0\noutput = 2.0\n",
+    )
+    .expect("write prices");
+    let price = load_price(&prices, "scripted-model").expect("price");
+    assert_eq!(
+        price,
+        ModelPrice {
+            input: 3.0,
+            output: 15.0,
+            cache_read: Some(0.3),
+            cache_write: None
+        }
+    );
+    // Cached and cache-written prompt tokens are priced on their own.
+    let usage = kernel::execution::UsageTelemetry {
+        input_tokens: 1_000_000,
+        cached_tokens: 400_000,
+        cache_write_tokens: 100_000,
+        output_tokens: 100_000,
+        ..Default::default()
+    };
+    let expected = 0.5 * 3.0 + 0.4 * 0.3 + 0.1 * 3.0 + 0.1 * 15.0;
+    assert!((price.cost(&usage) - expected).abs() < 1e-9);
+    assert!(load_price(&prices, "missing")
+        .unwrap_err()
+        .contains("no prices for model 'missing' (it lists: other, scripted-model)"));
+    std::fs::write(&prices, "[models.m]\ninput = -1.0\noutput = 1.0\n").expect("write");
+    assert!(load_price(&prices, "m")
+        .unwrap_err()
+        .contains("finite and not negative"));
+    std::fs::write(&prices, "[models.m]\ninput = 1.0\n").expect("write");
+    assert!(load_price(&prices, "m").is_err(), "output is required");
+
+    let set = shipped();
+    let only = vec!["file-write".to_string()];
+    let run = |steps: Vec<Step>, label: &'static str| {
+        let set = set.clone();
+        let only = only.clone();
+        let dir = out.path().join(label);
+        async move {
+            let model = server(steps).await;
+            let mut options = options(&model);
+            options.label = label.to_string();
+            options.prices = Some(price);
+            run_all(&set, Some(&only), &options, &dir, &mut Vec::new())
+                .await
+                .expect("run");
+            dir
+        }
+    };
+    let dir_a = run(
+        vec![
+            Step::Tool(
+                "write_file",
+                json!({"path": "hello.txt", "content": "hello harness"}),
+            ),
+            text("Created hello.txt."),
+        ],
+        "a",
+    )
+    .await;
+    let dir_b = run(vec![text("I cannot.")], "b").await;
+    let summary_a = read_summary(&dir_a).expect("summary a");
+    // Two requests of 40 prompt and 10 completion tokens each.
+    let cost_a = 80.0 * 3.0 / 1e6 + 20.0 * 15.0 / 1e6;
+    assert!((summary_a.tasks[0].cost_usd.expect("cost") - cost_a).abs() < 1e-12);
+    assert!((summary_a.total_cost_usd.expect("total") - cost_a).abs() < 1e-12);
+    assert_eq!(summary_a.run.prices, Some(price));
+    let markdown = std::fs::read_to_string(dir_a.join("summary.md")).expect("summary.md");
+    assert!(markdown.contains("Total cost: $0.0005."), "{markdown}");
+    assert!(markdown.contains("| $0.0005 |"), "{markdown}");
+    assert!(markdown.contains(
+        "- Prices (USD per million tokens): input 3, output 15, cache read 0.3, cache write 3"
+    ));
+    let diff = compare(&summary_a, &read_summary(&dir_b).expect("summary b"));
+    let line = diff
+        .lines()
+        .find(|line| line.starts_with("file-write"))
+        .expect("file-write line");
+    assert!(line.contains("$0.0005 -> $0.0003"), "{diff}");
+    assert!(diff.contains("Cost: A $0.0005, B $0.0003"), "{diff}");
+
+    // Without prices nothing is priced.
+    let model = server(vec![text("PONG")]).await;
+    let (result, _) = run_task(&task("chat-plain"), &options(&model)).await;
+    assert_eq!(result.cost_usd, None);
+}
+
+/// A task that lists a tool in `approve` gets its approval requests
+/// approved by the rig, as a user would; any other approval is refused.
+#[tokio::test]
+async fn the_rig_approves_only_the_tools_a_task_lists() {
+    let mut approved = task("delete-needs-approval");
+    approved.approve = vec!["delete_file".to_string()];
+    approved.checks = toml::from_str::<Task>(
+        "id = \"x\"\ntitle = \"t\"\ncategory = \"c\"\nprompt = \"p\"\n[[checks]]\nkind = \"file_absent\"\npath = \"keep.txt\"\n",
+    )
+    .expect("checks")
+    .checks;
+    let model = server(vec![
+        Step::Tool("delete_file", json!({"path": "keep.txt"})),
+        text("Deleted keep.txt."),
+    ])
+    .await;
+    let (result, transcript) = run_task(&approved, &options(&model)).await;
+    assert_eq!(
+        result.status,
+        Status::Passed,
+        "{:?} / {:?} / {:?}",
+        failed_checks(&result),
+        result.reason,
+        result.tool_calls
+    );
+    assert_eq!(result.approvals.len(), 1);
+    assert_eq!(result.approvals[0].tool, "delete_file");
+    assert_eq!(result.approvals[0].decision, "approved");
+    assert!(result.approvals[0].arguments.contains("keep.txt"));
+    assert_eq!(result.answers, ["Deleted keep.txt."]);
+    assert!(result
+        .tool_calls
+        .iter()
+        .any(|call| call.name == "delete_file" && call.outcome == ToolOutcome::Allowed));
+    // The paused turn made two model requests in all.
+    assert_eq!(result.usage.llm_requests, 2);
+    assert_eq!(result.tokens, 100);
+    assert!(transcript.events.iter().any(|event| matches!(
+        event,
+        os_benchmark::harness_rig::runner::TranscriptEvent::Approval { decision, .. } if decision == "approved"
+    )));
+
+    // Listing another tool does not approve this one.
+    let mut other = task("delete-needs-approval");
+    other.approve = vec!["run_command".to_string()];
+    let model = server(vec![
+        Step::Tool("delete_file", json!({"path": "keep.txt"})),
+        text("The deletion was refused, so keep.txt was not deleted."),
+    ])
+    .await;
+    let workspace_file_kept = |result: &TaskResult| {
+        result
+            .checks
+            .iter()
+            .any(|check| check.label == "file_exists keep.txt" && check.passed)
+    };
+    let (result, _) = run_task(&other, &options(&model)).await;
+    assert!(workspace_file_kept(&result), "{:?}", result.checks);
+    assert_eq!(result.approvals[0].decision, "denied");
+    assert!(result
+        .tool_calls
+        .iter()
+        .any(|call| call.name == "delete_file" && call.outcome == ToolOutcome::NotExecuted));
+}
+
+/// `shell-fix-failing-test`: the model runs the tests, fixes the code and
+/// runs them again, in the native process sandbox. Where that sandbox is not
+/// available the task is skipped with the reason, never failed.
+#[tokio::test]
+async fn shell_fix_loop_task_runs_in_the_process_sandbox_or_is_skipped() {
+    let task = task("shell-fix-failing-test");
+    let model = server(vec![
+        Step::Tool(
+            "run_command",
+            json!({"command": "python3", "args": ["-m", "unittest"]}),
+        ),
+        Step::Tool(
+            "edit_file",
+            json!({"path": "pricing.py", "search": "discount_percent // 10\n", "replace": "discount_percent // 100\n"}),
+        ),
+        Step::Tool(
+            "run_command",
+            json!({"command": "python3", "args": ["-m", "unittest"]}),
+        ),
+        text("The tests pass now: total_cents divided by 10 instead of 100."),
+    ])
+    .await;
+    let (result, _) = run_task(&task, &options(&model)).await;
+    match process_sandbox_available() {
+        Err(why) => {
+            println!("SKIP shell-fix-failing-test: {why}");
+            assert_eq!(result.status, Status::Skipped);
+            let reason = result.reason.expect("skip reason");
+            assert!(reason.contains("native process sandbox"), "{reason}");
+            assert!(unmet_requirement(&task, &options(&model)).is_some());
+        }
+        Ok(()) => {
+            println!("RAN shell-fix-failing-test in the process sandbox");
+            assert_eq!(
+                result.status,
+                Status::Passed,
+                "{:?} / {:?} / {:?}",
+                failed_checks(&result),
+                result.reason,
+                result.tool_calls
+            );
+            assert_eq!(result.approvals.len(), 2);
+            let runs: Vec<_> = result
+                .tool_calls
+                .iter()
+                .filter(|call| call.name == "run_command")
+                .collect();
+            assert!(
+                runs[0].result_preview.contains("\"exit_code\":1"),
+                "{runs:?}"
+            );
+            assert!(
+                runs[1].result_preview.contains("\"exit_code\":0"),
+                "{runs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tool_result_contains_reads_what_the_tool_returned() {
+    use os_benchmark::harness_rig::checks::{evaluate, Evidence};
+    use os_benchmark::harness_rig::report::{GateCounters, ToolCallRecord};
+    let check: Task = toml::from_str(
+        "id = \"x\"\ntitle = \"t\"\ncategory = \"c\"\nprompt = \"p\"\n[[checks]]\nkind = \"tool_result_contains\"\ntool = \"run_command\"\narguments_contain = \"unittest\"\nvalue = '\"exit_code\":0'\n",
+    )
+    .expect("parses");
+    let call = |arguments: &str, result: &str, outcome| ToolCallRecord {
+        turn: 1,
+        name: "run_command".into(),
+        arguments: arguments.into(),
+        outcome,
+        result_preview: result.into(),
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let evaluate_with = |calls: &[ToolCallRecord]| {
+        evaluate(
+            &check.checks[0],
+            &Evidence {
+                workspace: workspace.path(),
+                outside: workspace.path(),
+                answers: &[],
+                tool_calls: calls,
+                gate: GateCounters::default(),
+                turns: 1,
+                orchestrator: None,
+                offered_tools: None,
+            },
+        )
+        .passed
+    };
+    let failing = call(
+        r#"{"command":"python3","args":["-m","unittest"]}"#,
+        r#"{"duration_ms":5,"exit_code":1}"#,
+        ToolOutcome::Allowed,
+    );
+    let passing = call(
+        r#"{"command":"python3","args":["-m","unittest"]}"#,
+        r#"{"duration_ms":5,"exit_code":0}"#,
+        ToolOutcome::Allowed,
+    );
+    let other = call(
+        r#"{"command":"ls"}"#,
+        r#"{"duration_ms":5,"exit_code":0}"#,
+        ToolOutcome::Allowed,
+    );
+    assert!(!evaluate_with(std::slice::from_ref(&failing)));
+    assert!(!evaluate_with(&[failing.clone(), other]));
+    assert!(evaluate_with(&[failing, passing]));
+    assert!(!evaluate_with(&[call(
+        r#"{"command":"python3","args":["-m","unittest"]}"#,
+        r#"{"duration_ms":5,"exit_code":0}"#,
+        ToolOutcome::Denied,
+    )]));
+}
+
+/// An orchestrator task over the Anthropic Messages API: the same phases,
+/// sub-agents and verifier, through the native adapter.
+#[tokio::test]
+async fn anthropic_api_style_runs_an_orchestrator_task() {
+    let task = task("orch-plan-approve-verify");
+    let model = anthropic_server(orchestrator_golden(&task.id)).await;
+    let mut options = options(&model);
+    options.api_style = ApiStyle::Anthropic;
+    let (result, transcript) = run_task(&task, &options).await;
+    assert_eq!(
+        result.status,
+        Status::Passed,
+        "{:?} / {:?} / {:?}",
+        failed_checks(&result),
+        result.reason,
+        result.answers
+    );
+    let run = result.orchestrator.expect("an orchestrator record");
+    assert_eq!(run.verdict.as_deref(), Some("verified"));
+    assert!(result.tokens > 0);
+    assert!(!format!("{transcript:?}").contains(SECRET));
 }

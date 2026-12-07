@@ -7,8 +7,6 @@ use kernel::context::*;
 use kernel::database::*;
 use kernel::editing::*;
 use kernel::indexer::*;
-use kernel::learning::*;
-use kernel::planning::*;
 use kernel::production::*;
 use kernel::rate_limit::*;
 use kernel::tools::*;
@@ -173,27 +171,6 @@ fn tools_custom_template_with_missing_param() {
         .as_str()
         .unwrap()
         .contains("{missing_param}"));
-}
-
-// ─── Planning Edge Cases ─────────────────────────────────────────────────────
-
-#[test]
-fn planning_parse_empty_response() {
-    let steps = parse_plan_steps("");
-    assert!(steps.is_empty());
-}
-
-#[test]
-fn planning_parse_no_numbered_lines() {
-    let steps = parse_plan_steps("This is just text\nwith no numbers\nat all");
-    assert!(steps.is_empty());
-}
-
-#[test]
-fn planning_parse_mixed_formats() {
-    let text = "1. First\n2) Second\n3. Third\n- Not a step\n4. Fourth";
-    let steps = parse_plan_steps(text);
-    assert_eq!(steps.len(), 4);
 }
 
 // ─── Editing Edge Cases ──────────────────────────────────────────────────────
@@ -369,25 +346,6 @@ fn database_nonexistent_file() {
         !path.exists(),
         "a read-only missing-file probe must not create durable state"
     );
-}
-
-// ─── Learning Edge Cases ─────────────────────────────────────────────────────
-
-#[test]
-fn learning_empty_trigger() {
-    let store = RuleStore::new();
-    store.add_rule("".into(), "correction".into(), RuleScope::Global);
-    // Empty trigger matches everything
-    let found = store.find_applicable("anything");
-    assert_eq!(found.len(), 1);
-}
-
-#[test]
-fn learning_case_insensitive_matching() {
-    let store = RuleStore::new();
-    store.add_rule("Python".into(), "use type hints".into(), RuleScope::Global);
-    let found = store.find_applicable("write python code");
-    assert_eq!(found.len(), 1); // Should match case-insensitively
 }
 
 // ─── Vision Edge Cases ───────────────────────────────────────────────────────

@@ -440,6 +440,19 @@ pub struct MemoryConfig {
     /// Most entries in the memory block.
     #[serde(default = "default_prompt_max_entries")]
     pub prompt_max_entries: usize,
+    /// Seconds between scheduled consolidation passes; 0 (the default)
+    /// turns the schedule off. Each pass reviews the agents whose memory
+    /// changed since their last pass.
+    #[serde(default)]
+    pub consolidation_interval_secs: u64,
+    /// Most contradiction checks a scheduled pass asks the agent's model for,
+    /// per agent. 0 runs scheduled passes without a model.
+    #[serde(default = "default_consolidation_max_judge_calls")]
+    pub consolidation_max_judge_calls: usize,
+}
+
+fn default_consolidation_max_judge_calls() -> usize {
+    20
 }
 
 fn default_prompt_token_budget() -> u32 {
@@ -456,6 +469,8 @@ impl Default for MemoryConfig {
             auto_store_responses: false,
             prompt_token_budget: default_prompt_token_budget(),
             prompt_max_entries: default_prompt_max_entries(),
+            consolidation_interval_secs: 0,
+            consolidation_max_judge_calls: default_consolidation_max_judge_calls(),
         }
     }
 }

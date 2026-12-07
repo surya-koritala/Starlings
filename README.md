@@ -26,7 +26,12 @@ starlings --orchestrate                            # research, plan, then wait f
 
 [docs/QUICKSTART.md](docs/QUICKSTART.md) shows how to point it at each model endpoint.
 [docs/PROVIDERS.md](docs/PROVIDERS.md) and [docs/SUPPORTED_PLATFORMS.md](docs/SUPPORTED_PLATFORMS.md) list what is
-supported and tested; [docs/capabilities.toml](docs/capabilities.toml) records how mature each feature is.
+supported and tested; [docs/capabilities.toml](docs/capabilities.toml) records how mature each feature is
+([status table](docs/CAPABILITY_STATUS.md)).
+
+Stable releases tagged after v0.3.0 attach prebuilt CLI archives for Linux, macOS and Windows, checksums, signatures
+and SBOMs, and publish a container image; [docs/SUPPORTED_PLATFORMS.md](docs/SUPPORTED_PLATFORMS.md#verify-a-published-release)
+shows how to verify them. Releases v0.1.0 to v0.3.0 have no binaries. Desktop installers are not published yet.
 
 ## Development
 

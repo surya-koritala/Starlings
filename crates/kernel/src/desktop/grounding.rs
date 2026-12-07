@@ -644,9 +644,6 @@ impl ModelGrounder {
 
 /// Output tokens a grounding reply may use.
 const GROUNDING_MAX_OUTPUT_TOKENS: u32 = 512;
-/// Tokens charged for the image when the provider reports no usage. An
-/// estimate: providers bill images by tiles or patches, not bytes.
-const IMAGE_TOKEN_ESTIMATE: u32 = 1_500;
 
 /// One grounding request's reply and what it cost.
 struct Asked {
@@ -694,7 +691,7 @@ impl ModelGrounder {
         let messages = vec![StandardMessage::system(GROUNDING_SYSTEM_PROMPT), user];
         let prompt_tokens = u32::try_from((GROUNDING_SYSTEM_PROMPT.len() + instruction.len()) / 3)
             .unwrap_or(u32::MAX)
-            .saturating_add(IMAGE_TOKEN_ESTIMATE);
+            .saturating_add(crate::vision::IMAGE_PROMPT_TOKENS);
         let estimate = u64::from(prompt_tokens.saturating_add(GROUNDING_MAX_OUTPUT_TOKENS));
 
         // Reserve against the agent's cgroup hierarchy, mark the reservation

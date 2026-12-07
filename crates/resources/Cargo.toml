@@ -4,44 +4,31 @@ version = "0.4.0-rc.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
+description = "Resource providers for Starlings agents: governed filesystem, network, application, browser and desktop access."
 
 [features]
-# Default lean: kernel + filesystem + network + one-shot application launch.
-# Heavy web tooling is opt-in.
+# Default lean: only the kernel. Each backend is opt-in.
 default = []
-# Headless browser automation (chromiumoxide, ~50 MB compiled).
-browser = ["dep:chromiumoxide", "dep:futures", "dep:tempfile", "dep:base64"]
+# The Chromium driver for the kernel's browser subsystem (chromiumoxide).
+browser = ["dep:chromiumoxide", "dep:futures", "dep:base64", "dep:serde_json", "dep:serde"]
 # Desktop control: the `starlings-desktop-helper` binary and its accessibility
 # backend (Linux AT-SPI2 over D-Bus, X11 for screenshots and window focus).
 desktop = ["dep:atspi", "dep:x11rb", "dep:png"]
-# HTML parsing (scraper, ~3 MB compiled).
-web = ["dep:scraper", "dep:futures"]
 
 [dependencies]
 kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-anyhow = { workspace = true }
-rusqlite = { workspace = true }
-reqwest = { workspace = true }
-scraper = { workspace = true, optional = true }
-urlencoding = "2"
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 chromiumoxide = { workspace = true, optional = true }
 futures = { version = "0.3", optional = true }
-tempfile = { version = "3", optional = true }
 base64 = { workspace = true, optional = true }
-tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 atspi = { workspace = true, optional = true }
 x11rb = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
-
-[dev-dependencies]
-proptest = { workspace = true }
 
 [[bin]]
 name = "starlings-desktop-helper"

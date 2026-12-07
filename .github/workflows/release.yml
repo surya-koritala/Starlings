@@ -6,6 +6,11 @@ on:
       - "v*"
       - "!v*-rc.*"
   workflow_dispatch:
+    inputs:
+      desktop_assets:
+        description: Build desktop installers into the qualification bundle
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,22 +50,64 @@ jobs:
     name: Desktop release contract
     needs: required-ci
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      desktop: ${{ steps.mode.outputs.desktop }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify synchronized versions and platform assets
         run: |
           python3 scripts/verify_desktop_release.py
           python3 scripts/verify_supported_platforms.py
-      - name: Block public tags until native signing and clean-host qualification land
-        if: startsWith(github.ref, 'refs/tags/v')
+      # Desktop installers are an optional part of a release. A tag includes
+      # them only when the repository variable DESKTOP_ASSETS_QUALIFIED is
+      # "true"; a manual run only when its desktop_assets input is set.
+      - name: Decide whether this run builds desktop installers
+        id: mode
+        env:
+          DISPATCH_DESKTOP: ${{ inputs.desktop_assets }}
+          TAG_DESKTOP: ${{ vars.DESKTOP_ASSETS_QUALIFIED }}
         run: |
-          echo "::error title=Desktop publication is not qualified::Native platform signing, notarization, and final-artifact clean-host install/upgrade/failed-update/rollback qualification for the documented platform matrix remain release blockers under issue #126."
-          exit 1
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            desktop="$DISPATCH_DESKTOP"
+          else
+            desktop="$TAG_DESKTOP"
+          fi
+          [[ "$desktop" == true ]] || desktop=false
+          echo "desktop=${desktop}" >> "$GITHUB_OUTPUT"
+          if [[ "$desktop" != true ]]; then
+            echo "::notice title=Desktop installers omitted::This run builds and publishes no desktop installers or latest.json. CLI archives, container images, SBOMs, checksums, signatures and provenance are unaffected."
+          fi
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.desktop == 'true'
+      # Fails closed: a tag that would publish desktop installers needs
+      # evidence for all four preconditions in docs/DESKTOP_DISTRIBUTION.md.
+      - name: Require desktop publication evidence for this tag
+        if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.desktop == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARLINGS_RELEASE_GPG_FINGERPRINT: ${{ vars.STARLINGS_RELEASE_GPG_FINGERPRINT }}
+          STARLINGS_MACOS_SIGNING_IDENTITY: ${{ vars.STARLINGS_MACOS_SIGNING_IDENTITY }}
+          STARLINGS_WINDOWS_SIGNING_IDENTITY: ${{ vars.STARLINGS_WINDOWS_SIGNING_IDENTITY }}
+        run: |
+          mkdir -p desktop-evidence
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" \
+            --workflow desktop-lifecycle-qualification.yml --commit "$GITHUB_SHA" \
+            --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)"
+          if [[ -n "$run_id" ]]; then
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --name "desktop-lifecycle-${GITHUB_SHA}" --dir desktop-evidence || true
+          fi
+          python3 scripts/verify_desktop_publication.py --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --evidence desktop-evidence
 
   desktop-artifacts:
     name: Qualification installers (${{ matrix.platform }})
     needs: [required-ci, desktop-release-contract]
+    if: needs.desktop-release-contract.outputs.desktop == 'true'
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -135,9 +182,37 @@ jobs:
         run: |
           test -n "$TAURI_SIGNING_PRIVATE_KEY"
           test -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+      - name: Generate the desktop third-party license manifest
+        run: >-
+          python3 scripts/build_third_party_licenses.py
+          --target "${{ matrix.target }}" --package tauri-app --npm-ui crates/tauri-app/ui
+          --title "the Starlings desktop app for ${{ matrix.platform }}"
+          --output target/licenses/THIRD-PARTY-LICENSES.txt
       - name: Build native qualification installers and signed update artifacts
         working-directory: crates/tauri-app
-        run: cargo tauri build --ci --bundles "${{ matrix.bundles }}" --target "${{ matrix.target }}"
+        # Paths are relative to tauri.conf.json; the files land in the app's
+        # resource directory in every bundle format.
+        run: >-
+          cargo tauri build --ci --bundles "${{ matrix.bundles }}" --target "${{ matrix.target }}"
+          --config '{"bundle":{"resources":{"../../LICENSE":"LICENSE","../../NOTICE":"NOTICE","../../target/licenses/THIRD-PARTY-LICENSES.txt":"THIRD-PARTY-LICENSES.txt"}}}'
+      - name: Prove the license files are inside the bundles
+        if: runner.os != 'Windows'
+        run: |
+          bundle="target/${{ matrix.target }}/release/bundle"
+          names=(LICENSE NOTICE THIRD-PARTY-LICENSES.txt)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            listing="$(dpkg-deb -c "$bundle"/deb/*.deb)"
+            appimage="$(realpath "$bundle"/appimage/*.AppImage)"
+            (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract > /dev/null)
+            for name in "${names[@]}"; do
+              grep -q "/${name}\$" <<< "$listing"
+              find "$RUNNER_TEMP/squashfs-root" -name "$name" | grep -q .
+            done
+          else
+            for name in "${names[@]}"; do
+              test -s "$bundle/macos/Starlings.app/Contents/Resources/${name}"
+            done
+          fi
       - name: Collect native installers and their updater signatures
         run: >-
           python3 scripts/collect_desktop_assets.py
@@ -153,6 +228,51 @@ jobs:
         with:
           name: release-desktop-${{ matrix.platform }}
           path: dist/*
+          if-no-files-found: error
+
+  # Detached GPG signatures for the Linux packages (#348). The private key is
+  # a secret of the protected release-signing environment; without it the
+  # packages stay unsigned and the run says so. A stable tag that publishes
+  # desktop installers then fails in assemble (verify_release_assets --stable).
+  linux-signatures:
+    name: Linux package GPG signatures
+    needs: [desktop-release-contract, desktop-artifacts]
+    if: needs.desktop-release-contract.outputs.desktop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check for the release signing key
+        id: key
+        env:
+          STARLINGS_RELEASE_GPG_PRIVATE_KEY: ${{ secrets.STARLINGS_RELEASE_GPG_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$STARLINGS_RELEASE_GPG_PRIVATE_KEY" ]]; then
+            echo "::notice title=Linux packages not GPG-signed::The STARLINGS_RELEASE_GPG_PRIVATE_KEY secret is not set, so the .deb and .AppImage assets get no .asc signature (#348)."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.key.outputs.present == 'true'
+        with:
+          pattern: release-desktop-linux-*
+          path: packages
+          merge-multiple: true
+      - name: Sign each .deb and .AppImage with the published key
+        if: steps.key.outputs.present == 'true'
+        env:
+          STARLINGS_RELEASE_GPG_PRIVATE_KEY: ${{ secrets.STARLINGS_RELEASE_GPG_PRIVATE_KEY }}
+          STARLINGS_RELEASE_GPG_PASSPHRASE: ${{ secrets.STARLINGS_RELEASE_GPG_PASSPHRASE }}
+        run: >-
+          python3 scripts/linux_package_signatures.py sign --packages packages
+          --public-key packaging/starlings-release-signing-key.asc --output signatures
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.key.outputs.present == 'true'
+        with:
+          name: release-linux-signatures
+          path: signatures/*
           if-no-files-found: error
 
   release-artifacts:
@@ -244,25 +364,20 @@ jobs:
             esac
             "$path" --version
           done
-      - name: Create deterministic archive
+      - name: Create deterministic archive with license files
         run: |
-          mkdir -p dist/stage
+          mkdir -p dist/stage dist/licenses
           for binary in starlings starlings-server starlings-tui starlingsctl starlings-code; do
             cp "target-a/${{ matrix.target }}/release/${binary}${{ matrix.extension }}" dist/stage/
           done
-          artifact="starlings-${ARTIFACT_VERSION}-${{ matrix.target }}.zip"
-          python - "$artifact" <<'PY'
-          import pathlib, stat, sys, zipfile
-          name = sys.argv[1]
-          root = pathlib.Path("dist/stage")
-          with zipfile.ZipFile(pathlib.Path("dist") / name, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-              for path in sorted(root.iterdir()):
-                  info = zipfile.ZipInfo(path.name, (1980, 1, 1, 0, 0, 0))
-                  info.create_system = 3
-                  info.external_attr = (stat.S_IFREG | 0o755) << 16
-                  info.compress_type = zipfile.ZIP_DEFLATED
-                  archive.writestr(info, path.read_bytes())
-          PY
+          cp LICENSE NOTICE dist/licenses/
+          python scripts/build_third_party_licenses.py --target "${{ matrix.target }}" \
+            --package starlings-cli --package starlings-tui --package coding-agent \
+            --title "starlings-${ARTIFACT_VERSION}-${{ matrix.target }}.zip" \
+            --output dist/licenses/THIRD-PARTY-LICENSES.txt
+          python scripts/build_cli_archive.py --source dist/stage --license-dir dist/licenses \
+            --extension "${{ matrix.extension }}" \
+            --output "dist/starlings-${ARTIFACT_VERSION}-${{ matrix.target }}.zip"
       - uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
       - name: Generate CycloneDX SBOM
         run: |
@@ -324,6 +439,12 @@ jobs:
           docker run --rm --entrypoint git starlings:${ARTIFACT_VERSION}-sandbox --version
           docker run --rm --entrypoint sh starlings:${ARTIFACT_VERSION}-sandbox \
             -c 'test -x /usr/local/bin/starlings-sandbox-forwarder'
+      - name: Require the license files in both images
+        run: |
+          for image in "starlings:${ARTIFACT_VERSION}" "starlings:${ARTIFACT_VERSION}-sandbox"; do
+            docker run --rm --entrypoint sh "$image" -c \
+              'for f in LICENSE NOTICE THIRD-PARTY-LICENSES.txt; do test -s "/usr/share/doc/starlings/$f" || exit 1; done'
+          done
       - uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
       - name: Generate container SPDX SBOMs
         run: |
@@ -360,7 +481,25 @@ jobs:
   assemble:
     name: Checksums, signatures, and provenance
     needs:
-      [required-ci, wedge, desktop-artifacts, release-artifacts, container]
+      - required-ci
+      - wedge
+      - desktop-release-contract
+      - desktop-artifacts
+      - linux-signatures
+      - release-artifacts
+      - container
+    # Desktop installers are optional: skipped desktop jobs do not block the
+    # CLI, container and supply-chain assets, but any failed job does.
+    if: >-
+      !cancelled()
+      && needs.required-ci.result == 'success'
+      && needs.wedge.result == 'success'
+      && needs.desktop-release-contract.result == 'success'
+      && needs.release-artifacts.result == 'success'
+      && needs.container.result == 'success'
+      && (needs.desktop-release-contract.outputs.desktop != 'true'
+          || (needs.desktop-artifacts.result == 'success'
+              && needs.linux-signatures.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -369,14 +508,28 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The evidence document compares this tree with the previous tag.
+          fetch-depth: 0
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Verify Linux package signatures with only the published key
+        run: >-
+          python3 scripts/linux_package_signatures.py verify --dist dist
+          --public-key packaging/starlings-release-signing-key.asc
+          --document docs/SUPPORTED_PLATFORMS.md
+      # latest.json only when desktop updater artifacts exist; the manifest
+      # builder then requires every platform's artifact/signature pair.
       - name: Build strict static updater metadata for a tagged release
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          if ! compgen -G 'dist/*-desktop-*.sig' > /dev/null; then
+            echo "::notice title=No latest.json::No desktop updater artifacts in this release."
+            exit 0
+          fi
           version="${GITHUB_REF_NAME#v}"
           awk -v v="$version" '
             $0 ~ "^## \\[" v "\\]" {grab=1; next}
@@ -392,6 +545,14 @@ jobs:
             --notes-file UPDATE_NOTES.md \
             --pub-date "$(git show -s --format=%cI HEAD)" \
             --output dist/latest.json
+      - name: Render the release evidence document
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cli/Cargo.toml | head -n 1)"
+          fi
+          python3 scripts/build_release_evidence.py --tag "$tag" --ref HEAD \
+            --dist dist --output dist/RELEASE-EVIDENCE.md
       - name: Generate SHA-256 manifest
         working-directory: dist
         run: >-
@@ -407,6 +568,11 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
+      - name: Check every asset class and the license files in each archive
+        run: |
+          stable=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then stable=(--stable); fi
+          python3 scripts/verify_release_assets.py --dist dist --version "$ARTIFACT_VERSION" "${stable[@]}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: qualified-release-bundle
@@ -417,7 +583,11 @@ jobs:
     name: Publish container images to GHCR
     # Release tags only: pull requests and qualification runs build the
     # images (ci.yml, the container job above) but never push them.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled()
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.container.result == 'success'
+      && needs.assemble.result == 'success'
     needs: [container, assemble]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -489,7 +659,11 @@ jobs:
 
   publish:
     name: Publish tagged GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled()
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.assemble.result == 'success'
+      && needs.container-publish.result == 'success'
     needs: [assemble, container-publish]
     runs-on: ubuntu-latest
     permissions:
@@ -527,11 +701,25 @@ jobs:
             echo "${IMAGE}@${SANDBOX_DIGEST}   # sandbox-capable variant"
             echo '```'
           } >> RELEASE_NOTES.md
-      - name: Create GitHub release from the existing tag
+      - name: Name every omitted asset class in the release notes
+        run: |
+          python3 scripts/verify_release_assets.py --dist dist --version "$ARTIFACT_VERSION" \
+            --stable --notes omitted-assets.md
+          { echo; cat omitted-assets.md; } >> RELEASE_NOTES.md
+      - name: Create a draft GitHub release from the existing tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "$GITHUB_REF_NAME" \
             --notes-file RELEASE_NOTES.md \
-            --verify-tag
+            --verify-tag --draft
+      # A release is made public only after GitHub lists every required asset.
+      - name: Check the uploaded assets, then publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' > published-assets.txt
+          python3 scripts/verify_release_assets.py --names published-assets.txt \
+            --version "$ARTIFACT_VERSION" --stable
+          gh release edit "$GITHUB_REF_NAME" --draft=false

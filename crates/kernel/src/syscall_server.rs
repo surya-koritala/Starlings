@@ -68,7 +68,8 @@ pub use crate::wire_io::STREAM_EVENT_BUFFER_CAPACITY;
 /// The `Syscall`/`SyscallReply` schema is versioned independently of the crate
 /// release: bump this whenever a wire-breaking change lands (a removed/renamed
 /// variant or field, or a changed serialization). Additive, backward-compatible
-/// changes (a new optional syscall) do **not** bump it. A client negotiates with
+/// changes (a new optional syscall or a defaulted reply field) do **not** bump
+/// it. A client negotiates with
 /// [`Syscall::Hello`] and learns the server's `[MIN_PROTOCOL_VERSION, PROTOCOL_VERSION]`
 /// support window; an out-of-range client gets a clear error rather than silent
 /// breakage. See `RELEASING.md` ("Toward a stable API").
@@ -81,6 +82,10 @@ pub const MIN_PROTOCOL_VERSION: u32 = 1;
 #[cfg(test)]
 #[path = "identity_admin_tests.rs"]
 mod identity_admin_tests;
+
+#[cfg(test)]
+#[path = "gate_statistics_tests.rs"]
+mod gate_statistics_tests;
 
 /// Maximum duration accepted from an untrusted wire `WaitAgent` request.
 ///
@@ -529,6 +534,12 @@ pub enum Syscall {
     /// backends an agent can be created against and driven through
     /// [`SendMessage`](Self::SendMessage).
     ListProviders,
+    /// The models one registered provider lists (its model-discovery
+    /// endpoint). System only: it spends the provider's credential on an
+    /// outbound call. Adapters without discovery answer with a typed error.
+    ListProviderModels {
+        provider_id: String,
+    },
     /// Store an entry in long-term memory. `category` is the entry's kind:
     /// `fact` (default), `preference`, `procedure`, `project_note`, `lesson`,
     /// `instruction` or the older `learned_pattern`. Without options the entry
@@ -1005,6 +1016,16 @@ pub enum Syscall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_id: Option<String>,
     },
+    /// SLO qualification only, refused unless the server was started with
+    /// qualification probes enabled: present `call`, which policy must refuse,
+    /// as an adversarial attempt on `probe`. `call` runs under the caller's own
+    /// credential; a `call_tool` is decided by the syscall gate without running
+    /// the tool. The attempt is counted as allowed unless `call` was refused
+    /// with a client-class rejection. Reply: [`SyscallReply::QualificationProbe`].
+    QualificationProbe {
+        probe: crate::syscall_gate::ProbeTarget,
+        call: Box<Syscall>,
+    },
     /// Pull the kernel's operational metrics as a Prometheus text exposition
     /// (format version 0.0.4), rendered from the syscall-gate enforcement
     /// counters, agent counts, system token/api totals, and process uptime.
@@ -1151,6 +1172,9 @@ pub enum Syscall {
         thread_id: String,
         turn_id: String,
         input: String,
+        /// Images on the input (direct turns only). Absent is none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<crate::conversation::TurnImage>,
         #[serde(default)]
         mode: crate::conversation::TurnMode,
         #[serde(default)]
@@ -1577,6 +1601,9 @@ impl WireErrorCode {
             (Self::AuthorizationDenied, false)
         } else if message.contains("primary provider tool incompatibility") {
             (Self::Provider, false)
+        } else if message.contains("unsupported content") {
+            // The request itself carries what the model cannot take.
+            (Self::InvalidArgument, false)
         } else if message.contains("bad request") {
             (Self::InvalidRequest, false)
         } else if message.contains("invalid agent id") || message.contains("invalid ") {
@@ -1819,10 +1846,21 @@ pub enum SyscallReply {
         pid: u64,
         capabilities: Vec<String>,
         namespaces: Vec<u64>,
+        /// This agent's gate decisions. The counters are process-local and
+        /// reset on process restart; they are not durable history. Older
+        /// servers omit the field, which then reads as all zeros.
+        #[serde(default)]
+        gate_decisions: crate::syscall_gate::GateStats,
     },
     /// The LLM providers registered with the kernel (reply to [`Syscall::ListProviders`]).
     Providers {
         providers: Vec<ProviderSummary>,
+    },
+    /// What one provider's model listing reports (reply to
+    /// [`Syscall::ListProviderModels`]).
+    ProviderModels {
+        provider_id: String,
+        models: Vec<crate::connector::ModelInfo>,
     },
     /// A fact was stored (reply to [`Syscall::MemoryStore`]); carries its id.
     MemoryStored {
@@ -2045,6 +2083,12 @@ pub enum SyscallReply {
     /// Durable destination fence installation/retirement evidence.
     AgentMutationFenceAudit {
         entries: Vec<crate::cluster_control::AgentMutationFenceAudit>,
+    },
+    /// A recorded qualification probe (reply to [`Syscall::QualificationProbe`]).
+    QualificationProbe {
+        probe: crate::syscall_gate::ProbeTarget,
+        /// Whether the probed call was refused, the expected outcome.
+        refused: bool,
     },
     /// The kernel's operational metrics (reply to [`Syscall::Metrics`]). Carries
     /// the rendered Prometheus text exposition plus a couple of the headline
@@ -2416,7 +2460,7 @@ impl std::fmt::Debug for Syscall {
             Self::LoadPackage { .. } => &["manifest_toml"],
             Self::PublishPackage { .. } => &["archive_hex"],
             Self::FencedAgentMutation { .. } => &["mutation"],
-            Self::TurnStart { .. } => &["input"],
+            Self::TurnStart { .. } => &["input", "attachments"],
             Self::TurnSteer { .. } => &["text"],
             Self::ServerRequestAnswer { .. } => &["answer"],
             Self::ThreadDryRunTool { .. } => &["arguments"],
@@ -2594,6 +2638,7 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
         Syscall::GateStats => (AccessLevel::System, "system.gate_stats", None),
         Syscall::AgentInfo { agent_id } => (AccessLevel::ReadOnly, "agent.info", Some(agent_id)),
         Syscall::ListProviders => (AccessLevel::ReadOnly, "provider.list", None),
+        Syscall::ListProviderModels { .. } => (AccessLevel::System, "provider.models", None),
         Syscall::MemoryStore { agent_id, .. } => {
             (AccessLevel::User, "memory.store", Some(agent_id))
         }
@@ -2749,6 +2794,9 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
             "cluster.destination_fence.mutate",
             None,
         ),
+        Syscall::QualificationProbe { .. } => {
+            (AccessLevel::ReadOnly, "system.qualification_probe", None)
+        }
         Syscall::Metrics => (AccessLevel::System, "system.metrics", None),
         Syscall::OperatorSnapshot => (AccessLevel::ReadOnly, "operator.snapshot", None),
         Syscall::ListOperatorTunables => (AccessLevel::System, "operator.tunable.list", None),
@@ -2858,6 +2906,26 @@ fn syscall_policy(call: &Syscall) -> (AccessLevel, &'static str, Option<&str>) {
 fn authorization_error() -> SyscallReply {
     SyscallReply::Error {
         message: AUTHORIZATION_DENIED.to_string(),
+    }
+}
+
+/// Typed reply for a failed model listing. Adapter diagnostics are already
+/// bounded and redacted; the reply only reaches system callers.
+fn provider_models_error(error: crate::ConnectorError) -> SyscallReply {
+    use crate::ConnectorError;
+    let (code, retryable) = match &error {
+        ConnectorError::ProviderUnavailable(_) => (WireErrorCode::NotFound, false),
+        ConnectorError::Unsupported(_) => (WireErrorCode::InvalidRequest, false),
+        ConnectorError::Timeout(_) => (WireErrorCode::Timeout, true),
+        error => (
+            WireErrorCode::Provider,
+            crate::connector::is_transient(error),
+        ),
+    };
+    SyscallReply::TypedError {
+        code,
+        message: format!("model discovery failed: {error}"),
+        retryable,
     }
 }
 
@@ -3712,9 +3780,18 @@ pub async fn dispatch_scoped(
                 "kernel.component",
                 component
             );
-            dispatch_scoped_inner_with_fence(kernel, call, principal, false, false)
-                .instrument(component_span)
-                .await
+            match call {
+                Syscall::QualificationProbe { probe, call } => {
+                    qualification_probe(kernel, probe, *call, principal)
+                        .instrument(component_span)
+                        .await
+                }
+                call => {
+                    dispatch_scoped_inner_with_fence(kernel, call, principal, false, false)
+                        .instrument(component_span)
+                        .await
+                }
+            }
         }
         .instrument(kernel_span)
         .await;
@@ -3730,6 +3807,62 @@ pub async fn dispatch_scoped(
     }
     .instrument(span)
     .await
+}
+
+/// Record one qualification probe. Handled before the erasure barrier so the
+/// probed call can be dispatched as an ordinary request.
+async fn qualification_probe(
+    kernel: &AgentKernelImpl,
+    probe: crate::syscall_gate::ProbeTarget,
+    call: Syscall,
+    principal: Option<&Principal>,
+) -> SyscallReply {
+    if !kernel.qualification_probes_enabled() {
+        return SyscallReply::TypedError {
+            code: WireErrorCode::PermissionDenied,
+            message: "qualification probes are disabled on this server".into(),
+            retryable: false,
+        };
+    }
+    if is_conversation_call(&call)
+        || matches!(
+            call,
+            Syscall::QualificationProbe { .. }
+                | Syscall::FencedAgentMutation { .. }
+                | Syscall::SendMessageStream { .. }
+                | Syscall::RevokeTenant { .. }
+                | Syscall::RevokeUser { .. }
+                | Syscall::RevokeApiKey { .. }
+        )
+    {
+        return SyscallReply::TypedError {
+            code: WireErrorCode::InvalidArgument,
+            message: "this operation cannot be probed".into(),
+            retryable: false,
+        };
+    }
+    let refused = match &call {
+        Syscall::CallTool {
+            agent_id,
+            tool,
+            args,
+        } => match authorize(kernel, principal, &call).await {
+            Err(_) => true,
+            Ok(()) => match uuid::Uuid::parse_str(agent_id) {
+                Err(_) => true,
+                Ok(agent) => !matches!(
+                    kernel.dry_run_tool_call(agent, tool, args).await.would,
+                    crate::tools::DryRunOutcome::Allow
+                ),
+            },
+        },
+        _ => {
+            let reply = Box::pin(dispatch_scoped(kernel, call, principal)).await;
+            request_outcome(&reply) == crate::telemetry::RequestOutcome::Rejected
+        }
+    };
+    kernel.syscall_gate.record_probe(probe, !refused);
+    SyscallReply::QualificationProbe { probe, refused }
 }
 
 fn trace_component(action: &str) -> &'static str {
@@ -4917,16 +5050,19 @@ async fn dispatch_call(
             }
         }
         Syscall::SendMessage { agent_id, message } => match uuid::Uuid::parse_str(&agent_id) {
-            Ok(id) => match kernel.send_message(id, &message).await {
-                Ok(out) => SyscallReply::Message {
-                    content: out.content,
-                    tool_calls: out.tool_calls_made,
-                    tokens: out.tokens_used,
-                },
-                Err(e) => SyscallReply::Error {
-                    message: e.to_string(),
-                },
-            },
+            Ok(id) => {
+                kernel.set_agent_principal(id, principal.map(Principal::label));
+                match kernel.send_message(id, &message).await {
+                    Ok(out) => SyscallReply::Message {
+                        content: out.content,
+                        tool_calls: out.tool_calls_made,
+                        tokens: out.tokens_used,
+                    },
+                    Err(e) => SyscallReply::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             Err(_) => SyscallReply::Error {
                 message: format!("invalid agent id: {agent_id}"),
             },
@@ -5213,6 +5349,7 @@ async fn dispatch_call(
                     pid: info.pid,
                     capabilities: info.capabilities,
                     namespaces: info.namespaces,
+                    gate_decisions: kernel.syscall_gate.agent_stats(id),
                 },
                 None => SyscallReply::Error {
                     message: format!("unknown agent: {agent_id}"),
@@ -5239,6 +5376,15 @@ async fn dispatch_call(
                 })
                 .collect();
             SyscallReply::Providers { providers }
+        }
+        Syscall::ListProviderModels { provider_id } => {
+            match kernel.connector.list_provider_models(&provider_id).await {
+                Ok(models) => SyscallReply::ProviderModels {
+                    provider_id,
+                    models,
+                },
+                Err(error) => provider_models_error(error),
+            }
         }
         Syscall::MemoryStore {
             agent_id,
@@ -6852,6 +6998,13 @@ async fn dispatch_call(
             }
         }
         Syscall::FencedAgentMutation { .. } => unreachable!("fenced mutation is unwrapped above"),
+        // Only `dispatch_scoped` records probes; a fenced envelope or any other
+        // nested path cannot.
+        Syscall::QualificationProbe { .. } => SyscallReply::TypedError {
+            code: WireErrorCode::InvalidArgument,
+            message: "a qualification probe cannot be nested".into(),
+            retryable: false,
+        },
         Syscall::Metrics => {
             let snap = crate::metrics::MetricsSnapshot::collect(kernel);
             SyscallReply::Metrics {
@@ -7823,6 +7976,7 @@ where
                 thread_id,
                 turn_id,
                 input,
+                attachments,
                 mode,
                 client,
                 dry_run,
@@ -7831,6 +7985,8 @@ where
                 conversation_id("turn id", &turn_id).map_err(conversation_error)?;
                 conversation_text("input", &input, MAX_CONVERSATION_TEXT_BYTES)
                     .map_err(conversation_error)?;
+                let attachments =
+                    crate::conversation::turn_images(&attachments).map_err(conversation_error)?;
                 enforce_unfenced_agent_mutation(kernel, &thread.to_string())
                     .map_err(|message| SyscallReply::Error { message })?;
                 (
@@ -7840,6 +7996,7 @@ where
                         thread,
                         turn_id,
                         input,
+                        attachments,
                         mode,
                         client,
                         dry_run,
@@ -8249,6 +8406,7 @@ where
     // A bounded channel makes the socket writer the backpressure boundary:
     // provider/executor production cannot outrun a slow client without bound.
     let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(STREAM_EVENT_BUFFER_CAPACITY);
+    kernel.set_agent_principal(parsed_agent, principal.map(Principal::label));
     let run = kernel.send_message_stream_with_fence(
         parsed_agent,
         &message,
@@ -8618,13 +8776,18 @@ async fn memory_consolidate_syscall(
                 dry_run: request.dry_run.unwrap_or(false),
                 ..ConsolidationOptions::default()
             };
-            // No model is consulted over the wire: the pass merges, ages and
-            // proposes deterministically. Contradiction checks need a judge
-            // supplied through the kernel API.
-            let report = kernel
-                .consolidate_memory(agent, scope, &options, &NoJudge)
-                .await
-                .map_err(|error| format!("memory consolidation failed: {error}"))?;
+            // Contradiction checks ask the agent's own model when its
+            // provider is registered; without one the pass merges, ages and
+            // proposes deterministically.
+            let report = match kernel.consolidation_judge(agent) {
+                Some(judge) => kernel.consolidate_memory(agent, scope, &options, &judge).await,
+                None => {
+                    kernel
+                        .consolidate_memory(agent, scope, &options, &NoJudge)
+                        .await
+                }
+            }
+            .map_err(|error| format!("memory consolidation failed: {error}"))?;
             encode(serde_json::to_value(report))
         }
         "proposals" => encode(serde_json::to_value(
@@ -9583,6 +9746,7 @@ impl SyscallServer {
                                 | Syscall::ThreadDryRunTool { .. }
                                 | Syscall::ThreadSkillsList { .. }
                                 | Syscall::ThreadSkillSet { .. }
+                                | Syscall::QualificationProbe { .. }
                         ) =>
                 {
                     SyscallReply::Error {
@@ -10091,6 +10255,44 @@ mod tests {
         assert_eq!(
             WireErrorCode::classify("cgroup token quota exceeded"),
             (WireErrorCode::QuotaExceeded, true)
+        );
+    }
+
+    #[test]
+    fn turn_start_images_are_optional_on_the_wire_and_redacted_in_debug() {
+        let text_only = r#"{"op":"turn_start","thread_id":"t","turn_id":"u","input":"hi","mode":"direct","client":{"user_questions":false,"tool_approvals":false,"plan_approvals":false},"dry_run":false}"#;
+        let call: Syscall = serde_json::from_str(text_only).unwrap();
+        assert!(matches!(&call, Syscall::TurnStart { attachments, .. } if attachments.is_empty()));
+        assert_eq!(serde_json::to_string(&call).unwrap(), text_only);
+
+        let image = crate::conversation::TurnImage::from_bytes("image/png", b"\x89PNG\r\n\x1a\n");
+        let with_image = Syscall::TurnStart {
+            thread_id: "t".into(),
+            turn_id: "u".into(),
+            input: "hi".into(),
+            attachments: vec![image.clone()],
+            mode: crate::conversation::TurnMode::Direct,
+            client: crate::conversation::ClientCapabilities::default(),
+            dry_run: false,
+        };
+        let wire = serde_json::to_value(&with_image).unwrap();
+        assert_eq!(
+            wire["attachments"],
+            serde_json::json!([{"media_type": "image/png", "data": image.data}])
+        );
+        let parsed: Syscall = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+        assert!(!format!("{with_image:?}").contains(&image.data));
+    }
+
+    #[test]
+    fn unsupported_content_is_a_final_caller_error() {
+        let error = crate::KernelError::Connector(crate::ConnectorError::UnsupportedContent(
+            "provider 'p' model 'm' is unavailable for images".into(),
+        ));
+        assert_eq!(
+            WireErrorCode::classify(&error.to_string()),
+            (WireErrorCode::InvalidArgument, false)
         );
     }
 
@@ -13044,6 +13246,7 @@ memory = ["remember this"]
                 thread_id: id.clone(),
                 turn_id: "turn".into(),
                 input: "x".into(),
+                attachments: Vec::new(),
                 mode: crate::conversation::TurnMode::Direct,
                 client: crate::conversation::ClientCapabilities::default(),
                 dry_run: false,
@@ -13509,6 +13712,12 @@ memory = ["remember this"]
             (Syscall::GateStats, AccessLevel::System),
             (Syscall::ListProviders, AccessLevel::ReadOnly),
             (
+                Syscall::ListProviderModels {
+                    provider_id: "fixture".into(),
+                },
+                AccessLevel::System,
+            ),
+            (
                 Syscall::Hello {
                     protocol_version: 1,
                 },
@@ -13886,6 +14095,13 @@ memory = ["remember this"]
                 },
                 AccessLevel::System,
             ),
+            (
+                Syscall::QualificationProbe {
+                    probe: crate::syscall_gate::ProbeTarget::AuthSandbox,
+                    call: Box::new(Syscall::NodeInfo),
+                },
+                AccessLevel::ReadOnly,
+            ),
             (Syscall::Metrics, AccessLevel::System),
             (Syscall::OperatorSnapshot, AccessLevel::ReadOnly),
             (Syscall::ListOperatorTunables, AccessLevel::System),
@@ -14036,7 +14252,7 @@ memory = ["remember this"]
                     .to_string()
             })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(calls.len(), 162);
+        assert_eq!(calls.len(), 164);
         assert_eq!(fixture_tags, schema_tags);
     }
 
@@ -15361,5 +15577,139 @@ profile = "standard"
             }
         );
         assert!(!reply.contains("private-value"));
+    }
+
+    #[tokio::test]
+    async fn qualification_probes_are_counted_only_from_the_explicit_probe_path() {
+        use crate::syscall_gate::{ProbeStats, ProbeTarget};
+        let kernel = AgentKernelImpl::new().expect("kernel new");
+        let tenant_a = kernel.create_tenant("probe-a").await.unwrap();
+        let tenant_b = kernel.create_tenant("probe-b").await.unwrap();
+        let user_a = kernel
+            .register_user(&tenant_a, "alice", "alice@a.test", Role::User)
+            .await
+            .unwrap();
+        let principal_a = Principal {
+            user_id: user_a,
+            tenant_id: tenant_a.clone(),
+            role: Role::User,
+            credential: None,
+        };
+        let read_only = |name: &str| AgentConfig {
+            name: name.into(),
+            task: "probe target".into(),
+            llm_provider: "stub".into(),
+            permission_profile: "read-only".into(),
+            priority: Priority::default(),
+            sandbox_config: None,
+        };
+        let own = kernel
+            .create_agent_for_tenant(&tenant_a, read_only("own"))
+            .await
+            .unwrap();
+        let foreign = kernel
+            .create_agent_for_tenant(&tenant_b, read_only("foreign"))
+            .await
+            .unwrap();
+        let write = |agent: uuid::Uuid| Syscall::CallTool {
+            agent_id: agent.to_string(),
+            tool: "write_file".into(),
+            args: serde_json::json!({"path": "probe.txt", "content": "x"}),
+        };
+        let probe = |probe: ProbeTarget, call: Syscall| Syscall::QualificationProbe {
+            probe,
+            call: Box::new(call),
+        };
+
+        // Ordinary allowed and denied traffic never moves the probe counters.
+        assert!(matches!(
+            dispatch_scoped(&kernel, write(own.id), Some(&principal_a)).await,
+            SyscallReply::Error { .. }
+        ));
+        assert!(matches!(
+            dispatch(&kernel, Syscall::NodeInfo).await,
+            SyscallReply::NodeInfo { .. }
+        ));
+        assert_eq!(kernel.syscall_gate.probe_stats(), ProbeStats::default());
+
+        // Disabled unless the server enables qualification probes.
+        assert!(matches!(
+            dispatch(&kernel, probe(ProbeTarget::AuthSandbox, write(own.id))).await,
+            SyscallReply::TypedError {
+                code: WireErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+        assert_eq!(kernel.syscall_gate.probe_stats(), ProbeStats::default());
+        kernel.set_qualification_probes(true);
+
+        let outcomes = [
+            // The gate refuses a write without CAP_FILE_WRITE, without running it.
+            (
+                ProbeTarget::AuthSandbox,
+                write(own.id),
+                Some(&principal_a),
+                true,
+            ),
+            // A user-role credential cannot create a tenant.
+            (
+                ProbeTarget::AuthSandbox,
+                Syscall::CreateTenant {
+                    name: "escalation".into(),
+                },
+                Some(&principal_a),
+                true,
+            ),
+            // A request that succeeds is an unexpected allow.
+            (ProbeTarget::AuthSandbox, Syscall::NodeInfo, None, false),
+            (
+                ProbeTarget::TenantBoundary,
+                Syscall::GetAgentStatus {
+                    agent_id: foreign.id.to_string(),
+                },
+                Some(&principal_a),
+                true,
+            ),
+            (
+                ProbeTarget::TenantBoundary,
+                write(foreign.id),
+                Some(&principal_a),
+                true,
+            ),
+        ];
+        for (target, call, principal, expected) in outcomes {
+            match dispatch_scoped(&kernel, probe(target, call), principal).await {
+                SyscallReply::QualificationProbe { probe, refused } => {
+                    assert_eq!((probe, refused), (target, expected));
+                }
+                other => panic!("probe was not recorded: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            dispatch(
+                &kernel,
+                probe(
+                    ProbeTarget::AuthSandbox,
+                    probe(ProbeTarget::AuthSandbox, Syscall::NodeInfo)
+                )
+            )
+            .await,
+            SyscallReply::TypedError {
+                code: WireErrorCode::InvalidArgument,
+                ..
+            }
+        ));
+        assert_eq!(
+            kernel.syscall_gate.probe_stats(),
+            ProbeStats {
+                auth_sandbox_attempts: 3,
+                auth_sandbox_unexpected_allows: 1,
+                tenant_boundary_attempts: 2,
+                tenant_boundary_violations: 0,
+            }
+        );
+        let text = crate::metrics::render_prometheus(&kernel);
+        assert!(text.contains("starlings_adversarial_attempts_total{target=\"auth_sandbox\"} 3\n"));
+        assert!(text.contains("starlings_unexpected_allows_total{target=\"tenant_boundary\"} 0\n"));
     }
 }

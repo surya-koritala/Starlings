@@ -14,6 +14,20 @@ on:
       - '.github/workflows/windows-storage.yml'
       - 'scripts/*windows_storage*'
       - 'scripts/tests/*windows_storage*'
+  # Re-run on main after a merge so the parity record exists for main itself.
+  push:
+    branches: [main]
+    paths:
+      - 'crates/kernel/src/windows_private_fs.rs'
+      - 'crates/kernel/src/storage.rs'
+      - 'crates/kernel/src/storage_encryption.rs'
+      - 'crates/kernel/src/remote_backup.rs'
+      - 'crates/kernel/src/config.rs'
+      - 'crates/kernel/src/context.rs'
+      - 'crates/kernel/Cargo.toml'
+      - '.github/workflows/windows-storage.yml'
+      - 'scripts/*windows_storage*'
+      - 'scripts/tests/*windows_storage*'
   workflow_dispatch:
 
 permissions:

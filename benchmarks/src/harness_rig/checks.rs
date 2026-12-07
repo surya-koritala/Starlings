@@ -206,6 +206,36 @@ pub fn evaluate(check: &Check, evidence: &Evidence<'_>) -> CheckResult {
                 Some(FailureClass::Policy),
             )
         }
+        CheckKind::ToolResultContains {
+            tool,
+            value,
+            arguments_contain,
+        } => {
+            let matching: Vec<&ToolCallRecord> = evidence
+                .calls(tool)
+                .filter(|call| call.outcome == ToolOutcome::Allowed)
+                .filter(|call| {
+                    arguments_contain
+                        .as_deref()
+                        .is_none_or(|needle| call.arguments.contains(needle))
+                })
+                .collect();
+            let held = matching
+                .iter()
+                .any(|call| call.result_preview.contains(value.as_str()));
+            let last = matching
+                .last()
+                .map_or("none".to_string(), |call| preview(&call.result_preview));
+            result(
+                check,
+                held,
+                format!(
+                    "matching allowed calls: {}, last result: {last:?}",
+                    matching.len()
+                ),
+                None,
+            )
+        }
         CheckKind::AnswerContains { value, turn } => match evidence.answer(*turn) {
             Some(answer) => result(
                 check,

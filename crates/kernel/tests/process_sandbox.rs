@@ -530,6 +530,7 @@ async fn timeout_kills_the_command_and_its_children() {
     let error = execute(LaunchSpec {
         bwrap: &bwrap,
         workspace: &workspace,
+        working_dir: None,
         program: "sh",
         arguments: &arguments,
         limits: ProcessLimits {
@@ -580,6 +581,7 @@ async fn output_cap_holds() {
         let error = execute(LaunchSpec {
             bwrap: &bwrap,
             workspace: &workspace,
+            working_dir: None,
             program,
             arguments: &arguments,
             limits: limits.clone(),
@@ -602,6 +604,7 @@ async fn output_cap_holds() {
     let exact = execute(LaunchSpec {
         bwrap: &bwrap,
         workspace: &workspace,
+        working_dir: None,
         program: "sh",
         arguments: &[
             "-c".to_string(),
@@ -627,6 +630,7 @@ async fn memory_and_file_size_limits_apply() {
     let result = execute(LaunchSpec {
         bwrap: &bwrap,
         workspace: &workspace,
+        working_dir: None,
         program: "sh",
         arguments: &[
             "-c".to_string(),
@@ -694,10 +698,19 @@ async fn run_command_tool(
     agent: uuid::Uuid,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    call_tool(kernel, agent, "run_command", arguments).await
+}
+
+async fn call_tool(
+    kernel: &kernel::AgentKernelImpl,
+    agent: uuid::Uuid,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
     use kernel::resources::ResourceBroker;
     let (prepared, _guard) = kernel
         .tool_registry
-        .authorize_and_acquire_call(&kernel.syscall_gate, agent, "run_command", arguments)
+        .authorize_and_acquire_call(&kernel.syscall_gate, agent, tool, arguments)
         .await
         .map_err(|error| error.to_string())?;
     kernel
@@ -866,4 +879,163 @@ async fn escalation_needs_an_exact_single_use_approval() {
         .await
         .unwrap_err();
     assert!(denied.contains("denied"), "{denied}");
+}
+
+async fn approved_command(
+    kernel: &kernel::AgentKernelImpl,
+    agent: uuid::Uuid,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    kernel
+        .approve_tool_call(
+            agent,
+            "run_command",
+            arguments,
+            kernel::tools::ApprovalPolicy::User,
+        )
+        .unwrap();
+    run_command_tool(kernel, agent, arguments).await
+}
+
+async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #470: `run_command { background: true }` returns a job id at once; the
+/// job is listed with the end of its output, stopped with everything it
+/// started by `process_kill`, and stopped as well when its agent ends.
+#[tokio::test]
+async fn background_commands_are_listed_stopped_and_end_with_their_agent() {
+    let test = "background_commands_are_listed_stopped_and_end_with_their_agent";
+    let Some(_) = backend(test) else {
+        return;
+    };
+    let scratch = Scratch::new();
+    let workspace = scratch.dir("ws");
+    let kernel = kernel::AgentKernelImpl::new().unwrap();
+    let agent = kernel
+        .create_agent_full(agent_config(&workspace))
+        .await
+        .unwrap()
+        .id;
+    let marker = format!("4711.{}", std::process::id());
+    let background = |script: String| serde_json::json!({"command": "sh", "args": ["-c", script], "background": true});
+
+    let started = approved_command(
+        &kernel,
+        agent,
+        &background(format!("echo started; sleep {marker} & sleep {marker}")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["background"], true, "{started}");
+    assert_eq!(started["sandbox"]["backend"], "bubblewrap");
+    let id = started["process_id"].as_str().unwrap().to_string();
+    until("the job is running", || stray_processes(&marker) >= 2).await;
+
+    // Listing needs no approval and shows the job with its output.
+    let mut listed = serde_json::Value::Null;
+    for _ in 0..100 {
+        listed = call_tool(&kernel, agent, "process_list", &serde_json::json!({}))
+            .await
+            .unwrap();
+        if listed["processes"][0]["stdout"] == "started\n" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        listed["processes"][0]["process_id"],
+        id.as_str(),
+        "{listed}"
+    );
+    assert_eq!(listed["processes"][0]["status"], "running", "{listed}");
+    assert_eq!(listed["processes"][0]["stdout"], "started\n", "{listed}");
+
+    let stopped = call_tool(
+        &kernel,
+        agent,
+        "process_kill",
+        &serde_json::json!({"process_id": id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["status"], "killed", "{stopped}");
+    until("the job and its children are gone", || {
+        stray_processes(&marker) == 0
+    })
+    .await;
+    let unknown = call_tool(
+        &kernel,
+        agent,
+        "process_kill",
+        &serde_json::json!({"process_id": "p99"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(unknown.contains("no background process"), "{unknown}");
+
+    // A job still running when its agent ends is stopped with it.
+    approved_command(&kernel, agent, &background(format!("sleep {marker}")))
+        .await
+        .unwrap();
+    until("the second job is running", || {
+        stray_processes(&marker) >= 1
+    })
+    .await;
+    kernel.kill_agent(agent).await.unwrap();
+    until("the agent's job is gone", || stray_processes(&marker) == 0).await;
+}
+
+/// #470: `cwd` starts a command in a workspace subdirectory; anything that
+/// is not a directory inside the workspace is refused before it runs.
+#[tokio::test]
+async fn commands_run_in_a_working_directory_inside_the_workspace() {
+    let test = "commands_run_in_a_working_directory_inside_the_workspace";
+    let Some(_) = backend(test) else {
+        return;
+    };
+    if !have(test, "pwd") {
+        return;
+    }
+    let scratch = Scratch::new();
+    let workspace = scratch.dir("ws");
+    std::fs::create_dir_all(workspace.join("sub/inner")).unwrap();
+    std::fs::write(workspace.join("note.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("/etc", workspace.join("escape")).unwrap();
+    std::os::unix::fs::symlink("sub/inner", workspace.join("inside")).unwrap();
+    let kernel = kernel::AgentKernelImpl::new().unwrap();
+    let agent = kernel
+        .create_agent_full(agent_config(&workspace))
+        .await
+        .unwrap()
+        .id;
+    let pwd = |cwd: &str| serde_json::json!({"command": "pwd", "cwd": cwd});
+
+    for (cwd, expected) in [
+        ("sub/inner", "/workspace/sub/inner\n"),
+        ("./sub", "/workspace/sub\n"),
+        ("inside", "/workspace/sub/inner\n"),
+        (".", "/workspace\n"),
+    ] {
+        let result = approved_command(&kernel, agent, &pwd(cwd)).await.unwrap();
+        assert_eq!(stdout(&result), expected, "{cwd}: {result}");
+    }
+    for cwd in [
+        "../ws",
+        "/etc",
+        "sub/../..",
+        "missing",
+        "note.txt",
+        "escape",
+    ] {
+        let refused = approved_command(&kernel, agent, &pwd(cwd))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("cwd"), "{cwd}: {refused}");
+    }
 }

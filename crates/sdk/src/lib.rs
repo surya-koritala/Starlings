@@ -79,7 +79,7 @@ pub use kernel::context::{ContextPressureStats, DeletionReceipt};
 pub use kernel::conversation::{
     describe_wait, describe_wait_now, ApprovalOrigin, ClientCapabilities, ServerRequest,
     ServerRequestAnswer, ServerRequestBody, StopReason, ThreadFile, ThreadInfo, ThreadSkill,
-    TimeoutPolicy, TurnItem, TurnMode, TurnState, TurnStatus, TurnUsage,
+    TimeoutPolicy, TurnImage, TurnItem, TurnMode, TurnState, TurnStatus, TurnUsage,
 };
 /// Installs the process-default rustls crypto provider (`ring`); call it
 /// first in a binary's `main`.
@@ -503,8 +503,9 @@ pub struct LifecycleResult {
     pub resumed_tokens: Option<u32>,
 }
 
-/// Snapshot of the syscall gate's enforcement counters.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+/// Snapshot of the syscall gate's enforcement counters. Process-local: the
+/// server resets them when it restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GateStats {
     pub allowed: u64,
     pub denied_capability: u64,
@@ -516,12 +517,31 @@ pub struct GateStats {
     pub audited: u64,
 }
 
-/// One agent's gate-enforced process identity and granted namespaces.
+impl From<kernel::syscall_gate::GateStats> for GateStats {
+    fn from(stats: kernel::syscall_gate::GateStats) -> Self {
+        Self {
+            allowed: stats.allowed,
+            denied_capability: stats.denied_capability,
+            denied_mac: stats.denied_mac,
+            denied_approval: stats.denied_approval,
+            denied_cgroup: stats.denied_cgroup,
+            denied_namespace: stats.denied_namespace,
+            denied_unknown: stats.denied_unknown,
+            audited: stats.audited,
+        }
+    }
+}
+
+/// One agent's gate-enforced process identity, granted namespaces and gate
+/// decisions.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgentEnforcementInfo {
     pub pid: u64,
     pub capabilities: Vec<String>,
     pub namespaces: Vec<u64>,
+    /// Process-local; reset when the server restarts. Zero from servers that
+    /// predate the field.
+    pub gate_decisions: GateStats,
 }
 
 /// A kernel node's load/health snapshot (reply to `node_info`).
@@ -1987,13 +2007,25 @@ impl KernelClient {
                 pid,
                 capabilities,
                 namespaces,
+                gate_decisions,
             } => Ok(AgentEnforcementInfo {
                 pid,
                 capabilities,
                 namespaces,
+                gate_decisions: gate_decisions.into(),
             }),
             other => Err(unexpected("AgentInfo", &other)),
         }
+    }
+
+    /// One agent's gate decisions. Needs only read access to an agent the
+    /// caller owns. The counters are process-local and reset when the
+    /// server restarts.
+    pub async fn agent_gate_stats(
+        &mut self,
+        agent_id: impl Into<String>,
+    ) -> Result<GateStats, SdkError> {
+        Ok(self.agent_info(agent_id).await?.gate_decisions)
     }
 
     /// Negotiate the wire protocol with the server.
@@ -3164,6 +3196,24 @@ impl KernelClient {
         match self.call(Syscall::ListProviders).await? {
             SyscallReply::Providers { providers } => Ok(providers),
             other => Err(unexpected("Providers", &other)),
+        }
+    }
+
+    /// The models one registered provider lists through its model-discovery
+    /// endpoint. Needs a system connection: the lookup spends the provider's
+    /// credential. A provider without discovery fails with a typed error.
+    pub async fn list_provider_models(
+        &mut self,
+        provider_id: impl Into<String>,
+    ) -> Result<Vec<kernel::connector::ModelInfo>, SdkError> {
+        match self
+            .call(Syscall::ListProviderModels {
+                provider_id: provider_id.into(),
+            })
+            .await?
+        {
+            SyscallReply::ProviderModels { models, .. } => Ok(models),
+            other => Err(unexpected("ProviderModels", &other)),
         }
     }
 
@@ -4423,6 +4473,7 @@ fn safe_to_replay_after_reconnect(call: &Syscall) -> bool {
             | Syscall::GateStats
             | Syscall::AgentInfo { .. }
             | Syscall::ListProviders
+            | Syscall::ListProviderModels { .. }
             | Syscall::MemoryQuery { .. }
             | Syscall::StorageGet { .. }
             | Syscall::StorageList { .. }

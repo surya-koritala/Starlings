@@ -60,16 +60,21 @@ test('primary navigation exposes current state and no fabricated activity', () =
   assert.doesNotMatch(status, /simulated|time:\s*['"]now['"]|Activity Feed/i);
 });
 
-test('stream cancellation and checkpoint deletion retain explicit target contracts', () => {
+test('turns, server requests and checkpoint deletion retain explicit target contracts', () => {
   const chat = source('ChatPanel.svelte');
   const detail = source('AgentDetail.svelte');
 
   assert.match(chat, /new Channel\(\)/);
-  assert.match(chat, /invoke\('stream_message'/);
-  assert.match(chat, /invoke\('cancel_message'/);
-  assert.match(chat, /requestId: target\.requestId/);
-  assert.match(chat, /agentId: target\.agentId/);
-  assert.match(chat, /Cancel turn/);
+  assert.match(chat, /invoke\('start_turn', \{ agentId: threadId, turnId, input: text, mode, onItem \}\)/);
+  assert.match(chat, /invoke\('interrupt_turn', \{ threadId: target\.threadId, turnId: target\.turnId \}\)/);
+  assert.match(chat, /invoke\('steer_turn', \{ threadId: target\.threadId, turnId: target\.turnId, text \}\)/);
+  assert.match(chat, /invoke\('answer_server_request'/);
+  assert.match(chat, /requestId: request\.request_id/);
+  assert.match(chat, /answer: answerFor\(request, choice, text\)/);
+  assert.match(chat, /invoke\('list_thread_files'/);
+  assert.match(chat, /invoke\('read_thread_file'/);
+  assert.match(chat, /Interrupt turn/);
+  assert.match(chat, /for="turn-mode"/);
 
   assert.match(detail, /invoke\('list_checkpoints'/);
   assert.match(detail, /invoke\('resume_checkpoint'/);

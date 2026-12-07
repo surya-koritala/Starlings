@@ -1092,6 +1092,9 @@ pub fn summarize_receipt(receipt: &RunReceipt) -> String {
         receipt.agent.permission_profile,
         receipt.tenant_id.as_deref().unwrap_or("-"),
     );
+    if let Some(principal) = &receipt.principal {
+        let _ = writeln!(out, "for       {principal}");
+    }
     if let Some(parent) = &receipt.agent.parent_agent_id {
         let _ = writeln!(
             out,
@@ -1142,6 +1145,12 @@ pub fn summarize_receipt(receipt: &RunReceipt) -> String {
                 .map(|reason| format!(" — {reason}"))
                 .unwrap_or_default(),
         );
+    }
+    if !receipt.files_changed.is_empty() {
+        let _ = writeln!(out, "files     {} changed", receipt.files_changed.len());
+        for file in &receipt.files_changed {
+            let _ = writeln!(out, "  {}", file.path);
+        }
     }
     let _ = writeln!(
         out,
@@ -1556,6 +1565,7 @@ pub(crate) struct TurnAudit<'a> {
     receipt_id: String,
     request_id: String,
     tenant_id: Option<String>,
+    principal: Option<String>,
     agent: ReceiptAgent,
     parent_receipt_id: Option<String>,
     provider_id: String,
@@ -1726,7 +1736,7 @@ impl<'a> TurnAudit<'a> {
             receipt_id: self.receipt_id.clone(),
             request_id: self.request_id.clone(),
             tenant_id: self.tenant_id.clone(),
-            principal: None,
+            principal: self.principal.clone(),
             agent: self.agent.clone(),
             parent_receipt_id: self.parent_receipt_id.clone(),
             provider_id: output
@@ -1888,6 +1898,41 @@ impl crate::AgentKernelImpl {
         crate::resources::opaque_identity(&canonical_json(&material).unwrap_or_default())
     }
 
+    /// Record who the next runs of `agent_id` are made for: the
+    /// authenticated caller (`tenant/user`) a surface resolved, or `None` for
+    /// the trusted system caller. Each run's receipt names it as its
+    /// principal; sub-agents and verifiers inherit their spawner's.
+    pub fn set_agent_principal(&self, agent_id: AgentId, principal: Option<String>) {
+        match principal {
+            Some(principal) => {
+                self.agent_principals.insert(agent_id, principal);
+            }
+            None => {
+                self.agent_principals.remove(&agent_id);
+            }
+        }
+    }
+
+    /// The agent that spawned `agent_id` as a sub-agent or verifier.
+    pub fn spawn_parent(&self, agent_id: AgentId) -> Option<AgentId> {
+        self.spawn_parents
+            .get(&agent_id)
+            .map(|entry| *entry.value())
+    }
+
+    /// The principal of `agent_id`'s runs: its own, or the nearest
+    /// spawner's.
+    fn run_principal(&self, agent_id: AgentId) -> Option<String> {
+        let mut current = agent_id;
+        for _ in 0..16 {
+            if let Some(principal) = self.agent_principals.get(&current) {
+                return Some(principal.value().clone());
+            }
+            current = self.spawn_parent(current)?;
+        }
+        None
+    }
+
     /// Start auditing one turn. Never fails: missing identity fields are left
     /// empty rather than blocking the turn.
     pub(crate) async fn begin_turn_audit(
@@ -1906,11 +1951,14 @@ impl crate::AgentKernelImpl {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let config = self.agent_manager.get_agent_config(agent_id);
         let tenant_id = self.context_manager.agent_tenant(agent_id).ok().flatten();
+        // A clone's parent, or the agent that spawned this sub-agent or
+        // verifier.
         let parent_agent = self
             .context_manager
             .agent_clone_parent(agent_id)
             .ok()
-            .flatten();
+            .flatten()
+            .or_else(|| self.spawn_parent(agent_id));
         let parent_link = parent_agent
             .and_then(|parent| self.turn_audit.active.get(&parent).map(|link| link.clone()));
         let parent_receipt_id = match (&parent_link, parent_agent) {
@@ -1981,6 +2029,7 @@ impl crate::AgentKernelImpl {
             receipt_id,
             request_id,
             tenant_id,
+            principal: self.run_principal(agent_id),
             agent,
             parent_receipt_id,
             provider_id: provider_id.to_string(),
@@ -2052,6 +2101,56 @@ impl crate::AgentKernelImpl {
             .run_receipt_envelope(receipt_id)
             .map_err(|error| ReceiptError::Storage(error.to_string()))?
             .ok_or(ReceiptError::NotFound)
+    }
+
+    /// Index rows of the receipts that name `receipt_id` as their parent:
+    /// the runs of the sub-agents and verifiers spawned during it (or after
+    /// it, before the parent's next run), oldest first.
+    pub fn list_child_receipts(
+        &self,
+        receipt_id: &str,
+    ) -> Result<Vec<ReceiptListEntry>, ReceiptError> {
+        self.context_manager
+            .child_run_receipts(receipt_id)
+            .map_err(|error| ReceiptError::Storage(error.to_string()))
+    }
+
+    /// A readable account of one stored receipt, verified against this
+    /// installation's key, followed by its children's (sub-agents and
+    /// verifiers, three levels deep at most), each indented under its
+    /// parent. The surfaces print this; the signed JSON is
+    /// [`export_receipt`](Self::export_receipt).
+    pub fn receipt_summary(&self, receipt_id: &str) -> Result<String, ReceiptError> {
+        let key = self.receipt_public_key()?;
+        let mut out = String::new();
+        let mut pending = vec![(receipt_id.to_string(), 0usize)];
+        let mut shown = 0usize;
+        while let Some((id, depth)) = pending.pop() {
+            let verified = verify_receipt(&self.export_receipt(&id)?, std::slice::from_ref(&key))?;
+            let indent = "  ".repeat(depth);
+            if depth > 0 {
+                out.push_str(&format!("{indent}-- child run --\n"));
+            }
+            for line in summarize_receipt(&verified.receipt).lines() {
+                out.push_str(&format!("{indent}{line}\n"));
+            }
+            out.push_str(&format!("{indent}signature valid ({})\n", key.key_id()));
+            shown += 1;
+            if depth < 3 && shown < 64 {
+                for child in self.list_child_receipts(&id)?.into_iter().rev() {
+                    pending.push((child.receipt_id, depth + 1));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Id of the agent's most recent receipt, if it has one.
+    pub fn latest_receipt_id(&self, agent_id: AgentId) -> Result<Option<String>, ReceiptError> {
+        self.context_manager
+            .last_run_receipt_link(agent_id)
+            .map(|link| link.map(|link| link.receipt_id))
+            .map_err(|error| ReceiptError::Storage(error.to_string()))
     }
 
     /// The agent that owns a stored receipt.

@@ -889,6 +889,102 @@ async fn cloned_child_receipt_links_to_the_parent() {
     assert_eq!(parent_receipt.receipt.agent.parent_agent_id, None);
 }
 
+/// #480: in a multi-agent run the sub-agent's and the verifier's receipts
+/// link to the spawning agent's run, carry the principal the run was made
+/// for, and are listed as that run's children in the readable summary.
+#[tokio::test]
+async fn sub_agent_and_verifier_receipts_link_to_the_spawning_run() {
+    let kernel = AgentKernelImpl::new().unwrap();
+    let parent = kernel
+        .create_agent_full(agent_config("lead", "standard"))
+        .await
+        .unwrap()
+        .id;
+    kernel.set_agent_principal(parent, Some("acme/alice".into()));
+    install_script(&kernel, parent, vec![Ok(text("plan made"))]);
+    kernel.send_message(parent, "plan").await.unwrap();
+    let (_, lead) = only_receipt(&kernel, parent);
+    assert_eq!(lead.receipt.principal.as_deref(), Some("acme/alice"));
+    let lead_id = lead.receipt.receipt_id.clone();
+
+    let worker = kernel
+        .spawn_supervised_agent(
+            parent,
+            crate::supervisor::SubagentSpec {
+                name: "worker".into(),
+                task: "do the part".into(),
+                read_only: true,
+                drop_capabilities: Vec::new(),
+                private_workspace: false,
+            },
+        )
+        .await
+        .unwrap();
+    let verifier = kernel
+        .spawn_verifier_agent(
+            parent,
+            crate::supervisor::VerifierSpec {
+                name: "verifier".into(),
+                task: "check the part".into(),
+                llm_provider: None,
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(kernel.spawn_parent(worker), Some(parent));
+    assert_eq!(kernel.spawn_parent(verifier), Some(parent));
+    for (agent, reply) in [(worker, "part done"), (verifier, "part checked")] {
+        install_script(&kernel, agent, vec![Ok(text(reply))]);
+        kernel.send_message(agent, reply).await.unwrap();
+        let (bytes, child) = only_receipt(&kernel, agent);
+        assert_eq!(
+            child.receipt.agent.parent_agent_id.as_deref(),
+            Some(parent.to_string().as_str())
+        );
+        assert_eq!(
+            child.receipt.parent_receipt_id.as_deref(),
+            Some(lead_id.as_str())
+        );
+        // Inherited from the spawner.
+        assert_eq!(child.receipt.principal.as_deref(), Some("acme/alice"));
+        // The link is signed: editing it breaks verification.
+        let forged = edit_envelope(&bytes, |envelope| {
+            envelope["receipt"]["parent_receipt_id"] = Value::String("forged".into());
+        });
+        assert!(verify_receipt(&forged, &[kernel.receipt_public_key().unwrap()]).is_err());
+    }
+
+    let children = kernel.list_child_receipts(&lead_id).unwrap();
+    let owners: Vec<String> = children
+        .iter()
+        .map(|entry| entry.agent_id.clone())
+        .collect();
+    assert_eq!(owners, [worker.to_string(), verifier.to_string()]);
+
+    let summary = kernel.receipt_summary(&lead_id).unwrap();
+    assert!(
+        summary.starts_with(&format!("receipt   {lead_id}\n")),
+        "{summary}"
+    );
+    assert!(summary.contains("for       acme/alice"), "{summary}");
+    assert_eq!(summary.matches("  -- child run --").count(), 2, "{summary}");
+    assert!(summary.contains("  agent     worker ("), "{summary}");
+    assert!(summary.contains("  agent     verifier ("), "{summary}");
+    assert!(summary.contains(&format!("  parent    agent {parent} receipt {lead_id}")));
+    assert_eq!(summary.matches("signature valid").count(), 3, "{summary}");
+    assert!(matches!(
+        kernel.receipt_summary("no-such-receipt"),
+        Err(ReceiptError::NotFound)
+    ));
+
+    // A run made for the trusted system caller names no principal.
+    kernel.set_agent_principal(parent, None);
+    let bytes = one_turn(&kernel, parent, "again").await;
+    let verified = verify_receipt(&bytes, &[kernel.receipt_public_key().unwrap()]).unwrap();
+    assert_eq!(verified.receipt.principal, None);
+}
+
 #[tokio::test]
 async fn receipts_and_the_signing_key_survive_a_kernel_restart() {
     let dir = tempfile::tempdir().unwrap();

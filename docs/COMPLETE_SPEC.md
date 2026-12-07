@@ -1,5 +1,12 @@
 # Starlings — Complete Implementation Specification
 
+> **Historical document.** This is an early planning document, kept for the
+> record. It is not current and is not a product claim: Starlings is a
+> user-space agent runtime and control plane that borrows Linux's module
+> structure as an analogy, not an operating system or a Linux equivalent.
+> Current maturity is in [capabilities.toml](capabilities.toml) and remaining
+> work in [issue #105](https://github.com/surya-koritala/Starlings/issues/105).
+
 ## The Blueprint: Every Component Needed
 
 This is the exhaustive list of everything that needs to exist for Starlings to be a real operating system for AI agents, mapped 1:1 from Linux kernel concepts.

@@ -18,6 +18,8 @@ pub mod first_run;
 pub mod models;
 /// Terminal front end for the orchestrator (`--orchestrate`).
 pub mod orchestrate;
+/// `/peripheral`: the trusted local operator surface for peripheral grants.
+pub mod peripheral;
 pub mod policy;
 /// Provider registration shared by every first-party host surface.
 ///
@@ -117,7 +119,7 @@ pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
     )
     .with(
         Feature::Receipts,
-        Support::Unsupported("receipts are listed and verified with `starlingsctl receipts`; the REPL does not print them"),
+        Support::Partial("`/receipt [ID]` in the interactive REPL shows a turn's verified receipt with its sub-agents' and verifiers'; a headless run reports the receipt id with `--output json`; listing and offline verification are `starlingsctl receipt`"),
     )
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
     .with(
@@ -150,7 +152,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
     SurfaceCapabilities::new(
         "ACP",
         "starlings-cli",
-        "`starlings acp`, an Agent Client Protocol agent on stdio; covered by `crates/cli/tests/acp.rs` in process, not validated against a real ACP client",
+        "`starlings acp`, an Agent Client Protocol agent on stdio; covered by `crates/cli/tests/acp.rs` in process and by `scripts/acp_client_check.py` against acpx, a published ACP client",
     )
     .with(Feature::Streaming, Support::Supported)
     .with(Feature::Interrupt, Support::Supported)
@@ -167,19 +169,17 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
         Feature::PlanMode,
         Support::Partial("a plan can be allowed or rejected through a permission request; asking for changes cannot be expressed"),
     )
-    .with(
-        Feature::SubagentVisibility,
-        Support::Pending("sub-agent items are not mapped to session updates yet"),
-    )
+    .with(Feature::SubagentVisibility, Support::Supported)
     .with(
         Feature::MemoryCommands,
         Support::Unsupported("ACP has no memory operations; use `starlingsctl memory`"),
     )
-    .with(
-        Feature::Receipts,
-        Support::Unsupported("ACP has no receipt operations; use `starlingsctl receipts`"),
-    )
+    .with(Feature::Receipts, Support::Supported)
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
+    .with(
+        Feature::SessionApprovalRules,
+        Support::Partial("\"Allow for this session\" (`allow_always`) installs the rule the server suggests; the prefix cannot be edited and rules are not listed or revoked"),
+    )
     .with(Feature::Rewind, Support::Supported)
     .with(Feature::DryRun, Support::Supported)
     .with(

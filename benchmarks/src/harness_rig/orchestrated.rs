@@ -9,17 +9,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use adapters::vllm::VllmAdapter;
 use harness::port::InProcessKernel;
 use harness::state::{OrchestratorCommand, OrchestratorEvent, Outcome};
 use harness::verify::{IndependentVerifier, VerificationRun, Verifier, VerifyRequest};
 use harness::{HarnessConfig, Orchestrator};
 use kernel::context::SqliteContextManager;
-use kernel::{AgentConfig, AgentKernelImpl, IsolationLevel, Priority, SandboxConfig};
+use kernel::{AgentConfig, AgentKernelImpl, Priority};
 
 use super::report::{OrchestratorRecord, ToolCallRecord, ToolOutcome, TurnFailure};
 use super::runner::{
-    provider_id, redact, rig_budgets, substitute, ApiStyle, Observed, RunOptions, TranscriptEvent,
+    redact, register_endpoint, rig_budgets, substitute, task_sandbox, Observed, RunOptions,
+    TranscriptEvent,
 };
 use super::task::{OrchestratorSpec, Task};
 
@@ -109,7 +109,8 @@ fn snake(value: &impl serde::Serialize) -> String {
 }
 
 /// Read what the kernel's signed receipts say about `agents`: provider
-/// requests, tokens and tool calls with the gate's decision.
+/// requests, tokens and tool calls with the gate's decision. The gate
+/// counters are summed over the same agents.
 fn read_receipts(kernel: &AgentKernelImpl, agents: &[uuid::Uuid], observed: &mut Observed) {
     let Ok(key) = kernel.receipt_public_key() else {
         return;
@@ -141,6 +142,14 @@ fn read_receipts(kernel: &AgentKernelImpl, agents: &[uuid::Uuid], observed: &mut
                 .usage
                 .output_tokens
                 .saturating_add(narrow(receipt.usage.output_tokens));
+            observed.usage.cached_tokens = observed
+                .usage
+                .cached_tokens
+                .saturating_add(narrow(receipt.usage.cached_tokens));
+            observed.usage.cache_write_tokens = observed
+                .usage
+                .cache_write_tokens
+                .saturating_add(narrow(receipt.usage.cache_write_tokens));
             observed.usage.retries = observed
                 .usage
                 .retries
@@ -203,32 +212,16 @@ pub(super) async fn drive_orchestrated(
         "kernel boot"
     ));
     let runtime = kernel.start_runtime();
-    let adapter = match options.api_style {
-        ApiStyle::OpenAiChat => VllmAdapter::new(options.api_key.clone())
-            .with_id(provider_id(&options.base_url))
-            .with_base_url(options.base_url.trim_end_matches('/').to_string())
-            .with_model(options.model.clone()),
-    };
-    rig_try!(
-        kernel.register_provider(Arc::new(adapter)),
-        "register provider"
-    );
+    let provider = rig_try!(register_endpoint(&kernel, options), "register provider");
     let agent = rig_try!(
         kernel
             .create_agent_full(AgentConfig {
                 name: format!("rig-{}", task.id),
                 task: task.title.clone(),
-                llm_provider: provider_id(&options.base_url),
+                llm_provider: provider,
                 permission_profile: task.profile.clone(),
                 priority: Priority::default(),
-                sandbox_config: Some(SandboxConfig {
-                    workspace_dir: workspace.to_path_buf(),
-                    allowed_network_hosts: Some(Vec::new()),
-                    max_disk_usage_bytes: Some(100 * 1024 * 1024),
-                    max_memory_bytes: Some(256 * 1024 * 1024),
-                    isolation_level: IsolationLevel::Filesystem,
-                    container_image: None,
-                }),
+                sandbox_config: Some(task_sandbox(task, options, workspace)),
             })
             .await,
         "create agent"
@@ -393,7 +386,11 @@ pub(super) async fn drive_orchestrated(
     agents.dedup();
     record.agents = agents.len() as u32;
     read_receipts(&kernel, &agents, &mut observed);
-    observed.gate = kernel.syscall_gate.agent_stats(agent).into();
+    for id in &agents {
+        observed
+            .gate
+            .add(kernel.syscall_gate.agent_stats(*id).into());
+    }
     if let Ok(Some((_, messages))) = kernel.context_manager.latest_execution_history(agent) {
         observed.transcript.messages = messages
             .iter()

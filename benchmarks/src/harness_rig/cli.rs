@@ -3,14 +3,15 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::prices::load_price;
 use super::report::{compare, read_summary};
-use super::runner::{run_all, ApiStyle, RunOptions};
+use super::runner::{run_all, ApiStyle, Mode, RunOptions};
 use super::task::{default_tasks_dir, load_task_set};
 
 /// Usage text printed by `--help` and on argument errors.
 pub const USAGE: &str = "\
-harness-rig — run one fixed task set against any OpenAI-compatible endpoint
-through the real Starlings kernel.
+harness-rig — run one fixed task set against any OpenAI-compatible or
+Anthropic endpoint through the real Starlings kernel.
 
 USAGE:
   harness-rig run --base-url <url> --model <id> [options]
@@ -21,10 +22,19 @@ RUN OPTIONS:
   --base-url <url>         Endpoint base including the version prefix,
                            e.g. http://localhost:11434/v1
   --model <id>             Model id sent to the endpoint
-  --api-style <style>      openai-chat (default, the only style today)
+  --api-style <style>      openai-chat (default): POST <url>/chat/completions
+                           anthropic: the Messages API, POST <url>/messages
+                           (e.g. https://api.anthropic.com/v1); needs
+                           --api-key-env
   --api-key-env <NAME>     Environment variable that holds the API key.
                            The key is never taken from the command line and
                            never written to results.
+  --mode <mode>            direct (default): one agent turn per user turn
+                           orchestrate: every single-prompt task goes through
+                           the orchestrator (plans approved, scripted
+                           answers); multi-turn tasks are skipped
+  --prices <file>          TOML prices per model (USD per million tokens);
+                           adds the cost of each task to the results
   --label <name>           Label for the run (default: the model id)
   --tasks <dir>            Task directory (default: benchmarks/harness/tasks)
   --only <id,...>          Run only these task ids
@@ -134,6 +144,8 @@ fn parse_run(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
     let mut base_url = None;
     let mut model = None;
     let mut api_style = ApiStyle::OpenAiChat;
+    let mut mode = Mode::Direct;
+    let mut prices = None;
     let mut api_key_env = None;
     let mut label = None;
     let mut tasks = default_tasks_dir();
@@ -151,6 +163,8 @@ fn parse_run(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
             "--model" => model = Some(value(&mut iter, "--model")?.to_string()),
             "--api-style" => api_style = ApiStyle::parse(value(&mut iter, "--api-style")?)?,
             "--api-key-env" => api_key_env = Some(value(&mut iter, "--api-key-env")?.to_string()),
+            "--mode" => mode = Mode::parse(value(&mut iter, "--mode")?)?,
+            "--prices" => prices = Some(PathBuf::from(value(&mut iter, "--prices")?)),
             "--label" => label = Some(value(&mut iter, "--label")?.to_string()),
             "--tasks" => tasks = PathBuf::from(value(&mut iter, "--tasks")?),
             "--only" => {
@@ -210,6 +224,10 @@ fn parse_run(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         );
     }
     let model = model.ok_or("--model is required")?;
+    if api_style == ApiStyle::Anthropic && api_key_env.is_none() {
+        return Err("--api-style anthropic needs --api-key-env <NAME>".to_string());
+    }
+    let prices = prices.map(|path| load_price(&path, &model)).transpose()?;
     let api_key = match api_key_env {
         Some(name) => env(&name)
             .filter(|key| !key.is_empty())
@@ -232,6 +250,8 @@ fn parse_run(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
             base_url,
             model,
             api_style,
+            mode,
+            prices,
             api_key,
             label,
             max_steps,

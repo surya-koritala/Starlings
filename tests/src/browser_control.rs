@@ -1177,6 +1177,91 @@ async fn browser_closes_with_the_agent_and_when_idle() {
     assert!(error.contains("no page is open"), "{error}");
 }
 
+/// Whether `pid` is gone or a zombie.
+#[cfg(unix)]
+fn exited(pid: u32) -> bool {
+    let status = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let status = String::from_utf8_lossy(&status.stdout);
+    status.trim().is_empty() || status.trim_start().starts_with('Z')
+}
+
+/// A stand-in for a browser a crashed run left behind: a process whose
+/// command line names `profile` the way Chromium's does, with a child.
+/// Returns it and the child's pid.
+#[cfg(unix)]
+pub(crate) fn orphan_browser(profile: &std::path::Path) -> (std::process::Child, u32) {
+    std::fs::create_dir_all(profile).unwrap();
+    let pid_file = profile.join("child.pid");
+    let parent = std::process::Command::new("sh")
+        .args(["-c", "sleep 300 & echo $! > \"$1\"; wait", "chromium"])
+        .arg(&pid_file)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .spawn()
+        .unwrap();
+    let child = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    (parent, child)
+}
+
+/// A crash skips the orderly close; the next start of the same store kills
+/// the browsers its sessions left and removes their profiles, and leaves
+/// another store's browser alone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_reaps_only_this_stores_orphaned_browsers() {
+    let data = std::env::temp_dir().join(format!("starlings-orphans-{}", uuid::Uuid::new_v4()));
+    let database = data.join("starlings.db");
+    let root = AgentKernelImpl::with_db_path(&database)
+        .unwrap()
+        .browser()
+        .profile_root()
+        .to_path_buf();
+    let session = |root: &std::path::Path| {
+        root.join(uuid::Uuid::new_v4().to_string())
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("profile")
+    };
+    let orphan_profile = session(&root);
+    let (mut orphan, orphan_child) = orphan_browser(&orphan_profile);
+    let foreign_root = root.with_file_name(format!("other-store-{}", uuid::Uuid::new_v4()));
+    let (mut foreign, foreign_child) = orphan_browser(&session(&foreign_root));
+
+    let restarted = AgentKernelImpl::with_db_path(&database).unwrap();
+    assert_eq!(
+        restarted.browser().profile_root(),
+        root,
+        "the root is per store"
+    );
+    let status = orphan.wait().unwrap();
+    assert!(!status.success(), "the orphan was killed: {status}");
+    assert!(exited(orphan_child), "its child was killed too");
+    assert!(!orphan_profile.exists(), "the orphan's profile is removed");
+    assert!(
+        foreign.try_wait().unwrap().is_none(),
+        "another store's browser runs on"
+    );
+    assert!(!exited(foreign_child));
+
+    foreign.kill().unwrap();
+    foreign.wait().unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &foreign_child.to_string()])
+        .status();
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&foreign_root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 /// The registry's fail-closed rules for browser declarations.
 #[test]
 fn browser_declarations_are_validated() {
@@ -1228,4 +1313,127 @@ fn browser_declarations_are_validated() {
     ))
     .is_ok());
     assert!(ToolRegistry::validate_binding(&binding("navigate", page().sandboxed())).is_err());
+}
+
+/// Runtime discovery lists the browser provider, with exactly the browser
+/// operations, only while it can serve calls: without a driver, or without
+/// enablement and an executable, it is absent and calls fail closed.
+#[tokio::test]
+async fn the_browser_provider_is_discovered_only_while_available() {
+    use kernel::resources::{ResourceBroker, ResourceType};
+    let kernel = kernel_allowing_browser();
+    let discovered = |kernel: &AgentKernelImpl| {
+        kernel
+            .resource_broker
+            .list_capabilities()
+            .into_iter()
+            .find(|capability| capability.resource_type == ResourceType::Browser)
+            .map(|capability| capability.operations)
+    };
+    assert_eq!(discovered(&kernel), None, "no driver installed");
+    kernel.install_browser_driver(Arc::new(FakeDriver(site())));
+    assert_eq!(discovered(&kernel), None, "not enabled");
+    kernel.configure_browser(settings());
+    let operations: Vec<String> = kernel::browser::BROWSER_OPERATIONS
+        .iter()
+        .map(|(operation, _)| (*operation).to_string())
+        .collect();
+    assert_eq!(discovered(&kernel), Some(operations));
+    kernel.configure_browser(BrowserSettings {
+        executable: Some("/nonexistent/chromium".into()),
+        ..settings()
+    });
+    assert_eq!(discovered(&kernel), None, "executable missing");
+}
+
+/// An agent without `CAP_NET_ACCESS` is refused at the gate, on the live
+/// call path, before any browser starts.
+#[tokio::test]
+async fn a_profile_without_network_access_is_refused_before_a_browser_starts() {
+    let (kernel, agent, site) = kernel_with_browser("no-network").await;
+    for (tool, arguments) in [
+        ("browser_navigate", serde_json::json!({"url": HOME})),
+        ("browser_read", serde_json::json!({})),
+        ("browser_screenshot", serde_json::json!({})),
+    ] {
+        let error = call(&kernel, agent, tool, arguments).await.unwrap_err();
+        assert!(error.contains("missing capability"), "{tool}: {error}");
+    }
+    // An element action is refused even earlier: with no page there is no
+    // element to classify.
+    for (tool, arguments) in [
+        ("browser_click", serde_json::json!({"ref": "e1"})),
+        (
+            "browser_type",
+            serde_json::json!({"ref": "e1", "text": "x"}),
+        ),
+    ] {
+        call(&kernel, agent, tool, arguments).await.unwrap_err();
+    }
+    assert!(site.launches.lock().unwrap().is_empty());
+    assert!(!kernel.browser().has_session(agent).await);
+}
+
+/// Credentials, query strings and fragments of the URLs an agent opens do
+/// not reach an error, the audit log or the process log.
+#[tokio::test]
+async fn url_secrets_never_reach_errors_audit_or_logs() {
+    use kernel::observability::ObservabilityEngine;
+    use std::io::Write;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Capture::default();
+    let writer = logs.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+
+    let (kernel, agent, site) = kernel_with_browser("standard").await;
+    let secrets = ["SECRETPASS", "SECRETQUERY", "SECRETFRAG"];
+    site.page(
+        "https://shop.example/account?token=SECRETQUERY#SECRETFRAG",
+        Vec::new(),
+    );
+    let mut errors = Vec::new();
+    for url in [
+        "https://shop.example/account?token=SECRETQUERY#SECRETFRAG",
+        "https://user:SECRETPASS@shop.example/?token=SECRETQUERY",
+        "https://evil.example/?token=SECRETQUERY#SECRETFRAG",
+        "https://shop.example/missing?token=SECRETQUERY#SECRETFRAG",
+    ] {
+        if let Err(error) = call(
+            &kernel,
+            agent,
+            "browser_navigate",
+            serde_json::json!({"url": url}),
+        )
+        .await
+        {
+            errors.push(error);
+        }
+    }
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    let audit = format!("{:?}", kernel.observability.get_activity_log(agent, None));
+    assert!(audit.contains("shop.example"), "{audit}");
+    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    for secret in secrets {
+        for error in &errors {
+            assert!(!error.contains(secret), "{error}");
+        }
+        assert!(!audit.contains(secret), "audit: {audit}");
+        assert!(!logged.contains(secret), "log: {logged}");
+    }
 }

@@ -565,6 +565,83 @@ async fn more_tools_than_the_limit_keeps_the_core_set_and_names_the_rest() {
     kernel.stop_agent(agent.id).await.unwrap();
 }
 
+/// #470: with `tool_search` offered, the note tells the model to load the
+/// hidden tools; once loaded, a tool's schema is sent within the limit and
+/// the call runs through the gate.
+#[tokio::test]
+async fn a_hidden_tool_is_loaded_with_tool_search_and_then_offered() {
+    let server = MockServer::start().await;
+    let native = |name: &str, arguments: Value| {
+        completion(
+            json!({"role": "assistant", "content": null, "tool_calls": [{
+                "id": format!("call_{name}"), "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}
+            }]}),
+        )
+    };
+    let replies = [
+        native("tool_search", json!({"names": ["write_file"]})),
+        native("write_file", write_call()["arguments"].clone()),
+        text("finished"),
+    ];
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let results = body["messages"].as_array().map_or(0, |messages| {
+                messages
+                    .iter()
+                    .filter(|message| message["role"] == "tool")
+                    .count()
+            });
+            replies[results.min(2)].clone()
+        })
+        .mount(&server)
+        .await;
+    let (kernel, agent) = kernel_with(
+        &server,
+        CapabilityOverrides::default(),
+        ProviderToolSettings {
+            max_offered_tools: 3,
+            core_tools: vec!["read_file".into(), "tool_search".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let output = kernel
+        .send_message(agent.id, "write owned proof")
+        .await
+        .unwrap();
+    assert_eq!(output.content, "finished");
+    assert_eq!(output.tool_calls_made, 2);
+    assert_eq!(
+        std::fs::read_to_string(proof_path(&kernel, &agent)).unwrap(),
+        "owned proof"
+    );
+    let bodies = chat_bodies(&server).await;
+    let offered = |body: &Value| -> Vec<String> {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let first = offered(&bodies[0]);
+    assert_eq!(first.len(), 3);
+    assert!(first.contains(&"tool_search".to_string()));
+    assert!(!first.contains(&"write_file".to_string()));
+    let note = bodies[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(note.contains("call tool_search with its name"), "{note}");
+    assert!(note.contains("write_file"), "{note}");
+    assert!(!note.contains("<tool_name>"), "{note}");
+    let second = offered(&bodies[1]);
+    assert_eq!(second.len(), 3);
+    assert!(second.contains(&"write_file".to_string()), "{second:?}");
+    assert!(second.contains(&"tool_search".to_string()), "{second:?}");
+    kernel.stop_agent(agent.id).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_tool_named_only_in_the_note_can_still_be_called_through_the_gate() {
     let server = MockServer::start().await;

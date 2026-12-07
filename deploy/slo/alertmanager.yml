@@ -1,0 +1,15 @@
+# Template: deploy.sh writes the frozen copy with SLO_ALERT_WEBHOOK filled in.
+# Every alert goes to the operator's webhook; resolution notices too, so the
+# receiver holds the same history Prometheus keeps.
+route:
+  receiver: operator
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: operator
+    webhook_configs:
+      - url: ${SLO_ALERT_WEBHOOK}
+        send_resolved: true

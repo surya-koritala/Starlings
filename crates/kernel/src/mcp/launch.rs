@@ -132,6 +132,7 @@ pub(super) fn launch_stdio(
         native::LaunchSpec {
             bwrap: &bwrap,
             workspace: state_dir,
+            working_dir: None,
             program: command,
             arguments: &server.args,
             limits: native::ProcessLimits::for_sandbox(Some(memory), None),

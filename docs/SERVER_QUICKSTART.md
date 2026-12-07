@@ -130,7 +130,7 @@ client that skips `hello` stays on the compatible v1 reply shape; v2 errors are
 also returns stable feature identifiers. Send `{"op":"describe_protocol"}` to
 retrieve the live JSON Schemas and transport bounds before authentication. See
 [`PROTOCOL.md`](PROTOCOL.md) and
-[`ADR-0001-PUBLIC-ABI.md`](ADR-0001-PUBLIC-ABI.md).
+[`adr/ADR-0001-PUBLIC-ABI.md`](adr/ADR-0001-PUBLIC-ABI.md).
 `NodeInfo` is a unit variant, so the request is:
 
 ```json

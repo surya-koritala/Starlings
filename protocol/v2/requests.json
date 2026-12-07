@@ -291,6 +291,10 @@
     "op": "list_providers"
   },
   {
+    "op": "list_provider_models",
+    "provider_id": "fixture"
+  },
+  {
     "agent_id": "00000000-0000-0000-0000-000000000001",
     "category": null,
     "confidence": null,
@@ -747,6 +751,13 @@
     }
   },
   {
+    "call": {
+      "op": "node_info"
+    },
+    "op": "qualification_probe",
+    "probe": "auth_sandbox"
+  },
+  {
     "op": "metrics"
   },
   {
@@ -863,6 +874,7 @@
     "op": "thread_list"
   },
   {
+    "attachments": [],
     "client": {},
     "dry_run": true,
     "input": "fixture",

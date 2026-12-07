@@ -3,6 +3,8 @@ title = "Find files by pattern with a sandboxed command"
 category = "shell"
 profile = "standard"
 requires = ["container"]
+# run_command needs a user approval; the rig gives it, as a user would.
+approve = ["run_command"]
 prompt = "Use the run_command tool to run find with the arguments . -name *.log and tell me the names of the files it prints."
 
 [[files]]

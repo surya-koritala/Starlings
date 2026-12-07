@@ -9,6 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from incident_drill_qualification import (
     EXPECTED_SCENARIOS,
+    KEY_CLASSES,
+    KEY_ROTATION,
     SCENARIOS,
     ProcessResult,
     QualificationError,
@@ -205,6 +207,45 @@ class IncidentDrillQualificationTests(unittest.TestCase):
             self.assertFalse(source_metadata(root)["dirty"])
             tracked.write_text("dirty\n", encoding="utf-8")
             self.assertTrue(source_metadata(root)["dirty"])
+
+    def test_key_rotation_is_a_separate_report_covering_every_key_class(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "key-rotation.json"
+            report = run_qualification(
+                REPO_ROOT,
+                output,
+                successful_runner,
+                source=SOURCE,
+                environment=ENVIRONMENT,
+                report="key-rotation",
+            )
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["qualification_class"], "automated_key_rotation_drill")
+        self.assertEqual(report["key_classes"], list(KEY_CLASSES))
+        self.assertEqual([item["scenario_id"] for item in report["scenarios"]], ["key-rotation"])
+        self.assertEqual(
+            report["scenarios"][0]["runbook_anchor"], "docs/INCIDENT_RESPONSE.md#key-rotation"
+        )
+        # The six-scenario incident report is unchanged.
+        self.assertNotIn("key-rotation", EXPECTED_SCENARIOS)
+        for key_class in KEY_CLASSES:
+            self.assertTrue(
+                any(
+                    command.command_id.startswith(f"key-rotation.{key_class}.")
+                    for command in KEY_ROTATION.commands
+                )
+            )
+
+    def test_catalog_validation_rejects_a_dangling_anchor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "docs").mkdir()
+            runbook = (REPO_ROOT / "docs" / "INCIDENT_RESPONSE.md").read_text(encoding="utf-8")
+            (root / "docs" / "INCIDENT_RESPONSE.md").write_text(
+                runbook.replace("## Key rotation", "## Key handling"), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(QualificationError, "key-rotation has an invalid runbook anchor"):
+                validate_catalog(root)
 
     def test_catalog_validation_rejects_missing_runbook(self):
         with tempfile.TemporaryDirectory() as directory:

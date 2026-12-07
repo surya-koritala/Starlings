@@ -48,7 +48,9 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Validate checked-in SLO contract
-        run: python3 scripts/release_slo_qualification.py --validate
+        run: |
+          python3 scripts/release_slo_qualification.py --validate
+          python3 scripts/slo_observation.py --validate
       - name: Bind the release-candidate tag to this exact commit
         run: |
           [[ "$STARLINGS_RELEASE_CANDIDATE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
@@ -56,7 +58,7 @@ jobs:
       - name: Require the protected target evidence drop
         run: |
           test -n "$STARLINGS_SLO_EVIDENCE_DIR"
-          for name in slo-observation.json resource-soak.json incident-drill.json game-day.json; do
+          for name in slo-observation.json resource-soak.json incident-drill.json game-day.json key-rotation.json; do
             path="${STARLINGS_SLO_EVIDENCE_DIR}/${name}"
             test -f "$path"
             test ! -L "$path"
@@ -69,6 +71,7 @@ jobs:
             --resource-soak "${STARLINGS_SLO_EVIDENCE_DIR}/resource-soak.json" \
             --incident-drill "${STARLINGS_SLO_EVIDENCE_DIR}/incident-drill.json" \
             --game-day "${STARLINGS_SLO_EVIDENCE_DIR}/game-day.json" \
+            --key-rotation "${STARLINGS_SLO_EVIDENCE_DIR}/key-rotation.json" \
             --expected-commit "$GITHUB_SHA" \
             --expected-environment "$STARLINGS_QUALIFICATION_ENVIRONMENT" \
             --release-candidate "$STARLINGS_RELEASE_CANDIDATE" \
@@ -90,6 +93,7 @@ jobs:
           test "$(jq '.failed_targets | length' "$report")" = "0"
           test "$(jq '.eligibility_blockers | length' "$report")" = "0"
           test "$(jq -r .prerequisites.human_game_day.passed "$report")" = "true"
+          test "$(jq -r .prerequisites.key_rotation.passed "$report")" = "true"
           jq -e '.evidence.human_game_day_sha256 | test("^[0-9a-f]{64}$")' "$report"
           jq -e 'all(.targets[]; .passed == true)' "$report"
       - name: Publish summary

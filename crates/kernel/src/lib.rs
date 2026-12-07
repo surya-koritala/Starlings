@@ -19,6 +19,7 @@ pub mod cluster_identity;
 mod cluster_operation_receipts;
 pub mod cluster_principal;
 pub mod cluster_runtime;
+pub mod computer_use;
 pub mod config;
 pub mod connector;
 pub mod context;
@@ -38,7 +39,6 @@ pub mod hooks;
 pub mod indexer;
 pub mod init_system;
 pub mod ipc;
-pub mod learning;
 pub mod llm_sched;
 pub mod mac;
 pub mod mcp;
@@ -55,7 +55,6 @@ pub mod operator_control;
 pub mod overlay;
 pub mod package;
 pub mod permissions;
-pub mod planning;
 pub mod policy;
 pub mod prerequisites;
 pub mod process_sandbox;
@@ -541,6 +540,17 @@ pub enum ConnectorError {
 
     #[error("Provider request cancelled: {0:?}")]
     Cancelled(ProviderErrorContext),
+
+    /// The adapter does not implement the requested operation (for example
+    /// model discovery). Permanent: retrying or failing over cannot help.
+    #[error("Provider operation unsupported: {0:?}")]
+    Unsupported(ProviderErrorContext),
+
+    /// The request holds content the target cannot take (an image the user
+    /// sent, for a model or adapter without vision). Refused before any
+    /// provider I/O; retrying the same request cannot succeed.
+    #[error("Unsupported content: {0}")]
+    UnsupportedContent(String),
 }
 
 impl ConnectorError {
@@ -624,6 +634,10 @@ impl ConnectorError {
         ))
     }
 
+    pub fn unsupported(provider: ProviderId, message: impl Into<String>) -> Self {
+        Self::Unsupported(Self::provider_context(provider, message, None))
+    }
+
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Authentication(context)
@@ -633,13 +647,15 @@ impl ConnectorError {
             | Self::ToolIncompatiblePrimary(context)
             | Self::ContentFiltered(context)
             | Self::Timeout(context)
-            | Self::Cancelled(context) => context.request_id.as_deref(),
+            | Self::Cancelled(context)
+            | Self::Unsupported(context) => context.request_id.as_deref(),
             Self::RateLimited(limit) => limit.context.request_id.as_deref(),
             Self::ProviderUnavailable(_)
             | Self::ConnectionFailed(_)
             | Self::ProtocolError(_)
             | Self::StreamError(_)
-            | Self::PartialStream(_) => None,
+            | Self::PartialStream(_)
+            | Self::UnsupportedContent(_) => None,
         }
     }
 }
@@ -769,6 +785,15 @@ fn agent_cgroup_limits(profile: &str, budgets: &crate::config::BudgetConfig) -> 
 /// JSON Pointer escaping rule and is stable across processes and platforms.
 fn quota_scope_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
+}
+
+fn check_request_id(request_id: &str) -> Result<(), KernelError> {
+    if request_id.is_empty() || request_id.len() > 128 {
+        return Err(KernelError::Policy(
+            "request id must contain 1..=128 bytes".into(),
+        ));
+    }
+    Ok(())
 }
 
 struct BuiltinFilesystemProvider;
@@ -1108,13 +1133,22 @@ impl ResourceProvider for BuiltinAppProvider {
         ResourceType::Application
     }
     fn supported_operations(&self) -> Vec<String> {
-        vec!["launch".into()]
+        vec![
+            "launch".into(),
+            "process_list".into(),
+            "process_kill".into(),
+        ]
     }
     async fn execute(
         &self,
         operation: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ResourceError> {
+        if matches!(operation, "process_list" | "process_kill") {
+            return Err(ResourceError::OperationFailed(
+                "background commands exist only in the native process sandbox".into(),
+            ));
+        }
         if operation != "launch" {
             return Err(ResourceError::UnsupportedOperation {
                 resource: "Application".into(),
@@ -1214,6 +1248,7 @@ pub struct AgentKernelImpl {
     pub tool_registry: Arc<ToolRegistry>,
     browser: Arc<crate::browser::BrowserManager>,
     desktop: Arc<crate::desktop::DesktopManager>,
+    computer_use: Arc<crate::computer_use::ComputerUseManager>,
     mcp: Arc<crate::mcp::McpManager>,
     attachments: Arc<crate::vision::AttachmentStore>,
     pub tool_vfs: crate::vfs::ToolVfs,
@@ -1337,6 +1372,12 @@ pub struct AgentKernelImpl {
     pending_user_questions: DashMap<AgentId, PendingUserQuestion>,
     /// Agents with a supervising orchestrator attached (see `supervisor.rs`).
     supervised_agents: dashmap::DashSet<AgentId>,
+    /// The agent that spawned each sub-agent and verifier (see
+    /// `supervisor.rs`); their receipts link to the spawner's run.
+    spawn_parents: DashMap<AgentId, AgentId>,
+    /// The authenticated caller each agent's runs are made for, as
+    /// `tenant/user` (see `receipt.rs`).
+    agent_principals: DashMap<AgentId, String>,
     /// Private workspaces of sub-agents spawned with `private_workspace`.
     workspace_forks: dashmap::DashMap<AgentId, crate::overlay::WorkspaceFork>,
     /// What the surface attached to each agent can answer (see
@@ -1348,6 +1389,13 @@ pub struct AgentKernelImpl {
     /// Stable, bounded-cardinality request outcomes and latency. Correlation
     /// identifiers remain in trace spans and never become metric labels.
     pub(crate) request_telemetry: crate::telemetry::RequestTelemetry,
+    /// Checkpoint recovery attempts by outcome.
+    pub(crate) checkpoint_recovery: crate::telemetry::CheckpointRecoveryTelemetry,
+    /// Quota-ledger healthy/unhealthy time, accumulated by the runtime poll.
+    pub(crate) ledger_health: crate::telemetry::LedgerHealthTelemetry,
+    /// Whether the `qualification_probe` wire operation is accepted. Off
+    /// unless the server is started for qualification.
+    qualification_probes: std::sync::atomic::AtomicBool,
     /// Kernel background loops ended by a panic in this process. Non-zero means
     /// restart policy, the turn watchdog, procfs publication, or scheduled
     /// backup has stopped running and will not resume without a restart.
@@ -1472,6 +1520,19 @@ pub struct PeripheralCallState {
 pub struct PeripheralRevocation {
     pub pending_grant_revoked: bool,
     pub active_uses_cancelled: usize,
+}
+
+/// A peripheral call an agent made that needs, holds or is using a local
+/// operator grant, as the trusted local operator surface lists it. The call's
+/// arguments stay in the kernel; `state.resource_identity` names its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeripheralRequest {
+    /// Handle for [`AgentKernelImpl::approve_peripheral_request`] and
+    /// [`AgentKernelImpl::revoke_peripheral_request`].
+    pub id: u64,
+    /// Name of the agent that made the call.
+    pub agent_name: String,
+    pub state: PeripheralCallState,
 }
 
 impl AgentKernelImpl {
@@ -1707,6 +1768,7 @@ impl AgentKernelImpl {
         kernel.resource_broker.web_config().set_search(web_search);
         kernel.configure_browser(config.browser.clone());
         kernel.configure_desktop(config.desktop.clone());
+        kernel.set_computer_use_enabled(config.computer_use.enabled);
         kernel.configure_mcp(config.mcp.clone())?;
         kernel.set_prompt_caching(config.provider.prompt_caching);
         *kernel
@@ -1807,15 +1869,15 @@ impl AgentKernelImpl {
         )?);
         let (event_tx, _) = broadcast::channel(256);
         let permission_manager = Arc::new(PermissionManager::new());
-        // Each store reconciles only its own managed-workspace directory,
-        // named after the store identity. In-memory stores get a
-        // per-instance directory that is removed with the kernel.
+        // Each store reconciles only its own managed-workspace namespace,
+        // named after its durable store id. In-memory stores get a
+        // per-instance namespace that is removed with the kernel.
         let sandbox_manager = Arc::new(
             match context_manager
-                .workspace_store_name()
+                .workspace_store_identity()
                 .map_err(KernelError::Context)?
             {
-                Some(name) => SandboxManagerImpl::with_store_name(name, false),
+                Some(identity) => SandboxManagerImpl::for_store(identity),
                 None => SandboxManagerImpl::new(),
             },
         );
@@ -1902,8 +1964,11 @@ impl AgentKernelImpl {
         // Browser control: the kernel-side provider and action classifier.
         // It answers "browser unavailable" until an entry point installs a
         // driver (`install_browser_driver`) and the operator enables it.
-        let browser =
-            crate::browser::BrowserManager::new(sandbox_manager.clone(), observability.clone());
+        let browser = crate::browser::BrowserManager::new(
+            sandbox_manager.clone(),
+            observability.clone(),
+            sandbox_manager.store_name(),
+        );
         resource_broker
             .register_provider(Box::new(crate::browser::BrowserResourceProvider::new(
                 browser.clone(),
@@ -1948,6 +2013,29 @@ impl AgentKernelImpl {
                 }
             }));
         }
+        // Computer use: one isolated display per agent. It answers
+        // "computer use unavailable" until an entry point installs a driver
+        // (`install_computer_use_driver`) and enables it.
+        let computer_use = crate::computer_use::ComputerUseManager::new(
+            sandbox_manager.clone(),
+            observability.clone(),
+            attachments.clone(),
+        );
+        resource_broker
+            .register_provider(Box::new(
+                crate::computer_use::ComputerUseResourceProvider::new(computer_use.clone()),
+            ))
+            .expect("built-in computer-use provider registration must be unique");
+        {
+            // Offer the computer-use tools exactly while they can work.
+            let registry = Arc::downgrade(&tool_registry);
+            let manager = Arc::downgrade(&computer_use);
+            computer_use.set_change_listener(Box::new(move || {
+                if let (Some(registry), Some(manager)) = (registry.upgrade(), manager.upgrade()) {
+                    registry.set_offer_computer_use_tools(manager.availability().is_ok());
+                }
+            }));
+        }
         // MCP client: servers start only when an entry point calls
         // `connect_mcp_servers`; until then no MCP tool is registered.
         let mcp = crate::mcp::McpManager::new(
@@ -1989,6 +2077,7 @@ impl AgentKernelImpl {
             tool_registry,
             browser,
             desktop,
+            computer_use,
             mcp,
             attachments,
             tool_vfs: crate::vfs::ToolVfs::default(),
@@ -2052,11 +2141,16 @@ impl AgentKernelImpl {
             user_interactive: std::sync::atomic::AtomicBool::new(false),
             pending_user_questions: DashMap::new(),
             supervised_agents: dashmap::DashSet::new(),
+            spawn_parents: DashMap::new(),
+            agent_principals: DashMap::new(),
             workspace_forks: dashmap::DashMap::new(),
             agent_interaction: DashMap::new(),
             conversation_host: std::sync::OnceLock::new(),
             lifecycle_counters: crate::metrics::LifecycleCounters::default(),
             request_telemetry: crate::telemetry::RequestTelemetry::default(),
+            checkpoint_recovery: Default::default(),
+            ledger_health: Default::default(),
+            qualification_probes: std::sync::atomic::AtomicBool::new(false),
             background_task_panics: std::sync::atomic::AtomicU64::new(0),
             turn_audit: crate::receipt::TurnAuditState::default(),
             rewind,
@@ -2404,6 +2498,24 @@ impl AgentKernelImpl {
         &self.attachments
     }
 
+    /// The kernel's computer-use subsystem.
+    pub fn computer_use(&self) -> &Arc<crate::computer_use::ComputerUseManager> {
+        &self.computer_use
+    }
+
+    /// Install the computer-use display driver (normally a
+    /// `computer_use::HelperDisplayDriver`). The computer-use tools are
+    /// offered to models once a driver is installed and computer use is
+    /// enabled.
+    pub fn install_computer_use_driver(&self, driver: Arc<dyn crate::computer_use::DisplayDriver>) {
+        self.computer_use.install_driver(driver);
+    }
+
+    /// Switch computer use on or off (off by default).
+    pub fn set_computer_use_enabled(&self, enabled: bool) {
+        self.computer_use.set_enabled(enabled);
+    }
+
     /// Install the low-level desktop driver (normally a
     /// `desktop::helper::HelperLauncher` for the `starlings-desktop-helper`
     /// binary). Desktop tools are offered to models once a driver is
@@ -2543,6 +2655,14 @@ impl AgentKernelImpl {
                 "tool '{tool_name}' does not require approval"
             )));
         }
+        // The conversation answer path ends here; a peripheral or
+        // computer-use grant comes only from the trusted local operator
+        // surface.
+        if prepared.request.resource_type.is_operator_granted() {
+            return Err(KernelError::Policy(format!(
+                "tool '{tool_name}' is a peripheral or computer-use operation: only the local operator can grant it"
+            )));
+        }
         if !approval.satisfies(prepared.authorization.security.approval_policy) {
             return Err(KernelError::Policy(format!(
                 "{approval:?} approval is insufficient for tool '{tool_name}'"
@@ -2649,9 +2769,9 @@ impl AgentKernelImpl {
             .tool_registry
             .prepare_execution(agent_id, tool_name, arguments)
             .map_err(KernelError::Policy)?;
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         let required = prepared.authorization.security.approval_policy;
@@ -2700,9 +2820,9 @@ impl AgentKernelImpl {
         tool_name: &str,
         prepared: &crate::tools::PreparedToolExecution,
     ) -> Result<PeripheralCallState, KernelError> {
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         let required = prepared.authorization.security.approval_policy;
@@ -2763,9 +2883,9 @@ impl AgentKernelImpl {
             .tool_registry
             .prepare_execution(agent_id, tool_name, arguments)
             .map_err(KernelError::Policy)?;
-        if prepared.request.resource_type != crate::resources::ResourceType::Peripheral {
+        if !prepared.request.resource_type.is_operator_granted() {
             return Err(KernelError::Policy(format!(
-                "tool '{tool_name}' is not a peripheral operation"
+                "tool '{tool_name}' is not a peripheral or computer-use operation"
             )));
         }
         if prepared.authorization.security.approval_policy == crate::tools::ApprovalPolicy::None {
@@ -2803,6 +2923,85 @@ impl AgentKernelImpl {
             pending_grant_revoked,
             active_uses_cancelled,
         })
+    }
+
+    /// Peripheral calls waiting for, holding or using a local operator grant,
+    /// oldest first. A call that was granted and has finished, and a call
+    /// whose agent or tool is gone, is no longer listed. For the trusted
+    /// local operator surface only: never reachable from the wire, SDK,
+    /// packages or MCP.
+    pub fn peripheral_requests(&self) -> Vec<PeripheralRequest> {
+        let mut listed = Vec::new();
+        for request in self.syscall_gate.peripheral_requests() {
+            let state = match self.peripheral_call_state(
+                request.agent,
+                &request.tool,
+                &request.arguments,
+            ) {
+                Ok(state) => state,
+                Err(_) => {
+                    self.syscall_gate
+                        .settle_peripheral_request(request.id, None);
+                    continue;
+                }
+            };
+            if request.granted && !state.grant_pending && state.active_uses == 0 {
+                self.syscall_gate
+                    .settle_peripheral_request(request.id, None);
+                continue;
+            }
+            listed.push(PeripheralRequest {
+                id: request.id,
+                agent_name: self
+                    .agent_manager
+                    .get_agent_config(request.agent)
+                    .map(|config| config.name)
+                    .unwrap_or_default(),
+                state,
+            });
+        }
+        listed
+    }
+
+    fn peripheral_request(
+        &self,
+        id: u64,
+    ) -> Result<crate::syscall_gate::PeripheralRequestRecord, KernelError> {
+        self.syscall_gate
+            .peripheral_requests()
+            .into_iter()
+            .find(|request| request.id == id)
+            .ok_or_else(|| KernelError::Policy(format!("no peripheral request {id}")))
+    }
+
+    /// Grant the exact call of a listed peripheral request (see
+    /// [`approve_peripheral_call`](Self::approve_peripheral_call)).
+    pub fn approve_peripheral_request(
+        &self,
+        id: u64,
+        approval: crate::tools::ApprovalPolicy,
+    ) -> Result<PeripheralCallState, KernelError> {
+        let request = self.peripheral_request(id)?;
+        let state = self.approve_peripheral_call(
+            request.agent,
+            &request.tool,
+            &request.arguments,
+            approval,
+        )?;
+        self.syscall_gate.settle_peripheral_request(id, Some(true));
+        Ok(state)
+    }
+
+    /// Revoke a listed peripheral request: its unconsumed grant, and every
+    /// active use of the same exact call (see
+    /// [`revoke_peripheral_call`](Self::revoke_peripheral_call)). A request
+    /// that was never granted is refused and dropped from the list.
+    pub fn revoke_peripheral_request(&self, id: u64) -> Result<PeripheralRevocation, KernelError> {
+        let request = self.peripheral_request(id)?;
+        let revoked =
+            self.revoke_peripheral_call(request.agent, &request.tool, &request.arguments)?;
+        self.syscall_gate.settle_peripheral_request(id, None);
+        Ok(revoked)
     }
 
     /// Resolve the (Agent, Tool, Mount) namespaces for a group, creating them lazily.
@@ -3119,6 +3318,12 @@ impl AgentKernelImpl {
         self.sandbox_manager
             .reclaim_legacy_managed_workspaces(&retired_managed_workspaces)
             .map_err(KernelError::Sandbox)?;
+        // Browsers a crashed run of this store left running, and their
+        // profiles; no session of this store survives a restart.
+        let killed = self.browser.reconcile_orphans();
+        if killed > 0 {
+            tracing::warn!("killed {killed} orphaned browser process(es) of this store");
+        }
         let mut restored = Vec::new();
         for p in persisted {
             // An explicit reconciliation pass may run after boot. Treat an
@@ -4295,6 +4500,8 @@ impl AgentKernelImpl {
     ) -> Result<(), KernelError> {
         let mut failures = Vec::new();
         self.tool_vfs.revoke_agent(agent_id);
+        self.spawn_parents.remove(&agent_id);
+        self.agent_principals.remove(&agent_id);
         // A thread's session approval rules end with it.
         let rules = self.syscall_gate.clear_approval_rules(agent_id);
         if !rules.is_empty() {
@@ -4354,6 +4561,8 @@ impl AgentKernelImpl {
         // So does its desktop session: an in-flight desktop call fails, the
         // seat is released, and its stored images are removed.
         self.desktop.close_agent(agent_id);
+        // And its isolated computer-use display, with what it started.
+        self.computer_use.close_agent(agent_id).await;
         self.attachments.remove_agent(agent_id);
         if let Some(sandbox_id) = self.sandbox_manager.get_sandbox_for_agent(agent_id) {
             if let Err(error) = self.sandbox_manager.destroy_sandbox(sandbox_id) {
@@ -5719,36 +5928,72 @@ impl AgentKernelImpl {
             LifecycleOperation::Resume,
             LifecycleOutcome::Requested,
         );
+        // An explicit checkpoint is a recovery attempt from the start; the
+        // latest one becomes an attempt once it is found.
+        let mut recovery = checkpoint_id.map(|checkpoint| {
+            self.checkpoint_recovery
+                .start(self.checkpoint_is_foreign(agent_id, checkpoint))
+        });
         let result = self
-            .resume_agent_from_checkpoint_inner(agent_id, checkpoint_id)
+            .resume_agent_from_checkpoint_inner(agent_id, checkpoint_id, &mut recovery)
             .await;
+        if let (Some(recovery), Ok(_)) = (recovery.as_mut(), &result) {
+            recovery.finish(crate::telemetry::CheckpointRecoveryOutcome::Recovered);
+        }
         self.record_lifecycle_result(agent_id, LifecycleOperation::Resume, &result, started);
         result
     }
 
-    async fn resume_agent_from_checkpoint_inner(
-        &self,
+    /// Whether `checkpoint` belongs to a tenant other than `agent_id`'s.
+    fn checkpoint_is_foreign(&self, agent_id: AgentId, checkpoint: uuid::Uuid) -> bool {
+        match (
+            self.context_manager.agent_tenant(agent_id),
+            self.context_manager
+                .generation_checkpoint_tenant(checkpoint),
+        ) {
+            (Ok(Some(agent)), Ok(Some(owner))) => agent != owner,
+            _ => false,
+        }
+    }
+
+    async fn resume_agent_from_checkpoint_inner<'a>(
+        &'a self,
         agent_id: AgentId,
         checkpoint_id: Option<uuid::Uuid>,
+        recovery: &mut Option<crate::telemetry::CheckpointRecoveryObservation<'a>>,
     ) -> Result<(AgentState, Option<AgentOutput>, Option<uuid::Uuid>), KernelError> {
+        // Refusals before any state is restored are safe rejections.
+        fn refuse<E: Into<KernelError>>(
+            recovery: &mut Option<crate::telemetry::CheckpointRecoveryObservation<'_>>,
+            error: E,
+        ) -> KernelError {
+            if let Some(recovery) = recovery {
+                recovery.finish(crate::telemetry::CheckpointRecoveryOutcome::SafeRejected);
+            }
+            error.into()
+        }
         let _operator_mutation = self.operator_control.mutation_guard().await;
         let lifecycle_lock = self.lifecycle_lock(agent_id);
         let lifecycle_guard = lifecycle_lock.lock().await;
-        let state = self.get_agent_status(agent_id)?;
+        let state = self
+            .get_agent_status(agent_id)
+            .map_err(|error| refuse(recovery, error))?;
         if state == AgentState::Running && checkpoint_id.is_none() {
             return Ok((state, None, None));
         }
         if state != AgentState::Paused {
-            return Err(AgentError::InvalidTransition {
-                from: state,
-                to: AgentState::Running,
-            }
-            .into());
+            return Err(refuse(
+                recovery,
+                AgentError::InvalidTransition {
+                    from: state,
+                    to: AgentState::Running,
+                },
+            ));
         }
         let tenant = self
             .context_manager
             .agent_tenant(agent_id)?
-            .ok_or(AgentError::NotFound(agent_id))?;
+            .ok_or_else(|| refuse(recovery, AgentError::NotFound(agent_id)))?;
         let checkpoint_id = match checkpoint_id {
             Some(id) => Some(id),
             None => self
@@ -5769,9 +6014,16 @@ impl AgentKernelImpl {
             return Ok((AgentState::Running, None, None));
         };
 
-        let stored =
-            self.context_manager
-                .claim_generation_checkpoint(checkpoint_id, agent_id, &tenant)?;
+        if recovery.is_none() {
+            *recovery = Some(self.checkpoint_recovery.start(false));
+        }
+        let stored = self
+            .context_manager
+            .claim_generation_checkpoint(checkpoint_id, agent_id, &tenant)
+            .map_err(|error| match error {
+                ContextError::RestoreFailed(_) => refuse(recovery, error),
+                error => error.into(),
+            })?;
         let executor = match self.ensure_executor(agent_id).await {
             Ok(executor) => executor,
             Err(error) => {
@@ -5792,9 +6044,12 @@ impl AgentKernelImpl {
             drop(executor);
             self.context_manager
                 .release_generation_checkpoint(checkpoint_id)?;
-            return Err(KernelError::Policy(format!(
-                "checkpoint provider/model mismatch: expected {expected}, current {actual}; restore the original config or delete the checkpoint"
-            )));
+            return Err(refuse(
+                recovery,
+                KernelError::Policy(format!(
+                    "checkpoint provider/model mismatch: expected {expected}, current {actual}; restore the original config or delete the checkpoint"
+                )),
+            ));
         }
 
         self.agent_manager.resume_agent(agent_id).await?;
@@ -6194,7 +6449,7 @@ impl AgentKernelImpl {
         agent_id: AgentId,
         message: &str,
     ) -> Result<AgentOutput, KernelError> {
-        self.send_message_inner(agent_id, message, None, None, None, None)
+        self.send_message_inner(agent_id, message, None, None, None, None, Vec::new())
             .await
     }
 
@@ -6220,11 +6475,7 @@ impl AgentKernelImpl {
         events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
         request_fence: Option<ActiveRequestFence>,
     ) -> Result<AgentOutput, KernelError> {
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(KernelError::Policy(
-                "request id must contain 1..=128 bytes".into(),
-            ));
-        }
+        check_request_id(request_id)?;
         self.send_message_inner(
             agent_id,
             message,
@@ -6232,6 +6483,41 @@ impl AgentKernelImpl {
             Some(events),
             request_fence,
             None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`send_message_stream`](Self::send_message_stream) with `images` on
+    /// the user message. Each must be a blob this agent stored in
+    /// [`attachments`](Self::attachments); the connector refuses the turn
+    /// with [`ConnectorError::UnsupportedContent`] when no target of the
+    /// agent's provider chain takes images.
+    pub async fn send_message_stream_with_images(
+        &self,
+        agent_id: AgentId,
+        message: &str,
+        images: Vec<crate::connector::ImagePart>,
+        request_id: &str,
+        events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
+    ) -> Result<AgentOutput, KernelError> {
+        check_request_id(request_id)?;
+        if images
+            .iter()
+            .any(|image| !self.attachments.owns(agent_id, &image.data_ref))
+        {
+            return Err(KernelError::Policy(
+                "an image is not an attachment of this agent".into(),
+            ));
+        }
+        self.send_message_inner(
+            agent_id,
+            message,
+            Some(request_id.to_string()),
+            Some(events),
+            None,
+            None,
+            images,
         )
         .await
     }
@@ -6253,11 +6539,7 @@ impl AgentKernelImpl {
         shape: crate::execution::TurnShape,
         events: tokio::sync::mpsc::Sender<crate::execution::StreamEvent>,
     ) -> Result<AgentOutput, KernelError> {
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(KernelError::Policy(
-                "request id must contain 1..=128 bytes".into(),
-            ));
-        }
+        check_request_id(request_id)?;
         if shape.structured.is_some() {
             if shape.tools.as_ref().is_none_or(|tools| !tools.is_empty()) {
                 return Err(KernelError::Policy(
@@ -6277,6 +6559,7 @@ impl AgentKernelImpl {
             Some(events),
             None,
             Some(shape),
+            Vec::new(),
         )
         .await
     }
@@ -6728,6 +7011,7 @@ impl AgentKernelImpl {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_message_inner(
         &self,
         agent_id: AgentId,
@@ -6736,6 +7020,7 @@ impl AgentKernelImpl {
         events: Option<tokio::sync::mpsc::Sender<crate::execution::StreamEvent>>,
         request_fence: Option<ActiveRequestFence>,
         shape: Option<crate::execution::TurnShape>,
+        images: Vec<crate::connector::ImagePart>,
     ) -> Result<AgentOutput, KernelError> {
         // Serialize executor creation against pause/stop/kill and reject work
         // unless the agent is currently runnable.
@@ -6867,7 +7152,7 @@ impl AgentKernelImpl {
         executor.set_supervised(self.is_supervised(agent_id));
         executor.set_dry_run(self.dry_run(agent_id));
         executor.set_turn_shape(shape);
-        let run_result = executor.run_resumable(message).await;
+        let run_result = executor.run_resumable_with_images(message, images).await;
         executor.set_turn_shape(None);
         executor.clear_event_channel();
         executor.set_turn_observer(None);
@@ -7009,6 +7294,8 @@ impl AgentKernelImpl {
         self.browser.shutdown().await;
         // Kill the desktop helper: nothing acts on the desktop after this.
         self.desktop.shutdown().await;
+        // Close every isolated computer-use display.
+        self.computer_use.shutdown().await;
         // Stop every MCP server and remove its tools.
         self.mcp.shutdown().await;
 
@@ -7104,6 +7391,26 @@ impl AgentKernelImpl {
     /// [`KernelRuntime`](crate::runtime::KernelRuntime) so the caller can
     /// `stop()` it on shutdown. Starting the returned runtime more than once is
     /// idempotent and does not create duplicate background loops.
+    /// Accept or refuse the `qualification_probe` wire operation. Only a
+    /// server started for SLO qualification enables it.
+    pub fn set_qualification_probes(&self, enabled: bool) {
+        self.qualification_probes
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn qualification_probes_enabled(&self) -> bool {
+        self.qualification_probes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One quota-ledger health poll: probe durable quota storage and add the
+    /// time since the previous poll to the healthy or unhealthy total.
+    pub(crate) fn observe_ledger_health(&self) {
+        let healthy = self.rate_limiter.try_stats().is_ok();
+        self.ledger_health
+            .observe(healthy, std::time::Instant::now());
+    }
+
     pub fn start_runtime(self: &Arc<Self>) -> crate::runtime::KernelRuntime {
         // Approvals never survive a restart: session rules recorded by an
         // earlier process are marked revoked, and the gate starts with none.
@@ -9882,9 +10189,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_application_provider_exposes_only_launch() {
+    async fn builtin_application_provider_runs_nothing_itself() {
         let provider = BuiltinAppProvider;
-        assert_eq!(provider.supported_operations(), vec!["launch"]);
+        assert_eq!(
+            provider.supported_operations(),
+            vec!["launch", "process_list", "process_kill"]
+        );
+        for operation in ["process_list", "process_kill"] {
+            let error = provider
+                .execute(operation, &serde_json::json!({}))
+                .await
+                .expect_err("background commands live in the process sandbox");
+            assert!(error.to_string().contains("native process sandbox"));
+        }
         let error = provider
             .execute(
                 "launch",

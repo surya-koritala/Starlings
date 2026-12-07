@@ -74,6 +74,8 @@ pub struct Recorder {
     pub transcripts: Mutex<Vec<String>>,
     /// The schema name of every request, when one was sent with it.
     pub schemas: Mutex<Vec<Option<String>>>,
+    /// The `data:` URL of every image sent, in order.
+    pub images: Mutex<Vec<String>>,
     in_flight: AtomicUsize,
     /// The largest number of requests in flight at once.
     pub peak: AtomicUsize,
@@ -189,6 +191,12 @@ impl ScriptedSession {
             .lock()
             .unwrap()
             .push(schema.map(|schema| schema.name.clone()));
+        self.recorder.images.lock().unwrap().extend(
+            messages
+                .iter()
+                .flat_map(|message| &message.attachments)
+                .filter_map(|image| image.data_url()),
+        );
         // A schema-constrained reply is the bare JSON object, as a provider
         // with constrained output returns it.
         let bare = schema.is_some();
@@ -352,6 +360,11 @@ impl LlmProviderAdapter for ScriptedAdapter {
             script: Arc::clone(&self.script),
             recorder: Arc::clone(&self.recorder),
         }))
+    }
+
+    /// Images reach the script only when a test turns `vision` on.
+    fn sends_image_attachments(&self) -> bool {
+        true
     }
 
     fn capabilities(&self) -> ProviderCapabilities {

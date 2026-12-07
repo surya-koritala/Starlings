@@ -297,6 +297,107 @@ jobs:
           path: crates/tauri-app/ui/dist
           if-no-files-found: error
 
+  browser-chromium:
+    name: Real browser (Chromium)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    # GitHub's runner: Chromium is installed in the job, nothing is preinstalled
+    # or paid for.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+          components: clippy
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: crates/tauri-app/ui/package-lock.json
+      - name: Install the lockfile-pinned Chromium
+        working-directory: crates/tauri-app/ui
+        run: |
+          npm ci
+          npx --no-install playwright install --with-deps chromium
+      - name: Locate Chromium
+        run: |
+          set -euo pipefail
+          executable="$(find "${HOME}/.cache/ms-playwright" -type f -name chrome \
+            -perm -u+x -path '*/chromium-*' -print -quit)"
+          test -n "${executable}"
+          "${executable}" --version
+          printf 'STARLINGS_BROWSER_EXECUTABLE=%s\n' "${executable}" >> "${GITHUB_ENV}"
+      - name: Kernel browser tests against a real Chromium
+        env:
+          # A missing browser fails the job instead of skipping every test.
+          STARLINGS_REQUIRE_BROWSER: "1"
+        run: |
+          # One Chromium at a time: parallel launches on a small runner
+          # outlast the driver's launch deadline.
+          cargo test -p integration-tests --features browser --locked browser_ -- --nocapture --test-threads=1
+          cargo clippy -p starlings-resources -p integration-tests -p starlings-cli \
+            --features browser --all-targets --locked -- -D warnings
+
+  acp-client:
+    name: ACP agent against a published ACP client (acpx)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: nscloud-ubuntu-24.04-amd64-4x16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          # acpx needs Node.js 22.13 or newer.
+          node-version: 22
+      - name: Build the starlings binary
+        run: cargo build -p starlings-cli --bin starlings --locked
+      - name: acpx drives starlings acp through an allowed and a denied permission
+        run: python3 scripts/acp_client_check.py --starlings target/debug/starlings --out "$RUNNER_TEMP/acp-check"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: acp-client-transcripts
+          path: |
+            ${{ runner.temp }}/acp-check/allow
+            ${{ runner.temp }}/acp-check/deny
+          if-no-files-found: ignore
+
+  desktop-atspi:
+    name: Desktop control against a real AT-SPI session (Xvfb)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: nscloud-ubuntu-24.04-amd64-4x16
+    env:
+      STARLINGS_REQUIRE_DESKTOP_TESTS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the isolated-session prerequisites
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          xvfb dbus at-spi2-core libatk-adaptor
+          python3-gi python3-gi-cairo gir1.2-gtk-3.0
+      - name: Build the desktop helper
+        run: cargo build -p starlings-resources --features desktop --locked
+      - name: Real helper, GTK applications, raw input and a vision canvas task
+        run: cargo test -p integration-tests --features desktop --locked desktop_atspi
+
   rust-supply-chain:
     name: Rust advisory, license, and source policy
     runs-on: nscloud-ubuntu-24.04-amd64-4x16
@@ -471,6 +572,7 @@ jobs:
       - rust-platforms
       - desktop-platforms
       - frontend
+      - browser-chromium
       - rust-supply-chain
       - coverage
       - memory-qualification
@@ -482,10 +584,10 @@ jobs:
           NEEDS_JSON: ${{ toJson(needs) }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
         run: |
-          # A documentation-only pull request may skip the desktop, frontend,
+          # A documentation-only pull request may skip the desktop, frontend, browser,
           # coverage, memory and container gates, and nothing else.
           if [ "$DOCS_ONLY" = true ]; then
-            skippable='["desktop-platforms","frontend","coverage","memory-qualification","container-smoke"]'
+            skippable='["desktop-platforms","frontend","browser-chromium","coverage","memory-qualification","container-smoke"]'
           else
             skippable='[]'
           fi

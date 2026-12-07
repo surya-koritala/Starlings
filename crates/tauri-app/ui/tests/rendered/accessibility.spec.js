@@ -166,9 +166,133 @@ async function installTauriFixture(page, { setupComplete = true } = {}) {
       };
 
       window.__TAURI_CALLS__ = [];
+      // A scripted conversation: `start_turn` sends the first stage of items
+      // on its channel; each answer sends the next; the last answer ends the
+      // turn with `outcome`.
+      const callbacks = new Map();
+      let nextCallback = 1;
+      const tool = (id, tool, args) => ({
+        request_id: id, thread_id: 'agent-1', turn_id: 'turn', created_at: '2026-07-28T20:00:00Z',
+        timeout_ms: 600000, on_timeout: 'deny',
+        body: {
+          kind: 'tool_approval', call_id: 'call-1', tool, arguments_summary: args,
+          arguments_digest: 'd', policy: 'user',
+          session_rule: { kind: 'exact_arguments', suggested: [] },
+        },
+      });
+      const plan = (id, version) => ({
+        request_id: id, thread_id: 'agent-1', turn_id: 'turn', created_at: '2026-07-28T20:00:00Z',
+        timeout_ms: 600000, on_timeout: 'leave_pending',
+        body: {
+          kind: 'plan_approval', plan_version: version, digest: `digest-${version}`,
+          prompt: `Approve plan version ${version}?`,
+          report: {
+            plan_version: version, found: 'the workspace has no notes', proposal: 'write notes.txt',
+            findings: [{ summary: 'notes.txt is missing' }],
+            steps: [{ id: 's1', title: 'write the note', kind: 'changing' }],
+            will_change: ['notes.txt'], will_not_do: [], open_risks: [], problems: [],
+          },
+        },
+      });
+      const scripts = {
+        direct: {
+          stages: [
+            [
+              { item: 'turn_started', mode: 'direct' },
+              { item: 'tool_call_started', call_id: 'call-1', name: 'delete_file', arguments: '{"path":"victim.txt"}', read_only: false },
+              { item: 'server_request', request: tool('req-1', 'delete_file', '{"path":"victim.txt"}') },
+            ],
+            [
+              { item: 'server_request_resolved', request_id: 'req-1', resolution: 'approved' },
+              { item: 'tool_call_completed', call_id: 'call-1', name: 'delete_file', decision: 'allowed', duration_ms: 4, result_preview: '{"deleted":true}', arguments_digest: 'a', result_digest: 'r' },
+              { item: 'agent_message', content: 'Deleted victim.txt.' },
+            ],
+          ],
+          outcome: { stop_reason: 'completed', content: 'Deleted victim.txt.', usage: { tool_calls: 1, total_tokens: 42 }, receipt_id: 'receipt-1' },
+        },
+        orchestrate: {
+          stages: [
+            [
+              { item: 'turn_started', mode: 'orchestrate' },
+              { item: 'subagent_started', step_id: 'r1', role: 'explorer', agent_id: 'agent-2', read_only: true },
+              { item: 'subagent_finished', step_id: 'r1', role: 'explorer', status: 'done', summary: 'no notes yet', tool_calls: 1, tokens: 10 },
+              { item: 'server_request', request: plan('req-2', 1) },
+            ],
+            [
+              { item: 'server_request_resolved', request_id: 'req-2', resolution: 'changes_requested' },
+              { item: 'server_request', request: plan('req-3', 2) },
+            ],
+            [
+              { item: 'server_request_resolved', request_id: 'req-3', resolution: 'approved' },
+              { item: 'plan_approved', plan_version: 2, automatic: false },
+              { item: 'agent_message', content: '== Final report ==' },
+            ],
+          ],
+          outcome: { stop_reason: 'completed', content: '== Final report ==', usage: { tool_calls: 2, total_tokens: 90 }, receipt_id: null },
+        },
+        auto: {
+          stages: [
+            [
+              { item: 'turn_started', mode: 'auto' },
+              {
+                item: 'server_request',
+                request: {
+                  request_id: 'req-4', thread_id: 'agent-1', turn_id: 'turn', created_at: '2026-07-28T20:00:00Z',
+                  timeout_ms: 600000, on_timeout: 'proceed_unanswered',
+                  body: { kind: 'user_question', question: 'Which file should hold the note?', choices: ['notes.txt', 'NOTES.md'] },
+                },
+              },
+            ],
+            [
+              { item: 'server_request_resolved', request_id: 'req-4', resolution: 'answered' },
+              { item: 'agent_message', content: 'Using NOTES.md.' },
+            ],
+          ],
+          outcome: { stop_reason: 'completed', content: 'Using NOTES.md.', usage: { tool_calls: 0, total_tokens: 12 }, receipt_id: null },
+        },
+      };
+      let running = null;
+      const send = items => {
+        for (const message of items) {
+          callbacks.get(running.channel)({ index: running.index++, message });
+        }
+      };
       window.__TAURI_INTERNALS__ = {
+        transformCallback(callback) {
+          const id = nextCallback++;
+          callbacks.set(id, callback);
+          return id;
+        },
+        unregisterCallback(id) {
+          callbacks.delete(id);
+        },
         invoke(command, args = {}) {
           window.__TAURI_CALLS__.push({ command, args });
+          if (command === 'start_turn') {
+            const script = scripts[args.mode];
+            return new Promise(resolve => {
+              running = { script, stage: 0, index: 0, channel: args.onItem.id, resolve };
+              setTimeout(() => send(script.stages[0]), 0);
+            });
+          }
+          if (command === 'answer_server_request') {
+            const turn = running;
+            turn.stage += 1;
+            setTimeout(() => {
+              send(turn.script.stages[turn.stage]);
+              if (turn.stage === turn.script.stages.length - 1) turn.resolve(turn.script.outcome);
+            }, 0);
+            return Promise.resolve(args.answer.decision === 'approve' ? 'approved' : 'changes_requested');
+          }
+          if (command === 'list_thread_files') {
+            return Promise.resolve([{ name: 'plan.md', version: 2, digest: 'p', updated_at: '2026-07-28T20:00:00Z' }]);
+          }
+          if (command === 'read_thread_file') {
+            return Promise.resolve({
+              file: { name: 'plan.md', version: 2, digest: 'p', updated_at: '2026-07-28T20:00:00Z' },
+              content: '# Plan\n\n- s1 write the note',
+            });
+          }
           if (command === 'load_config') return Promise.resolve(config);
           if (command === 'get_operator_view') return Promise.resolve(snapshot);
           if (command === 'list_checkpoints') return Promise.resolve(checkpointFixtures);
@@ -518,4 +642,71 @@ test('signed package controls are axe-clean and submit the frozen version and di
     expectedDigest: 'a'.repeat(64),
     confirmPackageTarget: '2.0.0|reviewer',
   });
+});
+
+test('a turn asks for tool approval, plan approval and a question in the chat view and sends exact answers', async ({ page }) => {
+  await installTauriFixture(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: /Open Research agent/ }).click();
+  const message = page.getByRole('textbox', { name: 'Message to the selected agent' });
+  const answers = () => page.evaluate(() =>
+    window.__TAURI_CALLS__
+      .filter(call => call.command === 'answer_server_request')
+      .map(call => call.args),
+  );
+
+  await message.fill('clean up');
+  await message.press('Enter');
+  const approval = page.getByRole('group', { name: 'Approve delete_file?' });
+  await expect(approval).toContainText('{"path":"victim.txt"}');
+  await expect(page.getByRole('button', { name: 'Interrupt turn' })).toBeEnabled();
+  await expectWcagAxeClean(page);
+  await approval.getByRole('button', { name: 'Allow once' }).click();
+  await expect(page.getByText('Deleted victim.txt.', { exact: true })).toBeVisible();
+  await expect(approval).toContainText('Resolved: approved');
+  await expect(page.getByText('receipt-1')).toBeVisible();
+  expect(await answers()).toEqual([
+    { threadId: 'agent-1', requestId: 'req-1', answer: { decision: 'approve' } },
+  ]);
+  const start = await page.evaluate(() => {
+    const call = window.__TAURI_CALLS__.find(entry => entry.command === 'start_turn');
+    return { agentId: call.args.agentId, input: call.args.input, mode: call.args.mode };
+  });
+  expect(start).toEqual({ agentId: 'agent-1', input: 'clean up', mode: 'direct' });
+
+  await page.getByRole('combobox', { name: 'Turn mode' }).selectOption('orchestrate');
+  await message.fill('add a note');
+  await message.press('Enter');
+  await expect(page.getByText(/Sub-agent explorer on step r1 \(read-only\):\s+done · no notes yet/)).toBeVisible();
+  const first = page.getByRole('group', { name: 'Plan version 1 needs a decision' });
+  await expect(first).toContainText('s1 write the note (changes state)');
+  const requestChanges = first.getByRole('button', { name: 'Request changes' });
+  await expect(requestChanges).toBeDisabled();
+  await first.getByRole('textbox', { name: /What to change/ }).fill('name it NOTES.txt');
+  await expectWcagAxeClean(page);
+  await requestChanges.click();
+  const second = page.getByRole('group', { name: 'Plan version 2 needs a decision' });
+  await second.getByRole('button', { name: 'Approve plan' }).click();
+  await expect(page.getByText('== Final report ==', { exact: true })).toBeVisible();
+  expect((await answers()).slice(1)).toEqual([
+    { threadId: 'agent-1', requestId: 'req-2', answer: { decision: 'request_changes', feedback: 'name it NOTES.txt' } },
+    { threadId: 'agent-1', requestId: 'req-3', answer: { decision: 'approve' } },
+  ]);
+
+  await page.getByRole('combobox', { name: 'Turn mode' }).selectOption('auto');
+  await message.fill('where should the note go?');
+  await message.press('Enter');
+  const question = page.getByRole('group', { name: 'The agent asks' });
+  await expect(question).toContainText('Which file should hold the note?');
+  await expectWcagAxeClean(page);
+  await question.getByRole('button', { name: 'NOTES.md' }).click();
+  await expect(page.getByText('Using NOTES.md.', { exact: true })).toBeVisible();
+  expect((await answers()).at(-1)).toEqual(
+    { threadId: 'agent-1', requestId: 'req-4', answer: { decision: 'answer', text: 'NOTES.md' } },
+  );
+
+  await page.getByRole('button', { name: 'Session files' }).click();
+  await page.getByRole('button', { name: 'plan.md' }).click();
+  await expect(page.getByText('- s1 write the note')).toBeVisible();
+  await expectWcagAxeClean(page);
 });

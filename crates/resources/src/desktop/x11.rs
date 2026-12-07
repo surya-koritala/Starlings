@@ -27,6 +27,20 @@ fn connect() -> Result<(RustConnection, usize), String> {
     x11rb::connect(None).map_err(|_| "the X11 display could not be opened".to_string())
 }
 
+/// Width and height of the display's screen.
+pub(super) fn screen_size() -> Result<(u32, u32), String> {
+    let (connection, screen_index) = connect()?;
+    let screen = connection
+        .setup()
+        .roots
+        .get(screen_index)
+        .ok_or_else(|| "the X11 display has no screen".to_string())?;
+    Ok((
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
+    ))
+}
+
 /// PNG of a screen rectangle.
 pub(super) fn capture(area: Rect) -> Result<Vec<u8>, String> {
     let (connection, screen_index) = connect()?;

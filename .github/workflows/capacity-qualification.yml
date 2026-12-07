@@ -54,6 +54,8 @@ jobs:
           --bin capacity-qualification -- --validate
       - name: Run every release workload
         run: |
+          # many-agents needs more descriptors than the usual default of 1024.
+          ulimit -n 65536
           mkdir -p target/qualification
           /usr/bin/time -v -o target/qualification/capacity-resources.txt \
             cargo run --release --locked --package os-benchmark \

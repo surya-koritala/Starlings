@@ -10,6 +10,11 @@
 //! through the registry's device event controller, which uses XTest. None of
 //! that works for native Wayland clients; those need the desktop portal
 //! (remote-desktop and screencast), which this driver does not implement.
+//!
+//! The display-level operations (computer use) act on the whole X screen
+//! through the same two paths. The helper serves them only in an isolated
+//! session (`kernel::desktop::protocol::serve`), where that screen is the
+//! private Xvfb display.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -28,7 +33,8 @@ use atspi::zbus;
 use atspi::zbus::proxy::CacheProperties;
 use atspi::{CoordType, Interface, InterfaceSet, ObjectRefOwned, ScrollType, State, StateSet};
 use kernel::desktop::{
-    AppWindow, DesktopDriver, RawInput, Rect, TreeLimits, UiAction, UiNode, UiOutline, UiStates,
+    AppWindow, DesktopDriver, DisplayInput, PointerButton, RawInput, Rect, TreeLimits, UiAction,
+    UiNode, UiOutline, UiStates,
 };
 
 use super::x11;
@@ -699,58 +705,113 @@ impl AtspiDriver {
                     .await
                     .map_err(failed("click"))
             }
-            RawInput::Text(content) => controller
-                .generate_keyboard_event(0, content, KeySynthType::String)
-                .await
-                .map_err(failed("typing")),
-            RawInput::Keys(keys) => {
-                let symbols = keys
-                    .iter()
-                    .map(|key| keysym(key).ok_or_else(|| "unsupported key".to_string()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let Some((key, modifiers)) = symbols.split_last() else {
-                    return Err("empty key chord".into());
-                };
-                if modifiers.is_empty() {
-                    let key = i32::try_from(*key).map_err(|_| "unsupported key")?;
-                    return controller
-                        .generate_keyboard_event(key, "", KeySynthType::Sym)
-                        .await
-                        .map_err(failed("key"));
-                }
-                let lookup = symbols.clone();
-                let codes = tokio::task::spawn_blocking(move || x11::keycodes(&lookup))
-                    .await
-                    .map_err(|_| "the key lookup task failed".to_string())??;
-                let Some((key, modifiers)) = codes.split_last() else {
-                    return Err("empty key chord".into());
-                };
-                let mut held = Vec::new();
-                let mut outcome = Ok(());
-                for modifier in modifiers {
-                    outcome = controller
-                        .generate_keyboard_event(i32::from(*modifier), "", KeySynthType::Press)
-                        .await;
-                    if outcome.is_err() {
-                        break;
-                    }
-                    held.push(*modifier);
-                }
-                if outcome.is_ok() {
-                    outcome = controller
-                        .generate_keyboard_event(i32::from(*key), "", KeySynthType::Pressrelease)
-                        .await;
-                }
-                // Modifiers are always released, also after a failure.
-                for modifier in held.iter().rev() {
-                    let _ = controller
-                        .generate_keyboard_event(i32::from(*modifier), "", KeySynthType::Release)
-                        .await;
-                }
-                outcome.map_err(failed("key chord"))
-            }
+            RawInput::Text(content) => type_text(&controller, content).await,
+            RawInput::Keys(keys) => chord(&controller, keys).await,
         }
     }
+
+    /// Input anywhere on the screen, for the display-level operations.
+    async fn synthesise_on_display(&self, input: &DisplayInput) -> Result<(), String> {
+        let bus = self.bus().await?;
+        let controller = DeviceEventControllerProxy::new(&bus)
+            .await
+            .map_err(failed("input controller"))?;
+        let point = |x: u32, y: u32| -> Result<(i32, i32), String> {
+            Ok((
+                i32::try_from(x).map_err(|_| "coordinate out of range")?,
+                i32::try_from(y).map_err(|_| "coordinate out of range")?,
+            ))
+        };
+        match input {
+            DisplayInput::Move { x, y } => {
+                let (x, y) = point(*x, *y)?;
+                controller
+                    .generate_mouse_event(x, y, "abs")
+                    .await
+                    .map_err(failed("pointer move"))
+            }
+            DisplayInput::Click { x, y, button } => {
+                let (x, y) = point(*x, *y)?;
+                let event = match button {
+                    PointerButton::Left => "b1c",
+                    PointerButton::Middle => "b2c",
+                    PointerButton::Right => "b3c",
+                };
+                controller
+                    .generate_mouse_event(x, y, event)
+                    .await
+                    .map_err(failed("click"))
+            }
+            DisplayInput::Text(content) => type_text(&controller, content).await,
+            DisplayInput::Keys(keys) => chord(&controller, keys).await,
+        }
+    }
+}
+
+async fn type_text(
+    controller: &DeviceEventControllerProxy<'_>,
+    content: &str,
+) -> Result<(), String> {
+    controller
+        .generate_keyboard_event(0, content, KeySynthType::String)
+        .await
+        .map_err(failed("typing"))
+}
+
+/// Press one chord: modifiers down, the key, modifiers up (also after a
+/// failure).
+async fn chord(controller: &DeviceEventControllerProxy<'_>, keys: &[String]) -> Result<(), String> {
+    let symbols = keys
+        .iter()
+        .map(|key| keysym(key).ok_or_else(|| "unsupported key".to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let Some((key, modifiers)) = symbols.split_last() else {
+        return Err("empty key chord".into());
+    };
+    if modifiers.is_empty() {
+        let key = i32::try_from(*key).map_err(|_| "unsupported key")?;
+        return controller
+            .generate_keyboard_event(key, "", KeySynthType::Sym)
+            .await
+            .map_err(failed("key"));
+    }
+    let lookup = symbols.clone();
+    let codes = tokio::task::spawn_blocking(move || x11::keycodes(&lookup))
+        .await
+        .map_err(|_| "the key lookup task failed".to_string())??;
+    let Some((key, modifiers)) = codes.split_last() else {
+        return Err("empty key chord".into());
+    };
+    let mut held = Vec::new();
+    let mut outcome = Ok(());
+    for modifier in modifiers {
+        outcome = controller
+            .generate_keyboard_event(i32::from(*modifier), "", KeySynthType::Press)
+            .await;
+        if outcome.is_err() {
+            break;
+        }
+        held.push(*modifier);
+    }
+    if outcome.is_ok() {
+        outcome = controller
+            .generate_keyboard_event(i32::from(*key), "", KeySynthType::Pressrelease)
+            .await;
+    }
+    for modifier in held.iter().rev() {
+        let _ = controller
+            .generate_keyboard_event(i32::from(*modifier), "", KeySynthType::Release)
+            .await;
+    }
+    outcome.map_err(failed("key chord"))
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| "the display task failed".to_string())?
 }
 
 async fn bounded<T>(
@@ -799,6 +860,22 @@ impl DesktopDriver for AtspiDriver {
         // The kernel stops this driver by killing the helper process. Drop
         // the bus connection as well so nothing is left to call.
         *self.bus.lock().await = None;
+    }
+
+    async fn display_size(&self) -> Result<(u32, u32), String> {
+        bounded(blocking(x11::screen_size)).await
+    }
+
+    async fn display_capture(&self) -> Result<Vec<u8>, String> {
+        bounded(blocking(|| -> Result<Vec<u8>, String> {
+            let (w, h) = x11::screen_size()?;
+            x11::capture(Rect { x: 0, y: 0, w, h })
+        }))
+        .await
+    }
+
+    async fn display_input(&self, input: &DisplayInput) -> Result<(), String> {
+        bounded(self.synthesise_on_display(input)).await
     }
 }
 
