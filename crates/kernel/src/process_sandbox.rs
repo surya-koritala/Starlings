@@ -9,7 +9,7 @@
 //!
 //! - Linux: bubblewrap namespaces and seccomp (this file).
 //! - macOS: a Seatbelt profile applied and policed by
-//!   `starlings-sandbox-supervisor` ([`seatbelt`]).
+//!   `starlings-sandbox-supervisor` (`seatbelt.rs`).
 //! - Windows: an AppContainer per agent sandbox and a Job Object per command
 //!   (`appcontainer.rs`).
 //!

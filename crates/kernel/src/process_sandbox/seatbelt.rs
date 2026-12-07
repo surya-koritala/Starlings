@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 
 /// File name of the supervisor executable.
 pub const SUPERVISOR_NAME: &str = "starlings-sandbox-supervisor";
+/// Stands for the supervisor's own executable path in a rendered profile.
+/// The supervisor replaces it with the path the kernel reports for itself,
+/// which is the path `process-path` is matched against, even when the
+/// executable has several names (Cargo hard-links its outputs).
+const SELF: &str = "\"@starlings-supervisor@\"";
 
 /// Directories a command may read and execute from: the operating system
 /// and Apple's developer tools. Nothing of any user.
@@ -85,8 +90,9 @@ pub struct Profile<'a> {
     pub protected: &'a [PathBuf],
     /// Operator-listed read-only directories (toolchains outside `/usr`).
     pub readonly: &'a [PathBuf],
-    /// The supervisor executable: the only process allowed to list and
-    /// signal the sandbox's members, and never executable inside it.
+    /// The supervisor executable: never executable inside the sandbox. The
+    /// running supervisor (by the path it reports for itself) is the only
+    /// process allowed to list and signal the sandbox's members.
     pub supervisor: &'a Path,
 }
 
@@ -142,7 +148,7 @@ impl Profile<'_> {
             "(deny default)".to_string(),
             "(allow process-fork)".to_string(),
             format!(
-                "(allow process-exec* file-map-executable (require-all (require-any {roots}) (require-not (literal {supervisor}))))"
+                "(allow process-exec* file-map-executable (require-all (require-any {roots}) (require-not (literal {supervisor})) (require-not (literal {SELF}))))"
             ),
             "(allow signal (target self) (target children))".to_string(),
             "(allow signal (require-all (target same-sandbox) (signal-number 0)))".to_string(),
@@ -164,7 +170,7 @@ impl Profile<'_> {
                 "(allow sysctl-read (sysctl-name-prefix \"hw.\") (sysctl-name-prefix \"machdep.cpu.\") {sysctls})"
             ),
             format!(
-                "(with-filter (process-path {supervisor}) (allow signal process-info* (target same-sandbox)) (allow process-info-listpids))"
+                "(with-filter (process-path {SELF}) (allow signal process-info* (target same-sandbox)) (allow process-info-listpids))"
             ),
         ]
         .join("\n")
@@ -263,20 +269,18 @@ mod launcher {
         }
     }
 
-    fn executable_name(pid: libc::pid_t) -> Option<OsString> {
+    fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
         let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: the buffer holds PROC_PIDPATHINFO_MAXSIZE bytes.
         let length =
             unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-        path.truncate(usize::try_from(length).ok()?);
-        Path::new(&OsString::from_vec(path))
-            .file_name()
-            .map(OsString::from)
+        path.truncate(usize::try_from(length).ok().filter(|length| *length > 0)?);
+        Some(PathBuf::from(OsString::from_vec(path)))
     }
 
     /// Running (not zombie) processes of this sandbox instance other than
-    /// the caller. Only the supervisor can see them: the profile lets no
-    /// other process signal, even with signal 0, beyond its own children.
+    /// the caller, found by which processes this one may signal. Only the
+    /// supervisor may list processes and signal the whole instance.
     fn members() -> Vec<libc::pid_t> {
         // SAFETY: getpid has no preconditions.
         let me = unsafe { libc::getpid() };
@@ -361,7 +365,7 @@ mod launcher {
         },
     }
 
-    fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<(CString, Mode), String> {
+    fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<(String, Mode), String> {
         let mut profile = None;
         let mut self_test = None;
         let mut max_processes = crate::process_sandbox::DEFAULT_MAX_PROCESSES as usize;
@@ -389,8 +393,10 @@ mod launcher {
                 _ => return Err(format!("unexpected argument {argument:?}")),
             }
         }
-        let profile = CString::new(profile.ok_or("--profile is required")?.into_vec())
-            .map_err(|_| "the profile contains a NUL byte".to_string())?;
+        let profile = profile
+            .ok_or("--profile is required")?
+            .into_string()
+            .map_err(|_| "the profile is not UTF-8".to_string())?;
         let mode = match self_test {
             Some(outside) => Mode::SelfTest(outside),
             None if program.is_empty() => return Err("no program given after --".into()),
@@ -403,7 +409,14 @@ mod launcher {
         Ok((profile, mode))
     }
 
-    fn apply_profile(profile: &CStr) -> Result<(), String> {
+    /// Apply `profile` to this process, with its own executable path in
+    /// place of [`super::SELF`].
+    fn apply_profile(profile: &str) -> Result<(), String> {
+        // SAFETY: getpid has no preconditions.
+        let own = executable_path(unsafe { libc::getpid() })
+            .ok_or("the supervisor cannot read its own path")?;
+        let profile = CString::new(profile.replace(super::SELF, &super::quoted(&own)?))
+            .map_err(|_| "the profile contains a NUL byte".to_string())?;
         let mut error = std::ptr::null_mut();
         // SAFETY: `profile` is NUL-terminated; `error` receives a buffer
         // owned by libsandbox, released with sandbox_free_error.
@@ -971,7 +984,8 @@ mod launcher {
             .into_iter()
             .filter(|&pid| {
                 bsd_info(pid).is_some_and(|info| info.pbi_ppid == 1)
-                    && executable_name(pid).is_some_and(|name| name == SUPERVISOR_NAME)
+                    && executable_path(pid)
+                        .is_some_and(|path| path.file_name() == Some(SUPERVISOR_NAME.as_ref()))
             })
             .collect();
         for &pid in &orphans {
@@ -1019,10 +1033,11 @@ mod tests {
         ));
         assert!(text.contains("(subpath \"/private/tmp/t\")"));
         assert!(text.contains("(subpath \"/opt/homebrew\")"));
-        assert!(text
-            .contains("(require-not (literal \"/opt/starlings/starlings-sandbox-supervisor\"))"));
         assert!(text.contains(
-            "(with-filter (process-path \"/opt/starlings/starlings-sandbox-supervisor\") (allow signal process-info* (target same-sandbox))"
+            "(require-not (literal \"/opt/starlings/starlings-sandbox-supervisor\")) (require-not (literal \"@starlings-supervisor@\"))"
+        ));
+        assert!(text.contains(
+            "(with-filter (process-path \"@starlings-supervisor@\") (allow signal process-info* (target same-sandbox))"
         ));
         assert!(text.contains("(allow file-read-metadata"));
         assert!(text.contains("(literal \"/srv\")"));
