@@ -17,6 +17,7 @@ use crate::sandbox::{
 use crate::AgentId;
 
 const SANDBOX_LABEL: &str = "starlings.sandbox=true";
+const OWNER_LABEL: &str = "starlings.owner";
 const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 const EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const DEFAULT_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
@@ -73,10 +74,13 @@ fn decode_output(bytes: Vec<u8>, stream: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("container {stream} must be valid UTF-8"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hardened_run_args(
     name: &str,
+    owner: &str,
     agent_id: AgentId,
     workspace: &Path,
+    working_dir: Option<&Path>,
     image: &str,
     memory_bytes: Option<u64>,
     program: &str,
@@ -100,6 +104,10 @@ fn hardened_run_args(
         SANDBOX_LABEL.into(),
         "--label".into(),
         format!("starlings.agent={agent_id}"),
+        // The runtime namespace that started the container; crash cleanup
+        // removes only its own runtime's containers.
+        "--label".into(),
+        format!("{OWNER_LABEL}={owner}"),
         "--network".into(),
         "none".into(),
         "--read-only".into(),
@@ -126,7 +134,15 @@ fn hardened_run_args(
         "--user".into(),
         "0:0".into(),
         "--workdir".into(),
-        "/workspace".into(),
+        match working_dir {
+            Some(directory) => format!(
+                "/workspace/{}",
+                directory
+                    .to_str()
+                    .ok_or_else(|| "container working directory must be valid UTF-8".to_string())?
+            ),
+            None => "/workspace".into(),
+        },
         "--mount".into(),
         // Bind mounts are read-write by default. Docker's structured
         // `--mount` syntax rejects a standalone `rw` field.
@@ -228,10 +244,14 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// Execute one command inside a fresh hardened rootless container.
+/// Execute one command inside a fresh hardened rootless container labelled
+/// with `owner`, the managed-workspace namespace of the calling runtime.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_hardened(
+    owner: &str,
     agent_id: AgentId,
     workspace: &Path,
+    working_dir: Option<&Path>,
     image: &str,
     memory_bytes: Option<u64>,
     program: &str,
@@ -243,8 +263,10 @@ pub async fn execute_hardened(
     let name = container_name(agent_id);
     let args = hardened_run_args(
         &name,
+        owner,
         agent_id,
         workspace,
+        working_dir,
         image,
         memory_bytes,
         program,
@@ -316,24 +338,32 @@ pub async fn execute_hardened(
 }
 
 /// Remove containers left by an abruptly terminated Starlings process. This is
-/// intentionally label-scoped and runs only against a verified rootless daemon.
+/// intentionally label-scoped (every filter must match) and runs only against
+/// a verified rootless daemon.
 #[cfg(target_os = "linux")]
-fn cleanup_filter_best_effort(filter: &str) {
-    let info = std::process::Command::new("docker")
-        .args(["info", "--format", "{{json .SecurityOptions}}"])
-        .output();
-    let Ok(info) = info else {
-        return;
-    };
-    if !info.status.success()
-        || !String::from_utf8_lossy(&info.stdout)
-            .to_ascii_lowercase()
-            .contains("rootless")
-    {
+fn cleanup_filter_best_effort(filters: &[String]) {
+    static ROOTLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let rootless = *ROOTLESS.get_or_init(|| {
+        std::process::Command::new("docker")
+            .args(["info", "--format", "{{json .SecurityOptions}}"])
+            .output()
+            .is_ok_and(|info| {
+                info.status.success()
+                    && String::from_utf8_lossy(&info.stdout)
+                        .to_ascii_lowercase()
+                        .contains("rootless")
+            })
+    });
+    if !rootless {
         return;
     }
     let output = std::process::Command::new("docker")
-        .args(["ps", "-aq", "--filter", filter])
+        .args(["ps", "-aq"])
+        .args(
+            filters
+                .iter()
+                .flat_map(|filter| ["--filter", filter.as_str()]),
+        )
         .output();
     let Ok(output) = output else {
         return;
@@ -348,14 +378,19 @@ fn cleanup_filter_best_effort(filter: &str) {
     }
 }
 
+/// Remove sandbox containers a crashed run of the runtime namespace `owner`
+/// left behind. Containers of every other runtime, live or not, are kept.
 #[cfg(target_os = "linux")]
-pub fn cleanup_orphans_best_effort() {
-    cleanup_filter_best_effort(&format!("label={SANDBOX_LABEL}"));
+pub fn cleanup_orphans_best_effort(owner: &str) {
+    cleanup_filter_best_effort(&[
+        format!("label={SANDBOX_LABEL}"),
+        format!("label={OWNER_LABEL}={owner}"),
+    ]);
 }
 
 #[cfg(target_os = "linux")]
 pub fn cleanup_agent_best_effort(agent_id: AgentId) {
-    cleanup_filter_best_effort(&format!("label=starlings.agent={agent_id}"));
+    cleanup_filter_best_effort(&[format!("label=starlings.agent={agent_id}")]);
 }
 
 #[cfg(test)]
@@ -373,12 +408,31 @@ mod tests {
     }
 
     #[test]
+    fn a_working_directory_is_set_inside_the_workspace_mount() {
+        let args = hardened_run_args(
+            "test-container",
+            "test-owner",
+            uuid::Uuid::new_v4(),
+            Path::new("/private/workspace"),
+            Some(Path::new("src/app")),
+            PINNED,
+            None,
+            "make",
+            &[],
+        )
+        .unwrap();
+        assert!(args.join(" ").contains("--workdir /workspace/src/app"));
+    }
+
+    #[test]
     fn run_contract_is_rootless_hardened_and_has_no_shell() {
         let agent = uuid::Uuid::new_v4();
         let args = hardened_run_args(
             "test-container",
+            "test-owner",
             agent,
             Path::new("/private/workspace"),
+            None,
             PINNED,
             Some(64 * 1024 * 1024),
             "/bin/echo",
@@ -399,6 +453,7 @@ mod tests {
             "--ipc none",
             "--init",
             "--user 0:0",
+            "--label starlings.owner=test-owner",
             "--workdir /workspace",
             "type=bind,src=/private/workspace,dst=/workspace",
             "/tmp:rw,noexec,nosuid,nodev",
@@ -433,8 +488,10 @@ mod tests {
         ] {
             assert!(hardened_run_args(
                 "test-container",
+                "test-owner",
                 agent,
                 workspace,
+                None,
                 PINNED,
                 None,
                 program,
@@ -444,8 +501,10 @@ mod tests {
         }
         assert!(hardened_run_args(
             "test-container",
+            "test-owner",
             agent,
             workspace,
+            None,
             PINNED,
             None,
             &"x".repeat(MAX_PROCESS_COMMAND_BYTES + 1),
@@ -454,8 +513,10 @@ mod tests {
         .is_err());
         assert!(hardened_run_args(
             "test-container",
+            "test-owner",
             agent,
             workspace,
+            None,
             PINNED,
             None,
             "tool",
@@ -503,6 +564,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a rootless Docker daemon and STARLINGS_SANDBOX_TEST_IMAGE"]
     async fn live_rootless_container_blocks_escape_and_cleans_cancellation_and_crash() {
+        const OWNER: &str = "store-live-qualification";
         let image = std::env::var("STARLINGS_SANDBOX_TEST_IMAGE")
             .expect("STARLINGS_SANDBOX_TEST_IMAGE must name a pulled digest-pinned image");
         docker_is_rootless().await.expect("rootless Docker");
@@ -525,8 +587,10 @@ mod tests {
             "! wget -q -T 2 -O- http://1.1.1.1"
         );
         let result = execute_hardened(
+            OWNER,
             agent,
             &workspace,
+            None,
             &image,
             Some(64 * 1024 * 1024),
             "/bin/sh",
@@ -550,8 +614,10 @@ mod tests {
         let literal_agent = uuid::Uuid::new_v4();
         let literal_argument = "literal; touch /workspace/injected-by-shell";
         let literal = execute_hardened(
+            OWNER,
             literal_agent,
             &workspace,
+            None,
             &image,
             Some(64 * 1024 * 1024),
             "/bin/echo",
@@ -573,8 +639,10 @@ mod tests {
 
         let oversized_agent = uuid::Uuid::new_v4();
         let oversized = execute_hardened(
+            OWNER,
             oversized_agent,
             &workspace,
+            None,
             &image,
             Some(64 * 1024 * 1024),
             "/bin/sh",
@@ -597,8 +665,10 @@ mod tests {
         let cancelled = tokio::time::timeout(
             std::time::Duration::from_millis(750),
             execute_hardened(
+                OWNER,
                 cancelled_agent,
                 &workspace,
+                None,
                 &image,
                 Some(64 * 1024 * 1024),
                 "/bin/sh",
@@ -617,43 +687,58 @@ mod tests {
             "cancellation must synchronously remove the container"
         );
 
-        let orphan_agent = uuid::Uuid::new_v4();
-        let orphan_name = container_name(orphan_agent);
-        let started = tokio::process::Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--name",
-                &orphan_name,
-                "--label",
-                SANDBOX_LABEL,
-                "--label",
-                &format!("starlings.agent={orphan_agent}"),
-                "--network",
-                "none",
-                &image,
-                "/bin/sh",
-                "-c",
-                "sleep 300",
-            ])
-            .output()
-            .await
-            .expect("start simulated crash orphan");
+        // A crash orphan of this runtime, and a live container of another
+        // runtime sharing the daemon.
+        let mut names = Vec::new();
+        for owner in [OWNER, "store-another-runtime"] {
+            let orphan_agent = uuid::Uuid::new_v4();
+            let orphan_name = container_name(orphan_agent);
+            let started = tokio::process::Command::new("docker")
+                .args([
+                    "run",
+                    "-d",
+                    "--name",
+                    &orphan_name,
+                    "--label",
+                    SANDBOX_LABEL,
+                    "--label",
+                    &format!("starlings.agent={orphan_agent}"),
+                    "--label",
+                    &format!("{OWNER_LABEL}={owner}"),
+                    "--network",
+                    "none",
+                    &image,
+                    "/bin/sh",
+                    "-c",
+                    "sleep 300",
+                ])
+                .output()
+                .await
+                .expect("start simulated container");
+            assert!(
+                started.status.success(),
+                "{}",
+                String::from_utf8_lossy(&started.stderr)
+            );
+            names.push(orphan_name);
+        }
+        cleanup_orphans_best_effort(OWNER);
         assert!(
-            started.status.success(),
-            "{}",
-            String::from_utf8_lossy(&started.stderr)
-        );
-        assert!(!listed_containers(&format!("name={orphan_name}"))
-            .await
-            .is_empty());
-        cleanup_orphans_best_effort();
-        assert!(
-            listed_containers(&format!("name={orphan_name}"))
+            listed_containers(&format!("name={}", names[0]))
                 .await
                 .is_empty(),
-            "startup reconciliation must remove crash-orphaned sandboxes"
+            "startup reconciliation must remove this runtime's crash orphans"
         );
+        assert!(
+            !listed_containers(&format!("name={}", names[1]))
+                .await
+                .is_empty(),
+            "another runtime's container must survive this runtime's cleanup"
+        );
+        let _ = tokio::process::Command::new("docker")
+            .args(["rm", "-f", &names[1]])
+            .output()
+            .await;
 
         if let Ok(evidence_path) = std::env::var("STARLINGS_SANDBOX_EVIDENCE_PATH") {
             let evidence_path = std::path::PathBuf::from(evidence_path);

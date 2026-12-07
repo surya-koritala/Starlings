@@ -1,5 +1,12 @@
 # Starlings — Full Linux Replication Roadmap
 
+> **Historical document.** This is an early planning document, kept for the
+> record. It is not current and is not a product claim: Starlings is a
+> user-space agent runtime and control plane that borrows Linux's module
+> structure as an analogy, not an operating system or a Linux equivalent.
+> Current maturity is in [capabilities.toml](capabilities.toml) and remaining
+> work in [issue #105](https://github.com/surya-koritala/Starlings/issues/105).
+
 ## The Complete Picture
 
 Linux isn't just a kernel. It's a kernel + userspace + ecosystem. Here's EVERYTHING mapped:

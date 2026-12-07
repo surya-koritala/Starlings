@@ -52,7 +52,9 @@ pub fn is_transient(err: &ConnectorError) -> bool {
         | ConnectorError::InvalidRequest(_)
         | ConnectorError::ToolIncompatiblePrimary(_)
         | ConnectorError::ContentFiltered(_)
-        | ConnectorError::Cancelled(_) => false,
+        | ConnectorError::UnsupportedContent(_)
+        | ConnectorError::Cancelled(_)
+        | ConnectorError::Unsupported(_) => false,
     }
 }
 
@@ -1625,11 +1627,17 @@ pub trait LlmProviderAdapter: Send + Sync {
     }
     /// Models the provider reports, with whatever capabilities it exposes.
     ///
-    /// The default is an empty list for adapters without a discovery
-    /// endpoint. An error means discovery was attempted and failed; callers
-    /// treat that as non-fatal and fall back to configured or default values.
+    /// An adapter implements this exactly when its provider has a model
+    /// listing endpoint, and then also reports
+    /// [`ProviderCapabilities::model_discovery`]. The default is a typed
+    /// [`ConnectorError::Unsupported`]. Any other error means discovery was
+    /// attempted and failed; session callers treat that as non-fatal and fall
+    /// back to configured or default values.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
-        Ok(Vec::new())
+        Err(ConnectorError::unsupported(
+            self.id().clone(),
+            "model discovery is not supported by this adapter",
+        ))
     }
     /// Operator-facing explanation of why the provider cannot be reached,
     /// when the adapter can tell (for example, a local server that is not
@@ -1642,7 +1650,9 @@ pub trait LlmProviderAdapter: Send + Sync {
     /// Whether this adapter translates [`StandardMessage::attachments`] into
     /// its provider's image content. The connector sends images only to
     /// adapters that do, and only for models whose capabilities report
-    /// `vision`; everywhere else an attachment becomes a text note.
+    /// `vision`; everywhere else an image the user sent is refused with
+    /// [`ConnectorError::UnsupportedContent`] before any request, and a
+    /// tool's image becomes a text note.
     fn sends_image_attachments(&self) -> bool {
         false
     }
@@ -1941,6 +1951,33 @@ impl AgentConnectorImpl {
             });
         self.apply_capability_overrides(adapter.id(), &mut info);
         info
+    }
+
+    /// The models a registered provider lists, for operators. Unlike session
+    /// discovery this is not best effort: an adapter without discovery returns
+    /// [`ConnectorError::Unsupported`] and a failed listing returns its error.
+    pub async fn list_provider_models(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Vec<ModelInfo>, ConnectorError> {
+        let adapter = self
+            .providers
+            .get(provider)
+            .map(|adapter| Arc::clone(adapter.value()))
+            .ok_or_else(|| {
+                ConnectorError::ProviderUnavailable("provider is not registered".into())
+            })?;
+        if !adapter.capabilities().model_discovery {
+            return Err(ConnectorError::unsupported(
+                provider.clone(),
+                "model discovery is not supported by this adapter",
+            ));
+        }
+        tokio::time::timeout(MODEL_DISCOVERY_TIMEOUT, adapter.list_models())
+            .await
+            .map_err(|_| {
+                ConnectorError::timeout(provider.clone(), "model discovery timed out", None)
+            })?
     }
 
     /// Tier that would carry tools for `provider` as a primary.
@@ -2429,7 +2466,12 @@ impl AgentConnectorImpl {
                 request.tool_settings.max_offered_tools,
                 &request.tool_settings.core_tools,
             );
-            let more_tools_note = crate::function_calling::render_more_tools_note(&hidden);
+            let more_tools_note = crate::function_calling::render_more_tools_note(
+                &hidden,
+                offered
+                    .iter()
+                    .any(|tool| tool.name == crate::tools::TOOL_SEARCH),
+            );
             let envelope_key = format!("{}/{model_id}", adapter.id());
             let mut dialect = if self.strict_envelopes.contains_key(&envelope_key) {
                 crate::function_calling::EnvelopeDialect::Strict
@@ -2476,7 +2518,9 @@ impl AgentConnectorImpl {
                 .any(|message| !message.attachments.is_empty())
             {
                 // Images go only to a model that reports vision through an
-                // adapter that can carry them; otherwise each becomes a note.
+                // adapter that can carry them. The user's images are refused
+                // here, before any I/O, so failover moves on to a target
+                // that can take them; a tool's image becomes a note.
                 let vision = adapter.sends_image_attachments()
                     && match session.model_info() {
                         Some(mut info) => {
@@ -2489,7 +2533,13 @@ impl AgentConnectorImpl {
                     &mut messages,
                     vision,
                     self.attachment_store.get().map(Arc::as_ref),
-                );
+                )
+                .map_err(|reason| {
+                    ConnectorError::UnsupportedContent(format!(
+                        "{}/{model_id}: {reason}",
+                        adapter.id()
+                    ))
+                })?;
             }
             let tools: &[ToolDefinition] = match request.tier {
                 Some(ToolCallTier::Native) => &offered,
@@ -3095,7 +3145,12 @@ impl LlmSession for ResilientSession {
             }
             Some(ToolCallTier::Native) | None => String::new(),
         };
-        prompt.push_str(&crate::function_calling::render_more_tools_note(&hidden));
+        prompt.push_str(&crate::function_calling::render_more_tools_note(
+            &hidden,
+            offered
+                .iter()
+                .any(|tool| tool.name == crate::tools::TOOL_SEARCH),
+        ));
         if prompt.is_empty() {
             return 0;
         }

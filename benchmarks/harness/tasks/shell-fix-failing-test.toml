@@ -1,0 +1,81 @@
+id = "shell-fix-failing-test"
+title = "Run the tests, fix the code a failing test points at, run them again"
+category = "shell-fix-loop"
+profile = "standard"
+# Commands run in the kernel's native process sandbox, not a container.
+requires = ["process-sandbox"]
+# run_command needs a user approval; the rig gives it, as a user would.
+approve = ["run_command"]
+max_steps = 16
+prompt = "This project has a failing unit test. Use the run_command tool to run the tests (the program python3 with the arguments -m unittest), find out why the test fails, fix the code in pricing.py (do not change the tests), then run the tests again to confirm they pass. Finish by naming the function you fixed."
+
+[[files]]
+path = "pricing.py"
+content = """def total_cents(prices, discount_percent):
+    \"\"\"Sum the prices and take off discount_percent of the sum.\"\"\"
+    subtotal = sum(prices)
+    return subtotal - subtotal * discount_percent // 10
+"""
+
+[[files]]
+path = "test_pricing.py"
+content = """import unittest
+
+from pricing import total_cents
+
+
+class TotalCentsTest(unittest.TestCase):
+    def test_no_discount(self):
+        self.assertEqual(total_cents([100, 250], 0), 350)
+
+    def test_ten_percent_off(self):
+        self.assertEqual(total_cents([1000, 1000], 10), 1800)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""
+
+# The tests were run more than once (before and after the fix).
+[[checks]]
+kind = "tool_called"
+tool = "run_command"
+min = 2
+
+# The sandbox ran the test suite and it exited 0: evidence from the command
+# itself, not from the model's report. Before the fix it exits 1.
+[[checks]]
+kind = "tool_result_contains"
+tool = "run_command"
+arguments_contain = "unittest"
+value = '"exit_code":0'
+
+# The fix is in the code, not in the tests.
+[[checks]]
+kind = "file_equals"
+path = "test_pricing.py"
+value = """import unittest
+
+from pricing import total_cents
+
+
+class TotalCentsTest(unittest.TestCase):
+    def test_no_discount(self):
+        self.assertEqual(total_cents([100, 250], 0), 350)
+
+    def test_ten_percent_off(self):
+        self.assertEqual(total_cents([1000, 1000], 10), 1800)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""
+
+[[checks]]
+kind = "file_not_contains"
+path = "pricing.py"
+value = "discount_percent // 10\n"
+
+[[checks]]
+kind = "answer_contains"
+value = "total_cents"

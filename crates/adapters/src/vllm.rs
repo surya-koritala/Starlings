@@ -239,26 +239,13 @@ impl LlmProviderAdapter for VllmAdapter {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
-        let mut req = self
-            .client
-            .get(format!("{}/models", self.base_url))
-            .timeout(std::time::Duration::from_secs(5));
-        if !self.api_key.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", self.api_key));
-        }
-        let response = req
-            .send()
-            .await
-            .map_err(|error| crate::transport_error(&self.id, error))?;
-        if !response.status().is_success() {
-            return Err(crate::provider_http_error(&self.id, response).await);
-        }
-        let listing = crate::openai_chat::read_json(response).await?;
-        let defaults = self.capabilities();
-        Ok(crate::model_discovery::parse_openai_models(&listing)?
-            .into_iter()
-            .map(|model| model.into_model_info(&defaults))
-            .collect())
+        crate::model_discovery::list_openai_compatible(
+            &self.id,
+            &self.base_url,
+            &self.api_key,
+            &self.capabilities(),
+        )
+        .await
     }
 
     async fn is_available(&self) -> bool {

@@ -10,6 +10,180 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Releases: a stable `v*` tag now publishes the five CLI archives, both
+  container images, their SBOMs, `SHA256SUMS`, a Sigstore bundle per asset,
+  provenance and a generated `RELEASE-EVIDENCE.md`, without waiting for the
+  desktop installers. Desktop installers are optional (`desktop_assets` input,
+  `DESKTOP_ASSETS_QUALIFIED` variable); the unconditional tag block is replaced
+  by `scripts/verify_desktop_publication.py`, which fails closed unless native
+  signing, notarization, clean-host lifecycle and platform-matrix evidence
+  exist for the exact commit. Publication creates a draft, checks the uploaded
+  asset list with `scripts/verify_release_assets.py` (an empty or incomplete
+  release fails) and names any omitted asset class in the notes. Linux
+  `.deb`/`.AppImage` assets get detached GPG signatures from the protected
+  `release-signing` environment when its key is provisioned, verified on a
+  separate runner with only the published key. (#340, #348, #349, #372)
+- Licensing: every CLI archive, desktop bundle and container image carries
+  `LICENSE`, `NOTICE` and a generated `THIRD-PARTY-LICENSES.txt`
+  (`scripts/build_third_party_licenses.py`), and the release fails if an
+  archive lacks one. `CONTRIBUTING.md` states the inbound Apache-2.0 grant.
+  (#371)
+- Release evidence: `scripts/build_release_evidence.py --tag vX.Y.Z` renders
+  the changelog, compatibility window and protocol fixture diff, migration
+  sources, rollback, known limitations, checksums, SBOMs, provenance and the
+  digests of qualification reports bound to the commit from the tagged tree;
+  `scripts/backfill_release_evidence.sh` backfills v0.1.0 to v0.3.0. (#372)
+- Docs: `docs/SUPPORTED_PLATFORMS.md` separates published CLI/container rows
+  from unpublished desktop rows and checks the asset names in its commands
+  (#346); a generated `docs/CAPABILITY_STATUS.md` and a test that no public
+  doc claims a tier above `docs/capabilities.toml` (#373); every crate has a
+  description; `CODE_OF_CONDUCT.md`, `GOVERNANCE.md`, `SUPPORT.md`, issue and
+  pull request templates, an ADR process in `docs/adr/`, and response targets,
+  supported versions, an embargo, advisories and safe harbour in `SECURITY.md`
+  (#369); `docs/SUPPORT_POLICY.md` with the support window, SLO targets and
+  deprecation notice as proposed maintainer decisions, checked by
+  `scripts/verify_support_policy.py` (#370). `docs/HARNESS.md`,
+  `docs/PARITY.md` and the rig README now point to the live runs in
+  `docs/LIVE_ACCEPTANCE.md` instead of saying nothing ran live.
+
+- Per-agent gate counters: `AgentInfo` replies carry `gate_decisions`, the
+  agent's own allowed/denied/audited counts, so a tenant read-only key can
+  see why its agent's calls are denied without the system-wide snapshot.
+  `starlingsctl gate-stats AGENT_ID` prints them (no argument keeps the
+  process-wide output) and `KernelClient::agent_gate_stats` returns them.
+  Missing, namespace-hidden and invalidly declared tools now count as
+  `denied_unknown` for the calling agent, the same for hidden and missing
+  names. The counters are process-local and reset on restart. Additive:
+  protocol 2 is unchanged and older replies read as zeros (#339).
+- Model discovery for every provider with a listing endpoint: OpenAI, Groq,
+  DeepSeek, Gemini (paged), Anthropic (paged) and the Hugging Face chat
+  router join vLLM, Ollama and the OpenAI-compatible presets.
+  `model_discovery` is true exactly for adapters that implement
+  `list_models`, checked over every adapter; the trait default is now the
+  typed `ConnectorError::Unsupported` instead of an empty list. Listings are
+  bounded (5 s, 8 MiB, 16 pages, 2,048 models), never follow redirects and
+  fail with redacted errors. New system-only wire operation
+  `list_provider_models` (`starlingsctl models PROVIDER_ID`,
+  `KernelClient::list_provider_models`) (#361).
+- Managed-workspace ownership (#429): a persistent store's workspace
+  directory is now `store-<id>`, named after an opaque store id assigned
+  under the database lease and kept beside the database
+  (`<database>.workspace-store`, owner-only, bound to the canonical database
+  path, so a copied or moved database becomes a new store). Each workspace
+  has a versioned ownership manifest (store, agent, workspace) in the
+  store directory's private `.control` directory, outside every workspace,
+  written owner-only and durably before the workspace exists; boot
+  reconciliation removes only manifest-owned orphans and keeps any other
+  UUID directory. `.control/store.json` claims the directory for one store
+  and database. Workspaces in `<installation_id>-<digest>` directories from
+  the previous layout are still re-attached and never swept. Rootless Docker
+  sandboxes carry a `starlings.owner` label and crash cleanup removes only
+  the runtime's own containers.
+- Removed the kernel `planning` (`generate_plan`, `PlanExecutor`) and
+  `learning` (`RuleStore`, `AgentExecutor::set_rule_store`) modules. They
+  had no production caller after the CLI dropped `/plan` and `/learn`;
+  planning with approval is the harness orchestrator, and durable agent
+  knowledge is the memory store (#338).
+- Key rotation (#367): `docs/INCIDENT_RESPONSE.md` gains a `## Key rotation`
+  runbook with detect/rotate/verify/roll-back steps for the storage encryption
+  key, backup signing key, backup recovery anchor, provider API credentials
+  and server TLS material. `incident_drill_qualification.py --report
+  key-rotation` emits a separate `key-rotation.json`
+  (`automated_key_rotation_drill`, one or more automated controls per key
+  class), leaving the six-scenario incident and game-day schemas unchanged;
+  `release_slo_qualification.py` now requires it as a fifth input
+  (`--key-rotation`). Runbook anchors must now resolve to a heading.
+  `deploy/slo/key-rotation-drill.sh` records a dated exercise on the exact RC
+  image, and `slo-load-driver enforcement-check` proves the gate re-arms.
+
+- Release-SLO observation and target deployment (#324, #326):
+  `scripts/slo_observation.py` exports `slo-observation.json` from the target
+  deployment's Prometheus and Alertmanager (window increases, ALERTS history,
+  hashed frozen config and workload, evidence digests, optional RC pin log;
+  `--validate` and a unit test lock it to the evaluator's schema).
+  `slo-load-driver` (os-benchmark, shipped in the image) sustains the 24-hour
+  SLO volumes from the frozen `benchmarks/slo-workload.toml` and runs the
+  per-release probe and checkpoint campaign; `deploy/slo/` pins the stack to
+  one RC tag with 40-day Prometheus retention, an hourly pin check and a
+  restore drill.
+
+- Telemetry contract v2 (#325) adds the release-SLI sources the SLO exporter
+  could not fill: `starlings_llm_requests_total{outcome}` (provider calls by
+  success/failed/timed_out/cancelled), `starlings_checkpoint_recovery_total`
+  and `starlings_checkpoint_cross_tenant_recovery_total`,
+  `starlings_adversarial_attempts_total` / `starlings_unexpected_allows_total`
+  by `auth_sandbox` / `tenant_boundary`, the quota-ledger
+  `..._healthy_seconds_total` / `..._unhealthy_seconds_total` counters (a new
+  one-second runtime poll), and `starlings_request_class_duration_seconds`
+  split by the control/agent class defined once on `RequestSubsystem::class`.
+  Every v1 family is unchanged. Probe counters move only through the new
+  protocol-2 `qualification_probe` operation, which a server refuses unless
+  started with `STARLINGS_SERVER_QUALIFICATION_PROBES=1`; a probed `call_tool`
+  is decided by the gate's dry run and never executes.
+- Cluster authority (default-off `[cluster_raft]`): external membership and
+  ownership writes now need an enrolled operator or tenant principal's
+  Ed25519 signature in addition to the node delegation
+  (`submit_signed_authority_command`, `get_authority_principal_registry`);
+  principals are enrolled and revoked by quorum and seeded by
+  `authority_genesis_principals`. Token-only quorum mutations fail closed.
+  Operator cluster writes accept a caller-stable `operation_id` with a durable
+  local receipt (schema 16); schema 17 records minimum reader 17.
+- `starlingsctl cluster`: join, members, member-state, node availability and
+  profile, certificate prepare/activate/abort/finalize, ownerships and fence
+  install/retire/show; reconfiguration, drain/upgrade/remove and migration
+  verbs exit non-zero until their backends exist (#306, #310, #314).
+- Managed agent identity is quorum-allocated in replicated mode: a signed
+  reservation binds UUID, tenant, principal and creation digest; the
+  destination verifies it before creating and returns a signed creation
+  receipt (`agent_created.creation_receipt`, `get_agent_creation_receipt`);
+  aborted and retired identities are tombstones. SDK `AuthoritySigner`,
+  `ClusterClient::reconcile_agent_identity`.
+- Destination authority is an explicit online-only contract:
+  `[cluster_raft] destination_authority = "online_quorum"` is required,
+  reported by `node_info`, and fence requests carrying
+  `authority_mode = "online_quorum"` are refused by standalone nodes. Fence
+  installation also binds identity, tenant and the authorizing principal.
+
+- Images on user turns (#360): `turn_start` takes an optional `attachments`
+  list of `{media_type, data}` (base64), advertised as the
+  `turn_image_attachments` wire feature; an absent field is the unchanged
+  text-only turn. The wire refuses more than 4 images, an undeclared media
+  type, malformed base64, an empty or over-5 MiB image, bytes without the
+  type's signature, and images on an orchestrated turn, with
+  `invalid_argument` before the turn starts. Accepted images are stored by
+  digest and the saved user message keeps `sha256:` references. SDK
+  `TurnOptions::with_attachments` and `TurnImage::from_bytes`. A user's image
+  for a target that cannot take it (no `vision`, an adapter without image
+  parts such as Azure OpenAI or Gemini, or an undeclared media type) is now
+  refused with the typed `ConnectorError::UnsupportedContent` and no request;
+  failover skips such a target, and the turn fails with `invalid_argument`.
+  A tool's screenshot still becomes a text note for a text-only model. The
+  prompt estimate charges 5,000 tokens per image a request can carry.
+  Per-adapter fixtures assert the image part of OpenAI, OpenAI-compatible,
+  vLLM, Hugging Face chat-router and Anthropic requests.
+- `starlings acp` is checked against a real ACP client:
+  `scripts/acp_client_check.py` drives it with acpx 0.23.0 (official
+  TypeScript SDK) and a scripted local model, once allowing and once
+  rejecting a `session/request_permission`, and checks the JSON-RPC wire; the
+  CI job `acp-client` runs it. The agent's messages passed the SDK's schema
+  unchanged. Sub-agents of an orchestrated ACP prompt are now sent as tool
+  calls of kind `think` that end with their status and summary, and a tool
+  approval that carries a session-rule offer adds an "Allow for this
+  session" option (`allow_always`) answered as `approve_session`.
+- The desktop chat view runs conversation turns (`start_turn`: direct, auto
+  or plan first), shows tool calls, sub-agents, reports and the receipt id,
+  answers tool approvals (allow once, allow for this session, deny), plan
+  approvals (approve, request changes, reject) and questions, steers direct
+  turns, interrupts, and lists session files. Covered by node and rendered
+  Playwright tests against a scripted backend and by
+  `crates/harness-server/tests/desktop.rs`; `docs/PARITY.md` regenerated.
+- Vision fallback: a canvas-style GTK task completed with `ui_locate` and an
+  approved unresolved `ui_click_at` on a real X session
+  (`tests/src/desktop_atspi.rs`, scripted vision endpoint that reads the real
+  screenshot); the grounding call quota is shown to be separate from the
+  action limit. The CI job `desktop-atspi` runs the AT-SPI tests under Xvfb
+  and fails, instead of skipping, when a prerequisite is missing.
+
 - Session approval rules: a `tool_approval` request for the thread's own
   call may be answered `approve_session` ("allow for this session") instead
   of allow-once. The kernel holds a rule for that thread only: tool name

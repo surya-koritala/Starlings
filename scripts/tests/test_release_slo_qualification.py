@@ -181,6 +181,42 @@ def valid_incident():
     }
 
 
+KEY_CLASSES = (
+    "storage-encryption-key",
+    "backup-signing-key",
+    "backup-recovery-anchor",
+    "provider-credential",
+    "server-tls",
+)
+
+
+def valid_key_rotation():
+    return {
+        "schema_version": 1,
+        "qualification_class": "automated_key_rotation_drill",
+        "proof_scope": "automated_technical_controls_only",
+        "automated_drill_passed": True,
+        "passed": True,
+        "production_claim_allowed": False,
+        "source": {"commit": COMMIT, "dirty": False},
+        "key_classes": list(KEY_CLASSES),
+        "scenarios": [
+            {
+                "scenario_id": "key-rotation",
+                "passed": True,
+                "commands": [
+                    {
+                        "command_id": f"key-rotation.{key_class}.control",
+                        "passed": True,
+                        "evidence_valid": True,
+                    }
+                    for key_class in KEY_CLASSES
+                ],
+            }
+        ],
+    }
+
+
 def valid_game_day():
     return {
         "schema_version": 1,
@@ -272,6 +308,8 @@ class EvidenceWorkspace:
         self.soak = self.root / "soak.json"
         self.incident = self.root / "incident.json"
         self.game_day = self.root / "game-day.json"
+        self.key_rotation = self.root / "key-rotation.json"
+        self.key_rotation.write_text(json.dumps(valid_key_rotation()), encoding="utf-8")
         self.write(
             valid_observation(), valid_soak(), valid_incident(), valid_game_day()
         )
@@ -297,6 +335,7 @@ class EvidenceWorkspace:
             self.soak,
             self.incident,
             self.game_day,
+            self.key_rotation,
             expected_commit=COMMIT,
             expected_environment=ENVIRONMENT,
             release_candidate=RELEASE_CANDIDATE,
@@ -555,6 +594,7 @@ class ReleaseSloQualificationTests(unittest.TestCase):
                 self.workspace.soak,
                 self.workspace.incident,
                 self.workspace.game_day,
+                self.workspace.key_rotation,
                 expected_commit=COMMIT,
                 expected_environment=ENVIRONMENT,
                 release_candidate="main",
@@ -646,6 +686,8 @@ class ReleaseSloQualificationTests(unittest.TestCase):
             str(self.workspace.incident),
             "--game-day",
             str(self.workspace.game_day),
+            "--key-rotation",
+            str(self.workspace.key_rotation),
             "--expected-commit",
             COMMIT,
             "--expected-environment",
@@ -667,6 +709,24 @@ class ReleaseSloQualificationTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertFalse(json.loads(output.read_text())["release_slo_proof_eligible"])
 
+    def test_key_rotation_report_is_required_and_every_class_covered(self):
+        report = self.workspace.evaluate()
+        self.assertTrue(report["prerequisites"]["key_rotation"]["passed"])
+        self.assertRegex(report["evidence"]["key_rotation_sha256"], "^[0-9a-f]{64}$")
+
+        rotation = valid_key_rotation()
+        rotation["scenarios"][0]["commands"].pop()
+        self.workspace.key_rotation.write_text(json.dumps(rotation), encoding="utf-8")
+        report = self.workspace.evaluate()
+        self.assertFalse(report["release_slo_proof_eligible"])
+        self.assertIn("key_rotation.every_key_class_covered", report["eligibility_blockers"])
+
+        rotation = valid_key_rotation()
+        rotation["qualification_class"] = "automated_incident_drill_fixture"
+        self.workspace.key_rotation.write_text(json.dumps(rotation), encoding="utf-8")
+        with self.assertRaisesRegex(QualificationError, "key rotation classification"):
+            self.workspace.evaluate()
+
     def test_workflow_is_exact_tag_protected_and_fail_closed(self):
         root = Path(__file__).resolve().parents[2]
         workflow = (
@@ -679,6 +739,8 @@ class ReleaseSloQualificationTests(unittest.TestCase):
         self.assertIn("--require-eligible", workflow)
         self.assertIn("--game-day", workflow)
         self.assertIn("game-day.json", workflow)
+        self.assertIn("--key-rotation", workflow)
+        self.assertIn("key-rotation.json", workflow)
         self.assertIn('test ! -L "$path"', workflow)
         self.assertIn("production_claim_allowed", workflow)
         capabilities = (root / "docs/capabilities.toml").read_text(encoding="utf-8")

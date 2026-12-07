@@ -4,6 +4,7 @@ version = "0.4.0-rc.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
+description = "Benchmarks, qualification harnesses and demos for the Starlings agent runtime."
 
 [[bin]]
 name = "os-benchmark"
@@ -40,6 +41,10 @@ path = "src/bin/resilience-qualification.rs"
 [[bin]]
 name = "soak-qualification"
 path = "src/bin/soak-qualification.rs"
+
+[[bin]]
+name = "slo-load-driver"
+path = "src/bin/slo-load-driver.rs"
 
 [[bin]]
 name = "remote-backup-qualification"

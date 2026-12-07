@@ -245,6 +245,7 @@ impl AgentKernelImpl {
             .create_agent_grouped_owned(config, group, &tenant, None, private)
             .await?;
         let child = handle.id;
+        self.spawn_parents.insert(child, parent);
         if private {
             if let Err(error) = self
                 .fork_workspace(parent, child, parent_workspace, disk_budget)

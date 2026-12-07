@@ -15,7 +15,10 @@
 //!
 //! The first frame must be the hello. A helper refuses any other protocol
 //! version and any token that is not the one it was launched with, and then
-//! closes the stream. One kernel talks to one helper; requests are answered
+//! closes the stream. The `ok` reply also names the helper's session
+//! (`"session": "isolated"` or `"current"`); a helper refuses every
+//! display-level request (`display_*`, used by computer use) unless its
+//! session is isolated. One kernel talks to one helper; requests are answered
 //! in order. Both halves live here so a fake helper can be served in-process
 //! by tests and the real helper binary shares the code.
 
@@ -26,7 +29,10 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use super::{AppWindow, DesktopDriver, RawInput, Rect, TreeLimits, UiAction, UiNode, UiOutline};
+use super::{
+    AppWindow, DesktopDriver, DesktopSessionMode, DisplayInput, RawInput, Rect, TreeLimits,
+    UiAction, UiNode, UiOutline,
+};
 
 /// Version of the helper protocol. Both sides must match exactly.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -35,6 +41,20 @@ pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Environment variable through which the kernel hands the helper its
 /// per-launch token.
 pub const TOKEN_ENV: &str = "STARLINGS_DESKTOP_HELPER_TOKEN";
+/// Environment variable the launcher sets to `isolated` when it starts the
+/// helper in an isolated session.
+pub const SESSION_ENV: &str = "STARLINGS_DESKTOP_SESSION";
+/// The refusal of a display-level request outside an isolated session.
+pub const DISPLAY_REFUSED: &str =
+    "display operations are refused: this helper does not run in an isolated session";
+
+/// The session the helper process was started in, from [`SESSION_ENV`].
+pub fn session_from_environment() -> DesktopSessionMode {
+    match std::env::var(SESSION_ENV).as_deref() {
+        Ok("isolated") => DesktopSessionMode::Isolated,
+        _ => DesktopSessionMode::Current,
+    }
+}
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
@@ -115,6 +135,9 @@ pub struct HelperInfo {
     pub backend: String,
     /// Platform the helper runs on.
     pub platform: String,
+    /// The session the helper drives. Display-level requests are served
+    /// only in [`DesktopSessionMode::Isolated`].
+    pub session: DesktopSessionMode,
 }
 
 /// Serve `driver` to one kernel over a byte stream until the stream ends.
@@ -153,12 +176,14 @@ where
     if token.is_empty() || !tokens_equal(presented, token) {
         return refuse("desktop helper token mismatch").await;
     }
+    let isolated = info.session == DesktopSessionMode::Isolated;
     write_frame(
         &mut *writer.lock().await,
         &json!({"ok": {
             "version": PROTOCOL_VERSION,
             "backend": info.backend,
             "platform": info.platform,
+            "session": info.session,
         }}),
     )
     .await?;
@@ -176,7 +201,7 @@ where
         tokio::spawn(async move {
             let outcome = tokio::select! {
                 () = running.cancelled() => return,
-                outcome = dispatch(driver.as_ref(), &request) => outcome,
+                outcome = dispatch(driver.as_ref(), &request, isolated) => outcome,
             };
             let frame = match outcome {
                 Ok(value) => json!({"id": id, "ok": value}),
@@ -210,9 +235,17 @@ fn encode<T: serde::Serialize>(value: &T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|_| "result is not serialisable".to_string())
 }
 
-async fn dispatch(driver: &dyn DesktopDriver, request: &Value) -> Result<Value, String> {
+async fn dispatch(
+    driver: &dyn DesktopDriver,
+    request: &Value,
+    isolated: bool,
+) -> Result<Value, String> {
     use base64::Engine;
-    match text(request, "op")? {
+    let op = text(request, "op")?;
+    if op.starts_with("display_") && !isolated {
+        return Err(DISPLAY_REFUSED.into());
+    }
+    match op {
         "apps" => encode(&driver.apps().await?),
         "tree" => {
             let limits = TreeLimits {
@@ -256,6 +289,15 @@ async fn dispatch(driver: &dyn DesktopDriver, request: &Value) -> Result<Value, 
         "raw_input" => {
             let input: RawInput = decode(request, "input")?;
             driver.raw_input(text(request, "window")?, &input).await?;
+            Ok(Value::Null)
+        }
+        "display_size" => encode(&driver.display_size().await?),
+        "display_capture" => Ok(Value::String(
+            base64::engine::general_purpose::STANDARD.encode(driver.display_capture().await?),
+        )),
+        "display_input" => {
+            let input: DisplayInput = decode(request, "input")?;
+            driver.display_input(&input).await?;
             Ok(Value::Null)
         }
         other => Err(format!("unknown desktop helper operation '{other}'")),
@@ -307,6 +349,7 @@ impl HelperClient {
             info: HelperInfo {
                 backend: ok["backend"].as_str().unwrap_or("").to_string(),
                 platform: ok["platform"].as_str().unwrap_or("").to_string(),
+                session: serde_json::from_value(ok["session"].clone()).unwrap_or_default(),
             },
         })
     }
@@ -440,6 +483,24 @@ impl DesktopDriver for HelperClient {
 
     async fn stop(&self) {
         self.close();
+    }
+
+    async fn display_size(&self) -> Result<(u32, u32), String> {
+        parse(self.call(json!({"op": "display_size"})).await?)
+    }
+
+    async fn display_capture(&self) -> Result<Vec<u8>, String> {
+        use base64::Engine;
+        let encoded: String = parse(self.call(json!({"op": "display_capture"})).await?)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| "the desktop helper sent an invalid screenshot".to_string())
+    }
+
+    async fn display_input(&self, input: &DisplayInput) -> Result<(), String> {
+        self.call(json!({"op": "display_input", "input": input}))
+            .await
+            .map(|_| ())
     }
 }
 

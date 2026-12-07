@@ -711,9 +711,17 @@ pub fn limit_offered_tools(
 /// The model can still request one of them by name using the plaintext call
 /// form, which the executor recovers and sends through the same authorization
 /// path as any other call. Returns an empty string when nothing was left out.
-pub fn render_more_tools_note(hidden: &[String]) -> String {
+pub fn render_more_tools_note(hidden: &[String], loader: bool) -> String {
     if hidden.is_empty() {
         return String::new();
+    }
+    if loader {
+        return format!(
+            "More tools are available but their parameter schemas are not shown: {}. \
+             To use one of them, first load it: call {} with its name in `names`.",
+            hidden.join(", "),
+            crate::tools::TOOL_SEARCH
+        );
     }
     format!(
         "More tools are available but their parameter schemas are not shown: {}. \
@@ -1192,9 +1200,13 @@ mod tier_tests {
         assert_eq!(offered[0].name, "read_file");
         assert_eq!(hidden.len(), 5);
 
-        let note = render_more_tools_note(&hidden);
+        let note = render_more_tools_note(&hidden, false);
         assert!(note.contains("a, b, c, write_file, d"));
         assert!(note.contains("{\"tool\": \"<tool_name>\""));
-        assert_eq!(render_more_tools_note(&[]), "");
+        assert_eq!(render_more_tools_note(&[], false), "");
+        let note = render_more_tools_note(&hidden, true);
+        assert!(note.contains("a, b, c, write_file, d"));
+        assert!(note.contains("call tool_search with its name in `names`"));
+        assert!(!note.contains("<tool_name>"));
     }
 }

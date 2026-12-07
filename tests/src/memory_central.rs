@@ -54,6 +54,21 @@ fn tool_call(id: &str, name: &str, arguments: Value) -> LlmResponse {
 
 /// A provider that replays queued responses (then answers "ok") and records
 /// every conversation it was shown.
+/// What the scripted model answers a consolidation judge request: a
+/// contradiction when both entries are about the request timeout.
+fn judge_reply(messages: &[StandardMessage]) -> Option<String> {
+    let system = messages.first()?;
+    if system.role != "system" || !system.content.starts_with("You compare two entries") {
+        return None;
+    }
+    let prompt = &messages.last()?.content;
+    Some(if prompt.matches("request timeout").count() == 2 {
+        "Contradiction.".into()
+    } else {
+        "consistent".into()
+    })
+}
+
 struct ScriptedAdapter {
     id: String,
     script: Arc<Mutex<VecDeque<LlmResponse>>>,
@@ -77,7 +92,11 @@ impl LlmSession for ScriptedSession {
         messages: Vec<StandardMessage>,
         _tools: &[ToolDefinition],
     ) -> Result<LlmResponse, ConnectorError> {
+        let judged = judge_reply(&messages);
         self.seen.lock().unwrap().push(messages);
+        if let Some(reply) = judged {
+            return Ok(text(&reply));
+        }
         Ok(self
             .script
             .lock()
@@ -1360,4 +1379,209 @@ async fn consolidation_is_isolated_between_tenants() {
         .await;
     assert!(undone.is_err() || undone.is_ok_and(|restored| restored == 0));
     assert_eq!(live(memory, a).await.len(), 1);
+}
+
+/// #477: the scheduled pass reviews every agent whose memory changed since
+/// its last pass. Over a seeded set of sessions it merges the duplicates,
+/// flags the planted contradiction (asking the agent's own model, which sees
+/// the entries as data) and writes a readable summary; a second pass with
+/// nothing new does nothing, and new memory makes the agent due again.
+#[tokio::test]
+async fn scheduled_pass_consolidates_changed_memory_with_the_agents_model() {
+    let rig = rig();
+    let agent = rig.agent("agent", "standard").await;
+    let idle = rig.agent("idle", "standard").await;
+    let memory = rig.memory();
+    let session = |id: &str| Some(format!("session-{id}"));
+    for (content, id) in [
+        ("The build uses cargo nextest", "1"),
+        ("the build uses cargo nextest", "2"),
+        ("The request timeout is 30 seconds", "2"),
+        ("The request timeout is 5 seconds", "3"),
+        ("The office is in Toronto", "3"),
+    ] {
+        memory
+            .remember(
+                agent,
+                NewMemory::from_agent(
+                    content,
+                    FactCategory::Fact,
+                    MemoryScope::Agent,
+                    Some(60),
+                    None,
+                    session(id),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(live(memory, agent).await.len(), 5);
+
+    let reports = rig.kernel.run_scheduled_consolidation().await;
+    assert_eq!(reports.len(), 1, "only the agent with memory is due");
+    let report = &reports[0];
+    assert_eq!(report.automatic[0].kind, "merge_exact_duplicates");
+    assert_eq!(live(memory, agent).await.len(), 4);
+    let contradiction = report
+        .proposals
+        .iter()
+        .find(|proposal| {
+            matches!(
+                proposal.kind,
+                ProposalKind::FlagContradiction | ProposalKind::ResolveContradiction
+            )
+        })
+        .expect("the planted contradiction is flagged");
+    assert_eq!(contradiction.entries.len(), 2);
+    let flagged: Vec<String> = live(memory, agent)
+        .await
+        .into_iter()
+        .filter(|fact| contradiction.entries.contains(&fact.id))
+        .map(|fact| fact.content)
+        .collect();
+    assert!(flagged
+        .iter()
+        .all(|content| content.contains("request timeout")));
+    assert!(
+        report.summary.contains("merged 1 groups"),
+        "{}",
+        report.summary
+    );
+    assert!(
+        report.summary.contains("contradiction"),
+        "{}",
+        report.summary
+    );
+    // The judge saw the entries as data between markers, one pair per call.
+    let judged: Vec<String> = rig
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|messages| judge_reply(messages).is_some())
+        .map(|messages| messages.last().unwrap().content.clone())
+        .collect();
+    assert!(!judged.is_empty());
+    assert!(judged
+        .iter()
+        .all(|prompt| prompt.starts_with("Entry A:\n<<<\n")
+            && prompt.contains("\n>>>\n\nEntry B:\n<<<\n")));
+    // The pass is on record like one run on command.
+    assert_eq!(
+        memory
+            .memory_consolidation_summaries(agent, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let _ = idle;
+
+    // Nothing changed since: nothing is due.
+    assert!(rig.kernel.run_scheduled_consolidation().await.is_empty());
+
+    // New memory in a later session makes the agent due again.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    user_fact(memory, agent, "Deploys need two approvals").await;
+    assert_eq!(rig.kernel.run_scheduled_consolidation().await.len(), 1);
+}
+
+/// With `consolidation_max_judge_calls = 0` a scheduled pass asks no model;
+/// over the wire (`memory_consolidate`) the agent's registered provider
+/// judges, and an agent whose provider is not registered gets the
+/// deterministic pass.
+#[tokio::test]
+async fn wire_consolidation_uses_the_agents_model_when_it_is_registered() {
+    use kernel::syscall_server::{dispatch, Syscall, SyscallReply};
+    let rig = rig();
+    let memory = rig.memory();
+    let plant = |agent: AgentId| async move {
+        for content in [
+            "The request timeout is 30 seconds",
+            "The request timeout is 5 seconds",
+        ] {
+            user_fact(memory, agent, content).await;
+        }
+    };
+    let consolidate = |agent: AgentId| {
+        dispatch(
+            &rig.kernel,
+            Syscall::MemoryConsolidate {
+                agent_id: agent.to_string(),
+                action: None,
+                dry_run: None,
+                scope: None,
+                proposal_id: None,
+                keep: None,
+                change_id: None,
+            },
+        )
+    };
+    let judged = |rig: &Rig| {
+        rig.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|messages| judge_reply(messages).is_some())
+            .count()
+    };
+
+    let agent = rig.agent("wired", "standard").await;
+    plant(agent).await;
+    let SyscallReply::MemoryConsolidation { result } = consolidate(agent).await else {
+        panic!("expected a consolidation report");
+    };
+    assert!(
+        result["summary"]
+            .as_str()
+            .unwrap()
+            .contains("contradiction"),
+        "{result}"
+    );
+    assert_eq!(judged(&rig), 1);
+
+    // An agent on a provider the kernel does not have: no model is asked.
+    let unwired = rig
+        .kernel
+        .create_agent_full(AgentConfig {
+            llm_provider: "not-registered".into(),
+            ..config("unwired", "standard")
+        })
+        .await
+        .unwrap()
+        .id;
+    plant(unwired).await;
+    let SyscallReply::MemoryConsolidation { result } = consolidate(unwired).await else {
+        panic!("expected a consolidation report");
+    };
+    assert!(
+        result["proposals"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
+    assert_eq!(judged(&rig), 1);
+
+    // A scheduled pass with no judge calls allowed asks no model either.
+    let mut config = memory.memory_config();
+    config.consolidation_max_judge_calls = 0;
+    memory.set_memory_config(config);
+    let quiet = rig.agent("quiet", "standard").await;
+    plant(quiet).await;
+    let reports = rig.kernel.run_scheduled_consolidation().await;
+    assert!(reports.iter().any(|report| report.proposals.is_empty()));
+    assert_eq!(judged(&rig), 1);
+}
+
+#[test]
+fn judge_replies_are_one_word_or_unsure() {
+    use kernel::context::parse_judge_reply;
+    assert_eq!(
+        parse_judge_reply("Contradiction."),
+        JudgeVerdict::Contradiction
+    );
+    assert_eq!(parse_judge_reply(" consistent\n"), JudgeVerdict::Consistent);
+    assert_eq!(parse_judge_reply("unsure"), JudgeVerdict::Unsure);
+    assert_eq!(
+        parse_judge_reply("They contradict each other"),
+        JudgeVerdict::Unsure
+    );
+    assert_eq!(parse_judge_reply(""), JudgeVerdict::Unsure);
 }

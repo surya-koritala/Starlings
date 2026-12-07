@@ -272,7 +272,8 @@ fn validate_config(config: &SuiteConfig) -> Result<(), String> {
 
 fn smoke_scale(profile: &ProfileConfig) -> ProfileConfig {
     let operations = match profile.kind {
-        WorkloadKind::Idle | WorkloadKind::Restart => 1,
+        WorkloadKind::Idle => 1,
+        WorkloadKind::Restart => 3,
         WorkloadKind::ManyAgents | WorkloadKind::ToolHeavy => 4,
         WorkloadKind::TenantContention => 4,
         _ => 2,
@@ -946,66 +947,11 @@ async fn restart_profile(profile: &ProfileConfig) -> Result<ProfileResult, Strin
     let mut failures = 0;
     let mut latencies = Vec::with_capacity(profile.operations);
     let mut notes = Vec::new();
-    let mut expected_agents = Vec::new();
+    // Agent id -> the lifecycle state every restart must restore exactly.
+    let mut agents = BTreeMap::new();
     for cycle in 0..profile.operations {
         let call = Instant::now();
-        let result = async {
-            let kernel = Arc::new(
-                AgentKernelImpl::from_config(&kernel_config).map_err(|error| error.to_string())?,
-            );
-            let (address, task) = start_server(Arc::clone(&kernel)).await?;
-            let mut client = KernelClient::connect(address)
-                .await
-                .map_err(|error| error.to_string())?;
-            if cycle == 0 {
-                for agent_index in 0..profile.agents_per_tenant {
-                    let id = client
-                        .create_agent(
-                            format!("restart-agent-{agent_index}"),
-                            "durable restart qualification",
-                            None,
-                            Some("read-only".into()),
-                            Some(3),
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    client
-                        .storage_put(&id, "capacity-sentinel", "durable-value")
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    expected_agents.push(id);
-                }
-            } else {
-                let listed = client
-                    .list_agents()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if listed.len() != expected_agents.len() {
-                    return Err(format!(
-                        "restart restored {} agents, expected {}",
-                        listed.len(),
-                        expected_agents.len()
-                    ));
-                }
-                for id in &expected_agents {
-                    let value = client
-                        .storage_get(id, "capacity-sentinel")
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if value.as_deref() != Some("durable-value") {
-                        return Err(format!("restart lost storage sentinel for {id}"));
-                    }
-                }
-            }
-            client
-                .close()
-                .await
-                .map_err(|error| format!("graceful client close failed: {error}"))?;
-            stop_server(task).await;
-            drop(kernel);
-            Ok::<_, String>(())
-        }
-        .await;
+        let result = restart_cycle(&kernel_config, profile, cycle, &mut agents).await;
         latencies.push(call.elapsed().as_secs_f64() * 1_000.0);
         match result {
             Ok(()) => successes += 1,
@@ -1025,6 +971,113 @@ async fn restart_profile(profile: &ProfileConfig) -> Result<ProfileResult, Strin
     Ok(finish_result(
         profile, started, successes, failures, latencies, 0, notes,
     ))
+}
+
+/// One server lifetime on the profile's database. The kernel runs on its own
+/// runtime, which stands for the server process: dropping that runtime ends
+/// every task holding the kernel, as process exit does, and so releases the
+/// storage lease. Even cycles crash (the runtime is dropped with the client
+/// connected and no shutdown); odd cycles stop cleanly (client close, listener
+/// stop, then `shutdown()`, which stops every agent). A cycle that finds no
+/// live agent admits a new cohort, so every crash restart re-arms live agents
+/// and every clean one is followed by a check of the stopped ones.
+async fn restart_cycle(
+    config: &Config,
+    profile: &ProfileConfig,
+    cycle: usize,
+    agents: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let process = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| format!("server runtime: {error}"))?;
+    let boot_config = config.clone();
+    let boot = process.spawn(async move {
+        let kernel = Arc::new(
+            AgentKernelImpl::from_config(&boot_config).map_err(|error| error.to_string())?,
+        );
+        let (address, server) = start_server(Arc::clone(&kernel)).await?;
+        Ok::<_, String>((kernel, address, server))
+    });
+    let outcome = async {
+        let (kernel, address, server) = boot.await.map_err(|error| error.to_string())??;
+        match AgentKernelImpl::from_config(config) {
+            Ok(_) => return Err("a second kernel opened the database of a live kernel".into()),
+            Err(error) if error.to_string().contains("already owned") => {}
+            Err(error) => return Err(format!("second kernel refused for another reason: {error}")),
+        }
+        let mut client = KernelClient::connect(address)
+            .await
+            .map_err(|error| error.to_string())?;
+        let restored = agent_states(&mut client).await?;
+        if restored != *agents {
+            return Err(format!(
+                "restart restored {restored:?}, expected {agents:?}"
+            ));
+        }
+        for id in agents.keys() {
+            let value = client
+                .storage_get(id, "capacity-sentinel")
+                .await
+                .map_err(|error| error.to_string())?;
+            if value.as_deref() != Some("durable-value") {
+                return Err(format!("restart lost storage sentinel for {id}"));
+            }
+        }
+        if agents.values().all(|state| state == "Stopped") {
+            for index in 0..profile.agents_per_tenant {
+                let id = client
+                    .create_agent(
+                        format!("restart-agent-{cycle}-{index}"),
+                        "durable restart qualification",
+                        None,
+                        Some("read-only".into()),
+                        Some(3),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                client
+                    .storage_put(&id, "capacity-sentinel", "durable-value")
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            *agents = agent_states(&mut client).await?;
+        }
+        if cycle.is_multiple_of(2) {
+            return Ok(Some(client));
+        }
+        client
+            .close()
+            .await
+            .map_err(|error| format!("graceful client close failed: {error}"))?;
+        process
+            .spawn(async move {
+                stop_server(server).await;
+                kernel.shutdown().await.map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        agents
+            .values_mut()
+            .for_each(|state| *state = "Stopped".into());
+        Ok(None)
+    }
+    .await;
+    tokio::task::spawn_blocking(move || drop(process))
+        .await
+        .map_err(|error| error.to_string())?;
+    outcome.map(drop)
+}
+
+async fn agent_states(client: &mut KernelClient) -> Result<BTreeMap<String, String>, String> {
+    Ok(client
+        .list_agents()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|agent| (agent.id, agent.state))
+        .collect())
 }
 
 async fn collect_workers<E>(

@@ -10,6 +10,52 @@ use crate::ProviderId;
 
 pub mod legacy_env;
 
+/// Read a caller-owned principal PKCS#8 key: a bounded, current-owner-only
+/// regular file opened without following links. The bytes stay with the
+/// caller and are erased on drop.
+pub fn read_private_principal_key(path: &Path) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    let denied = |message: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message);
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK keeps a substituted FIFO from blocking before the
+        // descriptor type is checked.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(windows)]
+    let file = crate::windows_private_fs::open_read(path, true)?;
+    #[cfg(not(any(unix, windows)))]
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(denied("principal key must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.permissions().mode() & 0o077 != 0
+            || metadata.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(denied(
+                "principal key must be owner-only and owned by the caller",
+            ));
+        }
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "principal key must contain 1 to 4096 bytes",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Per-token-class pricing in USD per 1,000 tokens.
 ///
 /// `cached_input_usd_per_1k_tokens` applies only to the cached subset of
@@ -308,6 +354,12 @@ pub struct ClusterRaftConfig {
     /// must retain the original node-id/public-key list here while publishing
     /// each identity's current challenged endpoint/TLS binding.
     pub authority_genesis_members: Vec<ClusterAuthorityGenesisMemberConfig>,
+    /// Immutable public-only operator seed. No principal private key is held
+    /// by a node; each caller supplies its independently signed command.
+    pub authority_genesis_principals: Vec<crate::cluster_principal::AuthorityPrincipal>,
+    /// Destination verification contract. Required when `enabled`; the only
+    /// mode is `online_quorum` (no self-contained offline certificate).
+    pub destination_authority: Option<DestinationAuthorityMode>,
     /// Complete current challenged application membership, including members
     /// no longer present in the Raft transport catalog. Empty derives this
     /// list from `members` while the two catalogs are still identical.
@@ -357,6 +409,8 @@ impl Default for ClusterRaftConfig {
             node_id: 0,
             authority_cluster_id: String::new(),
             authority_genesis_members: Vec::new(),
+            authority_genesis_principals: Vec::new(),
+            destination_authority: None,
             authority_members: Vec::new(),
             listen_addr: "127.0.0.1:8788".into(),
             cluster_name: "starlings".into(),
@@ -383,6 +437,17 @@ impl Default for ClusterRaftConfig {
     }
 }
 
+/// How a destination proves ownership authority before it installs, retires
+/// or creates under a mutation fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestinationAuthorityMode {
+    /// A linearizable read of the replicated authority on every install,
+    /// retire and reserved creation. Admission fails closed without a quorum;
+    /// admitted work is bounded by the installed fence's committed expiry.
+    OnlineQuorum,
+}
+
 impl ClusterRaftConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.bootstrap && !self.enabled {
@@ -393,6 +458,11 @@ impl ClusterRaftConfig {
         }
         if self.node_id == 0 {
             return Err("cluster_raft.node_id 0 is reserved".into());
+        }
+        if self.destination_authority != Some(DestinationAuthorityMode::OnlineQuorum) {
+            return Err(
+                "cluster_raft.destination_authority must be set to \"online_quorum\"".into(),
+            );
         }
         let authority_cluster_id = uuid::Uuid::parse_str(&self.authority_cluster_id)
             .map_err(|_| "cluster_raft.authority_cluster_id must be a UUID".to_string())?;
@@ -656,6 +726,14 @@ impl ClusterRaftConfig {
                 "cluster_raft.authority_genesis_members cannot contain more than 31 members".into(),
             );
         }
+        crate::cluster_principal::genesis_principal_registry(
+            &self.authority_genesis_principals,
+            self.members
+                .iter()
+                .map(|member| member.identity_public_key.clone()),
+            true,
+        )
+        .map_err(|error| format!("cluster_raft.authority_genesis_principals: {error}"))?;
         let mut genesis_node_ids = BTreeSet::new();
         let mut genesis_endpoints = BTreeSet::new();
         let mut genesis_tls_fingerprints = BTreeSet::new();
@@ -997,6 +1075,7 @@ fn default_core_tools() -> Vec<String> {
         "git_status",
         "git_diff",
         "http_get",
+        "tool_search",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1160,6 +1239,11 @@ pub struct Config {
     /// provider. See `docs/COMPUTER_CONTROL.md`.
     #[serde(default)]
     pub desktop: crate::desktop::DesktopSettings,
+    /// Computer use (`computer_*` tools) on an isolated display: off unless
+    /// enabled here, with the profiles the MAC policy allows it for. See
+    /// `docs/COMPUTER_CONTROL.md`.
+    #[serde(default)]
+    pub computer_use: crate::computer_use::ComputerUseSettings,
     /// MCP servers whose tools agents may call (`[mcp]`, `[[mcp.servers]]`).
     /// stdio servers run only in the Linux process sandbox. See
     /// `docs/MCP.md`.
@@ -1621,6 +1705,7 @@ impl Default for Config {
             web_search: None,
             browser: crate::browser::BrowserSettings::default(),
             desktop: crate::desktop::DesktopSettings::default(),
+            computer_use: crate::computer_use::ComputerUseSettings::default(),
             mcp: crate::mcp::McpConfig::default(),
             permission_profile: default_permission_profile(),
             budgets: BudgetConfig::default(),
@@ -1717,11 +1802,18 @@ fn default_mac_enforcing() -> bool {
 /// Baseline enforcing policy. Capabilities remain the first authorization
 /// stage; this MAC policy adds a second, profile-labelled allow-list with a
 /// default-deny fallthrough. Destructive deletion is deliberately limited to
-/// elevated/full-access, and unknown profiles match no rule.
+/// elevated/full-access, and unknown profiles match no rule. Computer use is
+/// denied first, before `full-access`'s catch-all: an operator enables it
+/// with rules placed ahead of these (`computer_use::mac_allow_rules`).
 fn default_mac_rules() -> Vec<crate::mac::PolicyRule> {
     use crate::mac::PolicyRule;
 
-    let mut rules = Vec::new();
+    let mut rules = vec![PolicyRule {
+        subject: "*".into(),
+        action: crate::tools::SecurityAction::ComputerUse.as_str().into(),
+        object: "*".into(),
+        decision: "deny".into(),
+    }];
     for action in ["read", "ipc"] {
         rules.push(PolicyRule {
             subject: "profile:read-only".into(),
@@ -1839,7 +1931,8 @@ impl Config {
     /// hard error so startup fails loudly with a clear message rather than
     /// silently dropping to permissive mode. With no `policy_file`, inline rules
     /// are validated for canonical action/decision labels and non-empty
-    /// selectors before they are returned.
+    /// selectors before they are returned. The allow rules of an enabled
+    /// `[computer_use]` go first ([`crate::computer_use::ComputerUseSettings`]).
     pub fn resolve_mac(&self) -> Result<(bool, Vec<crate::mac::PolicyRule>), String> {
         match &self.policy_file {
             Some(path) => {
@@ -1854,6 +1947,11 @@ impl Config {
                 Ok((self.mac_enforcing, self.mac_rules.clone()))
             }
         }
+        .map(|(enforcing, rules)| {
+            let mut allowed = self.computer_use.mac_rules();
+            allowed.extend(rules);
+            (enforcing, allowed)
+        })
     }
 
     /// Load config from the default path, or create default if missing.
@@ -2306,6 +2404,8 @@ mod tests {
             std::env::temp_dir().join(format!("starlings-raft-config-{}", uuid::Uuid::new_v4()));
         ClusterRaftConfig {
             enabled: true,
+            authority_genesis_principals: vec![crate::cluster_principal::fixture_operator()],
+            destination_authority: Some(DestinationAuthorityMode::OnlineQuorum),
             bootstrap: true,
             node_id: 1,
             authority_cluster_id: "00000000-0000-0000-0000-000000000100".into(),
@@ -2352,6 +2452,27 @@ mod tests {
             "[cluster_raft]",
             "[cluster_raft]\nunknown_cluster_option = true",
         );
+        assert!(matches!(
+            Config::from_toml(&unknown),
+            Err(ConfigLoadError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn cluster_raft_destination_authority_mode_is_explicit_and_closed() {
+        let mut config = valid_cluster_raft_config();
+        config.destination_authority = None;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .contains("destination_authority"));
+        let serialized = toml::to_string_pretty(&Config {
+            cluster_raft: valid_cluster_raft_config(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(serialized.contains("destination_authority = \"online_quorum\""));
+        let unknown = serialized.replace("\"online_quorum\"", "\"offline_certificate\"");
         assert!(matches!(
             Config::from_toml(&unknown),
             Err(ConfigLoadError::Parse { .. })
@@ -3174,6 +3295,32 @@ usd_per_1k_tokens = inf
         let (enforcing, rules) = cfg.resolve_mac().unwrap();
         assert!(enforcing);
         assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn computer_use_allow_rules_precede_the_default_deny_only_when_enabled() {
+        let base =
+            "llm_provider = \"local\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n";
+        let mut cfg: Config = toml::from_str(&format!(
+            "{base}[computer_use]\nenabled = false\nallow_profiles = [\"full-access\"]\n"
+        ))
+        .unwrap();
+        let decide = |cfg: &Config, profile: &str| {
+            let mut engine = crate::mac::MacEngine::new(true);
+            engine.load_policy(cfg.resolve_mac().unwrap().1);
+            let subject = format!("profile:{profile}");
+            let display = crate::computer_use::DISPLAY_TARGET;
+            engine
+                .evaluate(&subject, "computer_use", display, display)
+                .0
+        };
+        assert_eq!(decide(&cfg, "full-access"), crate::mac::MacDecision::Deny);
+        cfg.computer_use.enabled = true;
+        assert_eq!(decide(&cfg, "full-access"), crate::mac::MacDecision::Allow);
+        assert_eq!(decide(&cfg, "standard"), crate::mac::MacDecision::Deny);
+        assert!(
+            toml::from_str::<Config>(&format!("{base}[computer_use]\nhelper = \"x\"\n")).is_err()
+        );
     }
 
     #[test]

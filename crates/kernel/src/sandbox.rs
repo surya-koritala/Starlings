@@ -61,7 +61,7 @@ pub trait SandboxManager: Send + Sync {
         action: &SandboxAction,
         operator_granted: bool,
     ) -> Result<(), SandboxError> {
-        if matches!(action, SandboxAction::PeripheralAccess(_)) {
+        if action.needs_operator_grant() {
             let _ = operator_granted;
             return Err(SandboxError::BoundaryViolation(
                 "peripheral access requires a supported grant-aware sandbox".into(),
@@ -139,6 +139,27 @@ pub trait SandboxManager: Send + Sync {
         sandbox_id: SandboxId,
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError>;
+    /// The background commands of the sandbox (`process_list`): every job,
+    /// or one (`process_id`) with all the output kept.
+    async fn list_processes(
+        &self,
+        _sandbox_id: SandboxId,
+        _parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        Err(SandboxError::BoundaryViolation(
+            "background processes are not supported by this sandbox".into(),
+        ))
+    }
+    /// Stop one background command of the sandbox (`process_kill`).
+    async fn kill_process(
+        &self,
+        _sandbox_id: SandboxId,
+        _parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        Err(SandboxError::BoundaryViolation(
+            "background processes are not supported by this sandbox".into(),
+        ))
+    }
     fn isolation_level(&self, sandbox_id: SandboxId) -> Result<IsolationLevel, SandboxError>;
     fn get_sandbox_for_agent(&self, agent_id: AgentId) -> Option<SandboxId>;
 }
@@ -156,10 +177,20 @@ pub enum SandboxAction {
     BrowserAccess(String),
     /// Peripheral operation name.
     PeripheralAccess(String),
+    /// The agent's isolated computer-use display.
+    ComputerUseAccess(String),
     /// Namespace-governed inter-agent communication.
     Ipc,
     /// Access to the caller's kernel-owned persistent data, with no host path.
     AgentData,
+}
+
+impl SandboxAction {
+    /// Whether the action is admitted only with the consumed gate-bound grant
+    /// of a trusted local operator, for every isolation level.
+    pub fn needs_operator_grant(&self) -> bool {
+        matches!(self, Self::PeripheralAccess(_) | Self::ComputerUseAccess(_))
+    }
 }
 
 /// Internal sandbox state.
@@ -185,21 +216,62 @@ struct SandboxState {
     verification_view: bool,
 }
 
+/// A persistent store's durable workspace identity (see
+/// [`SqliteContextManager::workspace_store_identity`](crate::context::SqliteContextManager::workspace_store_identity)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreIdentity {
+    /// Opaque, immutable for the database at its path.
+    pub store_id: uuid::Uuid,
+    /// Canonical database path that owns the identity.
+    pub database: String,
+    /// The root name an earlier build derived for this store, if any.
+    pub legacy_root_name: Option<String>,
+}
+
+/// The namespace claim: which store and database own a managed root.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreClaim {
+    version: u32,
+    store: uuid::Uuid,
+    database: Option<String>,
+}
+
+/// Ownership manifest of one managed workspace, kept outside it.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceOwner {
+    version: u32,
+    store: uuid::Uuid,
+    agent: AgentId,
+    workspace: uuid::Uuid,
+}
+
 /// Concrete sandbox manager implementation.
 pub struct SandboxManagerImpl {
     sandboxes: DashMap<SandboxId, SandboxState>,
     agent_sandboxes: DashMap<AgentId, SandboxId>,
+    /// Background commands of each sandbox (`run_command` with
+    /// `background`); destroying the sandbox stops them.
+    process_tables: DashMap<SandboxId, Arc<crate::process_sandbox::ProcessTable>>,
     /// Operator settings for the native process sandbox.
     process_settings: std::sync::RwLock<crate::process_sandbox::ProcessSandboxSettings>,
     /// Directory that holds this kernel's managed workspaces. `None` keeps
     /// the legacy location under the system temporary directory
     /// ([`Self::managed_root`]).
     workspace_root: std::sync::RwLock<Option<PathBuf>>,
-    /// Name of this kernel's own directory inside the workspace base: the
-    /// store's identity (see [`SandboxManagerImpl::store_root_name`]) or, for
-    /// a kernel without a durable store, `instance-<uuid>`. Only that
-    /// directory is ever swept ([`SandboxManagerImpl::workspace_root`]).
+    /// Name of this kernel's own directory (namespace) inside the workspace
+    /// base: `store-<store id>` for a durable store, `instance-<id>` for a
+    /// kernel without one. Only that directory is ever swept
+    /// ([`SandboxManagerImpl::workspace_root`]).
     store_name: String,
+    /// Opaque identity bound into every ownership manifest of the namespace.
+    store_id: uuid::Uuid,
+    /// Canonical database path that claims the namespace; `None` in memory.
+    database: Option<String>,
+    /// Root name earlier builds derived for this store
+    /// ([`SandboxManagerImpl::store_root_name`]); a previous root.
+    legacy_store_name: Option<String>,
     /// Remove this kernel's own root when the manager is dropped. Set for
     /// per-instance roots, whose workspaces cannot outlive the kernel.
     remove_root_on_drop: bool,
@@ -222,8 +294,21 @@ impl Drop for SandboxManagerImpl {
     fn drop(&mut self) {
         let root = self.workspace_root();
         if !self.remove_root_on_drop {
-            // An empty store root is recreated on demand; removing it (never
-            // recursively) keeps the workspace base tidy.
+            // A store root that holds nothing but its claim is recreated on
+            // demand; removing it (never recursively) keeps the base tidy.
+            let control = root.join(Self::CONTROL_DIR);
+            let only = |path: &Path, name: &str| {
+                std::fs::read_dir(path).is_ok_and(|entries| {
+                    entries
+                        .map(|entry| entry.map(|entry| entry.file_name()))
+                        .collect::<Result<Vec<_>, _>>()
+                        .is_ok_and(|names| names == [name])
+                })
+            };
+            if only(&root, Self::CONTROL_DIR) && only(&control, Self::STORE_CLAIM) {
+                let _ = std::fs::remove_file(control.join(Self::STORE_CLAIM));
+                let _ = std::fs::remove_dir(&control);
+            }
             let _ = std::fs::remove_dir(&root);
             return;
         }
@@ -263,44 +348,68 @@ impl SandboxManagerImpl {
             container_image: state.container_image.clone(),
         })
     }
+    /// Markers earlier builds wrote inside a workspace in a previous root.
+    /// Read-only: they keep such a workspace recognised for its recorded
+    /// agent; they are never proof of ownership for cleanup.
     const MANAGED_MARKER: &'static str = ".starlings-managed";
-    /// Marker written by builds that predate the Starlings rename. Read-only:
-    /// such workspaces stay recognised as managed; new ones get the new marker.
     const LEGACY_MANAGED_MARKER: &'static str = ".aiagentos-managed";
+
+    /// Directory in a namespace that holds its ownership manifests. It is a
+    /// sibling of the workspaces, so no agent's workspace capability reaches
+    /// it, and its name never parses as a UUID, so it is never swept.
+    const CONTROL_DIR: &'static str = ".control";
+    /// The namespace claim in [`Self::CONTROL_DIR`]: which store and
+    /// database own the namespace.
+    const STORE_CLAIM: &'static str = "store.json";
+    const MANIFEST_VERSION: u32 = 1;
+    const MAX_MANIFEST_BYTES: u64 = 4096;
 
     /// Manager for a kernel without a durable store (an in-memory kernel).
     /// Its managed workspaces go in a fresh `instance-<uuid>` directory of
     /// the workspace base, which is removed, with every workspace in it, when
     /// the manager is dropped.
     pub fn new() -> Self {
-        Self::with_store_name(format!("instance-{}", uuid::Uuid::new_v4()), true)
+        let id = uuid::Uuid::new_v4();
+        Self::with_namespace(format!("instance-{id}"), id, None, None, true)
     }
 
-    /// Manager for the persistent store with this `installation_id` whose
-    /// database is at `canonical_database_path`. Its managed workspaces go in
-    /// [`Self::store_root_name`] inside the workspace base, which survives
-    /// the manager so a restarted kernel finds its agents' workspaces again.
-    /// The caller must own the store exclusively (the kernel holds the
-    /// store's database lease).
-    pub fn for_store(installation_id: &str, canonical_database_path: &Path) -> Self {
-        Self::with_store_name(
-            Self::store_root_name(installation_id, canonical_database_path),
+    /// Manager for the persistent store with this durable identity. Its
+    /// managed workspaces go in `store-<store id>` inside the workspace base,
+    /// which survives the manager so a restarted kernel finds its agents'
+    /// workspaces again. The caller must own the store exclusively (the
+    /// kernel holds the store's database lease).
+    pub fn for_store(identity: StoreIdentity) -> Self {
+        let store_name = format!("store-{}", identity.store_id);
+        // Containers left by a crash of this store. They carry its namespace
+        // as their owner label, so no other runtime's containers are touched.
+        #[cfg(target_os = "linux")]
+        crate::docker_sandbox::cleanup_orphans_best_effort(&store_name);
+        Self::with_namespace(
+            store_name,
+            identity.store_id,
+            Some(identity.database),
+            identity.legacy_root_name,
             false,
         )
     }
 
-    pub(crate) fn with_store_name(store_name: String, remove_root_on_drop: bool) -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            static ORPHAN_CLEANUP: std::sync::Once = std::sync::Once::new();
-            ORPHAN_CLEANUP.call_once(crate::docker_sandbox::cleanup_orphans_best_effort);
-        }
+    fn with_namespace(
+        store_name: String,
+        store_id: uuid::Uuid,
+        database: Option<String>,
+        legacy_store_name: Option<String>,
+        remove_root_on_drop: bool,
+    ) -> Self {
         Self {
             sandboxes: DashMap::new(),
             agent_sandboxes: DashMap::new(),
+            process_tables: DashMap::new(),
             process_settings: Default::default(),
             workspace_root: std::sync::RwLock::new(None),
             store_name,
+            store_id,
+            database,
+            legacy_store_name,
             remove_root_on_drop,
             live_managed: Mutex::new(HashSet::new()),
             gate: std::sync::OnceLock::new(),
@@ -415,6 +524,7 @@ impl SandboxManagerImpl {
                 native::LaunchSpec {
                     bwrap: &bwrap,
                     workspace: &workspace,
+                    working_dir: None,
                     program: &invocation.program,
                     arguments: &invocation.arguments,
                     limits,
@@ -515,13 +625,11 @@ impl SandboxManagerImpl {
         std::env::temp_dir().join("starlings-workspaces")
     }
 
-    /// Name of a persistent store's own directory in the workspace base:
-    /// `<installation_id>-<digest>`, where the digest is the first 16 hex
-    /// characters of the SHA-256 of the canonical database path. The
-    /// installation id is immutable for the store; the path digest separates
-    /// copies or restores of one database opened at different paths, which
-    /// share the installation id. The name never parses as a UUID, so a
-    /// build that sweeps UUID leaves of the base never removes it.
+    /// The root name builds before durable store ids gave a persistent
+    /// store: `<installation_id>-<digest>`, where the digest is the first 16
+    /// hex characters of the SHA-256 of the canonical database path. Kept as
+    /// a previous root so workspaces recorded there are found again; it is
+    /// never swept. The name never parses as a UUID.
     pub fn store_root_name(installation_id: &str, canonical_database_path: &Path) -> String {
         let digest = ring::digest::digest(
             &ring::digest::SHA256,
@@ -561,6 +669,14 @@ impl SandboxManagerImpl {
             .unwrap_or_else(Self::managed_root)
     }
 
+    /// Name of this kernel's own directory: the store's identity, or
+    /// `instance-<uuid>` for a kernel without a durable store. Other
+    /// kernel-owned state that must be reconciled per store (browser
+    /// profiles) uses the same name.
+    pub fn store_name(&self) -> &str {
+        &self.store_name
+    }
+
     /// This kernel's own root: its store's directory in
     /// [`Self::workspace_base`]. New managed workspaces are created here, and
     /// start-up reconciliation never looks anywhere else.
@@ -578,7 +694,9 @@ impl SandboxManagerImpl {
     /// the workspace base itself and the legacy temporary root. Possibly
     /// shared with other stores, so they are never swept.
     fn previous_managed_roots(&self) -> Vec<PathBuf> {
-        let mut roots = vec![self.workspace_base()];
+        let base = self.workspace_base();
+        let mut roots = vec![base.clone()];
+        roots.extend(self.legacy_store_name.as_ref().map(|name| base.join(name)));
         let legacy = Self::managed_root();
         if !roots.contains(&legacy) {
             roots.push(legacy);
@@ -676,18 +794,131 @@ impl SandboxManagerImpl {
         std::fs::canonicalize(root).map_err(|error| SandboxError::CreationFailed(error.to_string()))
     }
 
-    /// Create the workspace base and this kernel's own root, both private to
-    /// the service user, and return the canonical own root.
+    /// Create the workspace base, this kernel's own root and its control
+    /// directory, all private to the service user, check (or make) the
+    /// namespace claim, and return the canonical own root.
     fn ensure_own_root(&self) -> Result<PathBuf, SandboxError> {
         Self::ensure_managed_root_at(&self.workspace_base())?;
-        Self::ensure_managed_root_at(&self.workspace_root())
+        let root = Self::ensure_managed_root_at(&self.workspace_root())?;
+        let control = root.join(Self::CONTROL_DIR);
+        if std::fs::symlink_metadata(&control).is_ok_and(|meta| !meta.is_dir()) {
+            return Err(SandboxError::CreationFailed(
+                "managed workspace control directory is not a directory".into(),
+            ));
+        }
+        #[cfg(windows)]
+        crate::windows_private_fs::ensure_directory(&control)
+            .and_then(|()| crate::windows_private_fs::verify_path(&control, true))
+            .map_err(|error| SandboxError::CreationFailed(error.to_string()))?;
+        #[cfg(not(windows))]
+        Self::ensure_managed_root_at(&control)?;
+        let claim = StoreClaim {
+            version: Self::MANIFEST_VERSION,
+            store: self.store_id,
+            database: self.database.clone(),
+        };
+        let path = control.join(Self::STORE_CLAIM);
+        match Self::read_manifest::<StoreClaim>(&path) {
+            Ok(Some(existing)) if existing == claim => {}
+            Ok(Some(_)) => {
+                return Err(SandboxError::CreationFailed(format!(
+                    "managed workspace namespace {} is claimed by another store",
+                    root.display()
+                )))
+            }
+            Ok(None) => Self::write_manifest(&path, &claim)?,
+            Err(error) => return Err(error),
+        }
+        Ok(root)
     }
 
-    /// Remove UUID-named managed workspaces in this kernel's own root
+    fn manifest_path(&self, workspace: &Path) -> Option<PathBuf> {
+        let leaf = workspace.file_name()?.to_str()?;
+        uuid::Uuid::parse_str(leaf).ok()?;
+        Some(
+            self.workspace_root()
+                .join(Self::CONTROL_DIR)
+                .join(format!("{leaf}.json")),
+        )
+    }
+
+    /// Read a private manifest without following a symbolic link. `None`
+    /// when it does not exist.
+    fn read_manifest<T: serde::de::DeserializeOwned>(
+        path: &Path,
+    ) -> Result<Option<T>, SandboxError> {
+        if std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        let bytes = crate::storage::read_bounded_regular_file(
+            path,
+            "workspace ownership manifest",
+            Self::MAX_MANIFEST_BYTES,
+            true,
+        )
+        .map_err(|error| SandboxError::BoundaryViolation(error.to_string()))?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| SandboxError::BoundaryViolation("malformed ownership manifest".into()))
+    }
+
+    /// Publish a manifest once: created new, owner-only and synced with its
+    /// directory, never through a symbolic link.
+    fn write_manifest(path: &Path, manifest: &impl serde::Serialize) -> Result<(), SandboxError> {
+        let bytes = serde_json::to_vec(manifest)
+            .map_err(|error| SandboxError::CreationFailed(error.to_string()))?;
+        crate::storage::write_new_owner_only_file(path, &bytes, "workspace ownership manifest")
+            .map_err(|error| SandboxError::CreationFailed(error.to_string()))
+    }
+
+    /// Record that this store's `agent` owns the managed `workspace` (a
+    /// UUID leaf of the own root). An existing manifest must already say so.
+    fn record_ownership(&self, agent: AgentId, workspace: &Path) -> Result<(), SandboxError> {
+        let path = self.manifest_path(workspace).ok_or_else(|| {
+            SandboxError::CreationFailed("managed workspace must be a UUID leaf".into())
+        })?;
+        let manifest = WorkspaceOwner {
+            version: Self::MANIFEST_VERSION,
+            store: self.store_id,
+            agent,
+            workspace: Self::leaf_uuid(workspace).unwrap_or_default(),
+        };
+        match Self::read_manifest::<WorkspaceOwner>(&path)? {
+            Some(existing) if existing == manifest => Ok(()),
+            Some(_) => Err(SandboxError::CreationFailed(
+                "managed workspace is owned by another agent or store".into(),
+            )),
+            None => Self::write_manifest(&path, &manifest),
+        }
+    }
+
+    /// Whether this store's manifest owns `workspace`.
+    fn verified_ownership(&self, workspace: &Path) -> bool {
+        let Some(path) = self.manifest_path(workspace) else {
+            return false;
+        };
+        Self::read_manifest::<WorkspaceOwner>(&path).is_ok_and(|owner| {
+            owner.is_some_and(|owner| {
+                owner.version == Self::MANIFEST_VERSION
+                    && owner.store == self.store_id
+                    && Some(owner.workspace) == Self::leaf_uuid(workspace)
+            })
+        })
+    }
+
+    fn leaf_uuid(path: &Path) -> Option<uuid::Uuid> {
+        uuid::Uuid::parse_str(path.file_name()?.to_str()?).ok()
+    }
+
+    /// Remove managed workspaces in this kernel's own root
     /// ([`Self::workspace_root`]) that have no live persisted agent. A crash
-    /// may occur before the agent row is written, so the store-owned root
-    /// plus a UUID leaf is the cleanup authority. Nothing outside that root
-    /// is touched: not another store's root, not another kernel instance's,
+    /// may occur before the agent row is written, so the cleanup authority is
+    /// the ownership manifest written before the workspace existed: a UUID
+    /// leaf is removed only when its manifest binds it to this store. A UUID
+    /// directory without one is left alone. Nothing outside that root is
+    /// touched: not another store's root, not another kernel instance's,
     /// and not a previous (possibly shared) root.
     pub fn reconcile_managed_workspaces(
         &self,
@@ -717,9 +948,41 @@ impl SandboxManagerImpl {
         {
             let entry =
                 entry.map_err(|error| SandboxError::DestructionFailed(error.to_string()))?;
-            removed += usize::from(Self::reconcile_managed_entry(&root, &active, entry)?);
+            removed += usize::from(self.reconcile_managed_entry(&root, &active, entry)?);
+        }
+        // A manifest whose workspace was never created (a crash between the
+        // two) or was already removed is retired with it.
+        for entry in std::fs::read_dir(root.join(Self::CONTROL_DIR))
+            .map_err(|error| SandboxError::DestructionFailed(error.to_string()))?
+        {
+            let entry =
+                entry.map_err(|error| SandboxError::DestructionFailed(error.to_string()))?;
+            let name = entry.file_name();
+            let Some(leaf) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            let workspace = root.join(leaf);
+            if Self::leaf_uuid(&workspace).is_some()
+                && !active.contains(&workspace)
+                && std::fs::symlink_metadata(&workspace)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                self.remove_ownership(&workspace);
+            }
         }
         Ok(removed)
+    }
+
+    /// Retire the manifest of a workspace that no longer exists. Best effort:
+    /// a leftover manifest without a workspace is retired by reconciliation.
+    fn remove_ownership(&self, workspace: &Path) {
+        if let Some(path) = self.manifest_path(workspace) {
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(manifest = %path.display(), "could not retire ownership manifest: {error}");
+                }
+            }
+        }
     }
 
     /// Remove the given managed workspaces of this store's agents that are no
@@ -767,6 +1030,7 @@ impl SandboxManagerImpl {
     }
 
     fn reconcile_managed_entry(
+        &self,
         root: &Path,
         active: &HashSet<PathBuf>,
         entry: std::fs::DirEntry,
@@ -783,7 +1047,15 @@ impl SandboxManagerImpl {
             if canonical.parent() != Some(root) || active.contains(&canonical) {
                 return Ok(false);
             }
+            if !self.verified_ownership(&canonical) {
+                tracing::debug!(
+                    workspace = %canonical.display(),
+                    "left an unverified UUID directory in the managed root"
+                );
+                return Ok(false);
+            }
             std::fs::remove_dir_all(&canonical)?;
+            self.remove_ownership(&canonical);
             Ok(true)
         };
         match reconcile() {
@@ -894,12 +1166,19 @@ impl SandboxManagerImpl {
                 .file_name()
                 .and_then(|leaf| leaf.to_str())
                 .is_some_and(|leaf| uuid::Uuid::parse_str(leaf).is_ok());
+            let own = roots[0].clone();
             let root = roots.into_iter().find(|root| *root == parent);
             let Some(root) = root.filter(|_| valid_leaf) else {
                 return Err(SandboxError::CreationFailed(
                     "managed workspace must be a UUID leaf of the private managed root".into(),
                 ));
             };
+            // Ownership is published, outside the workspace, before the
+            // workspace exists, so a crash between the two leaves a manifest
+            // that lets reconciliation clean up, never an unowned directory.
+            if root == own {
+                self.record_ownership(agent_id, &config.workspace_dir)?;
+            }
             Some(root)
         } else {
             None
@@ -973,17 +1252,6 @@ impl SandboxManagerImpl {
             }
             workspace
         };
-        if managed_root.is_some() {
-            let marker = workspace_dir.join(Self::MANAGED_MARKER);
-            std::fs::write(&marker, [])
-                .map_err(|error| SandboxError::CreationFailed(error.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|error| SandboxError::CreationFailed(error.to_string()))?;
-            }
-        }
         let workspace = Some(
             Dir::open_ambient_dir(&workspace_dir, ambient_authority())
                 .map_err(|error| SandboxError::CreationFailed(error.to_string()))?,
@@ -2360,12 +2628,18 @@ impl SandboxManagerImpl {
             SandboxError::BoundaryViolation("process parameters must be an object".into())
         })?;
         for key in parameters.keys() {
-            if !matches!(key.as_str(), "command" | "args" | "escalation") {
+            if !matches!(
+                key.as_str(),
+                "command" | "args" | "escalation" | "cwd" | "background"
+            ) {
                 return Err(SandboxError::BoundaryViolation(format!(
                     "unsupported process parameter: {key}"
                 )));
             }
         }
+        // `cwd` and `background` are checked here too, so a bad value fails
+        // before any backend is chosen.
+        Self::process_options(&serde_json::Value::Object(parameters.clone()))?;
         let program = parameters
             .get("command")
             .and_then(serde_json::Value::as_str)
@@ -2424,6 +2698,101 @@ impl SandboxManagerImpl {
             ),
         };
         Ok((program.to_string(), validated, escalation))
+    }
+
+    /// The `cwd` and `background` options of a command call. `cwd` must be
+    /// a relative path that names no parent (`..`); `.` and an empty string
+    /// mean the workspace itself.
+    pub(crate) fn process_options(
+        parameters: &serde_json::Value,
+    ) -> Result<(Option<PathBuf>, bool), SandboxError> {
+        let invalid = |message: &str| SandboxError::BoundaryViolation(message.to_string());
+        let cwd = match parameters.get("cwd") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| invalid("cwd must be a string"))?;
+                if text.len() > 1024 || text.contains('\0') {
+                    return Err(invalid("cwd exceeds the supported bound"));
+                }
+                let path = Path::new(text);
+                if path.is_absolute()
+                    || path.components().any(|part| {
+                        !matches!(
+                            part,
+                            std::path::Component::Normal(_) | std::path::Component::CurDir
+                        )
+                    })
+                {
+                    return Err(invalid(
+                        "cwd must be a directory inside the workspace, given relative to it, without ..",
+                    ));
+                }
+                let normal: PathBuf = path
+                    .components()
+                    .filter(|part| matches!(part, std::path::Component::Normal(_)))
+                    .collect();
+                (!normal.as_os_str().is_empty()).then_some(normal)
+            }
+        };
+        let background = match parameters.get("background") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| invalid("background must be true or false"))?,
+        };
+        Ok((cwd, background))
+    }
+
+    /// Resolve a validated `cwd` against the sandbox's workspace: it must be
+    /// an existing directory whose real path lies inside the workspace.
+    /// Returns its real path relative to the workspace.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn working_directory(state: &SandboxState, cwd: &Path) -> Result<PathBuf, SandboxError> {
+        let refused = || {
+            SandboxError::BoundaryViolation(format!(
+                "cwd {} is not a directory inside the workspace",
+                cwd.display()
+            ))
+        };
+        let workspace = std::fs::canonicalize(&state.workspace_dir).map_err(|_| refused())?;
+        let target = std::fs::canonicalize(workspace.join(cwd)).map_err(|_| refused())?;
+        if !target.is_dir() {
+            return Err(refused());
+        }
+        target
+            .strip_prefix(&workspace)
+            .map(Path::to_path_buf)
+            .map_err(|_| refused())
+    }
+
+    /// The `process_id` of a `process_list` / `process_kill` call, the only
+    /// parameter either takes.
+    fn process_id_parameter(
+        parameters: &serde_json::Value,
+        required: bool,
+    ) -> Result<Option<&str>, SandboxError> {
+        let invalid = |message: &str| SandboxError::BoundaryViolation(message.to_string());
+        let object = parameters
+            .as_object()
+            .ok_or_else(|| invalid("process parameters must be an object"))?;
+        if object.keys().any(|key| key != "process_id") {
+            return Err(invalid("the only process parameter is process_id"));
+        }
+        match object.get("process_id") {
+            Some(serde_json::Value::String(id)) if !id.is_empty() && id.len() <= 32 => {
+                Ok(Some(id.as_str()))
+            }
+            None | Some(serde_json::Value::Null) if !required => Ok(None),
+            _ => Err(invalid("process_id must be the id run_command returned")),
+        }
+    }
+
+    /// The background command table of a sandbox.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn process_table(&self, sandbox_id: SandboxId) -> Arc<crate::process_sandbox::ProcessTable> {
+        Arc::clone(&self.process_tables.entry(sandbox_id).or_default())
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2500,12 +2869,67 @@ impl SandboxManagerImpl {
         use crate::process_sandbox as native;
 
         let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
+        let (cwd, background) = Self::process_options(parameters)?;
+        let working_dir = cwd
+            .map(|cwd| Self::working_directory(state, &cwd))
+            .transpose()?;
         let settings = self.process_settings();
         let bwrap = native::availability(&settings).map_err(SandboxError::BoundaryViolation)?;
         if state.verification_view && escalation.is_some() {
             return Err(SandboxError::BoundaryViolation(
                 "a verification command cannot request an escalation".into(),
             ));
+        }
+        if background {
+            // A job runs beside the agent's later calls, so it gets nothing
+            // a single call could be granted: no escalation, no network, no
+            // verification copy.
+            if state.verification_view || escalation.is_some() {
+                return Err(SandboxError::BoundaryViolation(
+                    "a background command cannot request an escalation or run as a verification command".into(),
+                ));
+            }
+            let table = self.process_table(state.id);
+            if !table.has_room() {
+                return Err(SandboxError::BoundaryViolation(format!(
+                    "at most {} background commands run at once; stop one with process_kill",
+                    native::MAX_BACKGROUND_PROCESSES
+                )));
+            }
+            let mut child = native::spawn_service(
+                native::LaunchSpec {
+                    bwrap: &bwrap,
+                    workspace: &state.workspace_dir,
+                    working_dir: working_dir.as_deref(),
+                    program: &program,
+                    arguments: &arguments,
+                    limits: native::ProcessLimits::for_sandbox(
+                        state.max_memory_bytes,
+                        state.max_disk_usage_bytes,
+                    ),
+                    readonly_paths: &settings.readonly_paths,
+                    writable_paths: &[],
+                    network: None,
+                },
+                &[],
+            )
+            .map_err(SandboxError::BoundaryViolation)?;
+            drop(child.stdin.take());
+            let cwd = working_dir.as_deref().map(|dir| dir.to_string_lossy());
+            let process_id = table
+                .adopt(
+                    child,
+                    &program,
+                    &arguments,
+                    cwd.as_deref(),
+                    native::MAX_BACKGROUND_LIFETIME,
+                )
+                .map_err(SandboxError::BoundaryViolation)?;
+            return Ok(serde_json::json!({
+                "process_id": process_id,
+                "background": true,
+                "sandbox": {"backend": "bubblewrap", "network": "none"},
+            }));
         }
         if let Some(request) = &escalation {
             self.admit_escalation(state, &settings, &program, &arguments, request)?;
@@ -2624,6 +3048,7 @@ impl SandboxManagerImpl {
         let result = native::execute(native::LaunchSpec {
             bwrap: &bwrap,
             workspace: workspace_dir,
+            working_dir: working_dir.as_deref(),
             program: &program,
             arguments: &arguments,
             limits: native::ProcessLimits::for_sandbox(
@@ -2642,6 +3067,7 @@ impl SandboxManagerImpl {
 
     async fn execute_process_inner(
         state: &SandboxState,
+        owner: &str,
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError> {
         if state.isolation_level != IsolationLevel::Container {
@@ -2650,11 +3076,20 @@ impl SandboxManagerImpl {
             ));
         }
         let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
+        let (cwd, background) = Self::process_options(parameters)?;
         if escalation.is_some() {
             return Err(SandboxError::BoundaryViolation(
                 "escalation requests are not supported by the container backend".into(),
             ));
         }
+        if background {
+            return Err(SandboxError::BoundaryViolation(
+                "background commands need the native process sandbox; the container backend runs one command at a time".into(),
+            ));
+        }
+        let working_dir = cwd
+            .map(|cwd| Self::working_directory(state, &cwd))
+            .transpose()?;
         let image = state
             .container_image
             .as_deref()
@@ -2668,8 +3103,10 @@ impl SandboxManagerImpl {
         #[cfg(target_os = "linux")]
         {
             crate::docker_sandbox::execute_hardened(
+                owner,
                 state.agent_id,
                 &state.workspace_dir,
+                working_dir.as_deref(),
                 image,
                 state.max_memory_bytes,
                 &program,
@@ -2680,7 +3117,7 @@ impl SandboxManagerImpl {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (image, program, arguments);
+            let _ = (image, owner, program, arguments, working_dir);
             Err(SandboxError::BoundaryViolation(
                 "container isolation is unsupported on this platform".into(),
             ))
@@ -2720,6 +3157,10 @@ impl SandboxManager for SandboxManagerImpl {
         #[cfg(target_os = "linux")]
         if state.isolation_level == IsolationLevel::Container {
             crate::docker_sandbox::cleanup_agent_best_effort(state.agent_id);
+        }
+        // Background commands end with their sandbox.
+        if let Some((_, table)) = self.process_tables.remove(&sandbox_id) {
+            table.stop_all();
         }
         // Quiesce every filesystem sandbox and revoke its shared directory
         // capability before publishing destruction. This is required for
@@ -2765,6 +3206,7 @@ impl SandboxManager for SandboxManagerImpl {
                     return Err(SandboxError::DestructionFailed(error.to_string()));
                 }
             }
+            self.remove_ownership(&state.workspace_dir);
             managed_registry
                 .as_mut()
                 .ok_or_else(|| {
@@ -2810,7 +3252,7 @@ impl SandboxManager for SandboxManagerImpl {
                     ));
                 }
             }
-            SandboxAction::PeripheralAccess(_) => {
+            SandboxAction::PeripheralAccess(_) | SandboxAction::ComputerUseAccess(_) => {
                 return Err(SandboxError::BoundaryViolation(
                     "peripheral access requires an exact trusted operator grant".into(),
                 ));
@@ -2827,7 +3269,7 @@ impl SandboxManager for SandboxManagerImpl {
         action: &SandboxAction,
         operator_granted: bool,
     ) -> Result<(), SandboxError> {
-        if !matches!(action, SandboxAction::PeripheralAccess(_)) {
+        if !action.needs_operator_grant() {
             return self.intercept_action(sandbox_id, action);
         }
         if !operator_granted {
@@ -2939,7 +3381,39 @@ impl SandboxManager for SandboxManagerImpl {
                 "verification commands need the native process sandbox (an isolated workspace copy without network); it is not available for this agent".into(),
             ));
         }
-        Self::execute_process_inner(&state, parameters).await
+        Self::execute_process_inner(&state, &self.store_name, parameters).await
+    }
+
+    async fn list_processes(
+        &self,
+        sandbox_id: SandboxId,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        let process = Self::process_id_parameter(parameters, false)?;
+        match self.process_tables.get(&sandbox_id) {
+            Some(table) => table.list(process),
+            None => crate::process_sandbox::ProcessTable::default().list(process),
+        }
+        .map_err(SandboxError::BoundaryViolation)
+    }
+
+    async fn kill_process(
+        &self,
+        sandbox_id: SandboxId,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        let process = Self::process_id_parameter(parameters, true)?.unwrap_or_default();
+        let table = self
+            .process_tables
+            .get(&sandbox_id)
+            .map(|table| Arc::clone(&table))
+            .ok_or_else(|| {
+                SandboxError::BoundaryViolation(format!("no background process '{process}'"))
+            })?;
+        table
+            .kill(process)
+            .await
+            .map_err(SandboxError::BoundaryViolation)
     }
 
     fn isolation_level(&self, sandbox_id: SandboxId) -> Result<IsolationLevel, SandboxError> {
@@ -3218,6 +3692,28 @@ mod tests {
     }
 
     #[test]
+    fn computer_use_requires_the_operator_grant_even_when_trusted() {
+        let mgr = SandboxManagerImpl::new();
+        let trusted = mgr
+            .create_sandbox(
+                uuid::Uuid::new_v4(),
+                &SandboxConfig {
+                    isolation_level: IsolationLevel::Trusted,
+                    ..test_config()
+                },
+            )
+            .unwrap();
+        let action = SandboxAction::ComputerUseAccess("computer-use:display".into());
+        assert!(mgr.intercept_action(trusted, &action).is_err());
+        assert!(mgr
+            .intercept_action_with_operator_grant(trusted, &action, false)
+            .is_err());
+        assert!(mgr
+            .intercept_action_with_operator_grant(trusted, &action, true)
+            .is_ok());
+    }
+
+    #[test]
     fn unavailable_isolation_levels_fail_at_creation_instead_of_falling_back() {
         let mgr = SandboxManagerImpl::new();
         let process = SandboxConfig {
@@ -3344,6 +3840,62 @@ mod tests {
             }),
         )
         .is_err());
+    }
+
+    #[test]
+    fn working_directory_and_background_options_are_validated() {
+        let options = |value: serde_json::Value| SandboxManagerImpl::process_options(&value);
+        assert_eq!(
+            options(serde_json::json!({"command": "ls"})).unwrap(),
+            (None, false)
+        );
+        assert_eq!(
+            options(serde_json::json!({"cwd": "./src/app/", "background": true})).unwrap(),
+            (Some(PathBuf::from("src/app")), true)
+        );
+        assert_eq!(
+            options(serde_json::json!({"cwd": "."})).unwrap(),
+            (None, false)
+        );
+        for bad in [
+            serde_json::json!({"cwd": "../outside"}),
+            serde_json::json!({"cwd": "src/../../x"}),
+            serde_json::json!({"cwd": "/etc"}),
+            serde_json::json!({"cwd": 7}),
+            serde_json::json!({"cwd": "a\u{0}b"}),
+            serde_json::json!({"background": "yes"}),
+        ] {
+            assert!(options(bad.clone()).is_err(), "{bad}");
+        }
+        // Both are accepted next to the command itself.
+        assert!(
+            SandboxManagerImpl::validate_process_parameters(&serde_json::json!({
+                "command": "make", "cwd": "src", "background": true
+            }))
+            .is_ok()
+        );
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("src/app")).unwrap();
+        std::fs::write(workspace.path().join("file"), "x").unwrap();
+        let mgr = SandboxManagerImpl::new();
+        let sandbox = mgr
+            .create_sandbox(
+                uuid::Uuid::new_v4(),
+                &SandboxConfig {
+                    workspace_dir: workspace.path().to_path_buf(),
+                    ..test_config()
+                },
+            )
+            .unwrap();
+        let state = mgr.sandboxes.get(&sandbox).unwrap().clone();
+        assert_eq!(
+            SandboxManagerImpl::working_directory(&state, Path::new("src/app")).unwrap(),
+            PathBuf::from("src/app")
+        );
+        for bad in ["missing", "file"] {
+            assert!(SandboxManagerImpl::working_directory(&state, Path::new(bad)).is_err());
+        }
     }
 
     #[test]
@@ -4246,47 +4798,44 @@ mod tests {
 
     #[test]
     fn managed_reconciliation_accepts_an_entry_removed_after_discovery() {
-        let root = tempfile::tempdir().unwrap();
-        let canonical_root = std::fs::canonicalize(root.path()).unwrap();
-        let candidate = root.path().join(uuid::Uuid::new_v4().to_string());
+        let base = tempfile::tempdir().unwrap();
+        let mgr = SandboxManagerImpl::new();
+        mgr.set_workspace_root(base.path()).unwrap();
+        let root = mgr.ensure_own_root().unwrap();
+        let candidate = root.join(uuid::Uuid::new_v4().to_string());
+        let next_entry = || {
+            std::fs::read_dir(&root)
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.file_name() != SandboxManagerImpl::CONTROL_DIR)
+                .unwrap()
+        };
         std::fs::create_dir(&candidate).unwrap();
-        let entry = std::fs::read_dir(root.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
+        let entry = next_entry();
         std::fs::remove_dir(&candidate).unwrap();
-        assert!(!SandboxManagerImpl::reconcile_managed_entry(
-            &canonical_root,
-            &HashSet::new(),
-            entry
-        )
-        .unwrap());
+        assert!(!mgr
+            .reconcile_managed_entry(&root, &HashSet::new(), entry)
+            .unwrap());
         assert!(!candidate.exists());
 
         std::fs::create_dir(&candidate).unwrap();
-        let entry = std::fs::read_dir(root.path())
-            .unwrap()
-            .next()
-            .unwrap()
+        // Without an ownership manifest the directory is not this store's.
+        assert!(!mgr
+            .reconcile_managed_entry(&root, &HashSet::new(), next_entry())
+            .unwrap());
+        assert!(candidate.exists());
+        mgr.record_ownership(uuid::Uuid::new_v4(), &candidate)
             .unwrap();
         let active = HashSet::from([std::fs::canonicalize(&candidate).unwrap()]);
-        assert!(
-            !SandboxManagerImpl::reconcile_managed_entry(&canonical_root, &active, entry).unwrap()
-        );
+        assert!(!mgr
+            .reconcile_managed_entry(&root, &active, next_entry())
+            .unwrap());
         assert!(candidate.exists());
-        let entry = std::fs::read_dir(root.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        assert!(SandboxManagerImpl::reconcile_managed_entry(
-            &canonical_root,
-            &HashSet::new(),
-            entry
-        )
-        .unwrap());
+        assert!(mgr
+            .reconcile_managed_entry(&root, &HashSet::new(), next_entry())
+            .unwrap());
         assert!(!candidate.exists());
+        assert!(!mgr.manifest_path(&candidate).unwrap().exists());
     }
 
     #[test]
@@ -4299,19 +4848,38 @@ mod tests {
             .unwrap();
         assert!(mgr.is_managed_workspace(&config));
 
+        // The manifest is outside the workspace, beside it.
+        let manifest = mgr.manifest_path(&workspace).unwrap();
+        assert!(manifest.is_file());
+        assert_eq!(manifest.parent().unwrap().parent(), workspace.parent());
+        assert!(std::fs::read_dir(&workspace).unwrap().next().is_none());
+
         let orphan = mgr.workspace_root().join(uuid::Uuid::new_v4().to_string());
+        let unverified = mgr.workspace_root().join(uuid::Uuid::new_v4().to_string());
         let unrelated = mgr.workspace_root().join("operator-owned");
-        std::fs::create_dir_all(&orphan).unwrap();
-        std::fs::create_dir_all(&unrelated).unwrap();
+        mgr.record_ownership(uuid::Uuid::new_v4(), &orphan).unwrap();
+        for directory in [&orphan, &unverified, &unrelated] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        // A manifest whose workspace was never created.
+        let never_created = mgr.workspace_root().join(uuid::Uuid::new_v4().to_string());
+        mgr.record_ownership(uuid::Uuid::new_v4(), &never_created)
+            .unwrap();
         let active = HashSet::from([workspace.clone()]);
         // The root is private to this manager, so the count is exact.
         assert_eq!(mgr.reconcile_managed_workspaces(&active).unwrap(), 1);
         assert!(workspace.exists());
-        assert!(!orphan.exists(), "the injected orphan must be reconciled");
+        assert!(manifest.is_file());
+        assert!(!orphan.exists(), "the owned orphan must be reconciled");
+        assert!(!mgr.manifest_path(&orphan).unwrap().exists());
+        assert!(!mgr.manifest_path(&never_created).unwrap().exists());
+        assert!(unverified.exists(), "an unverified directory is kept");
         assert!(unrelated.exists());
+        std::fs::remove_dir_all(unverified).unwrap();
 
         mgr.destroy_sandbox(sid).unwrap();
         assert!(!workspace.exists());
+        assert!(!manifest.exists(), "destruction retires the manifest");
         std::fs::remove_dir_all(unrelated).unwrap();
     }
 
@@ -4352,10 +4920,11 @@ mod tests {
 
         let base = std::env::temp_dir().join(format!("starlings-base-{}", uuid::Uuid::new_v4()));
         let store = || {
-            let mgr = SandboxManagerImpl::for_store(
-                &uuid::Uuid::nil().to_string(),
-                Path::new("/data/starlings.db"),
-            );
+            let mgr = SandboxManagerImpl::for_store(StoreIdentity {
+                store_id: uuid::Uuid::nil(),
+                database: "/data/starlings.db".into(),
+                legacy_root_name: None,
+            });
             mgr.set_workspace_root(&base).unwrap();
             mgr
         };
@@ -4366,12 +4935,67 @@ mod tests {
         drop(mgr);
         assert!(config.workspace_dir.exists(), "store roots persist");
         std::fs::remove_dir_all(&config.workspace_dir).unwrap();
-        // An empty store root is tidied away on drop and recreated on demand.
+        // A store root left with nothing but its claim is tidied away on drop
+        // and recreated on demand. Reconciliation retires the manifest of the
+        // workspace removed behind the manager's back.
         let mgr = store();
-        let root = mgr.ensure_own_root().unwrap();
+        mgr.reconcile_managed_workspaces(&HashSet::new()).unwrap();
+        let root = mgr.workspace_root();
         drop(mgr);
         assert!(!root.exists());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_namespace_claimed_by_another_database_is_refused() {
+        let base = std::env::temp_dir().join(format!("starlings-claim-{}", uuid::Uuid::new_v4()));
+        let store = |database: &str| {
+            let mgr = SandboxManagerImpl::for_store(StoreIdentity {
+                store_id: uuid::Uuid::nil(),
+                database: database.into(),
+                legacy_root_name: None,
+            });
+            mgr.set_workspace_root(&base).unwrap();
+            mgr
+        };
+        let owner = store("/data/a/starlings.db");
+        let sid = owner
+            .create_managed_sandbox(uuid::Uuid::new_v4(), &owner.default_config())
+            .unwrap();
+        // Same id, different database: never share, never sweep.
+        let intruder = store("/data/b/starlings.db");
+        assert!(matches!(
+            intruder.reconcile_managed_workspaces(&HashSet::new()),
+            Err(SandboxError::CreationFailed(_))
+        ));
+        assert!(intruder
+            .create_managed_sandbox(uuid::Uuid::new_v4(), &intruder.default_config())
+            .is_err());
+        assert_eq!(
+            owner.reconcile_managed_workspaces(&HashSet::new()).unwrap(),
+            0
+        );
+        owner.destroy_sandbox(sid).unwrap();
+        drop((owner, intruder));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Windows itself refuses to delete a managed workspace directory while
+    /// its owner holds the workspace capability, so even a runtime that did
+    /// try to remove another's live workspace could not remove its entry.
+    #[cfg(windows)]
+    #[test]
+    fn a_live_workspace_directory_cannot_be_deleted_on_windows() {
+        let mgr = SandboxManagerImpl::new();
+        let config = mgr.default_config();
+        let sid = mgr
+            .create_managed_sandbox(uuid::Uuid::new_v4(), &config)
+            .unwrap();
+        let error = std::fs::remove_dir(&config.workspace_dir).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32), "{error}");
+        assert!(config.workspace_dir.is_dir());
+        mgr.destroy_sandbox(sid).unwrap();
+        assert!(!config.workspace_dir.exists());
     }
 
     #[test]
@@ -4534,11 +5158,15 @@ mod durable_workspace_tests {
             std::fs::read_to_string(workspace.join("notes.txt")).unwrap(),
             "kept"
         );
-        // An orphan beside it is still reconciled away on the next boot.
+        // An orphan this store owns is still reconciled away on the next boot.
         let orphan = workspace
             .parent()
             .unwrap()
             .join(uuid::Uuid::new_v4().to_string());
+        kernel
+            .sandbox_manager
+            .record_ownership(uuid::Uuid::new_v4(), &orphan)
+            .unwrap();
         std::fs::create_dir_all(&orphan).unwrap();
         drop(kernel);
         let kernel = AgentKernelImpl::from_config(&config(&data_dir)).unwrap();

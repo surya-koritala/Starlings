@@ -2,6 +2,20 @@
 
 Thank you for your interest in contributing! This project is open source and we welcome contributions of all kinds.
 
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md). Who
+reviews, merges and decides is described in [GOVERNANCE.md](GOVERNANCE.md);
+where to ask questions is in [SUPPORT.md](SUPPORT.md).
+
+## License of contributions
+
+Starlings is licensed under the [Apache License 2.0](LICENSE). Unless you state
+otherwise in writing, any contribution you intentionally submit for inclusion in
+the project (a pull request, patch, or other change) is licensed under the
+Apache License 2.0, as section 5 of that license provides, without any
+additional terms or conditions. You confirm that you have the right to submit
+it under that license. Releases up to v0.3.0 were AGPL-3.0-only; see
+[NOTICE](NOTICE).
+
 ## Getting Started
 
 1. Fork the repository
@@ -110,28 +124,13 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 - `refactor:` — Code refactoring
 - `chore:` — Maintenance
 
-## Areas to Contribute
+## What to work on
 
-### Good First Issues
-
-- Add more built-in tools (e.g., `search_files`, `git_status`)
-- Improve error messages
-- Add more unit tests
-- Documentation improvements
-
-### Medium
-
-- LLM streaming (SSE parsing for real-time token display)
-- Anthropic streaming support
-- Better context window management (tiktoken-rs for accurate token counting)
-- UI improvements (keyboard shortcuts, themes)
-
-### Advanced
-
-- WASM module host functions (expose kernel services to plugins)
-- Browser automation provider (real implementation)
-- Cross-platform sandbox (Windows Job Objects, macOS sandbox-exec)
-- Auto-update system
+Open work is tracked in the evidence-gated roadmap,
+[issue #105](https://github.com/surya-koritala/Starlings/issues/105), and its
+child issues. Pick an open issue there, or open a new one before starting a
+large change. A change that crosses a public or security boundary needs an
+architecture decision record first ([docs/adr](docs/adr/README.md)).
 
 ## Testing
 
@@ -158,4 +157,5 @@ and is never triggered by an untrusted pull request.
 
 ## Questions?
 
-Open an issue or start a discussion on GitHub. We're happy to help!
+See [SUPPORT.md](SUPPORT.md). Report security problems privately as described in
+[SECURITY.md](SECURITY.md), never in a public issue.

@@ -4,6 +4,7 @@ version = "0.4.0-rc.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
+description = "Property-based and end-to-end tests for the Starlings workspace; not published."
 
 [lib]
 name = "integration_tests"
@@ -35,6 +36,7 @@ anyhow = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 semver = { workspace = true }
+base64 = { workspace = true }
 
 [dev-dependencies]
 starlings-cli = { path = "../crates/cli", version = "=0.4.0-rc.1" }
@@ -45,3 +47,6 @@ proptest = { workspace = true }
 wiremock = { workspace = true }
 futures = "0.3"
 rusqlite = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+png = { workspace = true }

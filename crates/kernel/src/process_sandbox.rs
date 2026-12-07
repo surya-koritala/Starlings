@@ -15,6 +15,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+mod jobs;
+pub use jobs::{
+    ProcessTable, BACKGROUND_OUTPUT_BYTES, MAX_BACKGROUND_LIFETIME, MAX_BACKGROUND_PROCESSES,
+};
+
 /// Workspace-relative paths that are bound **read-only** inside the process
 /// sandbox, so a confined command cannot rewrite repository metadata (hooks,
 /// config, refs), Starlings' own state and credential locations, or the
@@ -515,6 +520,9 @@ mod launcher {
         /// Canonical host path of the agent workspace (bound read-write at
         /// `/workspace`).
         pub workspace: &'a Path,
+        /// Directory the command starts in, relative to the workspace and
+        /// already resolved inside it; `None` starts in the workspace.
+        pub working_dir: Option<&'a Path>,
         /// Program to execute; resolved on the sandbox `PATH`, never by a shell.
         pub program: &'a str,
         /// Arguments passed verbatim.
@@ -723,7 +731,11 @@ mod launcher {
         // The sandbox root is a tmpfs that only holds mount points; freeze it
         // so the only writable places are the workspace, /tmp, and grants.
         args.extend(["--remount-ro", "/"].map(os));
-        args.extend(["--chdir", WORKSPACE_MOUNT].map(os));
+        let start = match spec.working_dir {
+            Some(directory) => Path::new(WORKSPACE_MOUNT).join(directory).into_os_string(),
+            None => os(WORKSPACE_MOUNT),
+        };
+        args.extend([os("--chdir"), start]);
         args.extend([os("--seccomp"), os(seccomp_fd.to_string()), os("--")]);
         if spec.network.is_some() {
             args.extend(
@@ -1036,6 +1048,7 @@ mod launcher {
             LaunchSpec {
                 bwrap: Path::new("/usr/bin/bwrap"),
                 workspace: Path::new("/srv/agent-ws"),
+                working_dir: None,
                 program: "ls",
                 arguments,
                 limits: ProcessLimits::default(),

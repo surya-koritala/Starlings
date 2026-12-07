@@ -163,3 +163,26 @@ released-fixture report contract are implemented, but production promotion
 still requires an eligible exact-RC target run and independent review,
 destructive supported-profile tests, external deletion/retention evidence, and
 published RPO/RTO.
+
+## Provisioned target service
+
+| Item | Value |
+|---|---|
+| Service | Amazon S3, `https://s3.us-east-1.amazonaws.com`, region `us-east-1` |
+| Bucket | `starlings-ci-qualification-908494155939` (account `908494155939`) |
+| Versioning | Enabled (required by Object Lock) |
+| Object Lock | Enabled at creation; default retention **COMPLIANCE, 30 days** |
+| Public access | All four public-access blocks on |
+| Credential | IAM user `starlings-ci-remote-backup`, inline policy limited to `qualifications/*`: `PutObject`, `PutObjectRetention`, `GetObject`, `GetObjectVersion`, `GetObjectRetention`, object attributes, `DeleteObject` (delete markers), and `ListBucket`/`ListBucketVersions` only for the `qualifications/` prefix. It holds no bucket-configuration rights. |
+| Where the credential lives | `capacity-qualification` environment secrets `STARLINGS_TARGET_REMOTE_ACCESS_KEY_ID` and `STARLINGS_TARGET_REMOTE_SECRET_ACCESS_KEY`; endpoint, bucket and region are environment variables |
+
+**Retention period.** Thirty days covers the Phase 1 campaign window, so every
+locked recovery point stays verifiable until the independent review, which
+must land within 30 days. The objects are small, and COMPLIANCE mode means
+nobody, including the account root, can delete them early, so every attempt
+stays billed for 30 days.
+
+**Cleanup.** A lifecycle rule on `qualifications/` expires noncurrent versions
+31 days after they become noncurrent and removes expired delete markers. Locked
+versions are therefore removed by S3 itself shortly after their retention ends;
+nothing deletes them earlier.

@@ -1,0 +1,28 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PublishAndFetchLockedStorageQualificationBackups",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:PutObjectRetention",
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:GetObjectRetention"
+      ],
+      "Resource": "arn:aws:s3:::@BUCKET@/qualifications/storage-profile/*"
+    },
+    {
+      "Sid": "NeverShortenOrRemoveLockedVersions",
+      "Effect": "Deny",
+      "Action": [
+        "s3:BypassGovernanceRetention",
+        "s3:DeleteObjectVersion",
+        "s3:PutBucketObjectLockConfiguration",
+        "s3:PutBucketVersioning"
+      ],
+      "Resource": ["arn:aws:s3:::@BUCKET@", "arn:aws:s3:::@BUCKET@/*"]
+    }
+  ]
+}

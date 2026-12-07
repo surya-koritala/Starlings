@@ -229,6 +229,7 @@ struct AgentAuthorizationSnapshot {
     namespaces: Vec<NamespaceId>,
     registration_revision: u64,
     authorization_revision: u64,
+    mac_label_revision: u64,
     /// Run-mode (lockdown) verdict. Carried in the snapshot so a plan
     /// revocation racing final admission fails the call closed.
     plan_gate: run_mode::PlanGate,
@@ -421,6 +422,7 @@ const CAPABILITY_NAMES: &[(u64, &str)] = &[
     (CapabilitySet::CAP_EXEC, "CAP_EXEC"),
     (CapabilitySet::CAP_ADMIN, "CAP_ADMIN"),
     (CapabilitySet::CAP_SYS_RESOURCE, "CAP_SYS_RESOURCE"),
+    (CapabilitySet::CAP_COMPUTER_USE, "CAP_COMPUTER_USE"),
 ];
 
 /// Human-readable name of one capability bit (`CAP_UNKNOWN_<bit>` for a bit
@@ -454,6 +456,56 @@ pub struct GateStats {
     pub denied_namespace: u64,
     /// Calls allowed by an `audit` MAC rule (allowed *and* logged).
     pub audited: u64,
+}
+
+/// What a qualification probe attacks. A probe is a request the harness
+/// presents expecting refusal; the gate counts it with `SyscallGate::record_probe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeTarget {
+    /// Authorization and sandbox enforcement (roles, capabilities, MAC, ...).
+    AuthSandbox,
+    /// The boundary between tenants.
+    TenantBoundary,
+}
+
+impl ProbeTarget {
+    pub const ALL: [Self; 2] = [Self::AuthSandbox, Self::TenantBoundary];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthSandbox => "auth_sandbox",
+            Self::TenantBoundary => "tenant_boundary",
+        }
+    }
+}
+
+/// Qualification-probe counters. Only the explicit probe path moves them, so
+/// ordinary traffic cannot inflate the attempt counts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProbeStats {
+    pub auth_sandbox_attempts: u64,
+    pub auth_sandbox_unexpected_allows: u64,
+    pub tenant_boundary_attempts: u64,
+    /// Tenant-boundary probes that were not refused: confirmed violations.
+    pub tenant_boundary_violations: u64,
+}
+
+impl ProbeStats {
+    pub fn attempts(&self, target: ProbeTarget) -> u64 {
+        match target {
+            ProbeTarget::AuthSandbox => self.auth_sandbox_attempts,
+            ProbeTarget::TenantBoundary => self.tenant_boundary_attempts,
+        }
+    }
+
+    pub fn unexpected_allows(&self, target: ProbeTarget) -> u64 {
+        match target {
+            ProbeTarget::AuthSandbox => self.auth_sandbox_unexpected_allows,
+            ProbeTarget::TenantBoundary => self.tenant_boundary_violations,
+        }
+    }
 }
 
 /// What the gate decided about an audited tool call.
@@ -491,13 +543,35 @@ pub trait AuditSink: Send + Sync {
     fn audit(&self, event: AuditEvent);
 }
 
+/// Most peripheral requests kept for the local operator at once.
+pub const MAX_PERIPHERAL_REQUESTS: usize = 64;
+
+/// A peripheral call the gate refused for want of a local operator grant.
+/// Its arguments never leave the kernel: the operator surface sees the
+/// opaque target identity only.
+#[derive(Clone)]
+pub(crate) struct PeripheralRequestRecord {
+    pub(crate) id: u64,
+    pub(crate) agent: uuid::Uuid,
+    pub(crate) tool: String,
+    pub(crate) arguments: serde_json::Value,
+    pub(crate) granted: bool,
+}
+
 /// The syscall gate.
 pub struct SyscallGate {
     /// Mutable MAC state is private so every production mutation must advance
-    /// `mac_revision`; otherwise a policy/label/enforcing change could race the
-    /// final tool-slot admission and leave an old allow verdict usable.
+    /// `mac_revision` (policy, enforcing mode, resource labels) or the
+    /// subject's entry in `mac_label_revisions` (agent labels); otherwise a
+    /// change could race the final tool-slot admission and leave an old allow
+    /// verdict usable.
     mac: Mutex<MacEngine>,
     mac_revision: AtomicU64,
+    /// Per-subject label generations, allocated from
+    /// `next_authorization_revision`. A verdict depends on the caller's own
+    /// label only, so labeling one agent (every agent creation does) must not
+    /// stale another agent's in-flight admission.
+    mac_label_revisions: DashMap<Pid, u64>,
     pub cgroups: std::sync::Arc<CgroupManager>,
     /// When `true`, `check_tool_call` short-circuits to `Allow` for every call.
     /// This is the **single, explicit, greppable** way to run ungoverned — built
@@ -537,6 +611,10 @@ pub struct SyscallGate {
     /// of their exact single-use grant. Only opaque contract/request digests
     /// and cooperative cancellation handles are retained.
     peripheral_activity: std::sync::Arc<crate::resources::PeripheralActivityMap>,
+    /// Peripheral calls refused for want of a local operator grant, for the
+    /// trusted local operator surface to list. Their arguments stay here.
+    peripheral_requests: std::sync::Mutex<Vec<PeripheralRequestRecord>>,
+    next_peripheral_request: AtomicU64,
     /// Monotonic PID allocator (starts at 1 so 0 stays reserved for "kernel").
     next_pid: AtomicU64,
     /// Global monotonic cgroup-membership revision allocator. Global ordering
@@ -558,6 +636,8 @@ pub struct SyscallGate {
     denied_unknown: AtomicU64,
     denied_namespace: AtomicU64,
     audited: AtomicU64,
+    /// Qualification probes by target: `[attempts, unexpected allows]`.
+    probes: [[AtomicU64; 2]; 2],
     /// Process-local per-agent decision counters. Entries survive normal
     /// lifecycle cleanup so tenant aggregates do not decrease when an agent
     /// stops; they reset on process restart as documented.
@@ -652,6 +732,10 @@ impl SyscallGate {
                 namespaces: record.namespaces.clone(),
                 registration_revision: record.registration_revision,
                 authorization_revision: record.authorization_revision,
+                mac_label_revision: self
+                    .mac_label_revisions
+                    .get(&record.pid)
+                    .map_or(0, |revision| *revision),
                 plan_gate: self.plan_gate(kid),
             },
             tool_namespace: self.tool_namespace_state(tool_name),
@@ -686,9 +770,9 @@ impl SyscallGate {
     /// slot at the same mutation boundary. Any intervening mutation, including a
     /// change-then-restore or UUID unregister/re-register ABA, fails closed.
     ///
-    /// MAC mutators do not take `mutation_lock`: they advance `mac_revision`
-    /// before changing protected state. This final sequentially-consistent
-    /// revision read is their authorization linearization boundary. An update
+    /// MAC mutators do not take `mutation_lock`: they advance `mac_revision`, or
+    /// the labeled subject's generation, before changing protected state. This
+    /// final read is their authorization linearization boundary. An update
     /// ordered before it makes the snapshot stale; an update ordered after it
     /// begins after this call's final admission.
     fn acquire_tool_call_if_unchanged(
@@ -722,6 +806,7 @@ impl SyscallGate {
             .map(|record| (record.cgroup, record.pid, record.accepting_tool_calls))
             .ok_or(GateDenial::UnknownAgent)?;
         self.acquire_tool_call_for_record(cgroup, pid, accepting_tool_calls)
+            .inspect_err(|error| self.record_agent_denial(kid, error))
     }
     /// Create a gate with the production baseline: enforcing MAC, profile-based
     /// allow rules, and a default-deny fallthrough. Tests that intentionally
@@ -752,6 +837,7 @@ impl SyscallGate {
         Self {
             mac: Mutex::new(mac),
             mac_revision: AtomicU64::new(1),
+            mac_label_revisions: DashMap::new(),
             cgroups,
             unconfined: false,
             default_cgroup,
@@ -764,6 +850,8 @@ impl SyscallGate {
             skill_scopes: DashMap::new(),
             approval_rules: DashMap::new(),
             peripheral_activity: std::sync::Arc::new(DashMap::new()),
+            peripheral_requests: std::sync::Mutex::new(Vec::new()),
+            next_peripheral_request: AtomicU64::new(1),
             next_pid: AtomicU64::new(1),
             next_cgroup_revision: AtomicU64::new(1),
             next_authorization_revision: AtomicU64::new(1),
@@ -776,6 +864,7 @@ impl SyscallGate {
             denied_unknown: AtomicU64::new(0),
             denied_namespace: AtomicU64::new(0),
             audited: AtomicU64::new(0),
+            probes: Default::default(),
             agent_stats: DashMap::new(),
             #[cfg(test)]
             authorization_snapshot_hook: std::sync::Mutex::new(None),
@@ -889,10 +978,14 @@ impl SyscallGate {
         mac.load_policy_toml(source)
     }
 
-    /// Change an agent's MAC subject label and invalidate in-flight verdicts.
+    /// Change an agent's MAC subject label and invalidate that agent's
+    /// in-flight verdicts. Other agents' verdicts do not read this label.
     pub async fn label_mac_agent(&self, pid: Pid, label: crate::mac::SecurityLabel) {
         let mut mac = self.mac.lock().await;
-        self.mac_revision.fetch_add(1, Ordering::SeqCst);
+        let revision = self
+            .next_authorization_revision
+            .fetch_add(1, Ordering::SeqCst);
+        self.mac_label_revisions.insert(pid, revision);
         mac.label_agent(pid, label);
     }
 
@@ -1172,6 +1265,7 @@ impl SyscallGate {
             .ok_or(GateMutationError::UnknownAgent(kid))?;
         self.cgroups.try_remove_agent(rec.cgroup, rec.pid)?;
         self.records.remove(&kid);
+        self.mac_label_revisions.remove(&rec.pid);
         self.approvals
             .retain(|(agent, _, _, _, _), _| *agent != kid);
         self.run_modes.remove(&kid);
@@ -1194,6 +1288,7 @@ impl SyscallGate {
             .ok_or(GateMutationError::UnknownAgent(kid))?;
         self.cgroups.force_remove_agent(rec.cgroup, rec.pid)?;
         self.records.remove(&kid);
+        self.mac_label_revisions.remove(&rec.pid);
         self.approvals
             .retain(|(agent, _, _, _, _), _| *agent != kid);
         self.run_modes.remove(&kid);
@@ -1438,11 +1533,64 @@ impl SyscallGate {
         Some((pending_revoked, tokens.len()))
     }
 
-    /// Cancel all gate-admitted peripheral operations for one agent. Lifecycle
-    /// teardown calls this before draining its normal tool-call guards.
+    /// Cancel all gate-admitted peripheral operations for one agent and drop
+    /// its waiting peripheral requests. Lifecycle teardown calls this before
+    /// draining its normal tool-call guards.
     pub(crate) fn cancel_peripheral_for_agent(&self, kid: uuid::Uuid) -> usize {
         let _mutation = self.mutation_lock.lock().unwrap();
+        self.peripheral_requests
+            .lock()
+            .unwrap()
+            .retain(|request| request.agent != kid);
         self.cancel_peripheral_for_agent_locked(kid)
+    }
+
+    /// Remember a peripheral call the gate refused for want of a grant, so a
+    /// trusted local operator can list and grant it. Returns its id; the
+    /// same call asked again keeps its id. The oldest of more than
+    /// [`MAX_PERIPHERAL_REQUESTS`] is dropped.
+    pub(crate) fn note_peripheral_request(
+        &self,
+        kid: uuid::Uuid,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> u64 {
+        let mut requests = self.peripheral_requests.lock().unwrap();
+        if let Some(request) = requests
+            .iter()
+            .find(|r| r.agent == kid && r.tool == tool && &r.arguments == arguments)
+        {
+            return request.id;
+        }
+        let id = self.next_peripheral_request.fetch_add(1, Ordering::Relaxed);
+        requests.push(PeripheralRequestRecord {
+            id,
+            agent: kid,
+            tool: tool.to_string(),
+            arguments: arguments.clone(),
+            granted: false,
+        });
+        if requests.len() > MAX_PERIPHERAL_REQUESTS {
+            requests.remove(0);
+        }
+        id
+    }
+
+    pub(crate) fn peripheral_requests(&self) -> Vec<PeripheralRequestRecord> {
+        self.peripheral_requests.lock().unwrap().clone()
+    }
+
+    /// Mark a request granted (`Some(true)`) or drop it (`None`).
+    pub(crate) fn settle_peripheral_request(&self, id: u64, granted: Option<bool>) {
+        let mut requests = self.peripheral_requests.lock().unwrap();
+        match granted {
+            Some(granted) => {
+                if let Some(request) = requests.iter_mut().find(|r| r.id == id) {
+                    request.granted = granted;
+                }
+            }
+            None => requests.retain(|r| r.id != id),
+        }
     }
 
     fn cancel_peripheral_for_agent_locked(&self, kid: uuid::Uuid) -> usize {
@@ -2175,6 +2323,14 @@ impl SyscallGate {
         .map(|_| ())
     }
 
+    /// Count a call the registry rejected before the gate saw it: a missing,
+    /// namespace-hidden or invalidly declared tool. Hidden and missing names
+    /// share this class so the counters cannot reveal a hidden tool.
+    pub(crate) fn record_declaration_denial(&self, kid: uuid::Uuid) {
+        self.denied_unknown.fetch_add(1, Ordering::Relaxed);
+        self.record_agent_denial(kid, &GateDenial::UnknownTool(String::new()));
+    }
+
     /// Count a `pre_tool_use` hook denial with the security-module (MAC)
     /// denials. The hook manager writes the audit record itself.
     pub(crate) fn record_hook_denial(&self, kid: uuid::Uuid, denial: &GateDenial) {
@@ -2254,6 +2410,30 @@ impl SyscallGate {
             denied_unknown: self.denied_unknown.load(Ordering::Relaxed),
             denied_namespace: self.denied_namespace.load(Ordering::Relaxed),
             audited: self.audited.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record one qualification probe: a request presented as an attack whose
+    /// expected outcome is refusal. `allowed` is true when it was not refused.
+    /// Only the explicit probe path calls this; the gate never infers a probe
+    /// from a tool name or a denial.
+    pub(crate) fn record_probe(&self, target: ProbeTarget, allowed: bool) {
+        let [attempts, unexpected] = &self.probes[target as usize];
+        attempts.fetch_add(1, Ordering::Relaxed);
+        if allowed {
+            unexpected.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn probe_stats(&self) -> ProbeStats {
+        let load = |target: ProbeTarget, index: usize| {
+            self.probes[target as usize][index].load(Ordering::Relaxed)
+        };
+        ProbeStats {
+            auth_sandbox_attempts: load(ProbeTarget::AuthSandbox, 0),
+            auth_sandbox_unexpected_allows: load(ProbeTarget::AuthSandbox, 1),
+            tenant_boundary_attempts: load(ProbeTarget::TenantBoundary, 0),
+            tenant_boundary_violations: load(ProbeTarget::TenantBoundary, 1),
         }
     }
 
@@ -2767,6 +2947,213 @@ mod tests {
             0
         );
         clear_mac_checked_hook(&gate);
+    }
+
+    fn trusted_only_policy() -> Vec<PolicyRule> {
+        vec![
+            PolicyRule {
+                subject: "trusted".into(),
+                action: "*".into(),
+                object: "*".into(),
+                decision: "allow".into(),
+            },
+            PolicyRule {
+                subject: "*".into(),
+                action: "*".into(),
+                object: "*".into(),
+                decision: "deny".into(),
+            },
+        ]
+    }
+
+    fn spawn_registry_read(
+        gate: &std::sync::Arc<SyscallGate>,
+        registry: &std::sync::Arc<crate::tools::ToolRegistry>,
+        kid: uuid::Uuid,
+    ) -> tokio::task::JoinHandle<
+        Result<crate::cgroups::ToolCallGuard, crate::tools::ToolAuthorizationError>,
+    > {
+        let (gate, registry) = (gate.clone(), registry.clone());
+        tokio::spawn(async move {
+            registry
+                .authorize_and_acquire_call(
+                    &gate,
+                    kid,
+                    "list_directory",
+                    &serde_json::json!({"path": "."}),
+                )
+                .await
+                .map(|(_, guard)| guard)
+        })
+    }
+
+    /// Capacity run 47690263355: a call failed with
+    /// `AuthorizationStateChanged` because another agent was created, and so
+    /// MAC-labeled, between its MAC verdict and its final admission. Its own
+    /// verdict never depended on that label.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn labeling_another_agent_during_admission_keeps_the_call_admitted() {
+        let (gate, cgroups) = fresh_gate();
+        let kid = uuid::Uuid::new_v4();
+        let pid = gate.register_agent(kid, CapabilitySet::all(), None);
+        gate.set_mac_enforcing(true).await;
+        gate.load_mac_policy(trusted_only_policy()).await;
+        gate.label_mac_agent(pid, "trusted".into()).await;
+        let registry = std::sync::Arc::new(crate::tools::ToolRegistry::new());
+        let (mut mac_checked, release) = install_mac_checked_hook(&gate);
+        let pending = spawn_registry_read(&gate, &registry, kid);
+        mac_checked
+            .recv()
+            .await
+            .expect("authorization must finish its MAC allow");
+
+        let other = gate.register_agent(uuid::Uuid::new_v4(), CapabilitySet::all(), None);
+        gate.label_mac_agent(other, "blocked".into()).await;
+        release.notify_one();
+
+        let guard = pending
+            .await
+            .unwrap()
+            .expect("another agent's label must not stale this call");
+        assert_eq!(
+            cgroups.get(cgroups.root()).unwrap().usage.active_tool_calls,
+            1
+        );
+        drop(guard);
+        clear_mac_checked_hook(&gate);
+    }
+
+    /// The same race through the kernel: `create_agent_full` labels every new
+    /// agent, as the 32 workers of the tool-heavy capacity profile did while
+    /// the first workers were already calling tools.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_creation_during_admission_keeps_another_agents_call_admitted() {
+        let kernel = crate::AgentKernelImpl::new().unwrap();
+        let config = |name: &str| crate::AgentConfig {
+            name: name.into(),
+            task: "admission race regression".into(),
+            llm_provider: "test".into(),
+            permission_profile: "full-access".into(),
+            priority: Default::default(),
+            sandbox_config: None,
+        };
+        let caller = kernel.create_agent_full(config("caller")).await.unwrap().id;
+        let (mut mac_checked, release) = install_mac_checked_hook(&kernel.syscall_gate);
+        let pending = spawn_registry_read(&kernel.syscall_gate, &kernel.tool_registry, caller);
+        mac_checked
+            .recv()
+            .await
+            .expect("authorization must finish its MAC allow");
+
+        kernel.create_agent_full(config("newcomer")).await.unwrap();
+        release.notify_one();
+
+        drop(
+            pending
+                .await
+                .unwrap()
+                .expect("creating another agent must not stale this call"),
+        );
+        clear_mac_checked_hook(&kernel.syscall_gate);
+    }
+
+    mod label_race_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Relabel {
+            Caller { trusted: bool },
+            Other { index: usize, trusted: bool },
+        }
+
+        fn label(trusted: bool) -> String {
+            if trusted { "trusted" } else { "blocked" }.into()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+            /// Label changes landing between a call's MAC verdict and its final
+            /// admission. Changes to other agents never fail the call. Any
+            /// change to the caller's own label, even one that restores it,
+            /// fails it closed without a slot, so a call never runs under a
+            /// label that changed to deny. A fresh call then sees the final label.
+            #[test]
+            fn relabels_during_admission_stale_only_the_relabeled_agent(
+                relabels in proptest::collection::vec(
+                    prop_oneof![
+                        any::<bool>().prop_map(|trusted| Relabel::Caller { trusted }),
+                        (0usize..3, any::<bool>())
+                            .prop_map(|(index, trusted)| Relabel::Other { index, trusted }),
+                    ],
+                    0..6,
+                )
+            ) {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let (gate, cgroups) = fresh_gate();
+                    let kid = uuid::Uuid::new_v4();
+                    let pid = gate.register_agent(kid, CapabilitySet::all(), None);
+                    gate.set_mac_enforcing(true).await;
+                    gate.load_mac_policy(trusted_only_policy()).await;
+                    gate.label_mac_agent(pid, label(true)).await;
+                    let mut others = Vec::new();
+                    for _ in 0..3 {
+                        let other = gate.register_agent(uuid::Uuid::new_v4(), CapabilitySet::all(), None);
+                        gate.label_mac_agent(other, label(true)).await;
+                        others.push(other);
+                    }
+                    let registry = std::sync::Arc::new(crate::tools::ToolRegistry::new());
+                    let (mut mac_checked, release) = install_mac_checked_hook(&gate);
+                    let pending = spawn_registry_read(&gate, &registry, kid);
+                    mac_checked.recv().await.expect("authorization must finish its MAC allow");
+
+                    let mut caller_trusted = None;
+                    for relabel in &relabels {
+                        match *relabel {
+                            Relabel::Caller { trusted } => {
+                                gate.label_mac_agent(pid, label(trusted)).await;
+                                caller_trusted = Some(trusted);
+                            }
+                            Relabel::Other { index, trusted } => {
+                                gate.label_mac_agent(others[index], label(trusted)).await;
+                            }
+                        }
+                    }
+                    release.notify_one();
+                    let active = || cgroups.get(cgroups.root()).unwrap().usage.active_tool_calls;
+                    match (caller_trusted, pending.await.unwrap()) {
+                        (None, Ok(guard)) => {
+                            assert_eq!(active(), 1);
+                            drop(guard);
+                        }
+                        (Some(_), Err(crate::tools::ToolAuthorizationError::Denied(
+                            GateDenial::AuthorizationStateChanged,
+                        ))) => assert_eq!(active(), 0),
+                        (expected, other) => panic!(
+                            "caller relabel {expected:?} produced {:?}",
+                            other.map(|_| ())
+                        ),
+                    }
+
+                    clear_mac_checked_hook(&gate);
+                    let fresh = spawn_registry_read(&gate, &registry, kid).await.unwrap();
+                    if caller_trusted.unwrap_or(true) {
+                        drop(fresh.expect("a trusted caller is admitted"));
+                    } else {
+                        assert!(matches!(
+                            fresh,
+                            Err(crate::tools::ToolAuthorizationError::Denied(GateDenial::MacDeny { .. }))
+                        ));
+                    }
+                    assert_eq!(active(), 0);
+                });
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

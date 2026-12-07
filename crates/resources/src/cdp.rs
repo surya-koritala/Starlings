@@ -223,7 +223,11 @@ impl BrowserDriver for ChromiumDriver {
                 "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
                 "--disable-component-update".to_string(),
                 "--disable-domain-reliability".to_string(),
-                "--disable-features=AutofillServerCommunication,OptimizationHints,MediaRouter,DnsOverHttps,Translate".to_string(),
+                // Not `OptimizationHints`: with it disabled, Chrome 151 stops
+                // answering the page session once a document has loaded. The
+                // proxy refuses the hint service's host like any other.
+                "--disable-features=AutofillServerCommunication,MediaRouter,DnsOverHttps,Translate"
+                    .to_string(),
                 "--disable-notifications".to_string(),
                 "--disable-search-engine-choice-screen".to_string(),
                 "--no-service-autorun".to_string(),

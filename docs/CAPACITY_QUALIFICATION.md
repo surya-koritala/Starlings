@@ -21,7 +21,16 @@ unknown profiles.
 | `provider-latency` | bounded concurrent turns against a deterministic delayed provider |
 | `tenant-contention` | authenticated tenant-isolated agents contending for the same kernel/provider capacity |
 | `package-install` | generated Ed25519 trust root, signed archive verification, publish, transactional install, and removal |
-| `restart` | abrupt server stop, SQLite reopen, agent rehydration, enforcement re-arm, and KV recovery |
+| `restart` | alternating crash and clean server stops, storage-lease release and single-owner refusal, SQLite reopen, agent rehydration in the exact lifecycle state, enforcement re-arm, and KV recovery |
+
+Each `restart` operation is one server lifetime on its own Tokio runtime, which
+stands for the server process. A crash drops that runtime with the client still
+connected and without `shutdown()`; as at process exit, every task holding the
+kernel ends and the storage lease is released. A clean stop closes the client,
+stops the listener and runs `shutdown()`, which stops every agent. While a
+kernel is live, a second kernel on the same database must be refused. After a
+crash, live agents must come back in their exact state; after a clean stop,
+they must come back `Stopped`, and the next operation admits a new live cohort.
 
 The deterministic provider reports usage and observes prompt bytes. It makes the
 Starlings overhead repeatable but intentionally does not imitate a cloud-provider
@@ -56,6 +65,14 @@ One or more named profiles can be selected with repeated `--profile NAME`.
 Non-smoke debug runs are rejected unless the developer explicitly supplies
 `--allow-debug`. A smoke or debug artifact can catch regressions but cannot
 qualify production.
+
+The full suite needs an open-file limit of at least 65,536 (`ulimit -n 65536`).
+`many-agents` holds 1,000 live agents in one process; under the common default
+of 1,024, sandbox creation fails with `Too many open files (os error 24)`. That
+is a host limit, not a product failure. A runner that is
+a systemd service needs `LimitNOFILE=65536` in its unit (or a drop-in), because
+the service, not a login shell, sets the job's limit. The workflow raises the
+soft limit to 65,536 and fails if the host's hard limit is lower.
 
 ## Report contract
 

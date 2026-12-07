@@ -65,6 +65,32 @@ class SupportedPlatformTests(unittest.TestCase):
         self.assertTrue(any("requires native runner" in item for item in failures))
         self.assertTrue(any("minimumSystemVersion" in item for item in failures))
 
+    def test_published_and_unpublished_rows_are_labelled(self):
+        self.change(
+            "docs/SUPPORTED_PLATFORMS.md",
+            "| .deb, .AppImage | Not published; CI candidate; release GPG key",
+            "| .deb, .AppImage | Published; CI candidate; release GPG key",
+        )
+        self.change("docs/SUPPORTED_PLATFORMS.md", "| Container | `linux/amd64` |", "| Container | `linux/arm64` |")
+        failures = validate(self.root)
+        self.assertTrue(any("support tier must start with Not published" in item for item in failures))
+        self.assertIn("document must list exactly one Container row, linux/amd64", failures)
+
+    def test_container_runner_and_command_asset_names_are_checked(self):
+        self.change(
+            ".github/workflows/release.yml",
+            "    name: Container qualification\n    needs: required-ci\n    runs-on: ubuntu-latest",
+            "    name: Container qualification\n    needs: required-ci\n    runs-on: ubuntu-24.04-arm",
+        )
+        self.change(
+            "docs/SUPPORTED_PLATFORMS.md",
+            'asset="starlings-${STARLINGS_TAG}-x86_64-unknown-linux-gnu.zip"',
+            'asset="starlings-${STARLINGS_TAG}-linux-x64.zip"',
+        )
+        failures = validate(self.root)
+        self.assertIn("release container job must build on an x86_64 ubuntu-latest runner", failures)
+        self.assertTrue(any("names starlings-${STARLINGS_TAG}-linux-x64.zip" in item for item in failures))
+
 
 if __name__ == "__main__":
     unittest.main()

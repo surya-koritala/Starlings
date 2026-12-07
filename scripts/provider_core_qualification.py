@@ -117,7 +117,7 @@ def build_report(
             "operating_system": "linux",
             "provider_paths": [
                 "kernel-gate-broker-sandbox",
-                "feature-gated-trusted-browser-helper",
+                "kernel-browser-provider-chromium",
             ],
         },
         "checks": checks,

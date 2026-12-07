@@ -151,7 +151,7 @@ which CI verifies against every public kernel module.
 | `github`, `vision`, `voice` | External and multimodal providers | `resource-providers` |
 | `production` | Runtime hardening primitives | `production-operations` |
 | `receipt`, `tracepoints` | Audit subsystem (signed per-turn run receipts) and tracepoints (OpenTelemetry GenAI spans) | `production-operations` |
-| `editing`, `function_calling`, `indexer`, `learning`, `linux_compat`, `modules`, `planning`, `shell` | Supporting utilities with an explicit per-module v1 disposition | `secondary-modules` ([inventory](SECONDARY_CAPABILITIES.md)) |
+| `editing`, `function_calling`, `indexer`, `linux_compat`, `modules`, `shell` | Supporting utilities with an explicit per-module v1 disposition | `secondary-modules` ([inventory](SECONDARY_CAPABILITIES.md)) |
 | `config`, `prerequisites` | Configuration and host checks | `quality-gates` |
 
 The mapping is not cosmetic: module boundaries, naming, and error semantics
@@ -431,7 +431,7 @@ app, and `starlings-server` construct from config and then explicitly call
   `custom_tools.rs` + `tool_registry_share.rs` add user-defined/shareable tools.
   `tool_descriptors.rs` and `mount_table.rs` are disconnected experimental
   prototypes, not an alternate runtime. See
-  [`ADR-0001-PUBLIC-ABI.md`](ADR-0001-PUBLIC-ABI.md).
+  [`adr/ADR-0001-PUBLIC-ABI.md`](adr/ADR-0001-PUBLIC-ABI.md).
 - **Packages** — `package.rs` provides deterministic signed `.agent` archives,
   durable tenant trust/revocation, immutable publish/yank records, semver
   dependency locks, policy admission, and transactional

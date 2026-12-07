@@ -867,6 +867,7 @@ impl App {
                 llm_requests_in_flight: metrics.llm_requests_in_flight as usize,
                 llm_requests_waiting: metrics.llm_requests_waiting as usize,
                 llm_core_capacity: metrics.llm_core_capacity as usize,
+                destination_authority: None,
             };
         } else {
             // A tenant-scoped snapshot deliberately omits global counters.

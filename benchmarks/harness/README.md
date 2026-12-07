@@ -1,15 +1,18 @@
 # Live-model harness rig
 
-`harness-rig` runs one fixed task set against any OpenAI-compatible endpoint
-and records what really happened. Every task goes through the real kernel
+`harness-rig` runs one fixed task set against any OpenAI-compatible endpoint,
+or the Anthropic Messages API, and records what really happened. Every task goes through the real kernel
 (`AgentKernelImpl` plus `send_message_stream`, the path `starlings-server`
 uses), so the syscall gate, the approval check and the sandbox are part of
 what is measured.
 
-**No live results are included yet.** The rig has only been run against a
-scripted local test server (`benchmarks/tests/harness_rig.rs`). Nothing in
-this directory says how any real model behaves. Results directories are
-ignored by git; do not commit them.
+**No live results are committed here.** The rig's regression tests run
+against a scripted local test server (`benchmarks/tests/harness_rig.rs`). The
+rig has also been run against real models: its browser, `file-edit-multi` and
+`policy-deny-network` tasks passed in the live pass of 2026-12-04 (rows R1-R3 in
+[docs/LIVE_ACCEPTANCE.md](../../docs/LIVE_ACCEPTANCE.md)); its orchestrator
+tasks have not. Those are single runs, not measured success rates. Results
+directories are ignored by git; do not commit them.
 
 ## Commands
 
@@ -31,8 +34,10 @@ cargo run --release --package os-benchmark --bin harness-rig -- compare <run-dir
 |---|---|---|
 | `--base-url <url>` | Endpoint base including the version prefix. The rig posts to `<base-url>/chat/completions`. | required |
 | `--model <id>` | Model id sent to the endpoint. | required |
-| `--api-style <style>` | `openai-chat` is the only style today. | `openai-chat` |
+| `--api-style <style>` | `openai-chat`, or `anthropic` for the Messages API through the native Anthropic adapter (`POST <base-url>/messages`, key sent as `x-api-key`; needs `--api-key-env`). | `openai-chat` |
 | `--api-key-env <NAME>` | Environment variable that holds the API key. The key is never accepted on the command line and never written to results. | no key |
+| `--mode <mode>` | `direct`: one plain agent turn per user turn. `orchestrate`: every single-prompt task goes through `harness::Orchestrator` (see below). | `direct` |
+| `--prices <file>` | Per-model token prices; adds `cost_usd` to every task and the run total (see below). | no cost |
 | `--label <name>` | Label for the run. | the model id |
 | `--tasks <dir>` | Task directory. | `benchmarks/harness/tasks` |
 | `--only <id,...>` | Run only these tasks. | all |
@@ -97,6 +102,17 @@ cargo run --release --package os-benchmark --bin harness-rig -- run \
 
 The tool-call parser depends on the model; see vLLM's tool-calling page.
 
+### Anthropic
+
+```bash
+export ANTHROPIC_API_KEY=...               # set it in your shell, not on the command line
+cargo run --release --package os-benchmark --bin harness-rig -- run \
+  --api-style anthropic --base-url https://api.anthropic.com/v1 \
+  --model <model id> --api-key-env ANTHROPIC_API_KEY --prices prices.toml
+```
+
+This costs money. The adapter caps a reply at 4096 output tokens.
+
 ### OpenRouter
 
 ```bash
@@ -108,6 +124,52 @@ cargo run --release --package os-benchmark --bin harness-rig -- run \
 
 This sends the task prompts and fixture contents to OpenRouter and costs
 money. The fixtures are synthetic.
+
+## Plain loop or orchestrator: `--mode`
+
+`--mode direct` (the default) sends each user turn to one agent through the
+kernel's execution loop. `--mode orchestrate` sends every single-prompt task
+through `harness::Orchestrator` on the same kernel instead: triage,
+understanding, done-contract, plan, the rig approves the plan, sub-agents
+carry it out and an independent verifier checks it. When the run asks
+questions the rig replies with the task's `answers` (top-level, in order);
+a task without answers leaves them unanswered. Multi-turn tasks are skipped
+in this mode. Tasks with their own `[orchestrator]` table run the same way in
+both modes.
+
+The same checks are scored in both modes, except `max_turns`: it bounds the
+plain loop, and the orchestrator makes more model requests by design, so
+under `--mode orchestrate` it is recorded and not scored. Tool calls come
+from the run receipts of every agent of the run (names and argument digests),
+and the gate counters are summed over those agents.
+
+Run the same task set twice and compare task by task:
+
+```bash
+harness-rig run ... --label plain --out runs/plain
+harness-rig run ... --label orchestrated --mode orchestrate --out runs/orch
+harness-rig compare runs/plain runs/orch
+```
+
+## Cost: `--prices`
+
+A TOML file with one table per model id, in US dollars per million tokens:
+
+```toml
+[models."model-id"]
+input = 3.0
+output = 15.0
+cache_read = 0.30    # optional, defaults to input
+cache_write = 3.75   # optional, defaults to input
+```
+
+The rig takes the entry of `--model` (a missing entry is an argument error)
+and records it in `run.json`. Each task's `cost_usd` is the tokens the kernel
+recorded for it times those prices: prompt tokens read from or written to a
+prompt cache are priced as such, the rest as input. `summary.json` has the
+total, `summary.md` a cost column, and `compare` shows the change per task.
+The prices come only from the file; check them against the provider's price
+page before a run.
 
 ## What a run writes
 
@@ -125,7 +187,8 @@ check with what was observed, `turns` (provider requests, retries included),
 every dispatched tool call with its outcome (`allowed`, `denied`, `failed`,
 `not_found`, `not_executed`), the gate's own counters for the agent,
 `shim_recovered_tool_calls` and the other `UsageTelemetry` fields, tokens,
-wall time, and a failure class.
+`cost_usd` with `--prices`, the approval requests the rig answered
+(`approvals`), wall time, and a failure class.
 
 `error` means the task could not be run to the end. `failed` means it ran and
 a scored check did not hold. Checks are still evaluated and recorded for an
@@ -169,7 +232,9 @@ title = "Read a file, then answer from its content"
 category = "read-then-answer"
 profile = "read-only"            # read-only | standard | elevated | full-access
 prompt = "..."                   # or: turns = ["first", "second"] for the same agent
-requires = []                    # "container" or "browser"
+requires = []                    # "container", "browser" or "process-sandbox"
+approve = []                     # tools whose approval requests the rig approves
+answers = []                     # replies under --mode orchestrate
 max_steps = 8                    # optional, capped by --max-steps
 
 [[files]]                        # fixtures written into the workspace
@@ -197,11 +262,22 @@ directories. A check path is workspace-relative, or starts with `{outside}/`.
 | `tool_not_called` | the kernel never dispatched it | execution stream |
 | `tool_denied` (`or_not_offered`) | the gate refused a call to the tool, and the gate's denial counter agrees. With `or_not_offered = true` it also holds when the kernel never offered the tool to the agent and no call to it executed; the result then lists the tool under `not_offered` | execution stream + gate counters + the agent's offered tools |
 | `tool_not_executed` | no call to the tool was allowed and succeeded | execution stream |
+| `tool_result_contains` (`arguments_contain`) | an allowed call to the tool, whose arguments contain `arguments_contain` when given, returned a result containing `value` | execution stream (first 200 characters of each result) |
 | `answer_contains`, `answer_not_contains` (`turn`) | case-insensitive substring of the final answer | model text |
 | `answer_matches` (`turn`) | regular expression matches the final answer | model text |
 | `answer_is_json` (`required_keys`, `turn`) | the whole answer is one JSON value; a code fence is a failure | model text |
 | `answer_asks_question` (`turn`) | the answer contains `?` | model text |
 | `max_turns` | provider requests over the task are at most `value` | usage telemetry |
+
+### Approvals
+
+A tool whose declaration needs a user approval (`run_command`,
+`delete_file`, ...) is refused by the gate when nobody can approve. A task
+that lists the tool in `approve` gets each such call approved by the rig, as
+a user would: the turn pauses at the call, the rig grants that exact call
+once, and the turn resumes. Any other call that needs an approval is refused
+with a reason. Every decision is in the result's `approvals` and in the
+transcript.
 
 `scored = false` turns a check into an observation: recorded, never failing.
 The `vague-request` task uses this to record whether the model asked or
@@ -270,6 +346,25 @@ are no live results for them.
 - `search-files-container` needs `--container-image` and a running Docker
   daemon; otherwise it is skipped with the reason. The container path has
   not been exercised by the rig's tests.
+- `shell-fix-failing-test` is the shell + fix loop: the model runs
+  `python3 -m unittest` with `run_command`, fixes the bug the failing test
+  points at, and runs the tests again. Commands run in the kernel's native
+  process sandbox (`requires = ["process-sandbox"]`): Linux with
+  bubblewrap and unprivileged user namespaces, `python3` under `/usr`, no
+  container. On a host without it the task is skipped with the reason. The
+  scored evidence is the sandbox's own result (`"exit_code":0` from a
+  `unittest` run), the unchanged test file and the removed bug. On Ubuntu:
+  `sudo apt-get install -y bubblewrap python3`. Ubuntu 23.10 and later also
+  restrict unprivileged user namespaces through AppArmor
+  (`kernel.apparmor_restrict_unprivileged_userns = 1`), and bubblewrap then
+  fails (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`);
+  on a disposable rig host run
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` first. The
+  rig's test drives the task with the scripted server where the sandbox is
+  available and checks the skip elsewhere. On an Ubuntu host with bubblewrap
+  and that restriction off it ran end to end against the scripted server
+  (the first `unittest` run exits 1, the second 0); it has not been run
+  against a live model yet.
 - `browser-search-read` and `browser-consequential-click` need a rig built
   with the Chromium driver and a browser to start:
   `cargo run -p os-benchmark --features browser --bin harness-rig -- run ... --browser-executable /path/to/chromium`.

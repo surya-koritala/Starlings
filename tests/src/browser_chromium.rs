@@ -10,7 +10,7 @@
 //! (`no_sandbox`) because these tests run as root in a container, where
 //! Chromium refuses to start otherwise; production settings leave it on.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kernel::browser::BrowserSettings;
@@ -32,6 +32,12 @@ fn chromium() -> Option<PathBuf> {
             .filter(|path| path.is_file())
     });
     if found.is_none() {
+        // CI sets this so a missing browser fails the job instead of passing
+        // every test as skipped.
+        assert!(
+            std::env::var_os(REQUIRE_BROWSER_ENV).is_none(),
+            "{REQUIRE_BROWSER_ENV} is set but no Chromium executable was found"
+        );
         eprintln!(
             "SKIPPED: no Chromium executable found (set {} to run the browser tests)",
             kernel::browser::BROWSER_EXECUTABLE_ENV
@@ -40,8 +46,80 @@ fn chromium() -> Option<PathBuf> {
     found
 }
 
+/// Set to make a missing browser a test failure.
+const REQUIRE_BROWSER_ENV: &str = "STARLINGS_REQUIRE_BROWSER";
+
+/// Chromium processes of `agent`'s sessions under the kernel's profile
+/// `root`: every process whose command line names a profile there, and
+/// their descendants.
+fn chromium_processes(root: &Path, agent: uuid::Uuid) -> usize {
+    let marker = root.join(agent.to_string()).display().to_string();
+    let listing = std::process::Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,command="])
+        .output()
+        .expect("ps");
+    let rows: Vec<(u32, u32, String)> = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let ppid = fields.next()?.parse().ok()?;
+            Some((pid, ppid, fields.collect::<Vec<_>>().join(" ")))
+        })
+        .collect();
+    let mut found: Vec<u32> = rows
+        .iter()
+        .filter(|(_, _, command)| command.contains(&marker))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    let mut index = 0;
+    while index < found.len() {
+        let parent = found[index];
+        for (pid, ppid, _) in &rows {
+            if *ppid == parent && !found.contains(pid) {
+                found.push(*pid);
+            }
+        }
+        index += 1;
+    }
+    found.len()
+}
+
+/// Wait up to `seconds` for `agent` to have no Chromium process and no
+/// profile directory left under `root`.
+async fn gone(root: &Path, agent: uuid::Uuid, seconds: u64) -> bool {
+    for _ in 0..seconds * 4 {
+        if chromium_processes(root, agent) == 0 && !root.join(agent.to_string()).exists() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    false
+}
+
+/// Files named `name` under `root`, at most `depth` levels down.
+fn files_named(root: &std::path::Path, name: &str, depth: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .is_some_and(|file| file.to_string_lossy().contains(name))
+        {
+            found.push(path.clone());
+        }
+        if depth > 0 && path.is_dir() && !path.is_symlink() {
+            found.extend(files_named(&path, name, depth - 1));
+        }
+    }
+    found
+}
+
 struct Rig {
-    kernel: AgentKernelImpl,
+    kernel: Arc<AgentKernelImpl>,
     agent: uuid::Uuid,
     allowed: MockServer,
     denied: MockServer,
@@ -247,8 +325,9 @@ async fn rig() -> Option<Rig> {
         denied_hosts: vec!["localhost".into()],
         allowed_ports: vec![allowed.address().port(), denied.address().port()],
         idle_timeout_secs: 120,
-        // Root in a container: Chromium cannot create its own sandbox.
-        no_sandbox: true,
+        // Root in a container: Chromium cannot create its own sandbox. The
+        // qualification job keeps it on (STARLINGS_BROWSER_SANDBOX).
+        no_sandbox: std::env::var_os("STARLINGS_BROWSER_SANDBOX").is_none(),
     });
     kernel.install_browser_driver(Arc::new(resources::cdp::ChromiumDriver::new()));
     let agent = kernel
@@ -257,7 +336,7 @@ async fn rig() -> Option<Rig> {
         .expect("agent")
         .id;
     Some(Rig {
-        kernel,
+        kernel: Arc::new(kernel),
         agent,
         allowed,
         denied,
@@ -710,7 +789,7 @@ async fn each_agent_gets_its_own_profile_and_the_session_dies_with_it() {
         .as_str()
         .unwrap()
         .contains("Agents are processes."));
-    let root = std::env::temp_dir().join("starlings-browser");
+    let root = rig.kernel.browser().profile_root().to_path_buf();
     for agent in [rig.agent, other] {
         assert!(root.join(agent.to_string()).is_dir());
     }
@@ -721,4 +800,223 @@ async fn each_agent_gets_its_own_profile_and_the_session_dies_with_it() {
     let agent = rig.agent;
     rig.finish().await;
     assert!(!root.join(agent.to_string()).exists());
+}
+
+/// The browser contract of #331 against a real Chromium, as one test so the
+/// qualification job can cite its single passing event: agent A's cookie is
+/// not visible to agent B, a page that starts a download leaves no file on
+/// the host, and a cancelled navigation, an agent kill and an agent stop
+/// each leave no Chromium process and no profile directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_are_isolated_downloads_denied_and_processes_reaped() {
+    let Some(rig) = rig().await else { return };
+    let download = format!("starlings-download-{}.bin", uuid::Uuid::new_v4());
+    Mock::given(method("GET"))
+        .and(path("/set-cookie"))
+        .respond_with(html("<p>cookie set</p>").insert_header(
+            "set-cookie",
+            "starlings_session=agent-a-secret; Path=/; HttpOnly",
+        ))
+        .mount(&rig.allowed)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .respond_with(|request: &wiremock::Request| {
+            let cookie = request
+                .headers
+                .get("cookie")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none")
+                .to_string();
+            html(&format!("<p>cookie: {cookie}</p>"))
+        })
+        .mount(&rig.allowed)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/file.bin"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "content-disposition",
+                    format!("attachment; filename=\"{download}\"").as_str(),
+                )
+                .set_body_raw(vec![7_u8; 4096], "application/octet-stream"),
+        )
+        .mount(&rig.allowed)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/download"))
+        .respond_with(html(&format!(
+            r#"<p>downloading</p>
+               <script>
+                 const a = document.createElement('a');
+                 a.href = '/file.bin'; a.download = '{download}';
+                 document.body.appendChild(a); a.click();
+               </script>"#
+        )))
+        .mount(&rig.allowed)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/slow"))
+        .respond_with(html("<p>slow</p>").set_delay(std::time::Duration::from_secs(8)))
+        .mount(&rig.allowed)
+        .await;
+    let agent = |name: &'static str| {
+        let kernel = &rig.kernel;
+        async move {
+            kernel
+                .create_agent_full(agent_config(name, "standard"))
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let navigate = |agent: uuid::Uuid, url: String| {
+        let kernel = &rig.kernel;
+        async move {
+            call(
+                kernel,
+                agent,
+                "browser_navigate",
+                serde_json::json!({"url": url}),
+            )
+            .await
+        }
+    };
+    let read = |agent: uuid::Uuid| {
+        let kernel = &rig.kernel;
+        async move {
+            call(kernel, agent, "browser_read", serde_json::json!({}))
+                .await
+                .unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    // Cookies: A's session cookie is sent back to A only.
+    let b = agent("other").await;
+    navigate(rig.agent, rig.url("/set-cookie")).await.unwrap();
+    navigate(rig.agent, rig.url("/whoami")).await.unwrap();
+    assert!(read(rig.agent)
+        .await
+        .contains("starlings_session=agent-a-secret"));
+    navigate(b, rig.url("/whoami")).await.unwrap();
+    let seen_by_b = read(b).await;
+    assert!(seen_by_b.contains("cookie: none"), "{seen_by_b}");
+    let root = rig.kernel.browser().profile_root().to_path_buf();
+    assert!(chromium_processes(&root, rig.agent) > 0 && chromium_processes(&root, b) > 0);
+
+    // Downloads: neither a page script nor an attachment navigation writes
+    // the file anywhere a browser would put it.
+    navigate(rig.agent, rig.url("/download")).await.unwrap();
+    let _ = navigate(rig.agent, rig.url("/file.bin")).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let mut places = vec![std::env::temp_dir(), std::env::current_dir().unwrap()];
+    if let Some(home) = std::env::var_os("HOME") {
+        places.push(PathBuf::from(&home).join("Downloads"));
+        places.push(PathBuf::from(home));
+    }
+    for place in &places {
+        let found = files_named(place, &download, 6);
+        assert!(found.is_empty(), "downloaded file on the host: {found:?}");
+    }
+
+    // Kill: B's Chromium and profile are gone.
+    rig.kernel.kill_agent(b).await.unwrap();
+    assert!(
+        gone(&root, b, 10).await,
+        "kill left a process or profile of {b}"
+    );
+
+    // Cancellation: a navigation cancelled while its browser starts and
+    // loads closes the session.
+    let c = agent("cancelled").await;
+    let pending = {
+        let kernel = rig.kernel.clone();
+        let url = rig.url("/slow");
+        tokio::spawn(async move {
+            call(
+                &kernel,
+                c,
+                "browser_navigate",
+                serde_json::json!({"url": url}),
+            )
+            .await
+        })
+    };
+    for _ in 0..80 {
+        if chromium_processes(&root, c) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        chromium_processes(&root, c) > 0,
+        "the browser did not start"
+    );
+    pending.abort();
+    assert!(
+        gone(&root, c, 30).await,
+        "cancellation left a process or profile of {c}"
+    );
+
+    // Stop: the same for a graceful stop.
+    rig.kernel.stop_agent(rig.agent).await.unwrap();
+    assert!(
+        gone(&root, rig.agent, 10).await,
+        "stop left a process or profile"
+    );
+}
+
+/// A Chromium a crashed run left running (its kernel never closed it) is
+/// killed, with every helper process it started, and its profile removed
+/// when the same store starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_reaps_the_chromium_a_crashed_run_left() {
+    let Some(executable) = chromium() else { return };
+    let data = std::env::temp_dir().join(format!("starlings-crash-{}", uuid::Uuid::new_v4()));
+    let database = data.join("starlings.db");
+    let root = AgentKernelImpl::with_db_path(&database)
+        .unwrap()
+        .browser()
+        .profile_root()
+        .to_path_buf();
+    let agent = uuid::Uuid::new_v4();
+    let profile = root
+        .join(agent.to_string())
+        .join(uuid::Uuid::new_v4().to_string())
+        .join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let mut browser = std::process::Command::new(&executable)
+        .args(["--headless=new", "--no-sandbox", "--no-first-run"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("about:blank")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..60 {
+        if chromium_processes(&root, agent) > 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let started = chromium_processes(&root, agent);
+    assert!(started > 1, "Chromium and its helpers run: {started}");
+
+    let restarted = AgentKernelImpl::with_db_path(&database).unwrap();
+    let status = browser.wait().unwrap();
+    assert!(
+        !status.success(),
+        "the orphaned Chromium was killed: {status}"
+    );
+    assert!(
+        gone(&root, agent, 10).await,
+        "a process or the profile of the crashed run is left"
+    );
+    eprintln!("browser_chromium: restart reaped {started} Chromium process(es)");
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&data);
 }

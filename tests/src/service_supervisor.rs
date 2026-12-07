@@ -830,7 +830,7 @@ async fn shutdown_is_reverse_ordered_and_runtime_start_is_idempotent() {
 
     let runtime = KernelRuntime::new(Arc::clone(&kernel));
     let handles = runtime.start();
-    assert_eq!(handles.len(), 3);
+    assert_eq!(handles.len(), 4);
     assert!(runtime.start().is_empty());
     runtime.stop();
     for handle in handles {
@@ -1006,7 +1006,7 @@ async fn load_supervises_many_services_without_duplicate_owners_or_runtime_tasks
 
     let runtime = KernelRuntime::new(Arc::clone(&kernel));
     let handles = runtime.start();
-    assert_eq!(handles.len(), 3);
+    assert_eq!(handles.len(), 4);
     assert!(runtime.start().is_empty());
     tokio::time::sleep(Duration::from_millis(350)).await;
 

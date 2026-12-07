@@ -4,6 +4,7 @@ version = "0.4.0-rc.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
+description = "LLM provider adapters for the Starlings agent runtime: OpenAI-compatible endpoints, Azure OpenAI, Anthropic, local servers and on-device models."
 
 [dependencies]
 kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }

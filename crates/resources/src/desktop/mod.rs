@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use kernel::desktop::protocol::HelperInfo;
+use kernel::desktop::protocol::{session_from_environment, HelperInfo};
 use kernel::desktop::DesktopDriver;
 
 #[cfg(target_os = "linux")]
@@ -33,6 +33,7 @@ pub fn platform_driver() -> (Arc<dyn DesktopDriver>, HelperInfo) {
             HelperInfo {
                 backend: "atspi".into(),
                 platform: "linux".into(),
+                session: session_from_environment(),
             },
         )
     }
@@ -43,6 +44,7 @@ pub fn platform_driver() -> (Arc<dyn DesktopDriver>, HelperInfo) {
             HelperInfo {
                 backend: "none".into(),
                 platform: std::env::consts::OS.into(),
+                session: session_from_environment(),
             },
         )
     }
