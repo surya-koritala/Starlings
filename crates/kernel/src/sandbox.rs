@@ -1386,6 +1386,16 @@ impl SandboxManagerImpl {
         ))
     }
 
+    /// Like [`filesystem_error`](Self::filesystem_error) for a lookup of the
+    /// workspace-relative `path`: a missing entry is a plain ENOENT naming it.
+    fn path_error(operation: &str, path: &Path, error: std::io::Error) -> SandboxError {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SandboxError::NotFound(path.display().to_string())
+        } else {
+            Self::filesystem_error(operation, error)
+        }
+    }
+
     fn filesystem_checkpoint(cancellation: Option<&CancellationToken>) -> Result<(), SandboxError> {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(SandboxError::BoundaryViolation(
@@ -1505,7 +1515,7 @@ impl SandboxManagerImpl {
     ) -> Result<cap_std::fs::Metadata, SandboxError> {
         let metadata = workspace
             .symlink_metadata(relative)
-            .map_err(|error| Self::filesystem_error(operation, error))?;
+            .map_err(|error| Self::path_error(operation, relative, error))?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(SandboxError::BoundaryViolation(format!(
                 "sandbox filesystem {operation} requires a regular non-symlink file"
@@ -1537,7 +1547,7 @@ impl SandboxManagerImpl {
         Self::filesystem_checkpoint(cancellation)?;
         let file = workspace
             .open_with(relative, &options)
-            .map_err(|error| Self::filesystem_error(operation, error))?;
+            .map_err(|error| Self::path_error(operation, relative, error))?;
         let metadata = file
             .metadata()
             .map_err(|error| Self::filesystem_error(operation, error))?;
@@ -1624,7 +1634,7 @@ impl SandboxManagerImpl {
             }
             let mut file = workspace
                 .open_with(&temporary, &options)
-                .map_err(|error| Self::filesystem_error("stage", error))?;
+                .map_err(|error| Self::path_error("stage", parent, error))?;
             Self::filesystem_checkpoint(cancellation)?;
             file.write_all(content)
                 .map_err(|error| Self::filesystem_error("stage", error))?;
@@ -1789,7 +1799,7 @@ impl SandboxManagerImpl {
     ) -> Result<serde_json::Value, SandboxError> {
         let metadata = workspace
             .symlink_metadata(relative)
-            .map_err(|error| Self::filesystem_error("list", error))?;
+            .map_err(|error| Self::path_error("list", relative, error))?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(SandboxError::BoundaryViolation(
                 "sandbox filesystem list requires a real directory".into(),
@@ -1797,7 +1807,7 @@ impl SandboxManagerImpl {
         }
         let mut entries = workspace
             .read_dir(relative)
-            .map_err(|error| Self::filesystem_error("list", error))?;
+            .map_err(|error| Self::path_error("list", relative, error))?;
         let mut details = Vec::new();
         for entry in entries.by_ref() {
             Self::filesystem_checkpoint(cancellation)?;
@@ -1852,7 +1862,7 @@ impl SandboxManagerImpl {
                 .map_err(|error| Self::filesystem_error("directory clone", error))?
                 .into_std_file();
             let file = cap_primitives::fs::open_dir_nofollow(&base, Path::new(component))
-                .map_err(|error| Self::filesystem_error("directory open", error))?;
+                .map_err(|error| Self::path_error("directory open", relative, error))?;
             directory = Dir::from_std_file(file);
         }
         Ok(directory)
@@ -1882,7 +1892,7 @@ impl SandboxManagerImpl {
     fn filesystem_stat(workspace: &Dir, relative: &Path) -> Result<WorkspaceStat, SandboxError> {
         let metadata = workspace
             .symlink_metadata(relative)
-            .map_err(|error| Self::filesystem_error("stat", error))?;
+            .map_err(|error| Self::path_error("stat", relative, error))?;
         let kind = if metadata.file_type().is_symlink() {
             return Err(SandboxError::BoundaryViolation(
                 "workspace symlink denied".into(),
@@ -2066,7 +2076,7 @@ impl SandboxManagerImpl {
         Self::filesystem_checkpoint(Some(cancellation))?;
         let mut file = workspace
             .open_with(relative, &options)
-            .map_err(|error| Self::filesystem_error("read open", error))?;
+            .map_err(|error| Self::path_error("read open", relative, error))?;
         let metadata = file
             .metadata()
             .map_err(|error| Self::filesystem_error("read metadata", error))?;
@@ -4502,6 +4512,42 @@ mod tests {
             "1234"
         );
 
+        mgr.destroy_sandbox(sid).unwrap();
+        remove_test_root(&root);
+    }
+
+    #[test]
+    fn a_missing_path_inside_the_workspace_is_enoent_not_a_boundary_violation() {
+        let mgr = SandboxManagerImpl::new();
+        let config = test_config();
+        let root = config.workspace_dir.clone();
+        let sid = mgr.create_sandbox(uuid::Uuid::new_v4(), &config).unwrap();
+        for (operation, path) in [
+            ("read", "src/missing.py"),
+            ("list", "no-such-dir"),
+            ("delete", "gone.txt"),
+        ] {
+            let error = mgr
+                .execute_filesystem(sid, operation, &serde_json::json!({"path": path}))
+                .unwrap_err();
+            assert_eq!(error, SandboxError::NotFound(path.into()), "{operation}");
+            assert_eq!(
+                error.to_string(),
+                format!("file not found: {path} (ENOENT)")
+            );
+        }
+        let error = mgr
+            .execute_filesystem(
+                sid,
+                "write",
+                &serde_json::json!({"path": "new/dir/file.txt", "content": "x"}),
+            )
+            .unwrap_err();
+        assert_eq!(error, SandboxError::NotFound("new/dir".into()));
+        assert!(matches!(
+            mgr.execute_filesystem(sid, "read", &serde_json::json!({"path": "../outside.txt"})),
+            Err(SandboxError::BoundaryViolation(_))
+        ));
         mgr.destroy_sandbox(sid).unwrap();
         remove_test_root(&root);
     }

@@ -705,6 +705,12 @@ pub enum SandboxError {
 
     #[error("Sandbox boundary violation: {0}")]
     BoundaryViolation(String),
+
+    /// A path inside the workspace that does not exist (ENOENT). Never a
+    /// boundary violation: paths outside the workspace are refused before
+    /// they are looked up.
+    #[error("file not found: {0} (ENOENT)")]
+    NotFound(String),
 }
 
 // ─── Built-in Resource Providers ─────────────────────────────────────────────
