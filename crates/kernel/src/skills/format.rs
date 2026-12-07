@@ -505,11 +505,194 @@ pub struct SkillDeclaration {
     /// Whether the skill bundles scripts it expects the agent to run.
     #[serde(default)]
     pub runs_scripts: bool,
+    /// What must hold when a run of the procedure is done, by check id. The
+    /// checks are run by an independent verifier, never judged by the agent
+    /// that followed the skill.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub done_checks: BTreeMap<String, SkillCheck>,
+}
+
+/// Most done-checks one skill can declare.
+pub const MAX_DONE_CHECKS: usize = 32;
+
+/// The kinds of done-check a skill can declare: the deterministic checks the
+/// independent verifier runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillCheckKind {
+    /// A file exists.
+    FileExists,
+    /// A file does not exist.
+    FileAbsent,
+    /// A file contains a text (or matches a regular expression).
+    FileContains,
+    /// A command exits with status 0.
+    CommandSucceeds,
+    /// A test command passes.
+    TestsPass,
+}
+
+impl SkillCheckKind {
+    /// The kind as written in declarations (`file_exists`, …).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FileExists => "file_exists",
+            Self::FileAbsent => "file_absent",
+            Self::FileContains => "file_contains",
+            Self::CommandSucceeds => "command_succeeds",
+            Self::TestsPass => "tests_pass",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        [
+            Self::FileExists,
+            Self::FileAbsent,
+            Self::FileContains,
+            Self::CommandSucceeds,
+            Self::TestsPass,
+        ]
+        .into_iter()
+        .find(|kind| kind.label() == text)
+    }
+
+    /// Whether the check runs a command.
+    pub fn runs_command(self) -> bool {
+        matches!(self, Self::CommandSucceeds | Self::TestsPass)
+    }
+}
+
+/// One done-check of a skill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillCheck {
+    /// The kind of check.
+    pub kind: SkillCheckKind,
+    /// Workspace-relative path (file checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Text the file must contain (`file_contains`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Treat `pattern` as a regular expression.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regex: bool,
+    /// Program to run (command checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Its arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+fn valid_check_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn valid_relative_path(path: &str) -> bool {
+    !path.trim().is_empty()
+        && path.len() <= 1024
+        && !path.starts_with(['/', '\\'])
+        && !path.contains(':')
+        && !path.chars().any(char::is_control)
+        && path.split(['/', '\\']).all(|part| part != "..")
+}
+
+impl SkillCheck {
+    fn validate(&self, id: &str) -> Result<(), SkillFormatError> {
+        let fail = |what: &str| Err(invalid(format!("done-check `{id}`: {what}")));
+        if !valid_check_id(id) {
+            return fail("ids are 1-64 lowercase letters, digits, `-` and `_`");
+        }
+        if self.kind.runs_command() {
+            let command = self.command.as_deref().unwrap_or_default();
+            if command.trim().is_empty() || command.len() > 256 || command.contains('\n') {
+                return fail("a command check needs a one-line `command`");
+            }
+            if self.args.len() > 64 || self.args.iter().any(|arg| arg.len() > 1024) {
+                return fail("too many or too long `args`");
+            }
+            if self.path.is_some() || self.pattern.is_some() {
+                return fail("a command check takes no `path` or `pattern`");
+            }
+            return Ok(());
+        }
+        if !self.path.as_deref().is_some_and(valid_relative_path) {
+            return fail("a file check needs a workspace-relative `path` without `..`");
+        }
+        if self.command.is_some() || !self.args.is_empty() {
+            return fail("a file check takes no `command` or `args`");
+        }
+        match (self.kind, self.pattern.as_deref()) {
+            (SkillCheckKind::FileContains, Some(pattern))
+                if !pattern.is_empty() && pattern.len() <= 4096 =>
+            {
+                Ok(())
+            }
+            (SkillCheckKind::FileContains, _) => fail("`file_contains` needs a `pattern`"),
+            (_, Some(_)) => fail("only `file_contains` takes a `pattern`"),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn check_from_yaml(id: &str, value: Yaml) -> Result<SkillCheck, SkillFormatError> {
+    let Yaml::Map(map) = value else {
+        return Err(invalid(format!("done-check `{id}` must be a map")));
+    };
+    let mut kind = None;
+    let mut check = SkillCheck {
+        kind: SkillCheckKind::FileExists,
+        path: None,
+        pattern: None,
+        regex: false,
+        command: None,
+        args: Vec::new(),
+    };
+    for (key, value) in map {
+        let label = format!("starlings.done_checks.{id}.{key}");
+        match key.as_str() {
+            "kind" => {
+                let text = scalar(&label, value)?;
+                kind = Some(SkillCheckKind::parse(&text).ok_or_else(|| {
+                    invalid(format!("done-check `{id}` has unknown kind `{text}`"))
+                })?);
+            }
+            "path" => check.path = Some(scalar(&label, value)?),
+            "pattern" => check.pattern = Some(scalar(&label, value)?),
+            "command" => check.command = Some(scalar(&label, value)?),
+            "args" => check.args = list(&label, value)?,
+            "regex" => {
+                check.regex = match scalar(&label, value)?.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(invalid(format!("`{label}` must be true or false"))),
+                }
+            }
+            other => {
+                return Err(invalid(format!(
+                    "unknown key `{other}` in done-check `{id}`"
+                )))
+            }
+        }
+    }
+    check.kind = kind.ok_or_else(|| invalid(format!("done-check `{id}` has no `kind`")))?;
+    Ok(check)
 }
 
 impl SkillDeclaration {
     /// Sort and deduplicate the lists and check every entry.
     pub fn normalized(mut self) -> Result<Self, SkillFormatError> {
+        if self.done_checks.len() > MAX_DONE_CHECKS {
+            return Err(invalid("too many done-checks"));
+        }
+        for (id, check) in &self.done_checks {
+            check.validate(id)?;
+        }
         for list in [
             &mut self.tools,
             &mut self.capabilities,
@@ -723,6 +906,16 @@ fn declaration_from_yaml(value: Yaml) -> Result<SkillDeclaration, SkillFormatErr
                     _ => return Err(invalid("`starlings.runs_scripts` must be true or false")),
                 }
             }
+            "done_checks" | "done-checks" => match value {
+                Yaml::Map(checks) => {
+                    for (id, check) in checks {
+                        let check = check_from_yaml(&id, check)?;
+                        declaration.done_checks.insert(id, check);
+                    }
+                }
+                Yaml::Scalar(text) if text.is_empty() => {}
+                _ => return Err(invalid("`starlings.done_checks` must be a map of checks")),
+            },
             other => {
                 return Err(invalid(format!(
                     "unknown key `{other}` in the `starlings` declaration"
@@ -900,6 +1093,27 @@ impl SkillManifest {
                 flow(&declaration.network_hosts)
             ));
             out.push_str(&format!("  runs_scripts: {}\n", declaration.runs_scripts));
+            if !declaration.done_checks.is_empty() {
+                out.push_str("  done_checks:\n");
+            }
+            for (id, check) in &declaration.done_checks {
+                out.push_str(&format!("    {id}:\n      kind: {}\n", check.kind.label()));
+                for (key, value) in [
+                    ("path", &check.path),
+                    ("pattern", &check.pattern),
+                    ("command", &check.command),
+                ] {
+                    if let Some(value) = value {
+                        out.push_str(&format!("      {key}: {}\n", quoted(value)));
+                    }
+                }
+                if check.regex {
+                    out.push_str("      regex: true\n");
+                }
+                if !check.args.is_empty() {
+                    out.push_str(&format!("      args: {}\n", flow(&check.args)));
+                }
+            }
         }
         out
     }
@@ -976,6 +1190,9 @@ pub struct SkillSidecar {
     /// Whether the skill bundles scripts it expects the agent to run.
     #[serde(default)]
     pub runs_scripts: bool,
+    /// Done-checks by id.
+    #[serde(default)]
+    pub done_checks: BTreeMap<String, SkillCheck>,
 }
 
 impl SkillSidecar {
@@ -996,6 +1213,7 @@ impl SkillSidecar {
             capabilities: self.capabilities.clone(),
             network_hosts: self.network_hosts.clone(),
             runs_scripts: self.runs_scripts,
+            done_checks: self.done_checks.clone(),
         }
         .normalized()
     }
@@ -1122,6 +1340,59 @@ mod tests {
     }
 
     #[test]
+    fn done_checks_parse_from_front_matter_and_sidecar_and_are_validated() {
+        let document = parse_skill_md(
+            "---\nname: note\ndescription: d\nstarlings:\n  tools: [write_file]\n  done_checks:\n    exists:\n      kind: file_exists\n      path: notes.txt\n    says:\n      kind: file_contains\n      path: notes.txt\n      pattern: \"hello: world\"\n---\nbody",
+        )
+        .unwrap();
+        let checks = document.manifest.starlings.unwrap().done_checks;
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks["says"].pattern.as_deref(), Some("hello: world"));
+        assert_eq!(checks["exists"].kind, SkillCheckKind::FileExists);
+
+        let sidecar = SkillSidecar::from_toml_str(
+            "[done_checks.tests]\nkind = \"tests_pass\"\ncommand = \"cargo\"\nargs = [\"test\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sidecar.declaration().unwrap().done_checks["tests"].args,
+            ["test"]
+        );
+
+        for (body, why) in [
+            (
+                "    x:\n      kind: file_exists\n      path: ../etc/passwd\n",
+                "without `..`",
+            ),
+            (
+                "    x:\n      kind: file_exists\n      path: /etc/passwd\n",
+                "workspace-relative",
+            ),
+            (
+                "    x:\n      kind: file_contains\n      path: a\n",
+                "needs a `pattern`",
+            ),
+            ("    x:\n      kind: state_assertion\n", "unknown kind"),
+            ("    x:\n      kind: tests_pass\n", "one-line `command`"),
+            (
+                "    X:\n      kind: file_exists\n      path: a\n",
+                "lowercase",
+            ),
+            (
+                "    x:\n      kind: file_exists\n      path: a\n      sudo: true\n",
+                "unknown key",
+            ),
+        ] {
+            let error = parse_skill_md(&format!(
+                "---\nname: note\ndescription: d\nstarlings:\n  done_checks:\n{body}---\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
     fn rendered_manifest_round_trips() {
         let manifest = SkillManifest {
             name: "round-trip".into(),
@@ -1135,6 +1406,31 @@ mod tests {
                 capabilities: vec![],
                 network_hosts: vec!["example.com".into()],
                 runs_scripts: true,
+                done_checks: [
+                    (
+                        "note".to_string(),
+                        SkillCheck {
+                            kind: SkillCheckKind::FileContains,
+                            path: Some("docs/a b.md".into()),
+                            pattern: Some("x: \"y\"".into()),
+                            regex: true,
+                            command: None,
+                            args: vec![],
+                        },
+                    ),
+                    (
+                        "tests".to_string(),
+                        SkillCheck {
+                            kind: SkillCheckKind::TestsPass,
+                            path: None,
+                            pattern: None,
+                            regex: false,
+                            command: Some("cargo".into()),
+                            args: vec!["test".into(), "-q".into()],
+                        },
+                    ),
+                ]
+                .into(),
             }),
             ignored_keys: vec![],
         };
