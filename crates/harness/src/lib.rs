@@ -17,12 +17,15 @@
 //! - [`wait`] — waiting out rate limits.
 //! - [`render`] — plain-text rendering for terminals.
 //! - [`instructions`] — project instruction files (`AGENTS.md`, `CLAUDE.md`).
+//! - [`flock`] — a lead that writes a skill for a kind of task and followers
+//!   that run it, scored by their verified runs.
 //!
 //! See `docs/HARNESS.md`.
 
 pub mod approval;
 pub mod config;
 pub mod docs;
+pub mod flock;
 pub mod instructions;
 pub mod orchestrator;
 pub mod port;
