@@ -2,13 +2,16 @@
 //! kernel's MCP client and for checking an MCP sandbox setup by hand.
 //!
 //! Tools: `echo` (read-only hint), `write_note` (writes into the working
-//! directory), `probe` (reports what the process can see), `add_tool`
-//! (announces a changed tool list), and `crash` (exits at once).
+//! directory), `probe` (reports what the process can see), `net` (tries a
+//! direct connection and one through `HTTPS_PROXY`), `add_tool` (announces
+//! a changed tool list), and `crash` (exits at once). One resource
+//! (`note://readme`) and one prompt (`review`).
 //!
 //! Usage: `starlings-mcp-fake-server` — reads JSON-RPC lines on standard
 //! input and answers on standard output.
 
 use std::io::{BufRead, Write};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -24,6 +27,9 @@ fn tools(extra: bool) -> Value {
                    "required": ["name", "text"]}}),
         json!({"name": "probe", "description": "Report what this server process can see",
                "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}}),
+        json!({"name": "net", "description": "Try a direct connection and one through the proxy",
+               "inputSchema": {"type": "object",
+                   "properties": {"target": {"type": "string"}}, "required": ["target"]}}),
         json!({"name": "add_tool", "description": "Offer one more tool",
                "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "crash", "description": "Exit immediately",
@@ -69,6 +75,13 @@ fn call(name: &str, arguments: &Value, extra: &mut bool, out: &mut impl Write) -
             });
             text(report.to_string())
         }
+        "net" => {
+            let target = argument("target");
+            let direct = target.parse::<std::net::SocketAddr>().is_ok_and(|address| {
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok()
+            });
+            text(json!({"direct": direct, "proxy": through_proxy(target)}).to_string())
+        }
         "add_tool" => {
             *extra = true;
             let _ = writeln!(
@@ -82,6 +95,22 @@ fn call(name: &str, arguments: &Value, extra: &mut bool, out: &mut impl Write) -
         "crash" => std::process::exit(3),
         _ => json!({"content": [{"type": "text", "text": "unknown tool"}], "isError": true}),
     }
+}
+
+/// The status code the `HTTPS_PROXY` answers to `CONNECT target`.
+fn through_proxy(target: &str) -> Option<String> {
+    let proxy = std::env::var("HTTPS_PROXY").ok()?;
+    let address = proxy.strip_prefix("http://")?.trim_end_matches('/');
+    let mut stream = std::net::TcpStream::connect(address).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(
+        stream,
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+    )
+    .ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line).ok()?;
+    line.split_whitespace().nth(1).map(str::to_string)
 }
 
 fn main() {
@@ -101,11 +130,20 @@ fn main() {
         let result = match message.get("method").and_then(Value::as_str) {
             Some("initialize") => json!({
                 "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {"listChanged": true}},
+                "capabilities": {"tools": {"listChanged": true}, "resources": {}, "prompts": {}},
                 "serverInfo": {"name": "starlings-mcp-fake-server", "version": "1"},
             }),
             Some("ping") => json!({}),
             Some("tools/list") => json!({"tools": tools(extra)}),
+            Some("resources/list") => json!({"resources": [
+                {"uri": "note://readme", "name": "readme", "mimeType": "text/plain"}]}),
+            Some("resources/read") => json!({"contents": [{"uri": "note://readme",
+                "mimeType": "text/plain", "text": "Notes live in the server's own directory."}]}),
+            Some("prompts/list") => json!({"prompts": [{"name": "review",
+                "description": "Review one file", "arguments": [{"name": "file", "required": true}]}]}),
+            Some("prompts/get") => json!({"messages": [{"role": "user", "content": {"type": "text",
+                "text": format!("Review {}.", params.pointer("/arguments/file")
+                    .and_then(Value::as_str).unwrap_or("the file"))}}]}),
             Some("tools/call") => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);

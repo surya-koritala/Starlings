@@ -1,12 +1,13 @@
 //! Opening a channel to a configured MCP server: a stdio server is started
-//! only inside the native process sandbox; an HTTP server is reached only
-//! through its egress allow-list. There is no unconfined fallback.
+//! only inside the native process sandbox (bubblewrap on Linux, Seatbelt on
+//! macOS, an AppContainer and a job on Windows); an HTTP server is reached
+//! only through its egress allow-list. There is no unconfined fallback.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::channel::HttpChannel;
-#[cfg(target_os = "linux")]
-use super::channel::StreamChannel;
+use super::channel::{BearerSource, HttpChannel, StaticBearer, StreamChannel};
+use super::secrets::{McpSecretStore, ENV_KEY_PREFIX};
 use super::{McpServerConfig, McpTransport};
 use crate::netfilter::{EgressPolicy, EgressResolver, SystemResolver};
 use crate::process_sandbox::ProcessSandboxSettings;
@@ -36,7 +37,38 @@ pub(super) fn allowed_variable(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         && !name.as_bytes()[0].is_ascii_digit()
         && !name.starts_with("LD_")
+        && !name.starts_with("DYLD_")
         && !RESERVED_VARIABLES.contains(&name)
+}
+
+/// The value of variable `name` for `server`: the kernel's environment
+/// first, then the value stored with `starlings mcp add --env NAME=VALUE`.
+pub(super) fn variable(
+    server: &str,
+    name: &str,
+    secrets: &dyn McpSecretStore,
+) -> Option<zeroize::Zeroizing<String>> {
+    std::env::var(name)
+        .ok()
+        .map(zeroize::Zeroizing::new)
+        .or_else(|| {
+            secrets
+                .load(server, &format!("{ENV_KEY_PREFIX}{name}"))
+                .ok()
+                .flatten()
+        })
+}
+
+/// The variables a stdio server receives.
+fn environment(server: &McpServerConfig, secrets: &dyn McpSecretStore) -> Vec<(String, String)> {
+    server
+        .env
+        .iter()
+        .filter(|name| allowed_variable(name))
+        .filter_map(|name| {
+            variable(&server.name, name, secrets).map(|value| (name.clone(), value.to_string()))
+        })
+        .collect()
 }
 
 fn egress_policy(server: &McpServerConfig, settings: &ProcessSandboxSettings) -> EgressPolicy {
@@ -47,31 +79,88 @@ fn egress_policy(server: &McpServerConfig, settings: &ProcessSandboxSettings) ->
     )
 }
 
+/// The proxy context of a networked stdio server: its policy, and an audit
+/// line per decision.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proxy_context(
+    server: &McpServerConfig,
+    policy: EgressPolicy,
+) -> crate::netfilter::EgressProxyContext {
+    let name = server.name.clone();
+    crate::netfilter::EgressProxyContext {
+        policy: Arc::new(policy),
+        resolver: Arc::new(SystemResolver),
+        audit: Arc::new(move |decision| {
+            tracing::info!(
+                server = %name,
+                allowed = decision.denial.is_none(),
+                port = decision.port,
+                "MCP server egress decision"
+            );
+        }),
+    }
+}
+
+/// Fail early, with a useful message, when the command does not exist.
+/// `search` is the sandbox's `PATH`.
+#[cfg(unix)]
+fn check_command(command: &str, search: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    let path = std::path::Path::new(command);
+    if path.is_absolute() {
+        return if executable(path) {
+            Ok(())
+        } else {
+            Err(format!(
+                "MCP server command {command} does not exist or is not an executable file"
+            ))
+        };
+    }
+    if command.contains('/') {
+        return Err(format!(
+            "MCP server command {command} must be an absolute path or a bare program name"
+        ));
+    }
+    if search
+        .split(':')
+        .any(|directory| executable(&std::path::Path::new(directory).join(command)))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "MCP server command '{command}' was not found on the sandbox PATH ({search}); give its absolute path in `command` and list the directories it reads (its runtime, its packages) in `readonly_paths`"
+        ))
+    }
+}
+
 /// Start a stdio server in its own bubblewrap sandbox.
 #[cfg(target_os = "linux")]
-pub(super) fn launch_stdio(
+pub(super) async fn launch_stdio(
     server: &McpServerConfig,
     settings: &ProcessSandboxSettings,
     state_dir: &std::path::Path,
+    secrets: &dyn McpSecretStore,
 ) -> Result<StreamChannel, String> {
     use crate::process_sandbox as native;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     let bwrap = native::availability(settings)?;
     let command = server
         .command
         .as_deref()
         .ok_or("a stdio MCP server needs a command")?;
+    check_command(
+        command,
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    )?;
     let mut readonly_paths: Vec<PathBuf> = settings.readonly_paths.clone();
     readonly_paths.extend(server.readonly_paths.iter().cloned());
     if Path::new(command).is_absolute() {
         // Only the executable itself becomes visible, read-only.
-        let canonical = std::fs::canonicalize(command)
-            .map_err(|error| format!("MCP server command {command} is not usable: {error}"))?;
-        if !canonical.is_file() {
-            return Err(format!("MCP server command {command} is not a file"));
-        }
         readonly_paths.push(PathBuf::from(command));
     }
     for path in &readonly_paths {
@@ -82,13 +171,7 @@ pub(super) fn launch_stdio(
             ));
         }
     }
-    let environment: Vec<(String, String)> = server
-        .env
-        .iter()
-        .filter(|name| allowed_variable(name))
-        .filter_map(|name| std::env::var(name).ok().map(|value| (name.clone(), value)))
-        .collect();
-
+    let environment = environment(server, secrets);
     let policy = egress_policy(server, settings);
     let mut proxy_guard: Option<(
         crate::netfilter::EgressProxy,
@@ -101,21 +184,9 @@ pub(super) fn launch_stdio(
         }
         let directory = crate::sandbox::PrivateDirectory::create()
             .map_err(|error| format!("egress proxy directory could not be created: {error}"))?;
-        let name = server.name.clone();
         let proxy = crate::netfilter::EgressProxy::bind_unix(
             &directory.path().join("proxy.sock"),
-            crate::netfilter::EgressProxyContext {
-                policy: Arc::new(policy),
-                resolver: Arc::new(SystemResolver),
-                audit: Arc::new(move |decision| {
-                    tracing::info!(
-                        server = %name,
-                        allowed = decision.denial.is_none(),
-                        port = decision.port,
-                        "MCP server egress decision"
-                    );
-                }),
-            },
+            proxy_context(server, policy),
         )
         .map_err(|error| format!("egress proxy could not be started: {error}"))?;
         proxy_guard = Some((proxy, directory));
@@ -144,96 +215,170 @@ pub(super) fn launch_stdio(
     )?;
     let stdin = child.stdin.take().ok_or("MCP server stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("MCP server stdout unavailable")?;
-    if let Some(stderr) = child.stderr.take() {
-        let name = server.name.clone();
-        tokio::spawn(async move {
-            use tokio::io::AsyncBufReadExt;
-            let mut lines = tokio::io::BufReader::new(stderr).lines();
-            let mut logged = 0_usize;
-            while let Ok(Some(line)) = lines.next_line().await {
-                if logged < 200 {
-                    let line: String = line.chars().take(500).collect();
-                    tracing::debug!(server = %name, "MCP server stderr: {line}");
-                    logged += 1;
-                }
-            }
-        });
-    }
+    let stderr = child.stderr.take().map(|stderr| Box::new(stderr) as _);
     Ok(StreamChannel::new(
         stdout,
         stdin,
+        stderr,
         Some(Box::new((child, proxy_guard))),
     ))
 }
 
-/// Without the Linux process sandbox a stdio server cannot be isolated, so
+/// Start a stdio server under its own Seatbelt profile, applied and policed
+/// by `starlings-sandbox-supervisor`.
+#[cfg(target_os = "macos")]
+pub(super) async fn launch_stdio(
+    server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
+    state_dir: &std::path::Path,
+    secrets: &dyn McpSecretStore,
+) -> Result<StreamChannel, String> {
+    use crate::process_sandbox::{self as native, seatbelt};
+    use std::path::{Path, PathBuf};
+
+    let supervisor = native::availability(settings)?;
+    let command = server
+        .command
+        .as_deref()
+        .ok_or("a stdio MCP server needs a command")?;
+    check_command(command, seatbelt::SANDBOX_PATH)?;
+    let mut readonly_paths: Vec<PathBuf> = settings.readonly_paths.clone();
+    readonly_paths.extend(server.readonly_paths.iter().cloned());
+    if Path::new(command).is_absolute() {
+        readonly_paths.push(PathBuf::from(command));
+    }
+    for path in &readonly_paths {
+        if !path.is_absolute() || !path.exists() {
+            return Err(format!(
+                "MCP read-only path {} must be an existing absolute path",
+                path.display()
+            ));
+        }
+    }
+    let policy = egress_policy(server, settings);
+    let proxy = if policy.is_empty() {
+        None
+    } else {
+        Some(
+            crate::netfilter::LoopbackEgressProxy::bind(proxy_context(server, policy))
+                .await
+                .map_err(|error| format!("egress proxy could not be started: {error}"))?,
+        )
+    };
+    let memory = server.memory_mb.unwrap_or(super::DEFAULT_MEMORY_MB) * 1024 * 1024;
+    let (mut child, service) = seatbelt::spawn_service(seatbelt::ServiceSpec {
+        supervisor: &supervisor,
+        workspace: state_dir,
+        program: command,
+        arguments: &server.args,
+        limits: native::ProcessLimits::for_sandbox(Some(memory), None),
+        readonly_paths: &readonly_paths,
+        environment: &environment(server, secrets),
+        proxy_port: proxy.as_ref().map(|proxy| proxy.address().port()),
+    })?;
+    let stdin = child.stdin.take().ok_or("MCP server stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("MCP server stdout unavailable")?;
+    let stderr = child.stderr.take().map(|stderr| Box::new(stderr) as _);
+    Ok(StreamChannel::new(
+        stdout,
+        stdin,
+        stderr,
+        Some(Box::new((child, service, proxy))),
+    ))
+}
+
+/// Start a stdio server in its own AppContainer (granted only its state
+/// directory, the command and `readonly_paths`) and job.
+#[cfg(windows)]
+pub(super) async fn launch_stdio(
+    server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
+    state_dir: &std::path::Path,
+    secrets: &dyn McpSecretStore,
+) -> Result<StreamChannel, String> {
+    use crate::process_sandbox as native;
+    use std::path::PathBuf;
+
+    if !egress_policy(server, settings).is_empty() {
+        return Err(format!(
+            "MCP server '{}' was not started: network for stdio MCP servers (allowed_hosts) needs the Linux or macOS process sandbox; an AppContainer cannot limit egress to an allow-list. Remove allowed_hosts or run the server elsewhere and connect over HTTP",
+            server.name
+        ));
+    }
+    native::availability(settings)?;
+    let command = server
+        .command
+        .as_deref()
+        .ok_or("a stdio MCP server needs a command")?;
+    let mut readonly_paths: Vec<PathBuf> = settings.readonly_paths.clone();
+    readonly_paths.extend(server.readonly_paths.iter().cloned());
+    for path in &readonly_paths {
+        if !path.is_absolute() || !path.exists() {
+            return Err(format!(
+                "MCP read-only path {} must be an existing absolute path",
+                path.display()
+            ));
+        }
+    }
+    let memory = server.memory_mb.unwrap_or(super::DEFAULT_MEMORY_MB) * 1024 * 1024;
+    let (service, stdin, stdout, stderr) = native::spawn_service(native::ServiceSpec {
+        workspace: state_dir,
+        program: command,
+        arguments: &server.args,
+        limits: native::ProcessLimits::for_sandbox(Some(memory), None),
+        readonly_paths: &readonly_paths,
+        environment: &environment(server, secrets),
+    })?;
+    // Blocking pipe ends, driven on the blocking pool.
+    let file = |handle: std::os::windows::io::OwnedHandle| {
+        tokio::fs::File::from_std(std::fs::File::from(handle))
+    };
+    Ok(StreamChannel::new(
+        file(stdout.into()),
+        file(stdin.into()),
+        Some(Box::new(file(stderr.into()))),
+        Some(Box::new(service)),
+    ))
+}
+
+/// Without a native process sandbox a stdio server cannot be isolated, so
 /// it is never started.
-#[cfg(not(target_os = "linux"))]
-pub(super) fn launch_stdio(
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(super) async fn launch_stdio(
     server: &McpServerConfig,
     _settings: &ProcessSandboxSettings,
     _state_dir: &std::path::Path,
-) -> Result<super::channel::StreamChannel, String> {
+    _secrets: &dyn McpSecretStore,
+) -> Result<StreamChannel, String> {
     Err(format!(
-        "MCP server '{}' was not started: stdio MCP servers run only inside the Linux process sandbox (bubblewrap), which this platform does not have. MCP servers are never launched as plain host processes",
+        "MCP server '{}' was not started: this platform has no native process sandbox. MCP servers are never launched as plain host processes",
         server.name
     ))
 }
 
-/// Connect to a Streamable HTTP server through its egress allow-list. The
-/// bearer token, if any, is read from the named environment variable now
-/// and kept only in memory.
-pub(super) async fn connect_http(
-    server: &McpServerConfig,
-    settings: &ProcessSandboxSettings,
-) -> Result<HttpChannel, String> {
-    debug_assert_eq!(server.transport, McpTransport::Http);
-    let url = server
-        .url
-        .as_deref()
-        .ok_or("an HTTP MCP server needs a url")?;
-    let url = reqwest::Url::parse(url).map_err(|_| "MCP server url is not a valid URL")?;
+/// A client for `url` that reaches only the addresses `policy` admits for
+/// its host and port, pinned for the life of the client, with redirects and
+/// ambient proxies off.
+pub(super) async fn pinned_client(
+    url: &reqwest::Url,
+    policy: &EgressPolicy,
+) -> Result<reqwest::Client, String> {
     let host = url
         .host_str()
-        .ok_or("MCP server url has no host")?
+        .ok_or("the URL has no host")?
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    let port = url
-        .port_or_known_default()
-        .ok_or("MCP server url has no port")?;
-    let loopback_literal = host
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback());
-    match url.scheme() {
-        "https" => {}
-        "http" if loopback_literal => {}
-        _ => {
-            return Err(
-                "MCP server url must use https (plain http only for a loopback address)".into(),
-            )
-        }
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("MCP server url must not carry credentials; use bearer_token_env".into());
-    }
-    let policy = egress_policy(server, settings);
-    let host = policy
-        .check_target(&host, port)
-        .map_err(|denial| format!("MCP server url refused by its egress policy: {denial}"))?;
+    let port = url.port_or_known_default().ok_or("the URL has no port")?;
+    let refused = |denial| format!("{host} refused by the egress policy: {denial}");
+    let host = policy.check_target(&host, port).map_err(refused)?;
     let addresses = SystemResolver
         .resolve(&host, port)
         .await
-        .map_err(|_| "MCP server host did not resolve".to_string())?;
+        .map_err(|_| format!("{host} did not resolve"))?;
     let addresses = policy
         .check_resolved(&host, &addresses)
-        .map_err(|denial| format!("MCP server url refused by its egress policy: {denial}"))?;
-    let token = match &server.bearer_token_env {
-        Some(variable) => Some(zeroize::Zeroizing::new(std::env::var(variable).map_err(
-            |_| format!("MCP server credential variable {variable} is not set"),
-        )?)),
-        None => None,
-    };
+        .map_err(|denial| format!("{host} refused by the egress policy: {denial}"))?;
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -243,10 +388,47 @@ pub(super) async fn connect_http(
         // connection to another address.
         builder = builder.resolve_to_addrs(&host, &addresses);
     }
-    let client = builder
+    builder
         .build()
-        .map_err(|_| "MCP HTTP client unavailable".to_string())?;
-    Ok(HttpChannel::new(client, url, token))
+        .map_err(|_| "HTTP client unavailable".to_string())
+}
+
+/// Connect to a Streamable HTTP server through its egress allow-list. A
+/// bearer token is read now (from the environment or the credential store)
+/// and kept only in memory; an OAuth sign-in is refreshed as needed.
+pub(super) async fn connect_http(
+    server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
+    secrets: Arc<dyn McpSecretStore>,
+) -> Result<HttpChannel, String> {
+    debug_assert_eq!(server.transport, McpTransport::Http);
+    let url = server
+        .url
+        .as_deref()
+        .ok_or("an HTTP MCP server needs a url")?;
+    let url = super::oauth::checked_url(url, "MCP server url")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "MCP server url must not carry credentials; use bearer_token_env or oauth".into(),
+        );
+    }
+    let client = pinned_client(&url, &egress_policy(server, settings))
+        .await
+        .map_err(|error| format!("MCP server url: {error}"))?;
+    let auth: Option<Arc<dyn BearerSource>> = match (&server.bearer_token_env, &server.oauth) {
+        (Some(name), _) => Some(Arc::new(StaticBearer(
+            variable(&server.name, name, secrets.as_ref()).ok_or_else(|| {
+                format!("MCP server credential variable {name} is not set (and no value is stored for it)")
+            })?,
+        ))),
+        (None, Some(_)) => Some(Arc::new(super::oauth::OAuthBearer::load(
+            server,
+            secrets,
+            &settings.denied_network_hosts,
+        )?)),
+        (None, None) => None,
+    };
+    Ok(HttpChannel::new(client, url, auth))
 }
 
 #[cfg(test)]

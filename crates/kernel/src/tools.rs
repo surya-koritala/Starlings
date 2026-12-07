@@ -178,6 +178,18 @@ impl SecurityAction {
             (ResourceType::Mcp, "call") => Some(Self::Execute),
             (ResourceType::Mcp, "call_read_only") => Some(Self::Read),
             (ResourceType::Mcp, "remote_call" | "remote_read_only") => Some(Self::Network),
+            (ResourceType::Mcp, operation)
+                if crate::mcp::LOCAL_PROTOCOL_OPERATIONS.contains(&operation) =>
+            {
+                Some(Self::Read)
+            }
+            (ResourceType::Mcp, operation)
+                if operation.strip_prefix("remote_").is_some_and(|local| {
+                    crate::mcp::LOCAL_PROTOCOL_OPERATIONS.contains(&local)
+                }) =>
+            {
+                Some(Self::Network)
+            }
             (ResourceType::Peripheral, "capture_image" | "record_audio") => Some(Self::Read),
             (ResourceType::Peripheral, "play_audio" | "print") => Some(Self::Write),
             (ResourceType::Peripheral, "credential" | "credential_access" | "read_credential") => {
