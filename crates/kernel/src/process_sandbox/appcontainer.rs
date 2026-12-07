@@ -21,23 +21,25 @@ use windows_sys::Win32::Foundation::{
     HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE, DENY_ACCESS,
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SDDL_REVISION_1,
-    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetEntriesInAclW,
+    SetNamedSecurityInfoW, ACCESS_MODE, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
+    REVOKE_ACCESS, SDDL_REVISION_1, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, GetAppContainerFolderPath,
 };
 use windows_sys::Win32::Security::{
-    CopySid, FreeSid, GetLengthSid, GetSecurityDescriptorSacl, ACL, DACL_SECURITY_INFORMATION,
-    INHERIT_ONLY, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    AclSizeInformation, AddAccessAllowedAceEx, AddAce, CopySid, EqualSid, FreeSid, GetAce,
+    GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorSacl, InitializeAcl, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, INHERITED_ACE, INHERIT_ONLY, LABEL_SECURITY_INFORMATION,
+    NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_CAPABILITIES, SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
-    WRITE_OWNER,
+    DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
@@ -89,15 +91,9 @@ const TREE_RIGHTS: u32 = ROOT_RIGHTS | DELETE | FILE_DELETE_CHILD;
 const LOW_LABEL: &str = "S:(ML;OICI;NW;;;LW)";
 /// The default label, restored when the container is deleted.
 const MEDIUM_LABEL: &str = "S:(ML;OICI;NW;;;ME)";
-/// What a protected workspace entry denies the container.
-const PROTECTED_DENIED: u32 = FILE_WRITE_DATA
-    | FILE_APPEND_DATA
-    | FILE_WRITE_EA
-    | FILE_WRITE_ATTRIBUTES
-    | DELETE
-    | FILE_DELETE_CHILD
-    | WRITE_DAC
-    | WRITE_OWNER;
+/// What the container may do with a protected workspace entry and
+/// everything in it.
+const READ_RIGHTS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
@@ -156,8 +152,9 @@ pub struct AppContainer {
     /// The container SID, copied into 4-byte aligned storage.
     sid: Box<[u32]>,
     workspace: PathBuf,
-    /// Protected entries that already carry this container's deny entry.
-    protected: Mutex<Vec<PathBuf>>,
+    /// Protected entries this container may only read, with their original
+    /// access lists (SDDL), restored when the container is deleted.
+    protected: Mutex<Vec<(PathBuf, String)>>,
 }
 
 impl AppContainer {
@@ -300,30 +297,136 @@ impl AppContainer {
         Ok(())
     }
 
-    /// Deny writes to protected workspace entries that exist now and are
-    /// not yet protected. Runs before each command, while none of the
-    /// container's processes is running.
+    /// Make protected workspace entries that exist now read-only for the
+    /// container. Runs before each command, while none of the container's
+    /// processes is running.
     fn protect(&self) -> Result<(), String> {
         let mut done = self
             .protected
             .lock()
             .map_err(|_| "sandbox protection state unavailable".to_string())?;
         for entry in super::protected_entries(&self.workspace) {
-            if done.contains(&entry) {
+            if done.iter().any(|(path, _)| *path == entry) {
                 continue;
             }
-            let inheritance = if entry.is_dir() {
-                SUB_CONTAINERS_AND_OBJECTS_INHERIT
-            } else {
-                NO_INHERITANCE
-            };
-            self.update_access(
-                &entry,
-                &[self.entry(DENY_ACCESS, PROTECTED_DENIED, inheritance)],
-            )?;
-            done.push(entry);
+            let original = self.restrict(&entry)?;
+            done.push((entry, original));
         }
         Ok(())
+    }
+
+    /// Give `path` a protected access list: every entry it has now, made
+    /// explicit, except this container's, plus read access for it. An
+    /// AppContainer is granted only what an allow entry grants it (deny
+    /// entries for its SID are not applied), so the inherited workspace
+    /// grant has to go. Returns the original list for [`restore`].
+    fn restrict(&self, path: &Path) -> Result<String, String> {
+        let name = wide(path);
+        let failed = |what: &str| {
+            format!(
+                "protected entry {} could not be {what}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )
+        };
+        let inheritance = if path.is_dir() {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        };
+        // SAFETY: `name` is NUL-terminated; the descriptor (which owns
+        // `current`) and the SDDL text are released with LocalFree; the new
+        // list lives in `buffer`, sized for every copied entry plus one.
+        unsafe {
+            let mut current: *mut ACL = null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+            if GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut current,
+                null_mut(),
+                &mut descriptor,
+            ) != ERROR_SUCCESS
+            {
+                return Err(failed("read"));
+            }
+            let result = (|| {
+                let mut text = null_mut();
+                if ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    descriptor,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut text,
+                    null_mut(),
+                ) == 0
+                {
+                    return Err(failed("recorded"));
+                }
+                let original = copy_wide(text).to_string_lossy().into_owned();
+                LocalFree(text as HLOCAL);
+                let mut size = ACL_SIZE_INFORMATION::default();
+                if current.is_null()
+                    || GetAclInformation(
+                        current,
+                        (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                        AclSizeInformation,
+                    ) == 0
+                {
+                    return Err(failed("read"));
+                }
+                let bytes = size.AclBytesInUse as usize + 16 + GetLengthSid(self.sid()) as usize;
+                let mut buffer = vec![0u32; bytes.div_ceil(4)];
+                let list = buffer.as_mut_ptr() as *mut ACL;
+                if InitializeAcl(list, (buffer.len() * 4) as u32, ACL_REVISION) == 0 {
+                    return Err(failed("prepared"));
+                }
+                for index in 0..size.AceCount {
+                    let mut ace: *mut c_void = null_mut();
+                    if GetAce(current, index, &mut ace) == 0 {
+                        return Err(failed("read"));
+                    }
+                    let header = &mut *(ace as *mut ACE_HEADER);
+                    // Allow and deny entries hold their SID after the mask.
+                    let ours = header.AceType <= 1
+                        && EqualSid((ace as *mut u8).add(8) as PSID, self.sid()) != 0;
+                    if ours {
+                        continue;
+                    }
+                    header.AceFlags &= !(INHERITED_ACE as u8);
+                    if AddAce(list, ACL_REVISION, u32::MAX, ace, u32::from(header.AceSize)) == 0 {
+                        return Err(failed("prepared"));
+                    }
+                }
+                if AddAccessAllowedAceEx(list, ACL_REVISION, inheritance, READ_RIGHTS, self.sid())
+                    == 0
+                {
+                    return Err(failed("prepared"));
+                }
+                let status = SetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    list,
+                    null(),
+                );
+                if status != ERROR_SUCCESS {
+                    return Err(format!(
+                        "protected entry {} could not be changed: {}",
+                        path.display(),
+                        std::io::Error::from_raw_os_error(status as i32)
+                    ));
+                }
+                Ok(original)
+            })();
+            LocalFree(descriptor as HLOCAL);
+            result
+        }
     }
 
     /// The profile's private folder (`...\Packages\<name>\AC`).
@@ -348,8 +451,67 @@ impl AppContainer {
     }
 }
 
+/// Put back the access list `restrict` recorded for `path`.
+fn restore(path: &Path, original: &str) -> Result<(), String> {
+    let name = wide(path);
+    let text = wide(original);
+    // SAFETY: NUL-terminated strings; the descriptor (which owns `list`) is
+    // released with LocalFree.
+    unsafe {
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(os_error(&format!(
+                "{} could not be restored",
+                path.display()
+            )));
+        }
+        let (mut present, mut defaulted, mut list) = (0, 0, null_mut());
+        let (mut control, mut revision) = (0u16, 0u32);
+        GetSecurityDescriptorDacl(descriptor, &mut present, &mut list, &mut defaulted);
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision);
+        let protection = if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        let status = SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | protection,
+            null_mut(),
+            null_mut(),
+            list,
+            null(),
+        );
+        LocalFree(descriptor as HLOCAL);
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "{} could not be restored: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(status as i32)
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Drop for AppContainer {
     fn drop(&mut self) {
+        // Protected entries first, so they inherit the workspace's list again
+        // before the container's grant is taken off the whole tree.
+        if let Ok(protected) = self.protected.lock() {
+            for (path, original) in protected.iter().filter(|(path, _)| path.exists()) {
+                if let Err(error) = restore(path, original) {
+                    tracing::warn!("{error}");
+                }
+            }
+        }
         let revoke = [self.entry(REVOKE_ACCESS, 0, NO_INHERITANCE)];
         if self.workspace.exists() {
             let restored = self

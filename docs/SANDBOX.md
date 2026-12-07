@@ -195,8 +195,11 @@ Details and the design decision are in
   Without capabilities there is no network (loopback included). The container
   is granted the workspace and nothing else: inside it everything below the
   workspace is usable, the workspace directory itself cannot have entries
-  deleted or renamed through it, and existing protected entries carry a deny
-  entry for the container (writes, deletes and access-list changes). Because
+  deleted or renamed through it, and existing protected entries get a
+  protected access list in which the container may only read (Windows does
+  not apply deny entries to an AppContainer, so the inherited workspace grant
+  is removed there instead); their original lists come back when the
+  container is deleted. Because
   AppContainer processes run at low integrity, the workspace tree carries a
   low integrity label while the container exists and gets the default label
   back when it is deleted.
@@ -222,7 +225,10 @@ Details and the design decision are in
 
 macOS and Windows refuse per-call escalations and network allow lists, and do
 not run hooks or MCP stdio servers; those remain Linux-only. Windows also
-refuses verification commands, which need a private workspace copy.
+refuses verification commands, which need a private workspace copy, and a
+command cannot open the `NUL` device itself (AppContainers are refused it):
+a program that starts children with null standard streams must give them
+its own instead.
 
 ## Running the process sandbox in a container
 
