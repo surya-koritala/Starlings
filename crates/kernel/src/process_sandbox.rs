@@ -50,6 +50,10 @@ const NEVER_WRITABLE_ROOTS: &[&str] = &[
     "/libx32", "/boot", "/run", "/var/run",
 ];
 
+/// Where a contained command sees the workspace. Commands print paths under
+/// it, so a command's `cwd` may name the workspace by this path too.
+pub const WORKSPACE_MOUNT: &str = "/workspace";
+
 /// Tool whose calls may carry an [`EscalationRequest`].
 pub const ESCALATION_TOOL: &str = "run_command";
 /// Contract identity under which escalation grants are stored in the syscall
@@ -584,10 +588,9 @@ mod launcher {
 
     use super::{
         decode, read_capped, ProcessLimits, ProcessSandboxSettings, ADDRESS_SPACE_HEADROOM,
+        WORKSPACE_MOUNT,
     };
 
-    /// Where the workspace appears inside the sandbox.
-    const WORKSPACE_MOUNT: &str = "/workspace";
     const PROXY_MOUNT: &str = "/run/starlings/proxy";
     const FORWARDER_MOUNT: &str = "/run/starlings/forwarder";
     const PROXY_SOCKET_NAME: &str = "proxy.sock";

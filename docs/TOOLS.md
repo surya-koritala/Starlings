@@ -355,7 +355,10 @@ after `delegate_task`, the model loads it with `tool_search`.
 - `cwd` starts the program in a workspace subdirectory, given relative to the
   workspace (`src/app`). It must be an existing directory whose real path is
   inside the workspace: `..`, absolute paths, files and symbolic links that
-  lead out are refused before anything runs. Both backends support it.
+  lead out are refused before anything runs. `/workspace`, where a contained
+  command sees the workspace (and so where tracebacks name its files), and
+  paths below it are accepted as the workspace and its subdirectories. Both
+  backends support it.
 - `background: true` starts the program and returns at once with
   `{process_id, background, sandbox}`. Only the native process sandbox runs
   background commands (the container backend refuses them). A background
