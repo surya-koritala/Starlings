@@ -206,6 +206,8 @@ fn checked_in_workload_meets_every_slo_volume() {
     assert!(Workload::parse("schema_version = 2").is_err());
 }
 
+// The deployment runs in a Linux container; its paths are POSIX-absolute.
+#[cfg(unix)]
 #[test]
 fn frozen_deployment_config_loads() {
     let config =
