@@ -54,12 +54,26 @@ the provider call is rejected with a stable context-pressure policy error and
 the original active context is left unchanged. A failed compaction does not
 create an orphan spill.
 
+One large batch of tool results is the usual reason the pinned state alone
+exceeds the budget. Before failing, the pager shortens those results until
+the pinned state takes half the message budget (the rest keeps room for the
+task and recent context): the results share what the other pinned messages
+leave, a result under its equal share stays whole, and each larger one keeps
+its start followed by a
+note (`[Result shortened to fit the context budget: ...]`) that gives the
+bytes kept, the total, and the key of a spill holding the full results. That
+spill is written, verified like any other, before any message changes. Every
+call keeps its result, so the call/result pairing holds; the model can read
+the rest with `kv_get` (offered in the same request) or make a narrower call.
+Only when even the notes cannot fit is the turn refused as above.
+
 Page-in is explicit: an operator uses `StorageGet` / `KernelClient::storage_get`
 with the key from the reference; the agent uses the read-only `kv_get` tool,
 which reads its own spills (and summary audit records) 4096 bytes per call
 (`offset`, `next_offset`). `kv_get` is offered to the model once the active
-prompt holds a spill reference or summary, and every call goes through the
-syscall gate. `kv_put` still refuses `context_spill:` keys. The kernel checks
+prompt holds a spill reference, summary or shortened result, from the
+request that first holds it (its definition is counted before anything is
+paged out), and every call goes through the syscall gate. `kv_put` still refuses `context_spill:` keys. The kernel checks
 the full SHA-256 digest before returning content and fails closed on missing
 metadata, corruption, expiry, or a cross-agent/tenant request. A paged-in
 spill that holds tool output or any untrusted marker is labelled

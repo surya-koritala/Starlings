@@ -1443,14 +1443,39 @@ impl AgentExecutor {
         }
 
         let pinned = compaction::pinned_messages(&self.messages, !manual);
-        let pinned_messages: Vec<_> = self
-            .messages
-            .iter()
-            .zip(&pinned)
-            .filter(|(_, pinned)| **pinned)
-            .map(|(message, _)| message.clone())
-            .collect();
-        let pinned_tokens = self.estimate_prompt_tokens(&pinned_messages);
+        let mut pinned_tokens = self.pinned_tokens(&self.messages, &pinned);
+        if pinned_tokens > message_budget && !manual {
+            // The pinned state alone (usually the latest batch of tool
+            // results) is over budget. Keep every result paired with its
+            // call, but shorten the largest ones until the pinned state
+            // takes half the budget; their full text goes to a spill the
+            // model can read back.
+            if let Some(spill_key) = self
+                .shorten_pinned_results(&pinned, message_budget / 2, original_tokens, budget)
+                .await?
+            {
+                pinned_tokens = self.pinned_tokens(&self.messages, &pinned);
+                let message_tokens = self.estimate_prompt_tokens(&self.messages);
+                if message_tokens <= message_budget {
+                    let active_tokens = message_tokens.saturating_add(tool_tokens);
+                    let _ = self.context_manager.record_context_pressure(
+                        self.agent_id,
+                        active_tokens,
+                        budget,
+                        0,
+                        None,
+                    );
+                    self.emit(StreamEvent::ContextPressure {
+                        active_tokens,
+                        budget_tokens: budget,
+                        evicted_messages: 0,
+                        spill_key,
+                    })
+                    .await;
+                    return Ok(None);
+                }
+            }
+        }
         if pinned_tokens > message_budget {
             let message = format!(
                 "context pressure: pinned system/tool state requires {pinned_tokens} tokens plus {tool_tokens} tool-definition tokens but the active budget is {budget}; increase max_context_tokens or shorten required state"
@@ -1644,6 +1669,110 @@ impl AgentExecutor {
             );
             return Err(KernelError::Policy(message));
         }
+    }
+
+    fn pinned_tokens(&self, messages: &[StandardMessage], pinned: &[bool]) -> u32 {
+        let pinned_messages: Vec<_> = messages
+            .iter()
+            .zip(pinned)
+            .filter(|(_, pinned)| **pinned)
+            .map(|(message, _)| message.clone())
+            .collect();
+        self.estimate_prompt_tokens(&pinned_messages)
+    }
+
+    /// Shorten pinned tool results so the pinned messages take at most
+    /// `room` tokens. Results share what the other pinned messages leave:
+    /// those under an equal share stay whole, the rest keep their start and
+    /// a note naming the context spill that holds them in full. The spill is
+    /// written before any message changes. Returns its key, or `None`, with
+    /// nothing changed, when even the notes would not fit.
+    async fn shorten_pinned_results(
+        &mut self,
+        pinned: &[bool],
+        room: u32,
+        original_tokens: u32,
+        budget: u32,
+    ) -> Result<Option<String>, KernelError> {
+        let one = |executor: &Self, message: &StandardMessage| {
+            executor.estimate_prompt_tokens(std::slice::from_ref(message))
+        };
+        let others: Vec<bool> = self
+            .messages
+            .iter()
+            .zip(pinned)
+            .map(|(message, pinned)| *pinned && message.role != "tool")
+            .collect();
+        let mut left = room.saturating_sub(self.pinned_tokens(&self.messages, &others));
+        let mut results: Vec<(usize, u32)> = (0..self.messages.len())
+            .filter(|index| pinned[*index] && self.messages[*index].role == "tool")
+            .map(|index| (index, one(self, &self.messages[index])))
+            .collect();
+        results.sort_by_key(|(_, tokens)| *tokens);
+        let mut share = 0;
+        let mut cut = Vec::new();
+        for (position, (_, tokens)) in results.iter().enumerate() {
+            share = left / u32::try_from(results.len() - position).unwrap_or(u32::MAX);
+            if *tokens > share {
+                cut = results[position..]
+                    .iter()
+                    .map(|(index, _)| *index)
+                    .collect();
+                break;
+            }
+            left -= tokens;
+        }
+        if cut.is_empty() {
+            return Ok(None);
+        }
+        cut.sort_unstable();
+        let originals: Vec<StandardMessage> = cut
+            .iter()
+            .map(|index| self.messages[*index].clone())
+            .collect();
+        let spill_json = serde_json::to_string(&originals).map_err(|error| {
+            KernelError::Policy(format!("context spill encoding failed: {error}"))
+        })?;
+        let digest = ring::digest::digest(&ring::digest::SHA256, spill_json.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let key = format!(
+            "context_spill:{}:{}",
+            self.conversation_id,
+            uuid::Uuid::new_v4()
+        );
+        let mut shortened = self.messages.clone();
+        for index in &cut {
+            let message = &mut shortened[*index];
+            let total = message.content.len();
+            let mut frame = message.clone();
+            frame.content = compaction::shortened_note(total, total, &key, &digest[..16]);
+            let allowance = share.saturating_sub(one(self, &frame)) as usize;
+            let head = compaction::head_within(&message.content, allowance).to_string();
+            let note = compaction::shortened_note(head.len(), total, &key, &digest[..16]);
+            message.content = head + &note;
+        }
+        if self.pinned_tokens(&shortened, pinned) > room {
+            return Ok(None);
+        }
+        if let Err(error) =
+            self.context_manager
+                .store_context_spill(self.agent_id, &key, &spill_json, &digest)
+        {
+            let message = format!("context spill persistence failed: {error}");
+            let _ = self.context_manager.record_context_pressure(
+                self.agent_id,
+                original_tokens,
+                budget,
+                0,
+                Some(&message),
+            );
+            return Err(KernelError::Context(error));
+        }
+        self.messages = shortened;
+        Ok(Some(key))
     }
 
     /// Resume from a saved conversation.
@@ -2321,17 +2450,6 @@ impl AgentExecutor {
                 }
             }
         }
-        // Once part of the conversation is in a context spill, offer the
-        // read-only `kv_get` tool so the agent can page the exact text back in.
-        if self.messages.iter().any(|message| {
-            message.role == "system" && compaction::is_context_marker(&message.content)
-        }) && tools.iter().all(|tool| tool.name != "kv_get")
-            && self
-                .syscall_gate
-                .tool_visible_to_agent(self.agent_id, "kv_get")
-        {
-            tools.extend(self.tool_registry.definition_of("kv_get"));
-        }
         let limit = self
             .turn_shape
             .as_ref()
@@ -2340,6 +2458,11 @@ impl AgentExecutor {
             .cloned();
         if let Some(limit) = &limit {
             tools.retain(|tool| limit.contains(&tool.name));
+        }
+        // Once part of the conversation is in a context spill, offer the
+        // read-only `kv_get` tool so the agent can page the exact text back in.
+        if self.messages.iter().any(compaction::names_a_spill) {
+            self.offer_spill_reader(&mut tools, limit.as_deref());
         }
         self.offer_loaded_tools(&mut tools, limit.as_deref()).await;
 
@@ -2377,6 +2500,11 @@ impl AgentExecutor {
 
             // Page out old context to keep the active window within the token
             // budget before each LLM call (no-op when the budget is 0).
+            // A spill is read back with `kv_get`, so it is offered (and
+            // counted) before anything is paged out.
+            if self.over_context_budget(&tools) {
+                self.offer_spill_reader(&mut tools, limit.as_deref());
+            }
             self.compact_for_turn(&tools, Some(&mut *turn)).await?;
 
             // Atomically check configured cumulative USD ceilings and hold each
@@ -2514,6 +2642,33 @@ impl AgentExecutor {
         }
 
         self.finish_at_budget(BudgetStop::Steps, turn).await
+    }
+
+    /// Offer `kv_get`, which reads context spills, unless it is offered
+    /// already, hidden from the agent, or outside the turn's tool limit.
+    fn offer_spill_reader(
+        &self,
+        tools: &mut Vec<crate::connector::ToolDefinition>,
+        limit: Option<&[String]>,
+    ) {
+        if tools.iter().all(|tool| tool.name != "kv_get")
+            && limit.is_none_or(|limit| limit.iter().any(|name| name == "kv_get"))
+            && self
+                .syscall_gate
+                .tool_visible_to_agent(self.agent_id, "kv_get")
+        {
+            tools.extend(self.tool_registry.definition_of("kv_get"));
+        }
+    }
+
+    /// Whether the next request would exceed the context budget, so
+    /// compaction will page something out.
+    fn over_context_budget(&self, tools: &[crate::connector::ToolDefinition]) -> bool {
+        self.context_budget_tokens > 0
+            && self
+                .estimate_prompt_tokens(&self.messages)
+                .saturating_add(self.accounted_tool_tokens(tools))
+                > self.context_budget_tokens
     }
 
     /// Record one provider response against the turn (tokens, telemetry, USD
@@ -5030,6 +5185,139 @@ mod tests {
             .last_error
             .as_deref()
             .is_some_and(|error| error.contains("pinned system/tool state")));
+    }
+
+    /// The latest batch of tool results: one large result and seven small
+    /// ones, after the task message.
+    fn oversized_batch(executor: &mut AgentExecutor) {
+        executor
+            .messages
+            .push(StandardMessage::user("check every file"));
+        let mut assistant = StandardMessage::assistant("");
+        assistant.tool_calls = Some(
+            (0..8)
+                .map(|n| {
+                    ToolCall::new(
+                        format!("c{n}"),
+                        "read_file",
+                        serde_json::json!({"path": format!("f{n}")}),
+                    )
+                })
+                .collect(),
+        );
+        executor.messages.push(assistant);
+        executor
+            .messages
+            .push(StandardMessage::tool_result("c0", "A".repeat(6000)));
+        for n in 1..8 {
+            executor.messages.push(StandardMessage::tool_result(
+                format!("c{n}"),
+                format!("small {n}"),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_batch_of_tool_results_is_shortened_instead_of_failing() {
+        let context = mock_context_manager();
+        let agent_id = uuid::Uuid::new_v4();
+        let mut executor = AgentExecutor::new_unconfined(
+            agent_id,
+            Box::new(InfiniteToolSession { id: "x".into() }),
+            mock_broker(),
+            Arc::new(ToolRegistry::new()),
+            context.clone(),
+            "SYSTEM".into(),
+        );
+        oversized_batch(&mut executor);
+        executor.set_context_budget(4000);
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        executor.set_event_channel(event_tx);
+
+        executor.compact_to_token_budget(&[]).await.unwrap();
+
+        assert!(executor.estimate_prompt_tokens(&executor.messages) <= 4000);
+        assert!(executor
+            .messages
+            .iter()
+            .any(|message| message.content == "check every file"));
+        // Every call keeps its result; the small ones are whole.
+        let result = |id: &str| {
+            executor
+                .messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some(id))
+                .unwrap()
+                .content
+                .clone()
+        };
+        for n in 1..8 {
+            assert_eq!(result(&format!("c{n}")), format!("small {n}"));
+        }
+        let large = result("c0");
+        assert!(large.starts_with("AAAA") && large.len() < 6000, "{large}");
+        assert!(
+            large.contains("Result shortened to fit the context budget"),
+            "{large}"
+        );
+        // The note names the spill that holds the result in full.
+        let key = large
+            .split("key=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap();
+        let spill = context.kv_get(agent_id, key).unwrap().unwrap();
+        assert!(spill.contains(&"A".repeat(6000)));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            StreamEvent::ContextPressure {
+                evicted_messages: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            context
+                .context_pressure_stats(agent_id)
+                .unwrap()
+                .error_count,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shortened_result_comes_with_kv_get_in_the_same_request() {
+        let registry = Arc::new(ToolRegistry::with_default_toolset());
+        let (session, seen) = RecordingSession::new(vec![content_response("done")]);
+        let mut executor = AgentExecutor::new_unconfined(
+            uuid::Uuid::new_v4(),
+            Box::new(session),
+            mock_broker(),
+            registry.clone(),
+            mock_context_manager(),
+            "SYSTEM".into(),
+        );
+        oversized_batch(&mut executor);
+        let tools = registry
+            .offered_definitions_for_agent(&executor.syscall_gate, executor.agent_id)
+            .await;
+        let spill_reader = registry
+            .definition_of("kv_get")
+            .into_iter()
+            .collect::<Vec<_>>();
+        executor.set_context_budget(
+            AgentExecutor::conservative_tool_tokens(&tools)
+                + AgentExecutor::conservative_tool_tokens(&spill_reader)
+                + 4000,
+        );
+
+        executor.run("go on").await.unwrap();
+
+        let (messages, offered) = seen.lock().unwrap()[0].clone();
+        assert!(offered.iter().any(|tool| tool == "kv_get"), "{offered:?}");
+        assert!(messages.iter().any(|message| message.role == "tool"
+            && message
+                .content
+                .contains("Result shortened to fit the context budget")));
     }
 
     #[tokio::test]

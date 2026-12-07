@@ -174,6 +174,41 @@ pub(super) fn is_context_marker(content: &str) -> bool {
         || content.starts_with(SUMMARY_PREFIX)
 }
 
+/// How the note on a tool result that was shortened to fit the budget
+/// starts. The full result is in the context spill the note names.
+const SHORTENED_NOTE: &str = "[Result shortened to fit the context budget:";
+
+/// Whether `message` refers to text held in a context spill: a spill
+/// reference, a summary, or a shortened tool result.
+pub(super) fn names_a_spill(message: &StandardMessage) -> bool {
+    (message.role == "system" && is_context_marker(&message.content))
+        || (message.role == "tool" && message.content.contains(SHORTENED_NOTE))
+}
+
+/// The note that ends a tool result cut to `kept` of its `total` bytes.
+pub(super) fn shortened_note(kept: usize, total: usize, key: &str, digest_prefix: &str) -> String {
+    format!(
+        "\n{SHORTENED_NOTE} the first {kept} of {total} bytes are above. The full result is in context spill key={key} (sha256-prefix={digest_prefix}); read it with kv_get (key, offset), or make a narrower call.]"
+    )
+}
+
+/// The longest start of `text` whose JSON-escaped form takes at most
+/// `bytes` bytes, cut at a character boundary.
+pub(super) fn head_within(text: &str, bytes: usize) -> &str {
+    let mut used = 0usize;
+    for (index, character) in text.char_indices() {
+        used += match character {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+            character if character.is_control() => 6,
+            character => character.len_utf8(),
+        };
+        if used > bytes {
+            return &text[..index];
+        }
+    }
+    text
+}
+
 /// Which messages compaction must keep active.
 ///
 /// Pinned: the leading run of system messages (the root instructions), the
