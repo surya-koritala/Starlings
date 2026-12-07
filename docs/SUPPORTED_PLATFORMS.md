@@ -168,7 +168,7 @@ Linux `.deb` and `.AppImage` assets get a detached ASCII-armored signature,
 `<asset>.asc`, made by the release GPG key. There is no apt repository: the
 signatures cover release assets only.
 
-Release signing key fingerprint: not yet provisioned.
+Release signing key fingerprint: `82BD 0600 966F 0CDD 0ACB 434A 9E71 EEA4 269D E7FD`
 
 When the key exists, its public half is checked in as
 `packaging/starlings-release-signing-key.asc`, published with every release as
