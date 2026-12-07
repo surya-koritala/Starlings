@@ -279,7 +279,7 @@ fn process_isolation_is_opt_in_for_default_agents() {
     let selected = mgr.default_agent_config();
     assert_eq!(
         selected.isolation_level,
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             IsolationLevel::Process
         } else {
             IsolationLevel::Filesystem

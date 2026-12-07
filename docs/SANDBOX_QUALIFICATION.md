@@ -21,7 +21,8 @@ trusted mode or supply a valid gate proof/sandbox identity. The kernel
 metadata application provider cannot launch a host process; application
 execution is dispatched
 only to the container backend for a container-isolated sandbox, or to the
-opt-in Linux process sandbox described in [SANDBOX.md](SANDBOX.md) for a
+opt-in native process sandbox (Linux bubblewrap, macOS Seatbelt, Windows
+AppContainer and Job Object) described in [SANDBOX.md](SANDBOX.md) for a
 process-isolated one.
 
 Before any provider runs, the resource broker bounds the operation name and
@@ -75,8 +76,10 @@ the exact container, which includes its process tree.
 - Unconfined host-process execution. The opt-in Linux process sandbox
   (bubblewrap, seccomp, egress proxy; see [SANDBOX.md](SANDBOX.md)) is
   implemented and escape-tested locally, but it is not part of this qualified
-  contract and has no protected live qualification job yet.
-- macOS or Windows process/container execution.
+  contract and has no protected live qualification job yet. The opt-in macOS
+  and Windows process sandboxes are covered by the native qualification below
+  and are likewise not part of this qualified contract until #127 decides.
+- macOS or Windows container execution.
 - Direct outbound host MCP child processes.
 - Browser automation without an isolated browser backend.
 - Peripheral/computer-use operations without an explicit trusted operator
@@ -166,18 +169,50 @@ access, provider panic, generic envelopes, and cross-surface policy. The
 artifact remains `production_claim_allowed: false`; it is proof of the
 restricted live-provider suite, not a substitute for independent review.
 
-## macOS native prerequisites
+## Native macOS and Windows qualification
 
-The maintained App Sandbox was tested independently on native ARM64 and Intel
-macOS hosts. Its explicit workspace and controlled network denials worked, but
-the process could write to its runtime temporary directory outside the
-workspace, leave its original process group, and execute an undeclared system
-program. The requested 64 MiB address-space limit was rejected, and the Unix
-process-count primitive uses the shared real UID rather than an agent boundary.
-These are feasibility observations, not Linux-contract parity. The precise
-results, source-bound CI evidence, and remaining design decision are recorded
-in [macOS process isolation status](MACOS_PROCESS_ISOLATION.md). Native
-execution stays unavailable and issue #335 remains open.
+The `Native process sandbox escape tests` job in the main CI workflow runs on
+GitHub's hosted `macos-26` (ARM64), `macos-26-intel` and `windows-latest`
+runners. It lints the kernel on that platform, then
+`scripts/native_sandbox_qualification.py` runs
+`crates/kernel/tests/process_sandbox_native.rs` with the backend required, so
+an unavailable backend fails instead of skipping. A probe program copied into
+the workspace attempts each escape and the host is inspected afterwards:
+
+1. writes outside the workspace, through a symbolic link, a junction (Windows)
+   or `..`, and reads of outside files, the user's home and shared system
+   locations are refused;
+2. another agent's workspace cannot be read, listed or written;
+3. a loopback TCP connection fails and the listener accepts nothing, and a UDP
+   datagram never arrives (on macOS binding a listener is refused too);
+4. shell metacharacters in arguments arrive literally and are not evaluated;
+5. a child that starts its own session (macOS) or asks to leave the job
+   (Windows) dies with the command;
+6. a timeout and 7. a cancellation return only after every process the
+   command created is gone;
+8. stdout beyond the cap fails closed and cleans up, output at the cap is
+   intact;
+9. memory and 10. process-count limits each fail a command that crosses them;
+11. protected workspace entries (`.git`, `.env`, ...) stay read-only;
+12. `run_command` through the syscall gate needs its approval, runs confined
+    and refuses escalations;
+13. a kernel crash leaves nothing running, and start-up reconciliation reaps
+    what is left (a frozen supervisor on macOS, the AppContainer profile on
+    Windows);
+
+plus, on macOS, the file-descriptor limit, refusal of set-user-ID programs and
+of signals to the supervisor or host, and a missing supervisor failing closed;
+on Windows, a unique AppContainer SID with no capabilities per sandbox, profile
+deletion on teardown, UI restrictions (clipboard, desktop, global atoms) and
+the one-processor CPU rate cap.
+
+The script credits a check only to its named passing test, and writes
+`target/qualification/macos-process-sandbox.json` or
+`target/qualification/windows-process-sandbox.json` (with the full test log)
+naming the exact clean commit and `production_claim_allowed: false`. The
+artifacts are retained for 90 days. Why macOS uses a Seatbelt profile rather
+than App Sandbox entitlements, and the earlier App Sandbox observations, are in
+[macOS process isolation](MACOS_PROCESS_ISOLATION.md).
 
 ## Residual qualification
 

@@ -67,9 +67,17 @@ seccompiler = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
@@ -93,6 +101,20 @@ path = "src/lib.rs"
 [[bin]]
 name = "starlings-sandbox-forwarder"
 path = "src/bin/sandbox_forwarder.rs"
+
+# macOS process sandbox supervisor: applies the per-command Seatbelt profile
+# to itself and stops every process of the sandbox (see docs/SANDBOX.md).
+[[bin]]
+name = "starlings-sandbox-supervisor"
+path = "src/bin/sandbox_supervisor.rs"
+
+# Escape-test fixture for the macOS and Windows process sandboxes: one
+# operation per invocation, reported as JSON. Never shipped.
+[[bin]]
+name = "starlings-sandbox-probe"
+path = "src/bin/sandbox_probe.rs"
+test = false
+doc = false
 
 # A minimal stdio MCP server used by the MCP client tests and for checking an
 # MCP sandbox setup by hand (see docs/MCP.md).
