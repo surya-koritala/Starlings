@@ -16,16 +16,18 @@ active. The same scenarios run in two modes.
 | `cluster_chaos_compromised_node_cannot_act_without_a_principal` | a node with valid transport and API credentials | unsigned or unenrolled-principal mutations and cross-tenant reservations fail closed |
 
 During every run a monitor polls each node's local Raft view
-(`get_cluster_raft_metrics`) and destination fences, and a workload claims and
-renews agent ownership through the quorum and installs the exact fence on the
-owner. Violations fail the scenario: two leaders in one term, a destination
+(`get_cluster_raft_metrics`) and destination fences, and one workload client
+per node claims and renews agent ownership through the quorum and installs the
+exact fence on the owner. An isolated leader keeps its role and holds a
+client's request until it rejoins, so only that node's workload client waits;
+the majority's clients keep committing. Violations fail the scenario: two leaders in one term, a destination
 whose fencing token goes backwards, a destination admitting a foreign owner,
 and, at the end, any quorum-acknowledged write missing from a node's
 authority event chain (#433).
 
 Each scenario prints its seed. A failure prints
 `STARLINGS_CHAOS_SEED=<seed>`; set it to replay the same victim choice,
-latencies and workload order.
+latencies and each node's workload order.
 
 The compromised-node policy-epoch case ("cannot enforce a policy epoch lower
 than the committed one") has no kernel feature to test yet: a quorum-committed

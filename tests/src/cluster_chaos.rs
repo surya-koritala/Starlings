@@ -891,7 +891,7 @@ const AGENTS: [&str; 2] = [
 impl Monitor {
     pub(crate) fn start(faults: &dyn Faults, rng: &mut ChaosRng) -> Self {
         let ledger = Arc::new(Mutex::new(Ledger::default()));
-        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
         let nodes = faults.nodes().to_vec();
         let token = faults.token().to_string();
         let mut tasks = Vec::new();
@@ -907,19 +907,29 @@ impl Monitor {
                 }
             }));
         }
+        // One workload client per node: an isolated leader holds a request
+        // until it rejoins, which must stall only that node's client.
         let principal = faults.principal().clone();
-        let mut workload_rng = ChaosRng(rng.next());
-        let workload_ledger = ledger.clone();
-        tasks.push(tokio::spawn(async move {
-            while !*stopped.borrow() {
-                let node = nodes[workload_rng.below(nodes.len() as u64) as usize].clone();
-                let agent = workload_rng.pick(&AGENTS);
-                if let Some(mut client) = connect(&node.address, &token).await {
-                    workload_step(&mut client, &principal, &node, agent, &workload_ledger).await;
+        let mut seeds = ChaosRng(rng.next());
+        for node in nodes {
+            let (ledger, token, principal, mut stopped) = (
+                ledger.clone(),
+                token.clone(),
+                principal.clone(),
+                stopped.clone(),
+            );
+            let mut workload_rng = ChaosRng(seeds.next());
+            tasks.push(tokio::spawn(async move {
+                while !*stopped.borrow() {
+                    let agent = workload_rng.pick(&AGENTS);
+                    if let Some(mut client) = connect(&node.address, &token).await {
+                        workload_step(&mut client, &principal, &node, agent, &ledger).await;
+                    }
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(100), stopped.changed()).await;
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(100), stopped.changed()).await;
-            }
-        }));
+            }));
+        }
         Self {
             ledger,
             stop,
