@@ -214,7 +214,7 @@ curl -fs http://127.0.0.1:11434/api/generate -d '{{"model":"{OLLAMA_MODEL}","pro
 mkdir -p /opt/hf
 docker run -d --name vllm --restart unless-stopped --gpus all -p 127.0.0.1:8000:8000 -v /opt/hf:/root/.cache/huggingface \
   {VLLM_IMAGE} --model {VLLM_MODEL} --api-key {shlex.quote(vllm_key)} --gpu-memory-utilization 0.45 \
-  --max-model-len 8192 --enable-auto-tool-choice --tool-call-parser hermes
+  --max-model-len 32768 --enable-auto-tool-choice --tool-call-parser hermes
 apt-get install -y -q debian-keyring debian-archive-keyring apt-transport-https
 curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
 curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list
