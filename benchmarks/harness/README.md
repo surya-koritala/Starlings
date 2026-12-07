@@ -361,9 +361,10 @@ are no live results for them.
   on a disposable rig host run
   `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` first. The
   rig's test drives the task with the scripted server where the sandbox is
-  available and checks the skip elsewhere. So far it has run on macOS and on
-  an Ubuntu host with that restriction on, where the task was skipped both
-  times: the task itself has not been run end to end yet.
+  available and checks the skip elsewhere. On an Ubuntu host with bubblewrap
+  and that restriction off it ran end to end against the scripted server
+  (the first `unittest` run exits 1, the second 0); it has not been run
+  against a live model yet.
 - `browser-search-read` and `browser-consequential-click` need a rig built
   with the Chromium driver and a browser to start:
   `cargo run -p os-benchmark --features browser --bin harness-rig -- run ... --browser-executable /path/to/chromium`.

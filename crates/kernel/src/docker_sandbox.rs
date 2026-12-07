@@ -80,6 +80,7 @@ fn hardened_run_args(
     owner: &str,
     agent_id: AgentId,
     workspace: &Path,
+    working_dir: Option<&Path>,
     image: &str,
     memory_bytes: Option<u64>,
     program: &str,
@@ -133,7 +134,15 @@ fn hardened_run_args(
         "--user".into(),
         "0:0".into(),
         "--workdir".into(),
-        "/workspace".into(),
+        match working_dir {
+            Some(directory) => format!(
+                "/workspace/{}",
+                directory
+                    .to_str()
+                    .ok_or_else(|| "container working directory must be valid UTF-8".to_string())?
+            ),
+            None => "/workspace".into(),
+        },
         "--mount".into(),
         // Bind mounts are read-write by default. Docker's structured
         // `--mount` syntax rejects a standalone `rw` field.
@@ -241,6 +250,7 @@ pub async fn execute_hardened(
     owner: &str,
     agent_id: AgentId,
     workspace: &Path,
+    working_dir: Option<&Path>,
     image: &str,
     memory_bytes: Option<u64>,
     program: &str,
@@ -255,6 +265,7 @@ pub async fn execute_hardened(
         owner,
         agent_id,
         workspace,
+        working_dir,
         image,
         memory_bytes,
         program,
@@ -396,6 +407,22 @@ mod tests {
     }
 
     #[test]
+    fn a_working_directory_is_set_inside_the_workspace_mount() {
+        let args = hardened_run_args(
+            "test-container",
+            uuid::Uuid::new_v4(),
+            Path::new("/private/workspace"),
+            Some(Path::new("src/app")),
+            PINNED,
+            None,
+            "make",
+            &[],
+        )
+        .unwrap();
+        assert!(args.join(" ").contains("--workdir /workspace/src/app"));
+    }
+
+    #[test]
     fn run_contract_is_rootless_hardened_and_has_no_shell() {
         let agent = uuid::Uuid::new_v4();
         let args = hardened_run_args(
@@ -403,6 +430,7 @@ mod tests {
             "test-owner",
             agent,
             Path::new("/private/workspace"),
+            None,
             PINNED,
             Some(64 * 1024 * 1024),
             "/bin/echo",
@@ -461,6 +489,7 @@ mod tests {
                 "test-owner",
                 agent,
                 workspace,
+                None,
                 PINNED,
                 None,
                 program,
@@ -473,6 +502,7 @@ mod tests {
             "test-owner",
             agent,
             workspace,
+            None,
             PINNED,
             None,
             &"x".repeat(MAX_PROCESS_COMMAND_BYTES + 1),
@@ -484,6 +514,7 @@ mod tests {
             "test-owner",
             agent,
             workspace,
+            None,
             PINNED,
             None,
             "tool",
@@ -557,6 +588,7 @@ mod tests {
             OWNER,
             agent,
             &workspace,
+            None,
             &image,
             Some(64 * 1024 * 1024),
             "/bin/sh",
@@ -583,6 +615,7 @@ mod tests {
             OWNER,
             literal_agent,
             &workspace,
+            None,
             &image,
             Some(64 * 1024 * 1024),
             "/bin/echo",
@@ -607,6 +640,7 @@ mod tests {
             OWNER,
             oversized_agent,
             &workspace,
+            None,
             &image,
             Some(64 * 1024 * 1024),
             "/bin/sh",
@@ -632,6 +666,7 @@ mod tests {
                 OWNER,
                 cancelled_agent,
                 &workspace,
+                None,
                 &image,
                 Some(64 * 1024 * 1024),
                 "/bin/sh",

@@ -101,6 +101,9 @@ async fn a_git_status_rule_covers_only_git_status() {
         command(&["sh", "-c", "git status"]),
         json!({"command": "git", "args": ["status"],
                "escalation": {"justification": "x", "wants": [{"network_host": "example.com"}]}}),
+        // Another working directory or a background job needs its own grant.
+        json!({"command": "git", "args": ["status"], "cwd": "vendor"}),
+        json!({"command": "git", "args": ["status"], "background": true}),
     ] {
         assert!(
             needs_approval(&verdict(&kernel, agent, "run_command", &refused).await),

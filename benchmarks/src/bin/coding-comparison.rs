@@ -369,6 +369,7 @@ async fn direct(campaign: &Campaign) -> Result<Value, Error> {
             "coding-comparison",
             j.parent,
             &directory.0,
+            None,
             &campaign.image,
             Some(1024 * 1024 * 1024),
             "cargo",

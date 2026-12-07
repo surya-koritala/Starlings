@@ -81,9 +81,11 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `memory_stat` | Access your agent-owned persistent data using stat | read | none | none | yes | no |
 | `memory_store` | Save an unverified note to memory | write | CAP_FILE_WRITE | none | no | yes |
 | `memory_update` | Correct an unverified memory entry's text or confidence | write | CAP_FILE_WRITE | none | no | no |
+| `process_kill` | Stop one of your background commands, with everything it started | exec | CAP_EXEC | none | no | no |
+| `process_list` | List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output | read | none | none | yes | no |
 | `read_file` | Read a text file | read | none | none | yes | yes |
 | `read_file_bytes` | Read a bounded binary file chunk inside your workspace | read | none | none | yes | no |
-| `run_command` | Run a program in the sandbox | exec | CAP_EXEC | user | no | yes |
+| `run_command` | Run `command` with `args` in the sandbox, without a shell | exec | CAP_EXEC | user | no | yes |
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | yes |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
@@ -322,7 +324,33 @@ after `delegate_task`, the model loads it with `tool_search`.
 
 ## `run_command`
 
-`run_command` runs a program without a shell in the container sandbox.
-`timeout_secs` shortens the 30-second limit; it cannot extend it. A working
-directory option, background processes, and process listing or killing are not
-available: the process backend takes only a program and its arguments.
+`run_command` runs a program without a shell in the native process sandbox
+(bubblewrap, Linux) or the container sandbox. `timeout_secs` shortens the
+30-second limit; it cannot extend it.
+
+- `cwd` starts the program in a workspace subdirectory, given relative to the
+  workspace (`src/app`). It must be an existing directory whose real path is
+  inside the workspace: `..`, absolute paths, files and symbolic links that
+  lead out are refused before anything runs. Both backends support it.
+- `background: true` starts the program and returns at once with
+  `{process_id, background, sandbox}`. Only the native process sandbox runs
+  background commands (the container backend refuses them). A background
+  command gets no network, no escalation and no verification copy; at most
+  4 run at once per agent, each is stopped after 30 minutes, and all of them
+  are stopped when the agent's sandbox is destroyed. The last 64 KiB of each
+  output stream are kept. File checkpoints cover the start of the command,
+  not what it changes later.
+- `process_list { process_id? }` (read-only) lists the agent's background
+  commands: `{processes:[{process_id, command, args, cwd, status, exit_code,
+  started_at, ended_at, stdout, stderr, output_truncated}]}`. `status` is
+  `running`, `exited`, `killed`, `timed_out` or `failed`. A plain listing
+  shows the last 2 KiB of each stream; with `process_id`, all that is kept.
+- `process_kill { process_id }` stops one background command and every
+  process it started (its process group and PID namespace), and returns
+  `{process_id, status}`.
+
+The approval `run_command` needs covers `cwd` and `background` too: an exact
+grant is bound to all its arguments, and a session approval rule never covers
+a call that sets either (it needs its own approval). `process_list` and `process_kill` need
+no approval; a profile that may not launch commands may not use them either.
+They are outside the core set: the model loads them with `tool_search`.

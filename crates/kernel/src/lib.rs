@@ -1132,13 +1132,22 @@ impl ResourceProvider for BuiltinAppProvider {
         ResourceType::Application
     }
     fn supported_operations(&self) -> Vec<String> {
-        vec!["launch".into()]
+        vec![
+            "launch".into(),
+            "process_list".into(),
+            "process_kill".into(),
+        ]
     }
     async fn execute(
         &self,
         operation: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ResourceError> {
+        if matches!(operation, "process_list" | "process_kill") {
+            return Err(ResourceError::OperationFailed(
+                "background commands exist only in the native process sandbox".into(),
+            ));
+        }
         if operation != "launch" {
             return Err(ResourceError::UnsupportedOperation {
                 resource: "Application".into(),
@@ -10179,9 +10188,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_application_provider_exposes_only_launch() {
+    async fn builtin_application_provider_runs_nothing_itself() {
         let provider = BuiltinAppProvider;
-        assert_eq!(provider.supported_operations(), vec!["launch"]);
+        assert_eq!(
+            provider.supported_operations(),
+            vec!["launch", "process_list", "process_kill"]
+        );
+        for operation in ["process_list", "process_kill"] {
+            let error = provider
+                .execute(operation, &serde_json::json!({}))
+                .await
+                .expect_err("background commands live in the process sandbox");
+            assert!(error.to_string().contains("native process sandbox"));
+        }
         let error = provider
             .execute(
                 "launch",

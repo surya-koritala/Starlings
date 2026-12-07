@@ -2084,13 +2084,15 @@ async fn shell_fix_loop_task_runs_in_the_process_sandbox_or_is_skipped() {
     .await;
     let (result, _) = run_task(&task, &options(&model)).await;
     match process_sandbox_available() {
-        Err(_) => {
+        Err(why) => {
+            println!("SKIP shell-fix-failing-test: {why}");
             assert_eq!(result.status, Status::Skipped);
             let reason = result.reason.expect("skip reason");
             assert!(reason.contains("native process sandbox"), "{reason}");
             assert!(unmet_requirement(&task, &options(&model)).is_some());
         }
         Ok(()) => {
+            println!("RAN shell-fix-failing-test in the process sandbox");
             assert_eq!(
                 result.status,
                 Status::Passed,

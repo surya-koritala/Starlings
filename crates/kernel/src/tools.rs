@@ -85,9 +85,10 @@ impl SecurityAction {
             ResourceType::Browser => self == Self::BrowserAutomation,
             ResourceType::Desktop => self == Self::DesktopAutomation,
             ResourceType::ComputerUse => self == Self::ComputerUse,
+            // Read is only `process_list` (see `for_provider_operation`).
             ResourceType::Application => matches!(
                 self,
-                Self::Execute | Self::CredentialAccess | Self::PackageInstall
+                Self::Read | Self::Execute | Self::CredentialAccess | Self::PackageInstall
             ),
             ResourceType::Ipc => self == Self::Ipc,
             ResourceType::Memory => matches!(self, Self::Read | Self::Write),
@@ -133,9 +134,11 @@ impl SecurityAction {
                 ResourceType::Network,
                 "get" | "post" | "put" | "delete" | "browse" | "fetch" | "search",
             ) => Some(Self::Network),
-            (ResourceType::Application, "launch" | "close" | "send_input" | "read_output") => {
-                Some(Self::Execute)
-            }
+            (
+                ResourceType::Application,
+                "launch" | "close" | "send_input" | "read_output" | "process_kill",
+            ) => Some(Self::Execute),
+            (ResourceType::Application, "process_list") => Some(Self::Read),
             (ResourceType::Application, "install" | "uninstall") => Some(Self::PackageInstall),
             (ResourceType::Application, "credential" | "credential_access" | "read_credential") => {
                 Some(Self::CredentialAccess)
@@ -1764,11 +1767,14 @@ impl ToolRegistry {
             && request.operation == "launch"
             && extracted("command")
         {
-            // A call that asks for a sandbox escalation needs its own grant.
-            if parameters
-                .get("escalation")
-                .is_some_and(|value| !value.is_null())
-            {
+            // A call that asks for a sandbox escalation, another working
+            // directory (it changes what relative arguments name) or a
+            // background job needs its own grant.
+            if ["escalation", "cwd", "background"].iter().any(|key| {
+                parameters
+                    .get(key)
+                    .is_some_and(|value| !value.is_null() && value != false)
+            }) {
                 eligible = false;
             }
             let mut argv = Vec::new();
@@ -2476,13 +2482,15 @@ impl ToolRegistry {
 
         self.register(ToolBinding {
             name: "run_command".into(),
-            description: "Run a program in the sandbox. No shell: the program goes in `command`, its arguments in `args`. Returns exit_code, stdout and stderr.".into(),
+            description: "Run `command` with `args` in the sandbox, without a shell. Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_kill).".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Program to execute"},
-                    "args": {"type": "array", "items": {"type": "string"}, "description": "Program arguments"},
-                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Default 30"},
+                    "command": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "cwd": {"type": "string", "description": "workspace subdirectory"},
+                    "background": {"type": "boolean"},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30},
                     "escalation": crate::process_sandbox::escalation_parameter_schema()
                 },
                 "required": ["command"]
@@ -2494,6 +2502,33 @@ impl ToolRegistry {
                 .sandboxed(),
         })
         .expect("built-in run_command security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: "process_list".into(),
+            description: "List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"process_id": {"type": "string"}}
+            }),
+            resource_type: ResourceType::Application,
+            operation: "process_list".into(),
+            security: ToolSecurity::constant(SecurityAction::Read, "process:self").sandboxed(),
+        })
+        .expect("built-in process_list security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: "process_kill".into(),
+            description: "Stop one of your background commands, with everything it started".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"process_id": {"type": "string"}},
+                "required": ["process_id"]
+            }),
+            resource_type: ResourceType::Application,
+            operation: "process_kill".into(),
+            security: ToolSecurity::constant(SecurityAction::Execute, "process:self").sandboxed(),
+        })
+        .expect("built-in process_kill security declaration must be valid");
 
         self.register_command_tool(
             ToolBinding {
