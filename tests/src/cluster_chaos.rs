@@ -340,6 +340,15 @@ fn write_private(path: &Path, contents: &str) {
     }
 }
 
+/// Replace a libfaketime timestamp file atomically. With `FAKETIME_NO_CACHE`
+/// every clock read rereads it, and libfaketime 0.9.10+2024 exits the process
+/// when a read lands between an in-place truncate and write.
+fn write_clock(path: &Path, offset: &str) -> std::io::Result<()> {
+    let staged = path.with_extension("next");
+    std::fs::write(&staged, offset)?;
+    std::fs::rename(staged, path)
+}
+
 impl LocalCluster {
     /// `voters` of `size` nodes vote; the rest start as learners.
     async fn start(size: u64, voters: u64) -> Self {
@@ -596,7 +605,7 @@ impl Faults for LocalCluster {
     async fn heal(&self) {
         *self.rules.lock().unwrap() = LinkRules::default();
         for node in &self.local {
-            let _ = std::fs::write(&node.clock_file, "+0");
+            let _ = write_clock(&node.clock_file, "+0");
         }
     }
 
@@ -604,9 +613,9 @@ impl Faults for LocalCluster {
         if self.faketime.is_none() {
             return false;
         }
-        std::fs::write(
+        write_clock(
             &self.local[node as usize - 1].clock_file,
-            format!("{seconds:+}"),
+            &format!("{seconds:+}"),
         )
         .is_ok()
     }
