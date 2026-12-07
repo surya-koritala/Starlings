@@ -258,13 +258,13 @@ fn raft_ip(raft_id: u64) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 0, 10 + raft_id as u8)
 }
 
-async fn free_port(ip: Ipv4Addr) -> u16 {
-    TcpListener::bind((ip, 0))
-        .await
-        .expect("reserve port")
-        .local_addr()
-        .unwrap()
-        .port()
+/// Reserve a free port; `held` keeps it bound so no later reservation of the
+/// same cluster can be handed the same port.
+async fn free_port(ip: Ipv4Addr, held: &mut Vec<TcpListener>) -> u16 {
+    let listener = TcpListener::bind((ip, 0)).await.expect("reserve port");
+    let port = listener.local_addr().unwrap().port();
+    held.push(listener);
+    port
 }
 
 fn server_binary() -> PathBuf {
@@ -361,6 +361,7 @@ impl LocalCluster {
         let faketime = libfaketime();
         let mut members = Vec::new();
         let mut prepared = Vec::new();
+        let mut reserved = Vec::new();
         for raft_id in 1..=size {
             let ip = raft_ip(raft_id);
             let directory = root.path().join(format!("node-{raft_id}"));
@@ -386,9 +387,12 @@ impl LocalCluster {
                     std::fs::write(directory.join(name), contents).unwrap();
                 }
             }
-            let listen = SocketAddr::new(IpAddr::V4(ip), free_port(ip).await);
-            let proxy = SocketAddr::new(IpAddr::V4(ip), free_port(ip).await);
-            let application = format!("127.0.0.1:{}", free_port(Ipv4Addr::LOCALHOST).await);
+            let listen = SocketAddr::new(IpAddr::V4(ip), free_port(ip, &mut reserved).await);
+            let proxy = SocketAddr::new(IpAddr::V4(ip), free_port(ip, &mut reserved).await);
+            let application = format!(
+                "127.0.0.1:{}",
+                free_port(Ipv4Addr::LOCALHOST, &mut reserved).await
+            );
             members.push(ClusterRaftMemberConfig {
                 node_id: raft_id,
                 application_node_id: identity.node_id.clone(),
@@ -404,6 +408,7 @@ impl LocalCluster {
             });
             prepared.push((directory, listen, proxy, application, identity.node_id));
         }
+        drop(reserved);
         let rules = Arc::new(Mutex::new(LinkRules::default()));
         let mut nodes = Vec::new();
         let mut local = Vec::new();
