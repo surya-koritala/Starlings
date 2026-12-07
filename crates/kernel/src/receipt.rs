@@ -1187,54 +1187,95 @@ pub fn summarize_receipt(receipt: &RunReceipt) -> String {
     out
 }
 
-/// Start of `text` with likely secrets masked: at most
-/// 200 characters, with long mixed letter/digit tokens and the values that
-/// follow credential-like keys replaced by `[REDACTED]`. Best effort — the
-/// default, digest-only receipt is the only mode that carries no content.
+/// Start of `text` with likely secrets masked: at most 200 characters, with
+/// long mixed letter/digit tokens and the values of credential-like keys
+/// (`password=…`, `"api_key": "…"`, `--token …`, `Authorization: Bearer …`)
+/// replaced by `[REDACTED]`. A key's value is masked, not whatever word
+/// happens to follow the key's name. Best effort — the default, digest-only
+/// receipt is the only mode that carries no content.
 pub fn redacted_preview(text: &str) -> String {
-    const MARKERS: [&str; 7] = [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "authorization",
-    ];
+    /// What the previous word makes of the next one.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Before {
+        Other,
+        /// A credential-like key; `flag` when written as `--key`.
+        Key {
+            flag: bool,
+        },
+        /// An authorization scheme (`Bearer`, `Basic`) that follows a key.
+        Scheme,
+    }
     let is_token_char =
         |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '.');
     let mut out = String::new();
-    let mut redact_next = false;
     let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String, redact_next: &mut bool| {
+    let mut separator = String::new();
+    let mut before = Before::Other;
+    let mut flush = |word: &mut String, separator: &mut String, out: &mut String| {
         if word.is_empty() {
             return;
         }
         let lower = word.to_ascii_lowercase();
+        let joined =
+            separator.trim_matches(|c: char| matches!(c, '"' | '\'' | '\\') || c.is_whitespace());
+        let spaced = joined.is_empty() && !separator.is_empty();
+        let value = match before {
+            Before::Key { flag } => joined == "=" || joined == ":" || (flag && spaced),
+            Before::Scheme => spaced,
+            Before::Other => false,
+        };
         let looks_secret = word.len() >= 20
             && word.chars().any(|c| c.is_ascii_digit())
             && word.chars().any(|c| c.is_ascii_alphabetic());
-        if *redact_next || looks_secret {
+        before = if value && matches!(lower.as_str(), "bearer" | "basic") {
+            out.push_str(word);
+            Before::Scheme
+        } else if value || looks_secret {
             out.push_str("[REDACTED]");
-            *redact_next = false;
+            Before::Other
         } else {
             out.push_str(word);
-            *redact_next = MARKERS.iter().any(|marker| lower.contains(marker))
-                || lower == "bearer"
-                || lower == "basic";
-        }
+            if is_credential_key(&lower) {
+                Before::Key {
+                    flag: lower.starts_with('-'),
+                }
+            } else {
+                Before::Other
+            }
+        };
         word.clear();
+        separator.clear();
     };
     for c in text.chars().take(4 * CONTENT_PREVIEW_CHARS) {
         if is_token_char(c) {
             word.push(c);
         } else {
-            flush(&mut word, &mut out, &mut redact_next);
+            flush(&mut word, &mut separator, &mut out);
+            separator.push(c);
             out.push(c);
         }
     }
-    flush(&mut word, &mut out, &mut redact_next);
+    flush(&mut word, &mut separator, &mut out);
     out.chars().take(CONTENT_PREVIEW_CHARS).collect()
+}
+
+/// Whether `word` (lowercase) names a credential: one of its `_`, `-` or
+/// `.` separated parts is a credential word, or it holds `apikey` /
+/// `api_key` / `api-key`. `max_tokens` is not a key, `access_token` is.
+fn is_credential_key(word: &str) -> bool {
+    const PARTS: [&str; 6] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "apikey",
+        "authorization",
+    ];
+    word.split(['_', '-', '.'])
+        .any(|part| PARTS.contains(&part))
+        || ["apikey", "api_key", "api-key"]
+            .iter()
+            .any(|key| word.contains(key))
 }
 
 /// A gate reason safe to record. A MAC denial names the raw path, URL or

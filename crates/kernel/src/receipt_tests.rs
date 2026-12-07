@@ -429,6 +429,34 @@ fn previews_mask_credentials_and_are_bounded() {
 }
 
 #[test]
+fn previews_mask_the_values_of_keys_not_the_words_after_them() {
+    for (text, secret) in [
+        (r#"{"password": "hunter2", "user": "ann"}"#, "hunter2"),
+        (r#"{\"api_key\":\"abc123\"}"#, "abc123"),
+        ("DB_PASSWORD=hunter2 make", "hunter2"),
+        ("login --password hunter2 --user ann", "hunter2"),
+        ("access_token: abc", "abc"),
+        ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+    ] {
+        let preview = redacted_preview(text);
+        assert!(!preview.contains(secret), "{text} -> {preview}");
+        assert!(preview.contains("[REDACTED]"), "{text} -> {preview}");
+    }
+    for text in [
+        r#"{"pattern":"password","path":"."}"#,
+        r#"{"pattern":"password\\s*=","glob":"*.py"}"#,
+        "the password field is required",
+        r#"{"max_tokens": 100}"#,
+        "Authorization header missing",
+    ] {
+        assert_eq!(redacted_preview(text), text);
+    }
+    // The values themselves stay masked when the user names them.
+    assert_eq!(redacted_preview("ann"), "ann");
+    assert!(redacted_preview("user ann password: hunter2").ends_with("password: [REDACTED]"));
+}
+
+#[test]
 fn mac_denial_reason_hashes_the_resource() {
     let scrubbed = scrub_reason("MAC policy denies write on /home/alice/secret.txt (EACCES)");
     assert!(!scrubbed.contains("alice"));
