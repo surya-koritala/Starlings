@@ -726,7 +726,7 @@ uninstall() {
     done
     if [ -f "$manifest" ]; then
         remove_file "$manifest"
-        [ "$dry_run" -eq 1 ] || rmdir -- "$manifest_dir" "$doc_dir" 2>/dev/null || true
+        [ "$dry_run" -eq 1 ] || rmdir -- "$manifest_dir" "$doc_dir" "$prefix/share/doc" 2>/dev/null || true
     fi
     [ "$removed" -gt 0 ] || say "No Starlings binaries found under $bin_dir."
     if [ "$purge" -eq 0 ]; then

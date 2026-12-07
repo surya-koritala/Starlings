@@ -237,7 +237,7 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(docs, ["LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt"])
         self.assertEqual(self.manifest().count("file="), len(BINARIES) + 3)
         self.assertEqual(self.run_installer("--uninstall", base=False).returncode, 0)
-        self.assertFalse((self.prefix / "share/doc/starlings").exists())
+        self.assertFalse((self.prefix / "share/doc").exists())
 
     def test_dry_run_prints_the_plan_and_writes_nothing(self):
         result = self.run_installer("--dry-run")
