@@ -2344,7 +2344,8 @@ impl Syscall {
             | Self::ApprovalRulesList { .. }
             | Self::ThreadCheckpointsList { .. }
             | Self::ThreadDryRunTool { .. }
-            | Self::ThreadSkillsList { .. } => DeliveryContract::ReadOnly,
+            | Self::ThreadSkillsList { .. }
+            | Self::ListProviderModels { .. } => DeliveryContract::ReadOnly,
             Self::RevokeTenant { .. }
             | Self::RevokeUser { .. }
             | Self::RevokeApiKey { .. }
@@ -2437,7 +2438,9 @@ impl Syscall {
             | Self::TurnSteer { .. }
             | Self::ServerRequestAnswer { .. }
             | Self::ThreadRewind { .. }
-            | Self::ThreadUndo { .. } => DeliveryContract::AtMostOnce,
+            | Self::ThreadUndo { .. }
+            // A probe is counted as qualification evidence; a retry would count it twice.
+            | Self::QualificationProbe { .. } => DeliveryContract::AtMostOnce,
         }
     }
 }
