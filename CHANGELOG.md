@@ -10,6 +10,8 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+## [0.4.0-rc.1] - 2026-12-07
+
 - Delivery contracts and a side-effect journal (#316): every wire operation
   declares `read_only`, `idempotent`, `at_most_once` or `at_least_once`
   (`docs/DELIVERY_CONTRACTS.md`, enforced by an exhaustive match and a registry
@@ -1656,8 +1658,6 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   regressions cover positive reads, standalone partial state, and tenant-admin
   denial.
   Relates #126.
-
-## [0.4.0-rc.1] - 2026-07-30
 
 - Finalized the restricted candidate change ledger and made the exact-tag
   verifier reject any release candidate while notes remain under
