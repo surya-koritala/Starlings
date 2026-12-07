@@ -213,14 +213,18 @@ pub(super) fn request(
 /// so each marks a longer prefix.
 fn mark_cache_breakpoints(body: &mut Value) {
     let ephemeral = json!({"type": "ephemeral"});
-    if let Some(tool) = body["tools"]
-        .as_array_mut()
+    // `get_mut`, not indexing: `body["tools"]` on a body without tools
+    // inserts `"tools": null`, which the API rejects with a 400.
+    if let Some(tool) = body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
         .and_then(|tools| tools.last_mut())
     {
         tool["cache_control"] = ephemeral.clone();
     }
-    if let Some(block) = body["system"]
-        .as_array_mut()
+    if let Some(block) = body
+        .get_mut("system")
+        .and_then(Value::as_array_mut)
         .and_then(|blocks| blocks.first_mut())
     {
         if block["text"].as_str().is_some_and(|text| !text.is_empty()) {
