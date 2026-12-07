@@ -10,5 +10,9 @@ IP=$(aws ec2 describe-instances --filters Name=tag:Project,Values=starlings-ci N
 [ -n "$IP" ] && [ "$IP" != None ] || { echo "no running build box: python3 scripts/aws/ci_hosts.py up build" >&2; exit 1; }
 KEY=${STARLINGS_CI_SSH_KEY:-$HOME/.ssh/glyd-lambda}
 SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $KEY"
+# One run per worktree name at a time: a second run would replace the tree and test binaries mid-run.
+LOCK="w/.$NAME.lock"
+until $SSH "ubuntu@$IP" "mkdir -p w && mkdir $LOCK" 2>/dev/null; do sleep 10; done
+trap '$SSH "ubuntu@$IP" "rmdir $LOCK" 2>/dev/null' EXIT
 rsync -rlpDz --checksum --delete --exclude target/ --exclude node_modules/ --rsync-path="mkdir -p w/$NAME && rsync" -e "$SSH" "$W/" "ubuntu@$IP:w/$NAME/"
 $SSH "ubuntu@$IP" "cd w/$NAME && export CARGO_TARGET_DIR=\$HOME/target-$NAME CARGO_TERM_COLOR=never && source \$HOME/.cargo/env && $CMD"
