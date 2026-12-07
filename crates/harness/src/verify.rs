@@ -427,11 +427,22 @@ impl IndependentVerifier {
             ));
         }
         let command = check.command.clone().unwrap_or_default();
-        let arguments = serde_json::json!({"command": command, "args": check.args});
         let line = std::iter::once(command.as_str())
             .chain(check.args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
+        // Nothing runs through a shell, so a whole line written as the
+        // command (`python -m pytest`) names no program: run its words.
+        let (command, args) = if check.args.is_empty()
+            && command.trim().contains(char::is_whitespace)
+            && !command.contains(['"', '\'', '\\', '$', '|', '&', ';', '<', '>', '`'])
+        {
+            let mut words = command.split_whitespace().map(str::to_string);
+            (words.next().unwrap_or_default(), words.collect())
+        } else {
+            (command, check.args.clone())
+        };
+        let arguments = serde_json::json!({"command": command, "args": args});
         // The gate wants an exact, single-use approval of this very call.
         if let Err(error) = request.port.approve_command(verifier, &arguments) {
             return not_run(format!("the command could not be approved: {error}"));

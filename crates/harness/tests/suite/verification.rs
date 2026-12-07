@@ -275,6 +275,38 @@ fn command_isolation() -> kernel::IsolationLevel {
 }
 
 #[tokio::test]
+async fn a_command_written_as_one_line_runs_as_its_words() {
+    let checks = json!([
+        {"id": "c1", "description": "the note is there", "kind": "command_succeeds",
+         "verify": "run it", "command": "test -f notes.txt"},
+    ]);
+    let rig = Rig::with_isolation(
+        command_isolation(),
+        honest(checks, "hello", |_| Reply::Text("?".into())),
+    )
+    .await;
+    let mut config = no_repair();
+    config.verifier.allow_commands = true;
+    let (report, _) = run(&rig, config).await;
+    let check = report
+        .verified
+        .iter()
+        .chain(&report.failed)
+        .chain(&report.not_verified)
+        .find(|check| check.id == "c1")
+        .unwrap()
+        .clone();
+    if cfg!(target_os = "linux") {
+        assert_eq!(check.status, CheckStatus::Passed, "{check:?}");
+        assert!(check
+            .evidence
+            .contains("`test -f notes.txt` exited with code 0"));
+    } else {
+        assert_eq!(check.status, CheckStatus::NotVerified, "{check:?}");
+    }
+}
+
+#[tokio::test]
 async fn false_completion_is_caught_when_the_test_command_fails() {
     let rig = Rig::with_isolation(
         command_isolation(),
