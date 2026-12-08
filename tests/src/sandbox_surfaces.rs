@@ -154,6 +154,9 @@ async fn llm_executor_tool_calls_share_the_fail_closed_sandbox() {
 #[tokio::test]
 async fn wire_sdk_package_custom_and_mcp_calls_share_the_fail_closed_sandbox() {
     let kernel = Arc::new(AgentKernelImpl::new().expect("kernel"));
+    // Default agents under filesystem isolation: every surface must refuse
+    // their commands alike.
+    crate::core_tools::pin_filesystem_sandbox(&kernel);
     let custom_path = std::env::temp_dir().join(format!(
         "starlings-sandbox-surfaces-{}.toml",
         uuid::Uuid::new_v4()
