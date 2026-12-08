@@ -10,6 +10,27 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- One-line installers and a preview channel: `curl -fsSL .../scripts/install.sh | sh`
+  (Linux, macOS; POSIX `sh`) and `irm .../scripts/install.ps1 | iex` (Windows)
+  pick the archive for the platform from the newest release on the `stable` or
+  `preview` channel, refuse a SHA-256 mismatch, verify the Sigstore signature
+  and GitHub provenance when `cosign`/`gh` are present, install into a user
+  directory and put it on PATH (`docs/INSTALL.md`). The installer now accepts
+  archives that carry the license files, supports macOS, Rosetta, `--dry-run`,
+  and names the repository `surya-koritala/Starlings`.
+- `starlings update [--check] [--channel] [--version]` and
+  `starlings uninstall [--purge]` run the installer built into the binary
+  against its own installation; updates only move forward unless a version is
+  named.
+- Release workflow: `vX.Y.Z-preview.N` tags publish the stable gates' CLI,
+  container and supply-chain assets as a labelled GitHub prerelease without
+  desktop installers; any other tag shape fails. Every release attaches the
+  signed installers, and the release's own installer must install the final
+  archive on all five platforms before publication (`RELEASING.md`).
+- `flake.nix` builds the five programs from source with the pinned toolchain.
+- `starlings --version` and `starlings update|uninstall` answer before the async
+  runtime starts.
+
 ## [0.4.0-rc.1] - 2026-12-07
 
 - Delivery contracts and a side-effect journal (#316): every wire operation

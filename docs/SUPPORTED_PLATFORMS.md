@@ -12,7 +12,11 @@ Releases `v0.1.0` to `v0.3.0` carry **no binary assets**.
 `RELEASE-EVIDENCE.md` stating what was and was not proven at the time.
 Every stable `vX.Y.Z` tag cut after 2026-12-06 publishes the rows below through
 `release.yml`, together with `SHA256SUMS`, a `.sigstore.json` bundle per asset,
-GitHub build provenance, the SBOMs, and `RELEASE-EVIDENCE.md`. The restricted
+GitHub build provenance, the SBOMs, `RELEASE-EVIDENCE.md` and the installers
+`install.sh` and `install.ps1`. A preview tag `vX.Y.Z-preview.N` publishes the same
+rows through the same gates as a GitHub prerelease labelled preview, without
+desktop installers ([RELEASING.md](../RELEASING.md#preview-builds)). The installers
+and channels are described in [INSTALL.md](INSTALL.md). The restricted
 `v0.4.0-rc.1` Linux profile is separate: see [the Linux CLI RC guide](LINUX_CLI_RC.md).
 
 "Published" means built natively, byte-for-byte reproducible (CLI), tested in
