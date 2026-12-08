@@ -62,11 +62,11 @@ impl<'a> Prompter<'a> {
         }
     }
 
-    fn say(&mut self, text: impl std::fmt::Display) {
+    pub fn say(&mut self, text: impl std::fmt::Display) {
         let _ = writeln!(self.out, "{text}");
     }
 
-    fn line(&mut self, question: &str) -> Result<String, String> {
+    pub fn line(&mut self, question: &str) -> Result<String, String> {
         let _ = write!(self.out, "{question}");
         let _ = self.out.flush();
         let mut line = String::new();
@@ -86,7 +86,7 @@ impl<'a> Prompter<'a> {
         Ok(line.trim().to_string())
     }
 
-    fn ask(&mut self, question: &str, default: &str) -> Result<String, String> {
+    pub fn ask(&mut self, question: &str, default: &str) -> Result<String, String> {
         let prompt = if default.is_empty() {
             format!("{question}: ")
         } else {
@@ -100,7 +100,7 @@ impl<'a> Prompter<'a> {
         })
     }
 
-    fn confirm(&mut self, question: &str, default: bool) -> Result<bool, String> {
+    pub fn confirm(&mut self, question: &str, default: bool) -> Result<bool, String> {
         let hint = if default { "[Y/n]" } else { "[y/N]" };
         loop {
             match self
@@ -127,7 +127,7 @@ impl<'a> Prompter<'a> {
         }
     }
 
-    fn secret(&mut self, question: &str) -> Result<String, String> {
+    pub fn secret(&mut self, question: &str) -> Result<String, String> {
         if !self.terminal {
             return self.line(&format!("{question}: "));
         }

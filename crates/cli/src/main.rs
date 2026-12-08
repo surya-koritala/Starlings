@@ -71,6 +71,12 @@ USAGE:
   starlings import <claude-code|codex|openclaw|cursor> [--dry-run]
                                      Bring over another agent's skills, memory, instruction
                                      files and MCP servers, untrusted until you enable them
+  starlings gateway [setup|pair|status]  Talk to the agent from Telegram, Discord, Slack or
+                                     email (starlings gateway --help, docs/GATEWAY.md)
+  starlings jobs add|list|remove|pause|resume|run-now
+                                     Scheduled prompts, run by the gateway (starlings jobs --help)
+  starlings profile list|create|use|delete
+                                     Separate configurations, data and keys
 
 OPTIONS:
   -c <COMMAND>                   Run one command and exit
@@ -89,6 +95,7 @@ OPTIONS:
                                  reasoning_effort, else the provider's own)
   --no-project-instructions      Do not add AGENTS.md / CLAUDE.md files to the prompt
   --plain                        Use the line REPL instead of the full-screen chat
+  --profile <NAME>               Use profile NAME (also STARLINGS_PROFILE)
   -h, --help                     Print this help and exit
   -V, --version                  Print the exact build version and exit
 
@@ -163,7 +170,13 @@ fn main() {
     // Answered before the async runtime, its worker threads and the TLS
     // provider exist: neither command needs them, and `--version` is the
     // installer's and scripts' cold-start probe.
-    let argv: Vec<String> = std::env::args().collect();
+    let mut argv: Vec<String> = std::env::args().collect();
+    // `--profile NAME` selects the configuration, data and keys of every
+    // command below, so it is taken first.
+    if let Err(error) = starlings_cli::profile_cmd::select(&mut argv) {
+        eprintln!("starlings: {error}");
+        std::process::exit(2);
+    }
     if argv.len() == 2 && matches!(argv[1].as_str(), "--version" | "-V") {
         println!("starlings {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -207,6 +220,12 @@ async fn run(argv: Vec<String>) {
         Some("import") => std::process::exit(starlings_cli::import_cmd::run(&argv[2..]).await),
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
+        Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
+        Some("jobs") => std::process::exit(starlings_cli::gateway_cmd::run_jobs(&argv[2..]).await),
+        Some("gateway") => {
+            logging::init_logging_to_stderr();
+            std::process::exit(starlings_cli::gateway_cmd::run_gateway(&argv[2..]).await)
+        }
         _ => {}
     }
     // `flock` takes its own options and boots its own kernel.
@@ -399,7 +418,7 @@ async fn run(argv: Vec<String>) {
     }
 
     // Parse args
-    let args: Vec<String> = std::env::args().collect();
+    let args = argv.clone();
     let conversation_id = args
         .iter()
         .position(|a| a == "--conversation")

@@ -16,6 +16,7 @@ fn surfaces() -> Vec<SurfaceCapabilities> {
         tauri_app::surface_capabilities(),
         starlings_sdk::parity::surface_capabilities(),
         starlings_cli::acp_surface_capabilities(),
+        gateway::surface_capabilities(),
     ]
 }
 
@@ -40,7 +41,8 @@ fn every_surface_declares_every_feature_and_explains_what_it_lacks() {
             "TUI",
             "desktop",
             "server / SDK",
-            "ACP"
+            "ACP",
+            "gateway"
         ]
     );
     let problems: Vec<String> = surfaces
