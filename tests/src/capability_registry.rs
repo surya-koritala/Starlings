@@ -620,11 +620,13 @@ fn peripheral_access_stays_unavailable_and_requires_a_revocable_local_grant() {
         );
     }
 
-    // The one surface that grants: the interactive CLI, on a terminal.
+    // The one surface that grants: the interactive CLI (chat and REPL share
+    // its commands), on a terminal.
     let surface = read_workspace_file("crates/cli/src/peripheral.rs");
-    let repl = read_workspace_file("crates/cli/src/main.rs");
+    let commands = read_workspace_file("crates/cli/src/commands.rs");
     assert!(surface.contains("needs a local terminal"));
-    assert!(repl.contains("starlings_cli::peripheral::run(kernel, cmd, atty_is_terminal())"));
+    assert!(commands.contains("crate::peripheral::run(&self.kernel, line, on_terminal())"));
+    assert!(commands.contains("unsafe { libc::isatty(0) != 0 }"));
     assert!(read_workspace_file("crates/kernel/src/execution.rs")
         .contains("needs_local_operator_grant"));
     // No remote, SDK, starlingsctl, TUI, MCP or package surface reaches it.
@@ -1545,7 +1547,7 @@ fn tui_stream_controls_stay_bounded_exact_and_on_the_public_wire_boundary() {
         "message_client.cancel_request",
         "event_updates.try_send(update)",
         "updates.send(terminal).await",
-        "Duration::from_millis(50)",
+        "Duration::from_millis(16)",
     ] {
         assert!(
             binary.contains(contract),

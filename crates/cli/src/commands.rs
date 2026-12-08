@@ -424,9 +424,9 @@ impl Chat {
                     format!("{state}\nUse: /desktop stop | /desktop resume")
                 }
             }),
-            "/peripheral" => {
-                Outcome::text(crate::peripheral::run(&self.kernel, line, true).unwrap_or_default())
-            }
+            "/peripheral" => Outcome::text(
+                crate::peripheral::run(&self.kernel, line, on_terminal()).unwrap_or_default(),
+            ),
             _ => Outcome::text(format!("Unknown command {name}. /help lists them.")),
         })
     }
@@ -780,6 +780,13 @@ impl Chat {
             Err(error) => Outcome::text(format!("Memory unavailable: {error}")),
         }
     }
+}
+
+/// Whether standard input is a terminal: only a person at one may grant a
+/// peripheral (`/peripheral approve`).
+fn on_terminal() -> bool {
+    // SAFETY: isatty only reads the descriptor's state.
+    unsafe { libc::isatty(0) != 0 }
 }
 
 fn skill_line(skill: &kernel::conversation::ThreadSkill) -> String {
