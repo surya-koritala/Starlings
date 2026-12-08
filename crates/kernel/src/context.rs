@@ -29,7 +29,9 @@ mod fact_bytes;
 pub(crate) mod fact_index;
 #[path = "context/memory_store.rs"]
 pub mod memory_store;
+pub mod review;
 mod run_receipts;
+mod session_search;
 pub use approval_rules::ApprovalRuleRecord;
 #[path = "context/shared_spills.rs"]
 mod shared_spills;
@@ -46,8 +48,9 @@ pub use consolidation::{
 pub use memory_store::{
     render_memory_block, MemoryActor, MemoryConfig, MemoryHistoryEntry, MemoryHit, MemoryKind,
     MemoryListFilter, MemoryQuery, MemoryRevision, MemoryScope, MemorySource, MemoryStatus,
-    MemoryTrust, MemoryTurnContext, NewMemory, MEMORY_PROJECT_KV_KEY,
+    MemoryTrust, MemoryTurnContext, NewMemory, MEMORY_PROJECT_KV_KEY, MEMORY_SNAPSHOT_HEADER,
 };
+pub use session_search::{ConversationHit, MAX_SESSION_HITS, MAX_SESSION_READ_BYTES};
 
 /// A message in the agent's conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -187,6 +190,21 @@ pub struct UsageRecord {
     /// durable accounting source of truth; `estimated_cost_usd` is retained for
     /// operator display and backwards compatibility only.
     pub cost_micros: u64,
+}
+
+/// An agent's recorded usage for one provider model, summed over every turn
+/// in `usage_log` (see [`SqliteContextManager::agent_usage_by_model`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsageTotal {
+    pub provider: String,
+    pub model: String,
+    pub turns: u64,
+    pub tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    /// Cost from the configured pricing (zero when none is configured).
+    pub cost_usd: f64,
 }
 
 /// Restart-safe cumulative budget state reconstructed from durable usage rows.
@@ -4646,8 +4664,11 @@ impl SqliteContextManager {
         crash_multi_table_mutation_after_step_for_test("conversation.conversations");
         let tail_messages: Vec<crate::connector::StandardMessage> = serde_json::from_str(&tail)
             .map_err(|error| ContextError::PersistenceFailed(error.to_string()))?;
+        // The searchable text is what was said: the system prompt and the
+        // blocks the kernel adds (memory, skill index) are left out.
         let text_content: String = tail_messages
             .iter()
+            .filter(|m| m.role != "system")
             .map(|m| m.content.as_str())
             .collect::<Vec<_>>()
             .join(" ");
@@ -4823,6 +4844,35 @@ impl SqliteContextManager {
             "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(estimated_cost_usd), 0.0) FROM usage_log",
             [], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, f64>(1)?)),
         ).unwrap_or((0, 0.0))
+    }
+
+    /// The agent's recorded usage per provider model, largest first.
+    pub fn agent_usage_by_model(&self, agent_id: AgentId) -> Vec<ModelUsageTotal> {
+        let conn = self.locked_conn();
+        let Ok(mut statement) = conn.prepare(
+            "SELECT COALESCE(provider, ''), COALESCE(model, ''), COUNT(*), \
+             COALESCE(SUM(tokens_used), 0), COALESCE(SUM(input_tokens), 0), \
+             COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_tokens), 0), \
+             COALESCE(SUM(estimated_cost_usd), 0.0) \
+             FROM usage_log WHERE agent_id = ?1 GROUP BY 1, 2 ORDER BY 4 DESC",
+        ) else {
+            return Vec::new();
+        };
+        statement
+            .query_map([agent_id.to_string()], |row| {
+                Ok(ModelUsageTotal {
+                    provider: row.get(0)?,
+                    model: row.get(1)?,
+                    turns: row.get::<_, i64>(2)?.max(0) as u64,
+                    tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                    input_tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                    output_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+                    cached_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+                    cost_usd: row.get(7)?,
+                })
+            })
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
     }
 
     pub fn latest_usage(&self, agent_id: AgentId) -> Option<UsageRecord> {

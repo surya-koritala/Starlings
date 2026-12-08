@@ -341,7 +341,8 @@ fn seal_tail(
         params![&manifest,node_hash(&metadata,tenant,&parent,&digest,&manifest)?,metadata.id.to_string()]).map_err(sql_error)?;
     conn.execute(
         "INSERT INTO execution_snapshot_fts(snapshot_id,content)
-         SELECT id,COALESCE((SELECT group_concat(json_extract(value,'$.content'),' ') FROM json_each(payload_json)),'')
+         SELECT id,COALESCE((SELECT group_concat(json_extract(value,'$.content'),' ') FROM json_each(payload_json)
+                             WHERE json_extract(value,'$.role') <> 'system'),'')
          FROM execution_context_snapshots WHERE id = ?1",[metadata.id.to_string()]
     ).map_err(sql_error)?;
     crash_multi_table_mutation_after_step_for_test("fork.snapshot");

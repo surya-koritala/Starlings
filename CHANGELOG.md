@@ -10,6 +10,63 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- One-line installers and a preview channel: `curl -fsSL .../scripts/install.sh | sh`
+  (Linux, macOS; POSIX `sh`) and `irm .../scripts/install.ps1 | iex` (Windows)
+  pick the archive for the platform from the newest release on the `stable` or
+  `preview` channel, refuse a SHA-256 mismatch, verify the Sigstore signature
+  and GitHub provenance when `cosign`/`gh` are present, install into a user
+  directory and put it on PATH (`docs/INSTALL.md`). The installer now accepts
+  archives that carry the license files, supports macOS, Rosetta, `--dry-run`,
+  and names the repository `surya-koritala/Starlings`.
+- `starlings update [--check] [--channel] [--version]` and
+  `starlings uninstall [--purge]` run the installer built into the binary
+  against its own installation; updates only move forward unless a version is
+  named.
+- Release workflow: `vX.Y.Z-preview.N` tags publish the stable gates' CLI,
+  container and supply-chain assets as a labelled GitHub prerelease without
+  desktop installers; any other tag shape fails. Every release attaches the
+  signed installers, and the release's own installer must install the final
+  archive on all five platforms before publication (`RELEASING.md`).
+- `flake.nix` builds the five programs from source with the pinned toolchain.
+- `starlings --version` and `starlings update|uninstall` answer before the async
+  runtime starts.
+- MCP client parity (`docs/MCP.md`): stdio MCP servers run on macOS (a
+  Seatbelt profile policed by `starlings-sandbox-supervisor`) and Windows (an
+  AppContainer of their own and a job), as on Linux, with network only
+  through the per-server egress proxy (refused on Windows). `starlings mcp
+  add|add-json|import|list|get|test|remove|enable|disable|login|logout|
+  resources|read|prompts|prompt` manages servers, keeps the rest of the
+  configuration file, starts a new server once and prints its tools and
+  timings, and imports the `mcpServers` JSON block after showing what each
+  server may reach. HTTP servers sign in with OAuth (authorization code with
+  PKCE, RFC 9728/8414 discovery, dynamic client registration, refresh before
+  expiry and on 401), every sign-in request under the server's egress
+  policy. Credentials (OAuth tokens, environment values, bearer tokens) live
+  in the macOS Keychain or Windows Credential Manager, or owner-only files,
+  never in the configuration. Servers that offer resources or prompts get
+  `list_resources`, `read_resource`, `list_prompts` and `get_prompt` tools
+  (with the server's approval unless its hints are trusted). Tool lists are
+  cached: with `[mcp] lazy` (default) a server registers from its cache and
+  starts at its first call; servers start concurrently. Errors name the step
+  and include the server's last output; `/mcp` shows server state.
+- Memory fills itself: every `memory.review_interval_turns` (10) user turns of
+  a conversation, a background review stores what is worth keeping as
+  unverified entries with provenance, in the user's profile (global scope) or
+  the project's memory (the session's git repository). A conversation starts
+  with one memory snapshot and one skill index that later turns never rewrite,
+  so the prompt prefix stays stable for prompt caching. `/memory list|show|
+  forget|pin` in the terminal (`docs/MEMORY.md`).
+- `session_search`: a read-only tool over the user's earlier conversations,
+  offered once there is one.
+- Self-written skills: after tool-heavy turns the review may write a skill
+  (enabled on probation, restricted to the tools the run used) or patch one it
+  wrote from a failing run. Writing rules are enforced; unused self-written
+  skills go stale (14 days) and are archived (30 days). A starter library of 20
+  skills ships with Starlings, and `starlings skill install` takes git URLs and
+  skill collections (`docs/SKILLS.md`).
+- `starlings import claude-code|codex|openclaw|cursor` brings another agent's
+  skills, memory, instruction files and MCP servers over, untrusted and switched
+  off until enabled (`docs/IMPORT.md`).
 - First run, setup and doctor. `starlings setup` chooses a provider (keys in
   the environment and Ollama, LM Studio, vLLM and llama.cpp servers on this
   machine are offered first), takes its key, lists the provider's models,

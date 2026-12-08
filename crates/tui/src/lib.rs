@@ -14,6 +14,7 @@ use starlings_sdk::{
 use tokio::sync::Mutex;
 
 pub mod app;
+pub mod chat;
 pub mod conversation;
 
 /// The TUI's typed connection to the public syscall service.

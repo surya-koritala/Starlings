@@ -24,6 +24,7 @@ use tokio::sync::Notify;
 
 use crate::orchestrate::{parse_approval, ApprovalInput, EXIT_APPROVAL_NEEDED};
 use crate::questions::{render_question, resolve_answer};
+use starlings_tui::chat::sanitize_lines;
 
 /// What the user is told when input ends at a question.
 pub const NO_ANSWER: &str = "(the user gave no answer)";
@@ -132,6 +133,9 @@ pub struct Terminal<'a> {
     /// `--output json`: every item of the turn is written here as one
     /// [`HEADLESS_SCHEMA`] line (see [`item_event`]).
     pub events: Option<&'a mut dyn Write>,
+    /// Where the agent's text goes as it streams (the line REPL); `None`
+    /// leaves it to the caller, from the turn's outcome.
+    pub stream_text: Option<&'a mut dyn Write>,
 }
 
 /// The `schema` field of every line `--output json` writes. A consumer
@@ -225,6 +229,8 @@ pub struct TurnReport {
     pub error: Option<String>,
     /// Input ended at a plan approval: the plan stays unapproved.
     pub undecided: bool,
+    /// The answer was already written as it streamed.
+    pub streamed: bool,
 }
 
 impl TurnReport {
@@ -520,7 +526,9 @@ pub async fn run_compact(hub: &ConversationHub, thread: AgentId, focus: Option<S
 /// One line of progress for an item, or `None` for items shown elsewhere
 /// (message text, reports, requests) or not at all.
 pub fn render_item(item: &TurnItem) -> Option<String> {
-    Some(match item {
+    // Tool names, arguments and errors come from the model and tools: made
+    // inert before they reach the terminal.
+    let line = match item {
         TurnItem::ToolCallStarted { name, .. } => format!("  🔧 {name}"),
         TurnItem::ToolCallCompleted {
             name,
@@ -602,7 +610,8 @@ pub fn render_item(item: &TurnItem) -> Option<String> {
         ),
         TurnItem::Error { message, .. } => format!("  ✗ {message}"),
         _ => return None,
-    })
+    };
+    Some(sanitize_lines(&line).into_owned())
 }
 
 /// The answer to one server request, read from the terminal. `None` means
@@ -621,7 +630,7 @@ fn answer_request(
                 choices: choices.clone(),
                 ..UserQuestion::default()
             };
-            let _ = write!(out, "\n{}", render_question(&question));
+            let _ = write!(out, "\n{}", sanitize_lines(&render_question(&question)));
             loop {
                 let Some(line) = read_line("› ") else {
                     return Some(ServerRequestAnswer::Answer {
@@ -646,14 +655,14 @@ fn answer_request(
             let _ = write!(
                 out,
                 "\n{}",
-                render_tool_approval(
+                sanitize_lines(&render_tool_approval(
                     origin.as_ref().map(|origin| origin.label()).as_deref(),
                     tool,
                     arguments_summary,
                     action.as_deref(),
                     policy,
                     offer,
-                )
+                ))
             );
             loop {
                 // End of input never approves anything.
@@ -722,7 +731,7 @@ fn answer_request(
             let _ = write!(
                 out,
                 "{}",
-                render_plan_approval(report, *plan_version, prompt)
+                sanitize_lines(&render_plan_approval(report, *plan_version, prompt))
             );
             loop {
                 let Some(line) = read_line("approve/changes/reject › ") else {
@@ -766,6 +775,8 @@ pub async fn run_turn(
     let mut report: Option<Report> = None;
     let mut error = None;
     let mut undecided = false;
+    let mut streamed = false;
+    let mut mid_line = false;
     loop {
         let event = tokio::select! {
             event = turn.next() => event,
@@ -793,6 +804,23 @@ pub async fn run_turn(
         }
         match event {
             LocalEvent::Item(item) => {
+                if let Some(text) = terminal.stream_text.as_mut() {
+                    if let TurnItem::AgentMessageDelta { delta } = &item {
+                        streamed = true;
+                        mid_line = !delta.ends_with('\n');
+                        let _ = write!(text, "{}", sanitize_lines(delta));
+                        let _ = text.flush();
+                    }
+                    if mid_line
+                        && matches!(
+                            item,
+                            TurnItem::ToolCallStarted { .. } | TurnItem::TurnCompleted { .. }
+                        )
+                    {
+                        mid_line = false;
+                        let _ = writeln!(text);
+                    }
+                }
                 if let Some(line) = render_item(&item) {
                     let _ = writeln!(terminal.progress, "\x1b[90m{line}\x1b[0m");
                 }
@@ -828,10 +856,12 @@ pub async fn run_turn(
                                 // A refused session rule leaves the request
                                 // waiting: ask again.
                                 Err(refused) if session_rule => {
+                                    let refused = sanitize_lines(&refused.to_string()).into_owned();
                                     let _ = writeln!(terminal.progress, "  ✗ {refused}");
                                     continue;
                                 }
                                 Err(refused) => {
+                                    let refused = sanitize_lines(&refused.to_string()).into_owned();
                                     let _ = writeln!(terminal.progress, "  ✗ {refused}");
                                 }
                             }
@@ -858,6 +888,7 @@ pub async fn run_turn(
         report,
         error,
         undecided,
+        streamed,
     })
 }
 
@@ -1093,6 +1124,25 @@ mod tests {
     }
 
     #[test]
+    fn progress_lines_are_inert() {
+        let failed = TurnItem::ToolCallCompleted {
+            call_id: "c".into(),
+            name: "run_command\x1b[2J".into(),
+            decision: "allowed".into(),
+            reason: None,
+            duration_ms: 1,
+            result_preview: String::new(),
+            arguments_digest: String::new(),
+            result_digest: String::new(),
+            error: Some("\x1b]0;owned\x07".into()),
+        };
+        assert_eq!(
+            render_item(&failed).unwrap(),
+            "  ✗ run_command␛[2J failed: ␛]0;owned␇"
+        );
+    }
+
+    #[test]
     fn progress_lines_show_the_verifier_and_waiting() {
         assert_eq!(
             render_item(&TurnItem::VerifierStarted {
@@ -1142,6 +1192,7 @@ mod tests {
             report: None,
             error: None,
             undecided: false,
+            streamed: false,
         };
         assert_eq!(report(StopReason::Completed, None).exit_code(), 0);
         assert_eq!(

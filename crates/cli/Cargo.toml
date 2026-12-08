@@ -36,6 +36,7 @@ desktop = ["dep:resources", "resources/desktop"]
 [dependencies]
 kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }
 starlings-sdk = { path = "../sdk", version = "=0.4.0-rc.1" }
+starlings-tui = { path = "../tui", version = "=0.4.0-rc.1" }
 harness = { package = "starlings-harness", path = "../harness", version = "=0.4.0-rc.1" }
 harness-server = { package = "starlings-harness-server", path = "../harness-server", version = "=0.4.0-rc.1" }
 adapters = { package = "starlings-adapters", path = "../adapters", version = "=0.4.0-rc.1" }
@@ -52,15 +53,17 @@ tracing-subscriber = { workspace = true }
 rustls = { workspace = true }
 ring = { workspace = true }
 uuid = { workspace = true }
-# Provider keys entered in `starlings setup`: macOS Keychain, Windows
-# Credential Manager, Linux Secret Service (the store the desktop app uses).
-keyring = { version = "=4.1.5" }
-# Edits the provider lines of an existing configuration, keeping the rest.
-toml_edit = "0.25"
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+zeroize = { workspace = true }
+# Provider keys from `starlings setup` and MCP sign-ins: macOS Keychain,
+# Windows Credential Manager, Linux Secret Service.
+keyring = { workspace = true }
 
 [dev-dependencies]
 tokio-util = { workspace = true }
-tempfile = { workspace = true }
 tokio-rustls = { workspace = true }
 wiremock = { workspace = true }
 rcgen = { workspace = true }

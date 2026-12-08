@@ -12,6 +12,11 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+  # Smaller archives: thin LTO and no symbol tables cut the x86_64 Linux archive by
+  # 11.5% (docs/INSTALL.md#size-and-speed); panic=abort is not used, because the
+  # kernel isolates resource-provider panics with catch_unwind.
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_STRIP: symbols
   ARTIFACT_VERSION: ${{ github.ref_name }}
 
 jobs:

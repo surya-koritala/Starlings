@@ -287,6 +287,10 @@ async fn main() {
     starlings_cli::credentials::hydrate(&mut config);
     register_providers(&kernel, &config);
     starlings_cli::providers::register_auxiliary_model(&kernel, &config);
+    // The starter skill library, and curation of self-written skills.
+    if let Err(error) = kernel.maintain_skills() {
+        tracing::warn!(%error, "skills were not maintained");
+    }
     // Project guidance from the agents' default workspace (its repository
     // root down to it), unless `[project_instructions] enabled = false`.
     let workspace = kernel.sandbox_manager.default_agent_config().workspace_dir;
@@ -311,11 +315,15 @@ async fn main() {
     let _runtime = kernel.start_runtime();
     // MCP servers from `[mcp]`: stdio servers start only in the process
     // sandbox. One that cannot start is reported and its tools are absent.
+    kernel
+        .mcp()
+        .set_secret_store(starlings_cli::mcp::secret_store(&config.data_dir));
     for status in kernel.connect_mcp_servers().await {
         if let Some(error) = &status.last_error {
             eprintln!(
-                "starlings-server: MCP server '{}' unavailable: {error}",
-                status.name
+                "starlings-server: MCP server '{}' unavailable: {}",
+                status.name,
+                kernel::mcp::printable(error)
             );
         }
     }

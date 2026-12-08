@@ -2405,6 +2405,75 @@ impl crate::AgentKernelImpl {
         Ok(report)
     }
 
+    /// Take back the latest exchange of `conversation`: the conversation is
+    /// forked to just before its last user message (and the context blocks
+    /// added for that turn), and that message is returned so it can be asked
+    /// again (`/retry`). Files are not touched; refused while a turn runs.
+    pub async fn rewind_last_exchange(
+        &self,
+        agent: AgentId,
+        conversation: &str,
+    ) -> Result<(ConversationRewind, String), CheckpointError> {
+        let executor = self
+            .executors
+            .get(&agent)
+            .map(|entry| Arc::clone(entry.value()));
+        let mut idle = match &executor {
+            Some(executor) => Some(
+                executor
+                    .try_lock()
+                    .map_err(|_| CheckpointError::AgentBusy)?,
+            ),
+            None => None,
+        };
+        let conversation_error =
+            |error: crate::ContextError| CheckpointError::Conversation(error.to_string());
+        let owner = self
+            .context_manager
+            .list_conversations()
+            .into_iter()
+            .find(|(id, _, _)| id == conversation)
+            .map(|(_, owner, _)| owner);
+        if owner.as_deref() != Some(agent.to_string().as_str()) {
+            return Err(CheckpointError::NotFound);
+        }
+        let messages = self
+            .context_manager
+            .load_conversation(conversation)
+            .map_err(conversation_error)?;
+        let mut keep = messages
+            .iter()
+            .rposition(|message| message.role == "user")
+            .ok_or(CheckpointError::NotFound)?;
+        let input = messages[keep].content.clone();
+        while keep > 1 && messages[keep - 1].role == "system" {
+            keep -= 1;
+        }
+        let forked = uuid::Uuid::new_v4().to_string();
+        let kept = messages[..keep].to_vec();
+        self.context_manager
+            .save_conversation(&forked, agent, &kept)
+            .map_err(conversation_error)?;
+        if let Some(executor) = idle.as_deref_mut() {
+            executor.restore_history(forked.clone(), kept);
+        }
+        self.audit_rewind(
+            agent,
+            format!(
+                "took back the latest exchange of conversation {conversation}: forked as {forked} with {keep} messages"
+            ),
+            Vec::new(),
+        );
+        Ok((
+            ConversationRewind {
+                original: conversation.to_string(),
+                forked,
+                messages_kept: keep,
+            },
+            input,
+        ))
+    }
+
     /// Undo the agent's most recent checkpointed step (in `conversation`,
     /// when one is given). Undoing a rewind redoes what it undid.
     pub async fn undo_last_step(

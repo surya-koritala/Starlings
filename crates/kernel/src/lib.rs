@@ -1308,6 +1308,8 @@ pub struct AgentKernelImpl {
     prompt_cache: std::sync::atomic::AtomicBool,
     /// Provider serving the smaller auxiliary model, when one is set.
     auxiliary_provider: std::sync::RwLock<Option<ProviderId>>,
+    /// Background memory and skill reviews (`crate::context::review`).
+    pub(crate) review: crate::context::review::ReviewDaemon,
     /// Process-wide prompt-cache token counters for the metrics endpoint.
     prompt_cache_counters: PromptCacheCounters,
     /// CFS-ordered turn admission: bounds concurrent turns to
@@ -2118,6 +2120,7 @@ impl AgentKernelImpl {
             agent_reasoning_effort: DashMap::new(),
             prompt_cache: std::sync::atomic::AtomicBool::new(true),
             auxiliary_provider: std::sync::RwLock::new(None),
+            review: Default::default(),
             prompt_cache_counters: PromptCacheCounters::default(),
             turn_admission: Arc::new(if budgets.max_waiting_turns == 0 {
                 TurnAdmission::new(budgets.max_concurrent as usize)
@@ -5900,10 +5903,20 @@ impl AgentKernelImpl {
             .try_lock()
             .map_err(|_| KernelError::Policy("a turn is running; compact after it ends".into()))?;
         drop(lifecycle_guard);
-        // A tap or stream left from an earlier turn must not see this call.
+        // A tap or stream left from an earlier turn must not see this call,
+        // and an interrupt that ended that turn must not cancel it.
         executor.set_turn_observer(None);
         executor.clear_event_channel();
+        executor.renew_cancel_token();
         executor.compact_now(focus).await
+    }
+
+    /// How full `agent_id`'s context is, from its executor: `None` before
+    /// its first turn of this process and while a turn holds the executor.
+    pub fn context_usage(&self, agent_id: AgentId) -> Option<crate::execution::ContextUsage> {
+        let executor = self.executors.get(&agent_id)?.value().clone();
+        let executor = executor.try_lock().ok()?;
+        Some(executor.context_usage())
     }
 
     /// Content-free durable and live context-pressure usage for one agent.
@@ -6790,16 +6803,26 @@ impl AgentKernelImpl {
             .agent_manager
             .get_agent_config(agent)
             .ok_or(AgentError::NotFound(agent))?;
-        // A turn holds its executor's lock for as long as it runs.
-        if self
+        // The new provider must take the agent's tools, as the next turn's
+        // executor would require.
+        let tools = self
+            .tool_registry
+            .definitions_for_agent(&self.syscall_gate, agent);
+        self.connector
+            .validate_primary_tool_policy(provider, &tools)
+            .map_err(KernelError::Connector)?;
+        // A turn holds its executor's lock for as long as it runs; holding it
+        // here keeps a turn from starting before the executor is dropped.
+        let executor = self
             .executors
             .get(&agent)
-            .is_some_and(|executor| executor.value().try_lock().is_err())
-        {
-            return Err(KernelError::Policy(
-                "the provider cannot change while a turn runs".into(),
-            ));
-        }
+            .map(|entry| Arc::clone(entry.value()));
+        let _idle = match &executor {
+            Some(executor) => Some(executor.try_lock().map_err(|_| {
+                KernelError::Policy("the provider cannot change while a turn runs".into())
+            })?),
+            None => None,
+        };
         config.llm_provider = provider.clone();
         self.agent_manager.update_agent_config(agent, config);
         self.executors.remove(&agent);
@@ -7327,7 +7350,15 @@ impl AgentKernelImpl {
         run_result: Result<TurnResult, KernelError>,
     ) -> Result<AgentOutput, KernelError> {
         let output = match run_result {
-            Ok(TurnResult::Completed(output)) => output,
+            Ok(TurnResult::Completed(output)) => {
+                self.note_completed_turn(
+                    agent_id,
+                    &executor.conversation_id,
+                    executor.messages(),
+                    output.tool_calls_made,
+                );
+                output
+            }
             Err(error) => {
                 if let Some(spent) = executor.take_failed_turn() {
                     drop(executor);
@@ -7585,6 +7616,7 @@ impl AgentKernelImpl {
             Ok(count) => tracing::info!(count, "revoked session approval rules of an earlier run"),
             Err(error) => tracing::warn!(%error, "could not mark earlier session rules revoked"),
         }
+        self.enable_background_review();
         let runtime = crate::runtime::KernelRuntime::new(self.clone());
         let _handles = runtime.start();
         // Handles are intentionally dropped — `running` flag drives the loop

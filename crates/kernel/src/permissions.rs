@@ -398,11 +398,15 @@ impl PermissionManager {
         }
 
         // MCP: `standard` and `elevated` may call MCP tools; `read-only` may
-        // call only the ones the operator chose to trust as read-only. The
-        // syscall gate still applies each tool's capability, MAC and
-        // approval declaration whatever the profile.
+        // call only the ones the operator chose to trust as read-only and
+        // read a stdio server's resources and prompts. The syscall gate
+        // still applies each tool's capability, MAC and approval
+        // declaration whatever the profile.
+        let read_only: Vec<&str> = std::iter::once("call_read_only")
+            .chain(crate::mcp::LOCAL_PROTOCOL_OPERATIONS.iter().copied())
+            .collect();
         for (profile, operations) in [
-            ("read-only", &["call_read_only"][..]),
+            ("read-only", &read_only[..]),
             ("standard", crate::mcp::MCP_OPERATIONS),
             ("elevated", crate::mcp::MCP_OPERATIONS),
         ] {
@@ -491,7 +495,10 @@ impl PermissionManager {
             (ResourceType::Memory, "todo_write") => "kv_put",
             // Reading a skill is a memory read and proposing one is a memory
             // write; no profile gets skills that it could not get memory for.
-            (ResourceType::Memory, "skill_load" | "skill_file" | "tool_search") => "query",
+            (
+                ResourceType::Memory,
+                "skill_load" | "skill_file" | "tool_search" | "conversation_search",
+            ) => "query",
             (ResourceType::Memory, "skill_propose") => "store",
             _ => operation,
         };

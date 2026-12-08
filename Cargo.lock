@@ -6647,6 +6647,7 @@ dependencies = [
  "keyring",
  "libc",
  "rcgen",
+ "reqwest 0.12.28",
  "ring",
  "rustls",
  "serde",
@@ -6657,15 +6658,18 @@ dependencies = [
  "starlings-kernel",
  "starlings-resources",
  "starlings-sdk",
+ "starlings-tui",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "toml",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
  "uuid",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -6808,6 +6812,7 @@ dependencies = [
  "starlings-sdk",
  "tokio",
  "tokio-util",
+ "unicode-width",
  "uuid",
 ]
 

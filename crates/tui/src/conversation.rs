@@ -361,7 +361,7 @@ fn push_bounded(target: &mut String, addition: &str, maximum: usize) {
     }
 }
 
-fn mode_name(mode: TurnMode) -> &'static str {
+pub(crate) fn mode_name(mode: TurnMode) -> &'static str {
     match mode {
         TurnMode::Direct => "direct",
         TurnMode::Orchestrate => "orchestrate",
@@ -369,7 +369,7 @@ fn mode_name(mode: TurnMode) -> &'static str {
     }
 }
 
-fn stop_name(reason: StopReason) -> &'static str {
+pub(crate) fn stop_name(reason: StopReason) -> &'static str {
     match reason {
         StopReason::Completed => "completed",
         StopReason::Interrupted => "interrupted",
@@ -379,7 +379,7 @@ fn stop_name(reason: StopReason) -> &'static str {
     }
 }
 
-fn report_lines(report: &serde_json::Value) -> Vec<String> {
+pub(crate) fn report_lines(report: &serde_json::Value) -> Vec<String> {
     let text = |key: &str| {
         report
             .get(key)
@@ -1151,7 +1151,7 @@ impl ConversationView {
 
 /// A session rule offer in a few words: the suggested prefix or "exact
 /// arguments".
-fn session_rule_label(offer: &starlings_sdk::SessionRuleOffer) -> String {
+pub(crate) fn session_rule_label(offer: &starlings_sdk::SessionRuleOffer) -> String {
     match offer.kind.as_str() {
         "command_prefix" => format!("commands starting `{}`", offer.suggested.join(" ")),
         "path_prefix" => format!("paths under `{}`", offer.suggested.join("")),
@@ -1160,7 +1160,9 @@ fn session_rule_label(offer: &starlings_sdk::SessionRuleOffer) -> String {
 }
 
 /// The rule the server suggested.
-fn suggested_rule(offer: &starlings_sdk::SessionRuleOffer) -> starlings_sdk::SessionRuleRequest {
+pub(crate) fn suggested_rule(
+    offer: &starlings_sdk::SessionRuleOffer,
+) -> starlings_sdk::SessionRuleRequest {
     let mut rule = starlings_sdk::SessionRuleRequest::default();
     match offer.kind.as_str() {
         "command_prefix" => rule.command_prefix = Some(offer.suggested.clone()),

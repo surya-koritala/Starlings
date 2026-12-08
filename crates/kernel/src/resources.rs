@@ -163,6 +163,9 @@ pub(crate) fn provider_target_spec(
             Some(ProviderTargetSpec::Constant("memory:self"))
         }
         (ResourceType::Memory, "confirm") => Some(ProviderTargetSpec::Argument("id")),
+        (ResourceType::Memory, "conversation_search") => {
+            Some(ProviderTargetSpec::Constant("conversations:tenant"))
+        }
         (ResourceType::Memory, "skill_load" | "skill_file" | "skill_propose") => {
             Some(ProviderTargetSpec::Constant("skill:store"))
         }
@@ -999,8 +1002,8 @@ impl ResourceBrokerImpl {
             Ok(Some((actual, isolation)))
         } else if request.resource_type == ResourceType::Mcp {
             // An MCP server never runs in the agent's sandbox. It is confined
-            // by the MCP subsystem: its own bubblewrap sandbox with a private
-            // state directory and the server's egress allow-list (stdio), or
+            // by the MCP subsystem: its own native process sandbox with a
+            // private state directory and the server's egress allow-list (stdio), or
             // the server's egress allow-list (HTTP), behind the gate's
             // capability, MAC and approval stages.
             let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;

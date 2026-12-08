@@ -197,6 +197,61 @@ pub(crate) fn validated_key(key: &str) -> Result<(), ResourceError> {
 pub const CONTEXT_SPILL_PAGE_BYTES: usize = 4096;
 
 impl MemoryResourceProvider {
+    /// The `session_search` tool: find the tenant's earlier conversations by
+    /// words, or read one of them. The results are labelled untrusted: a
+    /// past conversation may hold web or tool content.
+    fn conversation_search(
+        &self,
+        agent: uuid::Uuid,
+        parameters: &Value,
+    ) -> Result<Value, ResourceError> {
+        let storage = |error: crate::ContextError| failed(&error.to_string());
+        let trust = crate::execution::UNTRUSTED_CONTEXT_CONTENT;
+        if parameters.get("conversation").is_some() {
+            let conversation = text(parameters, "conversation", 128)?;
+            let offset = match parameters.get("offset") {
+                None => 0,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .ok_or_else(|| failed("offset must be a non-negative integer"))?,
+            };
+            let (messages, next) = self
+                .context
+                .read_tenant_conversation(agent, conversation, offset)
+                .map_err(storage)?
+                .ok_or_else(|| failed("no such conversation"))?;
+            let messages: Vec<Value> = messages
+                .into_iter()
+                .map(|(role, text)| json!({"role": role, "text": text}))
+                .collect();
+            return Ok(json!({
+                "conversation": conversation,
+                "messages": messages,
+                "next_offset": next,
+                "trust": trust,
+            }));
+        }
+        let query = text(parameters, "query", MAX_MEMORY_QUERY_BYTES)?;
+        let current = self.context.memory_turn_context(agent).session;
+        let hits = self
+            .context
+            .search_tenant_conversations(
+                agent,
+                query,
+                current.as_deref(),
+                crate::context::MAX_SESSION_HITS,
+            )
+            .map_err(storage)?;
+        Ok(json!({
+            "results": hits,
+            "note": "Earlier conversations of this user, best match first. Pass `conversation` to read one.",
+            "trust": trust,
+        }))
+    }
+}
+
+impl MemoryResourceProvider {
     /// One page of the agent's own context spill (or summary audit record),
     /// digest-verified by the store. A spill that holds tool output or any
     /// untrusted marker is labelled
@@ -272,6 +327,7 @@ impl ResourceProvider for MemoryResourceProvider {
             "skill_load",
             "skill_file",
             "skill_propose",
+            "conversation_search",
         ]
         .into_iter()
         .map(str::to_string)
@@ -320,6 +376,7 @@ impl ResourceProvider for MemoryResourceProvider {
                 "skill_load" => &["agent", "name"],
                 "skill_file" => &["agent", "name", "path", "offset"],
                 "skill_propose" => &["agent", "name", "description", "body"],
+                "conversation_search" => &["agent", "query", "conversation", "offset"],
                 "tool_search" => return Err(failed(
                     "tool_search loads tools into an agent turn; it is answered by the agent loop",
                 )),
@@ -599,6 +656,7 @@ impl ResourceProvider for MemoryResourceProvider {
                     .tool_read(agent, name, path, offset)
                     .map_err(|error| failed(&error.to_string()))
             }
+            "conversation_search" => self.conversation_search(agent, parameters),
             "skill_propose" => {
                 let name = text(parameters, "name", 64)?;
                 let description = text(parameters, "description", 1024)?;

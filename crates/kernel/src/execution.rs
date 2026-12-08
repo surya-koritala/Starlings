@@ -801,6 +801,18 @@ impl ProjectInstructions {
     }
 }
 
+/// How full an agent's context is (see [`AgentExecutor::context_usage`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextUsage {
+    /// Prompt tokens of the latest model request, as the provider reported
+    /// them; 0 before the first request.
+    pub prompt_tokens: u32,
+    /// Tokens at which older messages are paged out; 0 when unbounded.
+    pub budget_tokens: u32,
+    /// The model's whole context window, when known.
+    pub context_window: Option<u32>,
+}
+
 impl UsageTelemetry {
     fn record(&mut self, call: &ProviderCall) {
         let tier_counter = match call.tool_tier {
@@ -877,6 +889,9 @@ pub struct AgentExecutor {
     /// Max active-context tokens; older non-system messages are paged out (via
     /// the context pager) when exceeded. 0 = disabled (no token bound).
     context_budget_tokens: u32,
+    /// Prompt tokens the provider reported for the latest request (0 before
+    /// the first), for the client's context read-out.
+    last_prompt_tokens: std::sync::atomic::AtomicU32,
     /// Maximum cumulative tool calls in one logical turn. Unlike the cgroup
     /// slot limit, this is not a concurrency control: it counts calls across
     /// response batches and LLM rounds, and is carried by checkpoints. 0 means
@@ -1046,6 +1061,7 @@ impl AgentExecutor {
             rate_limiter: None,
             context_admission: None,
             context_budget_tokens: 0,
+            last_prompt_tokens: std::sync::atomic::AtomicU32::new(0),
             max_tool_calls_per_turn: 0,
             max_output_tokens_per_request: 0,
             provider_request_timeout: None,
@@ -1231,6 +1247,21 @@ impl AgentExecutor {
     /// disables it (unbounded — prior behavior).
     pub fn set_context_budget(&mut self, max_tokens: u32) {
         self.context_budget_tokens = max_tokens;
+    }
+
+    /// How full the context is: the provider-reported prompt of the latest
+    /// request against the compaction budget and the model's window.
+    pub fn context_usage(&self) -> ContextUsage {
+        ContextUsage {
+            prompt_tokens: self
+                .last_prompt_tokens
+                .load(std::sync::atomic::Ordering::Relaxed),
+            budget_tokens: self.context_budget_tokens,
+            context_window: self
+                .session
+                .model_info()
+                .and_then(|info| info.context_window),
+        }
     }
 
     /// Set the cumulative tool-call ceiling for each logical user turn.
@@ -2178,11 +2209,25 @@ impl AgentExecutor {
         self.set_turn_taint(None);
         // A skill restriction lasts for one turn; a new user message lifts it.
         self.syscall_gate.clear_skill_scope(self.agent_id);
-        // Add the relevant long-term memory as a labelled, bounded block:
-        // trusted entries first, everything else inside a delimited data block
-        // that says it is unverified and not instructions.
+        // Long-term memory and the skill index enter a conversation once, as
+        // labelled, bounded blocks: trusted entries first, everything else
+        // inside a delimited data block that says it is unverified and not
+        // instructions. Later turns leave them as they are, so the prompt
+        // prefix stays the same and provider prompt caches keep hitting.
         let settings = self.context_manager.memory_config();
-        if settings.prompt_max_entries > 0 && settings.prompt_token_budget > 0 {
+        let first_turn = !self.messages.iter().any(|message| message.role == "user");
+        if first_turn {
+            if let Ok(Some(block)) = self
+                .context_manager
+                .memory_snapshot(self.agent_id, user_message)
+                .await
+            {
+                self.messages.push(StandardMessage::system(block));
+            }
+        } else if settings.recall_each_turn
+            && settings.prompt_max_entries > 0
+            && settings.prompt_token_budget > 0
+        {
             let mut query = crate::context::MemoryQuery::new(user_message);
             query.limit = settings.prompt_max_entries;
             if let Ok(hits) = self
@@ -2200,10 +2245,12 @@ impl AgentExecutor {
 
         // List the agent's enabled skills by name and description only; the
         // body is read on demand with the `skill` tool.
-        if let Some(block) = crate::skills::SkillStore::from_store(self.context_manager.clone())
-            .prompt_block(self.agent_id)
-        {
-            self.messages.push(StandardMessage::system(block));
+        if !self.has_system_block(crate::skills::SKILL_BLOCK_HEADER) {
+            if let Some(block) = crate::skills::SkillStore::from_store(self.context_manager.clone())
+                .prompt_block(self.agent_id)
+            {
+                self.messages.push(StandardMessage::system(block));
+            }
         }
         if let Some(message) = self.apply_pinned_skill() {
             self.messages.push(StandardMessage::system(message));
@@ -2217,6 +2264,14 @@ impl AgentExecutor {
         // with a count placeholder, silently losing semantics. Pressure is now
         // handled in `compact_to_token_budget`: full evicted messages are durably
         // spilled and a retrievable reference remains in the active prompt.
+    }
+
+    /// Whether the conversation already holds a system block starting with
+    /// `header`.
+    fn has_system_block(&self, header: &str) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.role == "system" && message.content.starts_with(header))
     }
 
     /// Pause-aware run of a turn for `user_message`.
@@ -2453,6 +2508,18 @@ impl AgentExecutor {
                     tools.extend(self.tool_registry.definition_of(name));
                 }
             }
+        }
+        // Search over earlier conversations is offered once there is one.
+        let search = crate::tools::SESSION_SEARCH_TOOL;
+        if tools.iter().all(|tool| tool.name != search)
+            && self
+                .syscall_gate
+                .tool_visible_to_agent(self.agent_id, search)
+            && self
+                .context_manager
+                .has_earlier_conversations(self.agent_id, &self.conversation_id)
+        {
+            tools.extend(self.tool_registry.definition_of(search));
         }
         let limit = self
             .turn_shape
@@ -2719,6 +2786,13 @@ impl AgentExecutor {
         turn: &mut TurnState,
     ) -> crate::connector::LlmResponse {
         turn.usage.record(&call);
+        // A summary call's prompt is the spilled span, not the context.
+        if call.usage.input_tokens > 0 && !self.suppress_token_events {
+            self.last_prompt_tokens.store(
+                call.usage.input_tokens,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         turn.total_tokens = turn.total_tokens.saturating_add(call.usage.total());
         // Price this response against the agent's provider and accrue spend.
         if let Some(ref budget) = self.budget_enforcer {

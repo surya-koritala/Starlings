@@ -10,14 +10,27 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 
 /// `starlings acp`: an Agent Client Protocol agent over stdio.
 pub mod acp;
+/// The full-screen chat, the interactive client on a terminal.
+pub mod chat;
 /// `starlingsctl cluster ...`: kernel-backed cluster administration.
 pub mod cluster;
+/// Slash commands shared by the chat and the line REPL.
+pub mod commands;
 /// Where provider keys entered in setup are kept.
 pub mod credentials;
 /// `starlings doctor`: checks with a fix for each problem.
 pub mod doctor;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
+/// `starlings import`: skills, memory, instructions and MCP servers from other agents.
+pub mod import_cmd;
+/// `starlings update` and `starlings uninstall` through the built-in installer.
+pub mod installation;
+/// MCP servers from the operator's side: credentials, configuration edits
+/// and the `mcpServers` import.
+pub mod mcp;
+/// `/memory`: list, show, forget and pin memory entries.
+pub mod memory_cmd;
 /// `/model` in the interactive session.
 pub mod model_switch;
 /// Model and capability listing for the configured provider.
@@ -26,7 +39,10 @@ pub mod models;
 pub mod orchestrate;
 /// `/peripheral`: the trusted local operator surface for peripheral grants.
 pub mod peripheral;
+/// Policy authoring reports for `starlings policy` and `starlingsctl policy-*`.
 pub mod policy;
+/// List prices of well-known models, for cost estimates.
+pub mod pricing;
 /// Provider registration shared by every first-party host surface.
 ///
 /// Keeping this in the library prevents the server, interactive CLI, and
@@ -100,44 +116,44 @@ pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
     SurfaceCapabilities::new(
         "starlings CLI",
         "starlings-cli",
-        "the `starlings` binary (REPL, `-c`, pipe, `--conversation`, `--orchestrate`); covered by `crates/cli/tests/orchestrate.rs`",
+        "the `starlings` binary: the full-screen chat on a terminal, the line REPL (`--plain` or no terminal), `-c`, pipe, `--conversation`, `--orchestrate`; covered by `crates/cli/tests/chat.rs` and `crates/cli/tests/orchestrate.rs`",
     )
     .with(Feature::Streaming, Support::Supported)
     .with(
         Feature::Interrupt,
-        Support::Partial("Ctrl-C in the interactive REPL; a headless run is stopped by ending the process"),
+        Support::Partial("Esc or Ctrl-C in the chat, Ctrl-C in the line REPL; a headless run is stopped by ending the process"),
     )
     .with(
         Feature::Steering,
-        Support::Unsupported("input is read one line at a time, so nothing can be typed while a turn runs"),
+        Support::Partial("in the chat, a line typed while a direct turn runs joins it (a turn that does not take it gets the line next); the line REPL reads input only between turns"),
     )
     .with(
         Feature::UserQuestions,
-        Support::Partial("interactive REPL only; a headless run declares that nobody can answer and the turn proceeds unanswered"),
+        Support::Partial("interactive clients only; a headless run declares that nobody can answer and the turn proceeds unanswered"),
     )
     .with(
         Feature::ToolApprovals,
-        Support::Partial("interactive REPL only; a headless run is never asked and the call is refused, as before"),
+        Support::Partial("interactive clients only (y once, s session rule, n deny); a headless run is never asked and the call is refused, as before"),
     )
     .with(Feature::PlanMode, Support::Supported)
     .with(Feature::SubagentVisibility, Support::Supported)
     .with(
         Feature::MemoryCommands,
-        Support::Unsupported("memory is managed with `starlingsctl memory`, not from the conversation client"),
+        Support::Partial("`/memory` lists, shows, pins and forgets what the agent remembers in the interactive clients; editing and exporting is `starlingsctl memory`"),
     )
     .with(
         Feature::Receipts,
-        Support::Partial("`/receipt [ID]` in the interactive REPL shows a turn's verified receipt with its sub-agents' and verifiers'; a headless run reports the receipt id with `--output json`; listing and offline verification are `starlingsctl receipt`"),
+        Support::Partial("`/receipt [ID]` shows a turn's verified receipt with its sub-agents' and verifiers'; a headless run reports the receipt id with `--output json`; listing and offline verification are `starlingsctl receipt`"),
     )
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
     .with(
         Feature::Rewind,
-        Support::Partial("`/checkpoints`, `/rewind` and `/undo` in the interactive REPL; there is no headless flag"),
+        Support::Partial("`/checkpoints`, `/rewind`, `/undo` and `/retry` in the interactive clients; there is no headless flag"),
     )
     .with(Feature::DryRun, Support::Supported)
     .with(
         Feature::Compaction,
-        Support::Partial("automatic compaction on every turn and `/compact [focus]` in the interactive REPL; there is no headless flag"),
+        Support::Partial("automatic compaction on every turn and `/compress [focus]` (also `/compact`) in the interactive clients; there is no headless flag"),
     )
     .with(
         Feature::ComputerControlVisibility,
@@ -149,7 +165,7 @@ pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
     )
     .with(
         Feature::SessionApprovalRules,
-        Support::Partial("the approval prompt offers `[s]ession rule` with an editable prefix; listing and revoking rules is a wire operation the REPL does not expose"),
+        Support::Partial("the chat's `s` installs the rule the server suggests and the REPL's `[s]ession rule` takes an editable prefix; listing and revoking rules is a wire operation neither exposes"),
     )
 }
 
