@@ -4,7 +4,6 @@
 //! `cargo run -p starlings-cli --example web_scripted -- PORT TOKEN`
 //! serves the UI from `STARLINGS_WEB_UI_DIR` (or the embedded build).
 
-#[allow(dead_code)]
 #[path = "../tests/support/mod.rs"]
 mod support;
 
