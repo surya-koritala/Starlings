@@ -755,7 +755,7 @@ pub trait SandboxView: Send + Sync {
 /// the model's tool list stays small, and [`TOOL_SEARCH`] loads it on demand.
 /// Tools from MCP servers, packages and `tools.toml` are always offered.
 /// `docs/TOOLS.md` documents the full set.
-pub const CORE_TOOL_NAMES: [&str; 25] = [
+pub const CORE_TOOL_NAMES: [&str; 20] = [
     "read_file",
     "write_file",
     "edit_file",
@@ -775,11 +775,6 @@ pub const CORE_TOOL_NAMES: [&str; 25] = [
     "ask_user",
     "memory_store",
     "memory_query",
-    "send_agent_message",
-    "check_inbox",
-    "delegate_task",
-    "complete_delegation",
-    "discover_agents",
     TOOL_SEARCH,
 ];
 
@@ -3092,7 +3087,10 @@ mod tests {
             .into_iter()
             .find(|definition| definition.name == "secret_target")
             .unwrap();
-        assert_eq!(definition.description, "execute a locally configured target");
+        assert_eq!(
+            definition.description,
+            "execute a locally configured target"
+        );
         assert!(!definition.description.contains("must-not-reach-the-model"));
     }
 
@@ -5270,7 +5268,7 @@ mod default_toolset_tests {
             CORE_TOOL_NAMES.len(),
             "every core tool is registered"
         );
-        assert!(core.len() <= 25);
+        assert!(core.len() <= 20);
         let unique: std::collections::HashSet<_> = CORE_TOOL_NAMES.iter().collect();
         assert_eq!(unique.len(), CORE_TOOL_NAMES.len());
         // Existing names stay registered even when they are not core.
@@ -5282,6 +5280,13 @@ mod default_toolset_tests {
             "browse_url",
             "kv_put",
             "stat_path",
+            // Messaging and delegation need another agent; a model that has
+            // one loads them with `tool_search`.
+            "send_agent_message",
+            "check_inbox",
+            "delegate_task",
+            "complete_delegation",
+            "discover_agents",
         ] {
             assert!(registry.has_tool(name), "{name} must stay registered");
             assert!(!core.contains(&name.to_string()));

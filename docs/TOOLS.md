@@ -17,10 +17,13 @@ it. This page lists the built-in set.
   `CAP_NET_ACCESS`. `check_inbox` is not read-only because it drains the inbox.
   An orchestrator can use this to decide what may run before a user has
   approved a plan.
-- **Core** tools (`tools::CORE_TOOL_NAMES`, 25 of them) are the ones offered to
+- **Core** tools (`tools::CORE_TOOL_NAMES`, 20 of them) are the ones offered to
   a model by default. The others stay registered and callable; they are left
   out of the offered list to keep it small, and the model loads the ones it
-  needs with `tool_search` (below). A model is shown each tool's name,
+  needs with `tool_search` (below). The agent messaging and delegation
+  tools (`send_agent_message`, `check_inbox`, `discover_agents`,
+  `delegate_task`, `complete_delegation`) are among them: they need another
+  agent to talk to. A model is shown each tool's name,
   description and parameters; the security declaration is enforced by the
   gate and is not sent with every request.
   `ToolRegistry::set_offer_all_builtin_tools(true)` offers everything. Tools
@@ -81,8 +84,8 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `browser_snapshot` | Read the current page as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=e12] | browser | CAP_NET_ACCESS | none | yes | no |
 | `browser_type` | Replace the text of the field with the given ref; with submit, then submit its form | browser | CAP_NET_ACCESS, CAP_EXEC | none | no | no |
 | `browser_wait` | Wait until text appears on the page, until an element (ref) is present, or for a fixed time in milliseconds | browser | CAP_NET_ACCESS | none | yes | no |
-| `check_inbox` | Receive the next pending message from your agent inbox (empty if none) | ipc | none | none | no | yes |
-| `complete_delegation` | Mark a task delegated to you (by its task_id) as completed | ipc | none | none | no | yes |
+| `check_inbox` | Receive the next pending message from your agent inbox (empty if none) | ipc | none | none | no | no |
+| `complete_delegation` | Mark a task delegated to you (by its task_id) as completed | ipc | none | none | no | no |
 | `computer_click` | Click at display coordinates (left button unless `button` says otherwise) | computer_use | CAP_COMPUTER_USE | user | no | no |
 | `computer_key` | Press one key or chord, for example enter, tab, escape or ctrl+s | computer_use | CAP_COMPUTER_USE | user | no | no |
 | `computer_move` | Move the pointer to display coordinates | computer_use | CAP_COMPUTER_USE | user | no | no |
@@ -90,10 +93,10 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `computer_type` | Type text with the keyboard into whatever has focus on the display | computer_use | CAP_COMPUTER_USE | user | no | no |
 | `create_directory` | Create a directory (and parent directories if needed) | write | CAP_FILE_WRITE | none | no | no |
 | `create_file` | Create a new file with the given content | write | CAP_FILE_WRITE | none | no | no |
-| `delegate_task` | Delegate a task to another agent by id; returns a task_id you can poll with delegation_status | ipc | none | none | no | yes |
+| `delegate_task` | Delegate a task to another agent by id; returns a task_id you can poll with delegation_status | ipc | none | none | no | no |
 | `delegation_status` | Check a delegated task's status by task_id (pending/in_progress/completed/failed/unknown) | ipc | none | none | yes | no |
 | `delete_file` | Delete a file | delete | CAP_FILE_DELETE | user | no | yes |
-| `discover_agents` | List the other agents you can address (name, id, state) so you can send_agent_message or delegate_task to them by name or id | ipc | none | none | yes | yes |
+| `discover_agents` | List the other agents you can address (name, id, state) so you can send_agent_message or delegate_task to them by name or id | ipc | none | none | yes | no |
 | `edit_file` | Replace exact text in a file | write | CAP_FILE_WRITE | none | no | yes |
 | `git_commit` | Commit tracked changes with the given message (git commit -a -m) | exec | CAP_EXEC, CAP_FILE_WRITE | user | no | yes |
 | `git_diff` | Show the current git diff (unstaged changes) | exec | CAP_EXEC | none | yes | yes |
@@ -121,7 +124,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `read_file_bytes` | Read a bounded binary file chunk inside your workspace | read | none | none | yes | no |
 | `run_command` | Run `command` with `args` in the sandbox, without a shell | exec | CAP_EXEC | user | no | yes |
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
-| `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | yes |
+| `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | no |
 | `session_search` | Search your earlier conversations with this user by words; pass `conversation` (an id from the results) to read one | read | none | none | yes | no |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
 | `skill_propose` | Draft a skill from a procedure that worked | write | CAP_FILE_WRITE | none | no | no |
@@ -346,8 +349,10 @@ a restart the model loads again. The result is
 `{loaded, tools:[{name, description}], not_found, note}`, or
 `{loaded: [], available:[{name, description}], note}` for a listing.
 `tool_search` is answered by the agent loop; called over the syscall wire it
-returns an error. `delegation_status` left the core set to make room for it:
-after `delegate_task`, the model loads it with `tool_search`.
+returns an error. The delegation tools (`delegate_task`,
+`delegation_status`, `complete_delegation`) and the agent messaging tools
+are not in the core set either: a model that has another agent to work
+with loads them with `tool_search`.
 
 ## Asking the user
 
