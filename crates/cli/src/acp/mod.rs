@@ -329,6 +329,8 @@ impl Shared {
             })
             .await
             .map_err(internal)?;
+        // Sessions in the same repository share project memory.
+        let _ = self.kernel.adopt_workspace_project(handle.id);
         let info = self
             .hub
             .start_thread(Some(handle.id), Some("acp session".into()))

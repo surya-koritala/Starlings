@@ -287,3 +287,106 @@ fn a_directory_with_a_symlink_or_no_skill_md_is_refused() {
     );
     assert!(refused.contains("SKILL.md"), "{refused}");
 }
+
+fn starlings(home: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_starlings"))
+        .args(arguments)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env_remove("STARLINGS_CONFIG")
+        .output()
+        .expect("run starlings")
+}
+
+fn write_skill(directory: &Path, name: &str) {
+    std::fs::create_dir_all(directory).unwrap();
+    std::fs::write(
+        directory.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: The {name} procedure.\n---\n\n1. Do it.\n"),
+    )
+    .unwrap();
+}
+
+/// `starlings skill install` takes a directory of several skills, or a git
+/// repository of them (here a local `file://` one), and installs each as a
+/// marked local skill.
+#[test]
+fn starlings_skill_install_takes_a_collection_or_a_git_repository() {
+    let temp = TempDirectory::new();
+    let home = temp.0.clone();
+    let data = temp.join("data-dir");
+    let collection = temp.0.join("collection");
+    write_skill(&collection.join("skills/first-skill"), "first-skill");
+    write_skill(&collection.join("second-skill"), "second-skill");
+    std::fs::create_dir_all(collection.join("skills/broken")).unwrap();
+    std::fs::write(collection.join("skills/broken/SKILL.md"), "no front matter").unwrap();
+    let output = starlings(
+        &home,
+        &[
+            "skill",
+            "install",
+            &collection.to_string_lossy(),
+            "--data-dir",
+            &data,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<&str> = result["installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["second-skill", "first-skill"]);
+    assert_eq!(result["installed"][0]["trust"], "untrusted");
+    assert_eq!(result["failed"].as_array().unwrap().len(), 1);
+
+    // The same skills from a git repository.
+    let repository = temp.0.join("repository");
+    write_skill(&repository.join("skills/from-git"), "from-git");
+    let git = |arguments: &[&str]| {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(arguments)
+            .current_dir(&repository)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {arguments:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "skills"]);
+    let url = format!("file://{}", repository.display());
+    let output = starlings(&home, &["skill", "install", &url, "--data-dir", &data]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["installed"][0]["name"], "from-git");
+    let output = starlings(
+        &home,
+        &[
+            "skill",
+            "install",
+            &format!("{url}#skills/from-git"),
+            "--data-dir",
+            &data,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let single: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(single["name"], "from-git", "`#SUBDIR` installs one skill");
+    assert!(single["warning"].as_str().unwrap().contains("untrusted"));
+}

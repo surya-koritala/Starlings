@@ -28,14 +28,17 @@ pub const SKILL_USAGE: &str = "skill commands (local; see docs/SKILLS.md):\n\
   starlingsctl skill verify ARCHIVE --public-key PUBLIC_KEY_FILE\n\
   starlingsctl skill verify ARCHIVE [STORE OPTIONS]\n\
   starlingsctl skill trust-key PUBLISHER KEY_ID PUBLIC_KEY_FILE [STORE OPTIONS]\n\
-  starlingsctl skill install ARCHIVE_OR_DIR [--scope SCOPE] [STORE OPTIONS]\n\
+  starlingsctl skill install ARCHIVE|DIR|GIT_URL[#SUBDIR] [--scope SCOPE] [STORE OPTIONS]\n\
   starlingsctl skill list [STORE OPTIONS]\n\
   starlingsctl skill show NAME [--scope SCOPE] [STORE OPTIONS]\n\
   starlingsctl skill enable|disable|trust|untrust|remove NAME [--scope SCOPE] [STORE OPTIONS]\n\
   starlingsctl skill export NAME OUTPUT_FILE [--scope SCOPE] [STORE OPTIONS]\n\
   STORE OPTIONS are [--data-dir DIR] [--skill-tenant TENANT_ID].\n\
   SCOPE is global (default), project:KEY or agent:AGENT_ID.\n\
-  An unsigned directory installs as a local skill marked unsigned and untrusted.";
+  An unsigned directory installs as a local skill marked unsigned and untrusted.\n\
+  A directory or repository that holds several skills (DIR/*/SKILL.md or\n\
+  DIR/skills/*/SKILL.md) installs each of them. `starlings skill ...` takes the\n\
+  same commands.";
 
 /// A failed skill command: the message for stderr.
 #[derive(Debug)]
@@ -225,6 +228,151 @@ fn exactly<const N: usize>(options: &Options) -> Result<[String; N], SkillComman
     <[String; N]>::try_from(options.positional.clone()).map_err(|_| usage_error())
 }
 
+/// `starlings skill ...`: run the command, print its JSON result, and return
+/// the exit status.
+pub fn run_cli(arguments: &[String]) -> i32 {
+    if arguments.is_empty() || arguments.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "{}",
+            SKILL_USAGE.replace("starlingsctl skill", "starlings skill")
+        );
+        return if arguments.is_empty() { 2 } else { 0 };
+    }
+    match run(arguments) {
+        Ok(result) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).unwrap_or_default()
+            );
+            0
+        }
+        Err(failure) => {
+            eprintln!("starlings skill: {failure}");
+            1
+        }
+    }
+}
+
+/// Whether an install source names a git repository rather than a path.
+pub fn is_git_source(source: &str) -> bool {
+    ["https://", "http://", "ssh://", "git@", "file://"]
+        .iter()
+        .any(|prefix| source.starts_with(prefix))
+}
+
+/// Clone `source` (`URL` or `URL#SUBDIR`) shallowly into a temporary
+/// directory and return it with the directory to install from. Only plain
+/// transports are allowed, nothing is prompted for, and no hook of the
+/// repository runs (a fresh clone has none).
+fn fetch_git(source: &str) -> Result<(tempfile::TempDir, std::path::PathBuf), SkillCommandError> {
+    let (url, subdir) = match source.split_once('#') {
+        Some((url, subdir)) => (url, Some(subdir)),
+        None => (source, None),
+    };
+    if url.starts_with('-') || url.contains(char::is_whitespace) {
+        return Err(error("not a repository URL"));
+    }
+    let temp = tempfile::tempdir().map_err(error)?;
+    let checkout = temp.path().join("repo");
+    let status = std::process::Command::new("git")
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.allow=user",
+            "clone",
+            "--depth",
+            "1",
+            "--quiet",
+            "--",
+            url,
+        ])
+        .arg(&checkout)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .map_err(|source| error(format!("cannot run git: {source}")))?;
+    if !status.success() {
+        return Err(error(format!("git clone of {url} failed ({status})")));
+    }
+    let directory = match subdir {
+        Some(subdir) => {
+            if subdir
+                .split('/')
+                .any(|part| part == ".." || part.starts_with('.'))
+            {
+                return Err(error("the subdirectory must stay inside the repository"));
+            }
+            checkout.join(subdir)
+        }
+        None => checkout,
+    };
+    if !directory.is_dir() {
+        return Err(error("the repository has no such directory"));
+    }
+    Ok((temp, directory))
+}
+
+/// The skill directories inside `directory`: `*/SKILL.md` and
+/// `skills/*/SKILL.md`, in name order.
+pub fn skill_directories(directory: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for parent in [directory.to_path_buf(), directory.join("skills")] {
+        let Ok(entries) = std::fs::read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let real_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if real_dir && path.join(kernel::skills::SKILL_MD).is_file() {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Install every skill of a collection; one that fails is reported and the
+/// others still install.
+fn install_collection(
+    options: &Options,
+    directory: &Path,
+    scope: &SkillScope,
+) -> Result<Value, SkillCommandError> {
+    let skills = skill_directories(directory);
+    if skills.is_empty() {
+        return Err(error(format!(
+            "{} holds no SKILL.md, neither at its top nor in */SKILL.md or skills/*/SKILL.md",
+            directory.display()
+        )));
+    }
+    let store = open_store(options)?;
+    let mut installed = Vec::new();
+    let mut failed = Vec::new();
+    for skill in skills {
+        let result = SkillBundle::from_dir(&skill)
+            .map_err(error)
+            .and_then(|bundle| {
+                store
+                    .skills
+                    .install_unsigned(&store.tenant, "system", &bundle, scope.clone())
+                    .map_err(error)
+            });
+        match result {
+            Ok(record) => installed.push(record_json(&record)),
+            Err(failure) => failed.push(json!({
+                "directory": skill.file_name().map(|name| name.to_string_lossy().into_owned()),
+                "error": failure.to_string(),
+            })),
+        }
+    }
+    Ok(json!({
+        "installed": installed,
+        "failed": failed,
+        "warning": "installed as local skills: unsigned and untrusted. They are listed to agents as unverified and loading one limits the turn to read-only tools plus the tools it declares; `skill trust NAME` once you have read it.",
+    }))
+}
+
 /// Run one `starlingsctl skill` command and return its JSON result.
 pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
     let (command, rest) = arguments.split_first().ok_or_else(usage_error)?;
@@ -323,9 +471,27 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
         "install" => {
             let [source] = exactly(&options)?;
             let scope = scope(&options)?.unwrap_or(SkillScope::Global);
+            let fetched = if is_git_source(&source) {
+                Some(fetch_git(&source)?)
+            } else {
+                None
+            };
+            let directory = fetched
+                .as_ref()
+                .map(|(_, directory)| directory.clone())
+                .or_else(|| Path::new(&source).is_dir().then(|| source.clone().into()));
+            if let Some(directory) =
+                directory.filter(|dir| !dir.join(kernel::skills::SKILL_MD).is_file())
+            {
+                return install_collection(&options, &directory, &scope);
+            }
             let store = open_store(&options)?;
-            let record = if Path::new(&source).is_dir() {
-                let bundle = SkillBundle::from_dir(&source).map_err(error)?;
+            let record = if let Some(directory) = fetched
+                .as_ref()
+                .map(|(_, directory)| directory.clone())
+                .or_else(|| Path::new(&source).is_dir().then(|| source.clone().into()))
+            {
+                let bundle = SkillBundle::from_dir(&directory).map_err(error)?;
                 store
                     .skills
                     .install_unsigned(&store.tenant, "system", &bundle, scope)

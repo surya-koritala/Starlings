@@ -14,6 +14,9 @@ pub mod acp;
 pub mod cluster;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
+/// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
+pub mod import_cmd;
+pub mod memory_cmd;
 /// Model and capability listing for the configured provider.
 pub mod models;
 /// Terminal front end for the orchestrator (`--orchestrate`).
@@ -33,7 +36,6 @@ pub mod rewind;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;
-/// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.

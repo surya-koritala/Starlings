@@ -53,6 +53,12 @@ USAGE:
   starlings models [--json]          List the provider's models and capabilities
   starlings flock run [OPTIONS] TASK...  A lead writes a skill per task family; followers
                                      run it (starlings flock --help, docs/FLOCK.md)
+  starlings skill install <GIT_URL|PATH>  Install Agent Skills (a skill directory or a
+                                     repository of them); also list, show, enable, ...
+                                     (starlings skill --help, docs/SKILLS.md)
+  starlings import <claude-code|codex|openclaw|cursor> [--dry-run]
+                                     Bring over another agent's skills, memory, instruction
+                                     files and MCP servers, untrusted until you enable them
 
 OPTIONS:
   -c <COMMAND>                   Run one command and exit
@@ -147,6 +153,7 @@ async fn handle_slash(
 ) -> bool {
     match cmd.split_whitespace().next().unwrap_or("") {
         "/quit" | "/exit" => {
+            finish_background_reviews(kernel).await;
             kernel.flush_telemetry().await;
             std::process::exit(0)
         }
@@ -220,6 +227,11 @@ async fn handle_slash(
             }
             true
         }
+        "/memory" => {
+            let text = starlings_cli::memory_cmd::run(kernel, thread, cmd).await;
+            println!("\x1b[90m{text}\x1b[0m");
+            true
+        }
         "/compact" => {
             if let Some(focus) = starlings_cli::session::parse_compact(cmd) {
                 let text = starlings_cli::session::run_compact(hub, thread, focus).await;
@@ -241,6 +253,8 @@ async fn handle_slash(
             println!(
                 "               Summarise older messages now (the exact text stays in the spill)"
             );
+            println!("  /memory [list] | show ID | forget ID | pin ID");
+            println!("               What Starlings remembers about you and this project");
             println!("  /resume      Continue an interrupted orchestrated run (--orchestrate)");
             println!("  /checkpoints List file checkpoints of this conversation");
             println!("  /rewind [ID] [--files|--conversation|--both] [--force]");
@@ -354,6 +368,12 @@ async fn main() {
     // `models` talks to the configured provider only; no kernel is booted.
     if argv.get(1).map(String::as_str) == Some("models") {
         std::process::exit(models_cmd::run(&argv).await);
+    }
+    // `skill` and `import` open the local store themselves.
+    match argv.get(1).map(String::as_str) {
+        Some("skill") => std::process::exit(starlings_cli::skill_commands::run_cli(&argv[2..])),
+        Some("import") => std::process::exit(starlings_cli::import_cmd::run(&argv[2..]).await),
+        _ => {}
     }
     // `flock` takes its own options and boots its own kernel.
     if argv.get(1).map(String::as_str) == Some("flock") {
@@ -471,6 +491,11 @@ async fn main() {
     // Computer use runs the helper only in an isolated session of its own.
     starlings_cli::providers::install_computer_use(&kernel, &config);
 
+    // The starter skill library, and curation of self-written skills by
+    // disuse. Neither asks a model.
+    if let Err(error) = kernel.maintain_skills() {
+        eprintln!("starlings: skills were not maintained: {error}");
+    }
     if acp {
         let hub_config = HubConfig::from_config(&config)
             .unwrap_or_else(|error| fail(format!("invalid [orchestrator] configuration: {error}")));
@@ -568,6 +593,10 @@ async fn main() {
             hub.start_thread(Some(handle.id), Some("cli-agent".into()))
                 .await
                 .unwrap_or_else(|e| fail(format!("failed to start the conversation: {e}")));
+            // Agents started in the same repository share project memory.
+            if let Err(error) = kernel.adopt_workspace_project(handle.id) {
+                eprintln!("starlings: project memory is off for this session: {error}");
+            }
             handle.id
         }
     };
@@ -664,7 +693,9 @@ async fn main() {
         if report.outcome.stop_reason == StopReason::AwaitingApproval {
             eprintln!("\x1b[90mConversation: {thread}\x1b[0m");
         }
-        // The process ends here: spans still queued would never be sent.
+        // The process ends here: a background review still running would be
+        // cut off, and spans still queued would never be sent.
+        finish_background_reviews(&kernel).await;
         kernel.flush_telemetry().await;
         std::process::exit(report.exit_code());
     }
@@ -750,8 +781,24 @@ async fn main() {
             Err(e) => eprintln!("\x1b[31m  Error: {e}\x1b[0m\n"),
         }
     }
+    finish_background_reviews(&kernel).await;
     kernel.flush_telemetry().await;
     eprintln!("\n\x1b[90mSaved: {thread}\x1b[0m");
+}
+
+/// Let a memory or skill review that is still running finish before the
+/// process exits, for at most a minute.
+async fn finish_background_reviews(kernel: &AgentKernelImpl) {
+    if kernel.background_reviews_running() == 0 {
+        return;
+    }
+    eprintln!("\x1b[90mSaving what this session taught…\x1b[0m");
+    if !kernel
+        .wait_for_background_reviews(std::time::Duration::from_secs(60))
+        .await
+    {
+        eprintln!("\x1b[90mThe review did not finish in time; nothing was saved from it.\x1b[0m");
+    }
 }
 
 /// Print the end of an interactive turn.
