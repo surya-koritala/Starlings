@@ -66,7 +66,7 @@ failed is in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md). The TUI, the desktop app 
 16. **Plan mode / orchestrator — TUI** (partial): plans and reports are shown and decided in the conversation view; session files are not browsable
 17. **Plan mode / orchestrator — ACP** (partial): a plan can be allowed or rejected through a permission request; asking for changes cannot be expressed
 18. **Sub-agent visibility — starlings-code** (no): it creates no sub-agents
-19. **Memory commands — starlings CLI** (partial): `/memory` lists what the agent remembers; correcting, exporting and forgetting is `starlingsctl memory`
+19. **Memory commands — starlings CLI** (partial): `/memory` lists, shows, pins and forgets what the agent remembers in the interactive clients; editing and exporting is `starlingsctl memory`
 20. **Memory commands — starlings-code** (no): memory is managed with `starlingsctl memory`
 21. **Memory commands — TUI** (pending): no memory view; use `starlingsctl memory`
 22. **Memory commands — desktop** (pending): no memory commands in the desktop backend

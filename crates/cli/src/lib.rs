@@ -139,7 +139,7 @@ pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
     .with(Feature::SubagentVisibility, Support::Supported)
     .with(
         Feature::MemoryCommands,
-        Support::Partial("`/memory` lists what the agent remembers; correcting, exporting and forgetting is `starlingsctl memory`"),
+        Support::Partial("`/memory` lists, shows, pins and forgets what the agent remembers in the interactive clients; editing and exporting is `starlingsctl memory`"),
     )
     .with(
         Feature::Receipts,

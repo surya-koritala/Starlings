@@ -257,7 +257,9 @@ list prices when no pricing is configured), and what the agent is doing.
 | `/compress [FOCUS]` | Summarise older messages now |
 | `/clear` | Start a new conversation |
 | `/resume [N\|ID]` | Pick a saved conversation to continue (`starlings --conversation ID` does the same at start) |
-| `/skills`, `/memory` | What applies to this conversation, and what the agent remembers |
+| `/skills` | The skills that apply to this conversation; `/skill enable\|disable NAME` |
+| `/memory [list]`, `/memory show\|pin\|forget ID` | What Starlings remembers about you and this project ([MEMORY.md](MEMORY.md)) |
+| `/mcp` | MCP servers, their state and tools ([MCP.md](MCP.md)) |
 | `/cost`, `/status` | Tokens and cost per model; model, context, workspace and settings |
 | `/help` | Every command and key |
 
