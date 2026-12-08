@@ -925,7 +925,7 @@ async fn an_agent_system_prompt_can_be_set_for_its_role() {
         system.contains("You coordinate a working session."),
         "{system}"
     );
-    assert!(!system.contains("You are a helpful AI assistant"));
+    assert!(!system.contains(kernel::execution::DEFAULT_SYSTEM_PROMPT));
 }
 
 /// A reply slower than the turn watchdog's 30 s bound. Before the executor

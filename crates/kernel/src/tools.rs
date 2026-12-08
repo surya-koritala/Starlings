@@ -330,25 +330,6 @@ impl ToolSecurity {
                 .ok_or_else(|| format!("resource argument '{name}' must be a non-empty string")),
         }
     }
-
-    fn summary(&self) -> String {
-        let capabilities = if self.required_capabilities.is_empty() {
-            "none".to_string()
-        } else {
-            self.required_capabilities
-                .iter()
-                .map(|cap| format!("0x{cap:x}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        format!(
-            "action={}; capabilities={capabilities}; approval={:?}; sandbox={:?}; visibility={:?}",
-            self.action.as_str(),
-            self.approval_policy,
-            self.sandbox_requirement,
-            self.namespace_visibility
-        )
-    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -774,7 +755,7 @@ pub trait SandboxView: Send + Sync {
 /// the model's tool list stays small, and [`TOOL_SEARCH`] loads it on demand.
 /// Tools from MCP servers, packages and `tools.toml` are always offered.
 /// `docs/TOOLS.md` documents the full set.
-pub const CORE_TOOL_NAMES: [&str; 25] = [
+pub const CORE_TOOL_NAMES: [&str; 20] = [
     "read_file",
     "write_file",
     "edit_file",
@@ -794,11 +775,6 @@ pub const CORE_TOOL_NAMES: [&str; 25] = [
     "ask_user",
     "memory_store",
     "memory_query",
-    "send_agent_message",
-    "check_inbox",
-    "delegate_task",
-    "complete_delegation",
-    "discover_agents",
     TOOL_SEARCH,
 ];
 
@@ -1345,15 +1321,12 @@ impl ToolRegistry {
     }
 
     fn definition(binding: &ToolBinding) -> ToolDefinition {
+        // The model is shown what the tool does; the security declaration is
+        // the gate's to enforce (`security`, `security_catalog`) and would
+        // only add prompt tokens to every request.
         ToolDefinition {
             name: binding.name.clone(),
-            description: format!(
-                "{}\nSecurity constraints: resource={:?}; operation={}; {}",
-                binding.description,
-                binding.resource_type,
-                binding.operation,
-                binding.security.summary()
-            ),
+            description: binding.description.clone(),
             parameters: binding.parameters_schema.clone(),
         }
     }
@@ -1427,34 +1400,58 @@ impl ToolRegistry {
         Ok(prepared)
     }
 
-    /// `arguments` with an empty filesystem target replaced by `.`: an empty
-    /// path names the workspace, as an empty `cwd` does for a command.
+    /// `arguments` as the tool reads them. An empty filesystem target is `.`:
+    /// an empty path names the workspace, as an empty `cwd` does for a
+    /// command. An argument the tool's schema declares as an array or an
+    /// object, sent as JSON text of that type (as some models write nested
+    /// values), is that array or object.
     fn with_workspace_default<'a>(
         &self,
         name: &str,
         arguments: &'a serde_json::Value,
     ) -> std::borrow::Cow<'a, serde_json::Value> {
-        let argument = self.tools.get(name).and_then(|binding| {
-            match (&binding.resource_type, &binding.security.resource_extractor) {
-                (ResourceType::Filesystem, ResourceExtractor::Argument(argument)) => {
-                    Some(argument.clone())
-                }
-                _ => None,
-            }
-        });
-        match argument {
-            Some(argument)
-                if arguments
-                    .get(&argument)
-                    .and_then(|path| path.as_str())
-                    .is_some_and(|path| path.trim().is_empty()) =>
+        let Some(binding) = self.tools.get(name) else {
+            return std::borrow::Cow::Borrowed(arguments);
+        };
+        let mut normalized = std::borrow::Cow::Borrowed(arguments);
+        if let (ResourceType::Filesystem, ResourceExtractor::Argument(argument)) =
+            (&binding.resource_type, &binding.security.resource_extractor)
+        {
+            if arguments
+                .get(argument)
+                .and_then(|path| path.as_str())
+                .is_some_and(|path| path.trim().is_empty())
             {
-                let mut arguments = arguments.clone();
-                arguments[argument.as_str()] = ".".into();
-                std::borrow::Cow::Owned(arguments)
+                normalized.to_mut()[argument.as_str()] = ".".into();
             }
-            _ => std::borrow::Cow::Borrowed(arguments),
         }
+        let properties = binding
+            .parameters_schema
+            .get("properties")
+            .and_then(|properties| properties.as_object());
+        for (key, schema) in properties.into_iter().flatten() {
+            let Some(text) = arguments.get(key).and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let declared = |kind: &str| match schema.get("type") {
+                Some(serde_json::Value::String(name)) => name == kind,
+                Some(serde_json::Value::Array(names)) => {
+                    names.iter().any(|name| name == kind)
+                        && !names.iter().any(|name| name == "string")
+                }
+                _ => false,
+            };
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(value)
+                    if (value.is_array() && declared("array"))
+                        || (value.is_object() && declared("object")) =>
+                {
+                    normalized.to_mut()[key.as_str()] = value;
+                }
+                _ => {}
+            }
+        }
+        normalized
     }
 
     fn prepare_call_locked(
@@ -3028,10 +3025,7 @@ mod tests {
         assert!(defs.windows(2).all(|pair| pair[0].name < pair[1].name));
         let read = defs.iter().find(|d| d.name == "read_file").unwrap();
         assert!(read.description.contains("Read"));
-        assert!(read.description.contains("Security constraints:"));
-        assert!(read.description.contains("resource=Filesystem"));
-        assert!(read.description.contains("operation=read"));
-        assert!(read.description.contains("action=read"));
+        assert!(!read.description.contains("Security constraints:"));
         assert!(read.parameters["properties"]["path"].is_object());
     }
 
@@ -3068,7 +3062,7 @@ mod tests {
     }
 
     #[test]
-    fn llm_security_summary_never_exposes_constant_resource_values() {
+    fn llm_definition_never_exposes_constant_resource_values() {
         let reg = ToolRegistry::new();
         reg.register_command_tool(
             ToolBinding {
@@ -3093,7 +3087,10 @@ mod tests {
             .into_iter()
             .find(|definition| definition.name == "secret_target")
             .unwrap();
-        assert!(definition.description.contains("action=exec"));
+        assert_eq!(
+            definition.description,
+            "execute a locally configured target"
+        );
         assert!(!definition.description.contains("must-not-reach-the-model"));
     }
 
@@ -3765,6 +3762,43 @@ mod tests {
             Err(ToolAuthorizationError::InvalidDeclaration(error))
                 if error.contains("parent traversal")
         ));
+    }
+
+    #[test]
+    fn an_array_sent_as_json_text_is_read_as_the_array() {
+        let registry = ToolRegistry::with_default_toolset();
+        let operations = r#"[{"op": "create", "path": "notes/a.md", "content": "a"}]"#;
+        let prepared = registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "apply_patch",
+                &serde_json::json!({"path": ".", "operations": operations}),
+            )
+            .unwrap();
+        assert_eq!(
+            prepared.request.parameters["operations"][0]["path"],
+            "notes/a.md"
+        );
+        let prepared = registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "run_command",
+                &serde_json::json!({"command": "python3", "args": "[\"-m\", \"pytest\"]"}),
+            )
+            .unwrap();
+        assert_eq!(
+            prepared.request.parameters["args"],
+            serde_json::json!(["-m", "pytest"])
+        );
+        // Text that is not the declared type stays text.
+        let prepared = registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "write_file",
+                &serde_json::json!({"path": "a.json", "content": "[1, 2]"}),
+            )
+            .unwrap();
+        assert_eq!(prepared.request.parameters["content"], "[1, 2]");
     }
 
     #[test]
@@ -5234,7 +5268,7 @@ mod default_toolset_tests {
             CORE_TOOL_NAMES.len(),
             "every core tool is registered"
         );
-        assert!(core.len() <= 25);
+        assert!(core.len() <= 20);
         let unique: std::collections::HashSet<_> = CORE_TOOL_NAMES.iter().collect();
         assert_eq!(unique.len(), CORE_TOOL_NAMES.len());
         // Existing names stay registered even when they are not core.
@@ -5246,6 +5280,13 @@ mod default_toolset_tests {
             "browse_url",
             "kv_put",
             "stat_path",
+            // Messaging and delegation need another agent; a model that has
+            // one loads them with `tool_search`.
+            "send_agent_message",
+            "check_inbox",
+            "delegate_task",
+            "complete_delegation",
+            "discover_agents",
         ] {
             assert!(registry.has_tool(name), "{name} must stay registered");
             assert!(!core.contains(&name.to_string()));

@@ -24,7 +24,8 @@ for*; the kernel decides *what may run*.
 ```text
 Idle ─▶ Triage ─▶ Understand ─▶ (AskUser) ─▶ DefineDone ─▶ Plan ─▶ Research ─▶ Report
            │                                                 ▲                    │
-           │ direct                           request changes│                    ├─ nothing changes state ─▶ Verify
+           │ direct              request changes, or research│                    ├─ nothing changes state ─▶ Verify
+           │                     found a convention gap      │                    │
            ▼                                                 │                    ▼
          Final ◀──────────────── reject ───────────── AwaitApproval ◀─────────────┘
            ▲                                                 │ approve (or auto_approve = always)
@@ -34,12 +35,12 @@ Idle ─▶ Triage ─▶ Understand ─▶ (AskUser) ─▶ DefineDone ─▶ P
 | Phase | What happens | Writes |
 |---|---|---|
 | Triage | Chooses `direct` (a question; answered at once), `light` (one small task; the main agent runs the steps itself) or `full` (sub-agents), and says which and why. A request that asks for a change is never `direct`, whatever the model says. Unreadable triage output falls back to heuristics, which prefer the heavier mode. | `decisions.md` |
-| Understand | What, how, where, which; assumptions; open questions. Each open question is first put to the main agent to settle from files and memory. Of what is left, only questions marked `changes_plan` go to the user, in **one** batch; the rest become stated assumptions. | `brief.md` |
+| Understand | What, how, where, which; assumptions; open questions. Each open question is first settled from files and memory where it can be: by a short-lived read-only helper agent in a full session, by the main agent in a light one. Of what is left, only questions marked `changes_plan` go to the user, in **one** batch; the rest become stated assumptions. | `brief.md` |
 | AskUser | Waits for `OrchestratorCommand::Answer`. An unanswered question becomes an assumption. | `brief.md`, `decisions.md` |
 | DefineDone | A list of checks. A check that cannot be run automatically is marked `manual`. | `done.md` |
-| Plan | Ordered steps. A step is read-only only if the model says so **and** every tool it names is read-only according to `ToolRegistry::is_read_only`; unknown tools count as changing. Dependencies may only point at earlier steps. Each plan gets a version and is recorded with the kernel. | `plan.md` |
+| Plan | Ordered steps. A step is read-only only if the model says so **and** every tool it names is read-only according to `ToolRegistry::is_read_only`; unknown tools count as changing. Dependencies may only point at earlier steps. Each plan gets a version and is recorded with the kernel. The planner is told which contributor and convention documents the workspace has (`CONTRIBUTING*`, `HACKING*`, `CONVENTIONS*`, `AGENTS.md`, `CLAUDE.md`, `DEVELOPMENT*`, `STYLE*` in the root, `docs/`, `doc/` and `.github/`), that the work must do what they require, and that `will_not_do` may not exclude it; a plan that changes anything gets a read-only step `read-conventions` that reads them, and what it finds is given to every step. | `plan.md` |
 | Research | Runs every read-only step that does not depend on a changing step, in parallel (up to `max_fan_out` at a time). | `findings.md`, `plan.md` |
-| Report | "This is what we found, this is what we are going to do": findings, the steps, what will change, what will not be done, open risks, problems so far. | – |
+| Report | "This is what we found, this is what we are going to do": findings, the steps, what will change, what will not be done, open risks, problems so far. The report also lists `plan_gaps`: what the project's own written conventions, as research found them, require of the work that the plan does not do or excludes. The first time a request's report has any, the run goes back to DefineDone and Plan with them (and the findings) as the change request, with no one asked; the revised plan is researched and reported, and it is the one put up for approval. Gaps left after that are listed as open risks. | `decisions.md` |
 | AwaitApproval | Waits for `Approve`, `RequestChanges { feedback }` (back to DefineDone and Plan: the done-contract is revised from the feedback, then a new plan version is written) or `Reject` (nothing is changed). | `decisions.md` |
 | Execute | Runs the remaining steps one at a time. Before each one the orchestrator checks that the stored plan is still the approved one and that the kernel still holds the approval; if not it asks again. | `findings.md`, `plan.md` |
 | Verify | Runs the done-contract through a `Verifier` (`BuiltinVerifier` by default; replace it with `Orchestrator::with_verifier`). | `done.md` |
@@ -459,6 +460,14 @@ verified**, **Manual checks (for you to do; never passed automatically)**,
 with 1 for a failed run; a partially verified run exits 0 and the report says
 what was not verified.
 
+A step that ends failed or blocked makes the run "completed with failures"
+(exit 1), except a read-only step that only looked at the finished work (it
+depends on a changing step) when the verification verified every check: its
+trouble is listed under problems, and the run is complete. Such a step is
+given the files the run has changed so far, from the kernel's receipts, and
+is told that the verifier, which holds the baselines, checks the contract;
+the planner is asked not to add a step whose only job is to re-check it.
+
 ### Verification record
 
 Every verification writes a signed record
@@ -481,6 +490,20 @@ a record whose verdict does not follow from its checks.
   (`TurnShape`), and a sub-agent is offered only the tools its step may use.
   This is what makes the default token budgets usable: a request is no longer
   charged for ~20k tokens of definitions it cannot use.
+- **One system prompt and one tool list per conversation.** A provider that
+  caches the prompt, or binds the model's reasoning to what came before it
+  (Claude), loses both when a conversation's system prompt or tool list
+  changes, so every agent keeps them for its whole conversation and only
+  appends messages. Triage runs on a short-lived tool-less helper agent (on
+  the auxiliary model when there is one), so the main agent's conversation
+  starts with the work. In a full session the main agent is offered no tool
+  on any turn: open questions are looked up by a read-only helper, and a
+  sub-agent's question is answered from the session without tools. In a
+  light session the main agent does its own steps, so every one of its
+  turns, phases included, is offered its tools and replies in fenced JSON.
+  A turn's memory, skill and pinned-skill blocks are appended before its
+  message; the Anthropic adapter keeps such a later system message in place
+  (as a note on the user's side) rather than in the system prompt.
 - **Schema-constrained replies.** When the agent's model reports
   `json_schema_output`, those five phases are sent through the router with
   the phase's JSON schema. Otherwise, or when the structured request fails,
@@ -497,7 +520,8 @@ a record whose verdict does not follow from its checks.
   the provider is registered a second time, serving that model, under the id
   `auxiliary`. Triage then runs on a short-lived tool-less agent on it
   (`KernelPort::spawn_auxiliary`), retired afterwards; if it cannot be
-  started or its reply is unreadable, the main agent triages as before. The
+  started or its reply is unreadable, a tool-less helper on the main agent's
+  model triages, as it does without an auxiliary model. The
   summary an agent is forced to write when it runs out of steps or budget
   also goes to the auxiliary model. The verifier can be put on it with
   `[orchestrator.verifier] provider = "auxiliary"`. Every such request goes
@@ -598,9 +622,12 @@ agent, plus each sub-agent's. The kernel charges every request at least the
 size of the offered tool definitions (about 20k tokens at the time of
 writing). In the live acceptance runs one orchestrated request was charged
 17k to 70k estimated tokens and an agent asked for up to about 260k a
-minute, so the defaults are 300k tokens a minute per agent and 900k
-provider-wide (they were 50k and 100k, which admitted about
-one request a minute and refused a single large one outright). The phases
+minute. Each agent's prompt budget is now sized from its model's context
+window (`budgets.max_context_tokens = 0`, see
+[CONTEXT_PRESSURE.md](CONTEXT_PRESSURE.md)), so the defaults are 1.2M
+tokens a minute per agent and 3.6M provider-wide: two requests a minute of
+a budget sized from a 200,000-token window (they were 300k and 900k with an
+18k-token budget, and 50k and 100k before that). The phases
 that only think are sent without tool definitions, and a rate limit is
 waited out and shown as `waiting N s for the token budget` (see Model
 requests); `[budgets] agent_tokens_per_min` and `tpm` still bound a run.

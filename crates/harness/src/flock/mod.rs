@@ -405,15 +405,46 @@ impl Flock {
         report: &mut FlockReport,
     ) -> Result<(), FlockError> {
         let (usable, last) = self.skill_of(&families[index])?;
+        let task = queue.front().cloned().unwrap_or_default();
+        let problems = match &usable {
+            Some(skill) => self.accept(&families[index], skill, &task).await?,
+            None => Vec::new(),
+        };
         let (skill, first_provider) = match usable {
-            Some(skill) => (skill, self.config.follower_provider.clone()),
-            None => {
-                let task = queue.front().cloned().unwrap_or_default();
+            Some(skill) if problems.is_empty() => (skill, self.config.follower_provider.clone()),
+            Some(skill) => {
+                // Its done-checks behave differently on this task's workspace:
+                // the version is not accepted, and the lead writes the next.
                 let output = self
                     .lead(lead::LeadInput {
                         family: &families[index],
                         task: &task,
                         runs: &[],
+                        problems: &problems,
+                        previous: Some(&skill),
+                    })
+                    .await?;
+                report.events.push(FlockEvent::Refined {
+                    family: families[index].name.clone(),
+                    skill: skill.name.clone(),
+                    from: skill.version.to_string(),
+                    reason: format!(
+                        "its done-checks do not behave on this task's workspace as on the first: {}",
+                        problems.join("; ")
+                    ),
+                });
+                families[index].refinements += 1;
+                route::save(self.port.as_ref(), self.root, families)?;
+                report.events.push(written(&families[index], &output));
+                (output.skill, self.config.lead_provider.clone())
+            }
+            None => {
+                let output = self
+                    .lead(lead::LeadInput {
+                        family: &families[index],
+                        task: &task,
+                        runs: &[],
+                        problems: &[],
                         previous: last.as_ref(),
                     })
                     .await?;
@@ -492,6 +523,7 @@ impl Flock {
                         family: &family,
                         task: &task,
                         runs: &lessons,
+                        problems: &[],
                         previous: Some(&now),
                     })
                     .await?;

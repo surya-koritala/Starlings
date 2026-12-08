@@ -336,6 +336,11 @@ pub trait KernelPort: Send + Sync {
         let _ = agent;
         self.tool_names()
     }
+    /// Whether `agent`'s workspace is a git repository (the git tools work
+    /// only there).
+    fn workspace_is_git_repository(&self, _agent: AgentId) -> bool {
+        false
+    }
     /// Give `agent` a system prompt for its role. The default does nothing.
     async fn set_system_prompt(&self, agent: AgentId, prompt: &str) -> Result<(), PortError> {
         let _ = (agent, prompt);
@@ -874,6 +879,10 @@ impl KernelPort for InProcessKernel {
             Ok(names) => names,
             Err(_) => self.tool_names(),
         }
+    }
+
+    fn workspace_is_git_repository(&self, agent: AgentId) -> bool {
+        self.kernel.agent_workspace_is_git_repository(agent)
     }
 
     async fn set_system_prompt(&self, agent: AgentId, prompt: &str) -> Result<(), PortError> {

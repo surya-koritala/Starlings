@@ -6,6 +6,8 @@ You lead a flock: agents that run many tasks of one kind. Your job now is resear
 
 {{task}}
 
+{{git}}
+
 ## What the knowledge base already holds for this family
 
 {{kb}}

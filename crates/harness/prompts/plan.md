@@ -9,6 +9,8 @@ Rules:
 - Name only tools from the list below. Every step can already put a question to its parent, so do not plan a step whose work is to ask someone: what the user had to decide was settled before planning, and anything still open is in the brief.
 - A step that checks the result of a changing step depends on that step (`depends_on`), so it runs after it.
 - `calls`: tools marked "each call needs approval" ask the user again for every call, even after the plan is approved, unless the call is listed here. For every such call a changing step will make whose exact arguments you know now (in particular every command the user named), add an entry with the tool and the exact arguments (a JSON object, or that object written as JSON text): for `run_command`, the program in `command` and each argument as one item of `args`, with no shell (`python3 -m pytest -q` is `{"command": "python3", "args": ["-m", "pytest", "-q"]}`). `uses` is how many times the step makes that exact call (default 1). Approving the plan approves exactly these calls for that step; any other call, or other arguments, is still put to the user. Leave `calls` empty for a call whose arguments are not known yet.
+- The project's own written conventions (CONTRIBUTING, HACKING, a conventions document, a checklist the README names, AGENTS.md) are part of every task, even when the request does not mention them: when they require a flag, a test, a README or CHANGELOG entry, plan the steps that do it, with the tools to change those files. `will_not_do` never lists what they require.
+- The done-contract is checked by an independent verifier after the work, against what each file was before it began. Do not add a step whose only job is to re-check it.
 - State what will change, what will deliberately not be done, and the risks.
 - Keep it as short as the task allows.
 
@@ -20,7 +22,7 @@ Brief:
 
 Done means:
 {{done}}
-{{feedback}}
+{{conventions}}{{feedback}}
 Reply with only this JSON object:
 ```json
 {

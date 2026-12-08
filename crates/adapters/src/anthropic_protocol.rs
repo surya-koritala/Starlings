@@ -116,9 +116,22 @@ pub(super) fn request(
             }
         }
         match message.role.as_str() {
-            "system" if message.provider_metadata.is_none() => {
+            // The system prompt is the run of system messages the
+            // conversation starts with. One added later (a turn's memory,
+            // skill or pinned-skill block) stays where it is, as a note on
+            // the user's side: lifted into `system` it would change the
+            // prefix of every request after it, losing the prompt cache and
+            // the replayed reasoning bound to it.
+            "system" if message.provider_metadata.is_none() && output.is_empty() => {
                 system.push(json!({"type": "text", "text": message.content}))
             }
+            "system" if message.provider_metadata.is_none() => output.push(json!({
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": format!("<system-reminder>\n{}\n</system-reminder>", message.content)
+                }]
+            })),
             "user" if message.provider_metadata.is_none() => {
                 let images = image_blocks(message);
                 if images.is_empty() {
