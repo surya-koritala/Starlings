@@ -14,6 +14,7 @@ fn surfaces() -> Vec<SurfaceCapabilities> {
         coding_agent::surface_capabilities(),
         starlings_tui::surface_capabilities(),
         tauri_app::surface_capabilities(),
+        starlings_cli::web_surface_capabilities(),
         starlings_sdk::parity::surface_capabilities(),
         starlings_cli::acp_surface_capabilities(),
     ]
@@ -39,6 +40,7 @@ fn every_surface_declares_every_feature_and_explains_what_it_lacks() {
             "starlings-code",
             "TUI",
             "desktop",
+            "web",
             "server / SDK",
             "ACP"
         ]
@@ -96,6 +98,10 @@ fn the_newer_kernel_features_are_claimed_only_where_they_are_wired() {
         // `slash_commands_list_rewind_undo_and_dry_run_without_reaching_the_model`.
         ("ACP", Feature::Rewind),
         ("ACP", Feature::DryRun),
+        // `/dry-run on` from the palette, then a turn judged, not run:
+        // `a_dry_run_command_turns_changing_calls_into_judgements`.
+        ("desktop", Feature::DryRun),
+        ("web", Feature::DryRun),
     ];
     for surface in surfaces() {
         for feature in newer {
@@ -121,13 +127,16 @@ fn the_newer_kernel_features_are_claimed_only_where_they_are_wired() {
         cli.support(Feature::Rewind),
         Some(Support::Partial(_))
     ));
-    // The desktop backend does not call the wire operations yet.
+    // The desktop and the web dashboard are one UI on one backend.
     let desktop = tauri_app::surface_capabilities();
-    for feature in [Feature::Rewind, Feature::DryRun, Feature::Skills] {
-        assert!(matches!(
+    let web = starlings_cli::web_surface_capabilities();
+    for feature in Feature::ALL {
+        assert_eq!(
             desktop.support(feature),
-            Some(Support::Pending(_))
-        ));
+            web.support(feature),
+            "{}",
+            feature.name()
+        );
     }
 }
 
