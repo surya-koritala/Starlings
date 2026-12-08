@@ -10,6 +10,8 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 
 /// `starlings acp`: an Agent Client Protocol agent over stdio.
 pub mod acp;
+/// The chat backend shared by the desktop app and the web dashboard.
+pub mod app;
 /// The full-screen chat, the interactive client on a terminal.
 pub mod chat;
 /// `starlingsctl cluster ...`: kernel-backed cluster administration.
@@ -167,6 +169,16 @@ pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
         Feature::SessionApprovalRules,
         Support::Partial("the chat's `s` installs the rule the server suggests and the REPL's `[s]ession rule` takes an editable prefix; listing and revoking rules is a wire operation neither exposes"),
     )
+}
+
+/// What the web dashboard (`starlings-server` with `STARLINGS_SERVER_WEB`)
+/// can do, for the parity matrix (`docs/PARITY.md`).
+pub fn web_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
+    starlings_sdk::parity::chat_window(starlings_sdk::parity::SurfaceCapabilities::new(
+        "web",
+        "starlings-cli",
+        "the web dashboard `starlings-server` serves on loopback with a token (`STARLINGS_SERVER_WEB`): the desktop's Svelte UI on the same chat backend (`starlings_cli::app`); covered by `crates/cli/tests/app.rs` (HTTP and backend against a scripted model) and the Playwright smoke test `crates/tauri-app/ui/tests/web` against a scripted server",
+    ))
 }
 
 /// What the ACP agent (`starlings acp`) can do, for the parity matrix

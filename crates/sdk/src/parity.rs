@@ -261,6 +261,46 @@ pub const SKILLS_AS_TOOL_CALLS: &str = "the model loads enabled skills through t
 /// conversation protocol.
 pub const SKILLS_OVER_THE_WIRE: &str = "skills that apply to a thread are listed and enabled or disabled over the wire (`thread_skills_list`, `thread_skill_set`), and the model loads enabled ones through the `skill` tools; installing, signing and trusting are `starlingsctl skill` commands on the local store";
 
+/// The features of the chat window the desktop app and the web dashboard
+/// share: one Svelte UI on one backend (`starlings_cli::app`), whose slash
+/// commands are the terminal chat's own.
+pub fn chat_window(surface: SurfaceCapabilities) -> SurfaceCapabilities {
+    surface
+        .with(Feature::Streaming, Support::Supported)
+        .with(Feature::Interrupt, Support::Supported)
+        .with(
+            Feature::Steering,
+            Support::Partial("a message sent while a direct turn runs joins it; an orchestrated turn takes feedback at its plan approval"),
+        )
+        .with(Feature::UserQuestions, Support::Supported)
+        .with(Feature::ToolApprovals, Support::Supported)
+        .with(Feature::PlanMode, Support::Supported)
+        .with(Feature::SubagentVisibility, Support::Supported)
+        .with(
+            Feature::MemoryCommands,
+            Support::Partial("the memory panel lists, pins and forgets entries and `/memory show` shows one; editing and exporting is `starlingsctl memory`"),
+        )
+        .with(
+            Feature::Receipts,
+            Support::Partial("a turn's receipt id is shown and `/receipt [ID]` shows the verified receipt; listing and offline verification are `starlingsctl receipt`"),
+        )
+        .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
+        .with(
+            Feature::Rewind,
+            Support::Partial("`/checkpoints`, `/rewind`, `/undo` and `/retry` from the command palette; there is no rewind view"),
+        )
+        .with(Feature::DryRun, Support::Supported)
+        .with(
+            Feature::Skills,
+            Support::Partial("the skills panel lists the skills that apply to the conversation with their origin and enables or disables them, and the model loads enabled ones through the `skill` tools; installing, signing and trusting are `starlingsctl skill` commands"),
+        )
+        .with(
+            Feature::SessionApprovalRules,
+            Support::Partial("\"Allow for this session\" installs the rule the server suggests; the prefix cannot be edited and rules are not listed or revoked"),
+        )
+        .with(Feature::Compaction, Support::Supported)
+}
+
 /// The server and SDK surface: the conversation protocol itself.
 pub fn surface_capabilities() -> SurfaceCapabilities {
     SurfaceCapabilities::new(

@@ -73,6 +73,47 @@ pub async fn run(kernel: &AgentKernelImpl, agent: AgentId, line: &str) -> String
     result.unwrap_or_else(|error| format!("memory: {error}"))
 }
 
+/// One entry as the memory panels of the desktop and web clients show it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub short_id: String,
+    /// `profile`, `project` or `agent`.
+    pub section: String,
+    pub pinned: bool,
+    pub category: String,
+    pub content: String,
+    pub updated_at: String,
+}
+
+/// The entries `/memory list` shows, as data: profile, then project, then
+/// agent, newest first within each part.
+pub fn entries(kernel: &AgentKernelImpl, agent: AgentId) -> Result<Vec<MemoryEntry>, String> {
+    let mut rows: Vec<MemoryEntry> = visible(kernel, agent)?
+        .iter()
+        .map(|fact| MemoryEntry {
+            id: fact.id.to_string(),
+            short_id: short_id(fact),
+            section: scope_section(&fact.scope).to_string(),
+            pinned: fact.is_user_backed(),
+            category: fact.category.label().to_string(),
+            content: fact.content.clone(),
+            updated_at: fact.updated_at.to_rfc3339(),
+        })
+        .collect();
+    let rank = |section: &str| match section {
+        "profile" => 0,
+        "project" => 1,
+        _ => 2,
+    };
+    rows.sort_by(|left, right| {
+        rank(&left.section)
+            .cmp(&rank(&right.section))
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+    });
+    Ok(rows)
+}
+
 fn list(kernel: &AgentKernelImpl, agent: AgentId) -> Result<String, String> {
     let entries = visible(kernel, agent)?;
     if entries.is_empty() {
