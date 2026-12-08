@@ -10,8 +10,20 @@ not a process-memory OOM killer.
 
 | Resource | Agent | Tenant | Kernel |
 |---|---:|---:|---:|
-| Concurrent active prompt tokens | `max_context_tokens` (65,536) | `tenant_max_context_tokens` (262,144) | `global_max_context_tokens` (1,048,576) |
+| Concurrent active prompt tokens | `max_context_tokens` (0: each agent's own budget, below) | `tenant_max_context_tokens` (2,097,152) | `global_max_context_tokens` (8,388,608) |
 | Durable context bytes | `max_context_storage_bytes` (64 MiB) | `tenant_max_context_storage_bytes` (512 MiB) | `global_max_context_storage_bytes` (2 GiB) |
+
+`max_context_tokens` is also each agent's prompt budget, beyond which older
+turns are paged out. Its default, 0, sizes the budget from the serving
+model's context window: the window less the output allowance, times
+`context_bytes_per_token` (3), so a 200,000-token window gives 587,712. When
+the window is unknown the budget is 65,536. A budget sized from a window is
+capped at half of what the per-agent and provider token rates
+(`agent_tokens_per_min`, `tpm`) admit a minute, less the output allowance,
+since a larger request could never be admitted; the cap never goes below
+65,536. A value set here is used as it is (clamped to a smaller window). The
+Anthropic adapter reports a 200,000-token window, the smallest of any Claude
+model; set `[provider.capabilities] context_window` for a larger one.
 
 Active-token estimates include the complete serialized messages and tool
 definitions submitted to the provider. Durable bytes include working contexts,

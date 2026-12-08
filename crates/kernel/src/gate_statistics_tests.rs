@@ -118,6 +118,17 @@ async fn assert_denial_exposed(class: DenialClass) {
             ))
         }
         DenialClass::Approval => {
+            // Contained commands not approved by policy: this one needs a
+            // person, whatever this host's sandbox runs.
+            kernel.sandbox_manager.configure_process_sandbox(
+                crate::process_sandbox::ProcessSandboxSettings {
+                    contained_commands: crate::process_sandbox::ContainedCommands {
+                        approve: false,
+                        workspaces: Vec::new(),
+                    },
+                    ..kernel.sandbox_manager.process_settings()
+                },
+            );
             expected.denied_approval = 1;
             Some((
                 "run_command",

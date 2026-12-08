@@ -2,7 +2,8 @@
 //!
 //! Without this the first run booted the kernel, created the data directory
 //! and an agent row, and then stopped at a connection error that named a
-//! provider the user never chose.
+//! provider the user never chose. In a terminal the first run starts
+//! `starlings setup` instead; this text is for runs without one.
 
 use std::path::Path;
 
@@ -24,29 +25,33 @@ pub fn missing_provider_guidance(config: &Config, config_path: &Path) -> Option<
     let file_state = if config_path.exists() {
         "found, but it does not configure a usable provider"
     } else {
-        "not found, so built-in defaults are in use"
+        "not found"
+    };
+    let provider = if config.llm_provider.is_empty() {
+        "none".to_string()
+    } else {
+        format!(
+            "{} (API key or address missing, or the name is unknown)",
+            config.llm_provider
+        )
     };
     Some(format!(
         "no model provider is configured, so there is nothing to send the prompt to.
 
-  provider:      {provider} (endpoint or API key missing, or the name is unknown)
+  provider:      {provider}
   configuration: {path} ({file_state})
 
-Starlings works with any OpenAI-compatible endpoint. For a local llama.cpp
-server (`llama-server -m <model.gguf>`), write this to the configuration file:
+Run `starlings setup` in a terminal: it finds provider keys in the environment
+and model servers on this machine, lists the provider's models, makes one test
+call and writes the file. Without a terminal:
 
-  llm_provider = \"llamacpp\"
-  default_model = \"default\"
-  data_dir = '{data_dir}'
-  [api_keys]
+  starlings setup --provider anthropic --model claude-haiku-5-5 --non-interactive
 
-then run `starlings models`: it lists the endpoint's models, or reports
-`Discovery failed` when nothing answers there. Then start again.
-Ollama, OpenRouter, vLLM, Glyd, any other OpenAI-compatible URL and the hosted
-providers are covered in docs/QUICKSTART.md and docs/PROVIDERS.md.",
-        provider = config.llm_provider,
+with ANTHROPIC_API_KEY set (`starlings setup --help` lists every provider and
+flag), or export ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY or
+GEMINI_API_KEY and run again. `starlings doctor` checks everything, and
+`starlings models` lists what the provider offers. More in docs/QUICKSTART.md.",
         path = config_path.display(),
-        data_dir = config.data_dir.display(),
     ))
 }
 
@@ -55,13 +60,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unconfigured_start_points_at_the_quickstart_and_a_configured_one_is_silent() {
+    fn unconfigured_start_points_at_setup_and_a_configured_one_is_silent() {
         let missing = std::env::temp_dir().join(format!(
             "starlings-first-run-{}/config.toml",
             uuid::Uuid::new_v4()
         ));
         // A provider that needs an endpoint and has none, independent of any
-        // key a developer shell may export for the default provider.
+        // key a developer shell may export.
         let unconfigured = Config {
             llm_provider: "no-such-provider".into(),
             ..Config::default()
@@ -71,8 +76,11 @@ mod tests {
         assert!(text.contains("no-such-provider"));
         assert!(text.contains(&missing.display().to_string()));
         assert!(text.contains("not found"));
+        assert!(text.contains("starlings setup"));
         assert!(text.contains("docs/QUICKSTART.md"));
-        assert!(text.contains("starlings models"));
+
+        let nothing = missing_provider_guidance(&Config::default(), &missing).expect("guidance");
+        assert!(nothing.contains("provider:      none"), "{nothing}");
 
         // The preset has a default address and needs no key.
         let configured = Config {
@@ -80,25 +88,5 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(missing_provider_guidance(&configured, &missing), None);
-    }
-
-    #[test]
-    fn the_suggested_configuration_parses_and_selects_a_provider() {
-        let config = Config {
-            llm_provider: "no-such-provider".into(),
-            data_dir: "/tmp/starlings-first-run-data".into(),
-            ..Config::default()
-        };
-        let text = missing_provider_guidance(&config, Path::new("/nonexistent/config.toml"))
-            .expect("guidance");
-        let snippet: String = text
-            .lines()
-            .skip_while(|line| !line.trim_start().starts_with("llm_provider"))
-            .take_while(|line| !line.trim().is_empty())
-            .map(|line| format!("{}\n", line.trim()))
-            .collect();
-        let suggested = Config::from_toml(&snippet).expect("the printed snippet is valid");
-        assert_eq!(suggested.llm_provider, "llamacpp");
-        assert_eq!(missing_provider_guidance(&suggested, Path::new("/x")), None);
     }
 }

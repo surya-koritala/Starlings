@@ -1643,6 +1643,17 @@ fn arguments_for(definition: &ToolDefinition) -> Value {
 #[tokio::test]
 async fn dry_run_turn_executes_no_changing_tool_but_runs_read_only_ones() {
     let (kernel, agent) = kernel_with_agent("full-access").await;
+    // Every command needs its approval, whatever this host's sandbox runs.
+    kernel.sandbox_manager.configure_process_sandbox(
+        crate::process_sandbox::ProcessSandboxSettings {
+            isolation: crate::process_sandbox::DefaultIsolation::Filesystem,
+            contained_commands: crate::process_sandbox::ContainedCommands {
+                approve: false,
+                workspaces: Vec::new(),
+            },
+            ..kernel.sandbox_manager.process_settings()
+        },
+    );
     let registry = Arc::clone(&kernel.tool_registry);
     let definitions = registry.definitions();
     assert!(
