@@ -143,10 +143,15 @@ impl LlmSession for AnthropicSession {
                 {
                     return Err(error);
                 }
-                let content = json["content"][0]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
+                // A model that thinks first puts its text after a thinking
+                // block: the answer is every text block, not the first block.
+                let content: String = json["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .collect();
                 let tool_calls = json["content"]
                     .as_array()
                     .map(|arr| {

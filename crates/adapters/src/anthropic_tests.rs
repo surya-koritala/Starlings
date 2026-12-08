@@ -49,6 +49,34 @@ mod tests {
         assert_eq!(resp.usage, LlmUsage::reported(39, 20, 9));
     }
 
+    /// A model that thinks without being asked answers with a thinking block
+    /// first; the text after it is the answer.
+    #[tokio::test]
+    async fn anthropic_text_after_a_thinking_block_is_the_answer() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [
+                    {"type": "thinking", "thinking": "weighing it", "signature": "sig"},
+                    {"type": "text", "text": "{\"memories\":[]"},
+                    {"type": "text", "text": ",\"skill\":null}"}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 40}
+            })))
+            .mount(&mock_server)
+            .await;
+        let adapter =
+            AnthropicAdapter::new("test-key".to_string()).with_base_url(mock_server.uri());
+        let session = adapter.create_session().await.unwrap();
+        let response = session
+            .send(vec![StandardMessage::user("review")])
+            .await
+            .unwrap();
+        assert_eq!(response.content, "{\"memories\":[],\"skill\":null}");
+    }
+
     #[tokio::test]
     async fn anthropic_plain_text_response() {
         let mock_server = MockServer::start().await;
