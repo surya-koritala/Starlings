@@ -104,7 +104,13 @@ fn uninstall_removes_the_running_binary_and_its_record() {
     let layout = layout("stable");
     let dry = run(&layout, &["uninstall", "--dry-run"], &[]);
     assert!(dry.status.success(), "{}", text(&dry));
-    assert!(text(&dry).contains(&format!("would remove {}", layout.exe.display())));
+    // The installer works on the canonical prefix (on macOS /var is /private/var).
+    let exe = layout.exe.canonicalize().unwrap();
+    assert!(
+        text(&dry).contains(&format!("would remove {}", exe.display())),
+        "{}",
+        text(&dry)
+    );
     assert!(layout.exe.exists() && layout.manifest.exists());
 
     let removed = run(&layout, &["uninstall"], &[]);

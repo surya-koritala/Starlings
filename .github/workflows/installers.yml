@@ -79,6 +79,9 @@ jobs:
         with:
           save-if: false
       - name: Build the starlings binary
+        env:
+          # Git Bash's perl lacks modules OpenSSL's Configure needs; release.yml uses the same Perl.
+          OPENSSL_SRC_PERL: ${{ runner.os == 'Windows' && 'C:/Strawberry/perl/bin/perl.exe' || 'perl' }}
         run: cargo build --locked -p starlings-cli --bin starlings
       - name: Build a local release the installer can read
         run: |

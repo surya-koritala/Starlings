@@ -195,6 +195,19 @@ pub fn run(argv: &[String]) -> i32 {
     }
 }
 
+/// Create `path`, readable by its owner only where the platform has modes.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}
+
 /// Write the built-in installer to a private directory and run it on `prefix`.
 fn run_installer(prefix: &Path, args: &[String]) -> std::io::Result<i32> {
     let directory = std::env::temp_dir().join(format!(
@@ -205,11 +218,8 @@ fn run_installer(prefix: &Path, args: &[String]) -> std::io::Result<i32> {
             .unwrap_or_default()
             .as_nanos()
     ));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    // `create` fails on an existing path, so nothing planted there is used.
-    builder.create(&directory)?;
+    // Creating fails on an existing path, so nothing planted there is used.
+    create_private_dir(&directory)?;
     let status = (|| {
         if cfg!(windows) {
             let script = directory.join("install.ps1");
@@ -315,7 +325,7 @@ mod tests {
         assert_eq!(
             Installation::of(&exe),
             Ok(Installation {
-                prefix: prefix.canonicalize().unwrap()
+                prefix: without_verbatim_prefix(prefix.canonicalize().unwrap())
             })
         );
     }
