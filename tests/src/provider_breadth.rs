@@ -483,7 +483,12 @@ async fn a_failover_is_recorded_in_the_run_receipt() {
         })
         .await
         .unwrap();
+    let started = Instant::now();
     let output = kernel.send_message(agent.id, "hello").await.unwrap();
+    println!(
+        "turn with a failover (primary 503, default retry policy): {} ms",
+        started.elapsed().as_millis()
+    );
     assert_eq!(output.content, "served by the fallback");
     assert_eq!(output.provider_id, "fallback-1");
     let key = kernel.receipt_public_key().unwrap();

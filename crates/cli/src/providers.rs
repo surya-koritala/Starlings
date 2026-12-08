@@ -1097,6 +1097,109 @@ mod tests {
     }
 
     #[test]
+    fn hosted_presets_bedrock_and_vertex_build_from_configuration() {
+        for preset in adapters::openai_compatible::HOSTED_PRESETS {
+            let mut hosted = config(preset.id);
+            hosted.set_api_key(preset.id, "key".into());
+            let adapter = provider_from_config(&hosted).expect(preset.id);
+            assert_eq!(adapter.id(), preset.id);
+            let known = known_provider(preset.id).expect("in the setup catalog");
+            assert_eq!(known.default_model, preset.default_model);
+            assert_eq!(known.key_env, preset.key_env);
+        }
+
+        let mut bedrock = config("bedrock");
+        bedrock.set_api_key("bedrock", "bedrock-api-key".into());
+        bedrock.provider.region = Some("eu-west-1".into());
+        let adapter = provider_from_config(&bedrock).expect("Bedrock API key");
+        assert_eq!(adapter.id(), "bedrock");
+        assert!(!adapter.capabilities().native_streaming);
+
+        let mut vertex = config("vertex");
+        vertex.set_api_key("vertex", "token".into());
+        vertex.provider.project = Some("project".into());
+        assert_eq!(
+            provider_from_config(&vertex).expect("project").id(),
+            "vertex"
+        );
+        if std::env::var_os("ANTHROPIC_VERTEX_PROJECT_ID").is_none()
+            && std::env::var_os("GOOGLE_CLOUD_PROJECT").is_none()
+            && std::env::var_os("GCLOUD_PROJECT").is_none()
+        {
+            vertex.provider.project = None;
+            assert!(
+                provider_from_config(&vertex).is_none(),
+                "a project is required"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_pool_wraps_the_adapter_and_skips_missing_and_repeated_keys() {
+        let mut pooled = config("openai");
+        pooled.set_api_key("openai", "first".into());
+        std::env::set_var("STARLINGS_TEST_POOL_KEY_A", "second");
+        std::env::set_var("STARLINGS_TEST_POOL_KEY_B", "first");
+        pooled.provider.api_key_envs = vec![
+            "STARLINGS_TEST_POOL_KEY_A".into(),
+            "STARLINGS_TEST_POOL_KEY_B".into(),
+            "STARLINGS_TEST_POOL_KEY_UNSET".into(),
+        ];
+        assert_eq!(pool_keys(&pooled), vec!["second".to_string()]);
+        let adapter = provider_from_config(&pooled).unwrap();
+        assert_eq!(adapter.id(), "openai");
+        // One attempt per key.
+        assert_eq!(adapter.max_provider_attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn fallbacks_are_chained_behind_the_primary_and_task_models_are_routed() {
+        let kernel = AgentKernelImpl::new().unwrap();
+        let mut primary = config("openai-compatible");
+        primary.provider.base_url = Some("http://127.0.0.1:9/v1".into());
+        primary.fallback = vec![
+            kernel::config::FallbackSettings {
+                provider: "llamacpp".into(),
+                model: Some("small".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+            },
+            kernel::config::FallbackSettings {
+                provider: "no-such-provider".into(),
+                model: None,
+                base_url: None,
+            },
+            kernel::config::FallbackSettings {
+                provider: "openai-compatible".into(),
+                model: Some("other".into()),
+                base_url: None,
+            },
+        ];
+        register_providers(&kernel, &primary);
+        use kernel::connector::AgentConnector;
+        let ids: Vec<String> = kernel
+            .connector
+            .list_providers()
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect();
+        assert!(ids.contains(&"fallback-1".to_string()), "{ids:?}");
+        assert!(!ids.contains(&"fallback-2".to_string()), "{ids:?}");
+        assert!(ids.contains(&"fallback-3".to_string()), "{ids:?}");
+
+        primary.models.compaction = Some("summarizer".into());
+        primary.models.subagent = Some("llamacpp:worker".into());
+        primary.models.flock_lead = Some("local:qwen3:8b".into());
+        register_task_models(&kernel, &primary);
+        assert_eq!(kernel.compaction_provider().as_deref(), Some("compaction"));
+        assert_eq!(kernel.subagent_provider().as_deref(), Some("subagent"));
+        assert_eq!(
+            split_model_spec("local:qwen3:8b"),
+            (Some("local"), "qwen3:8b")
+        );
+        assert_eq!(split_model_spec("qwen3:8b"), (None, "qwen3:8b"));
+    }
+
+    #[test]
     fn the_generic_provider_requires_an_endpoint() {
         if std::env::var_os("OPENAI_COMPATIBLE_BASE_URL").is_some() {
             return;

@@ -76,7 +76,13 @@ mod gemini_history;
 mod provider_breadth;
 
 #[cfg(test)]
+mod provider_live;
+
+#[cfg(test)]
 mod provider_policy;
+
+#[cfg(test)]
+mod ssh_backend;
 
 #[cfg(test)]
 mod model_router;
