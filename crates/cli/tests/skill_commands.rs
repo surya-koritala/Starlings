@@ -362,7 +362,9 @@ fn starlings_skill_install_takes_a_collection_or_a_git_repository() {
     git(&["init", "--quiet"]);
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "skills"]);
-    let url = format!("file://{}", repository.display());
+    // `file:///C:/...` on Windows, `file:///tmp/...` elsewhere.
+    let path = repository.to_string_lossy().replace('\\', "/");
+    let url = format!("file:///{}", path.trim_start_matches('/'));
     let output = starlings(&home, &["skill", "install", &url, "--data-dir", &data]);
     assert!(
         output.status.success(),

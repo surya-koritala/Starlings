@@ -278,10 +278,15 @@ pub fn plan(source: Source, home: &Path, project: &Path) -> Plan {
             }
             if let Some(config) = read_json(&home.join(".claude.json")) {
                 plan.mcp.extend(mcp_from_json(&config["mcpServers"]));
-                let key = project.to_string_lossy();
-                plan.mcp.extend(mcp_from_json(
-                    &config["projects"][key.as_ref()]["mcpServers"],
-                ));
+                // Projects are keyed by path; on Windows with `/` separators.
+                let native = project.to_string_lossy().into_owned();
+                let mut keys = vec![native.replace('\\', "/"), native];
+                keys.dedup();
+                for key in keys {
+                    plan.mcp.extend(mcp_from_json(
+                        &config["projects"][key.as_str()]["mcpServers"],
+                    ));
+                }
             }
             if let Some(config) = read_json(&project.join(".mcp.json")) {
                 plan.mcp.extend(mcp_from_json(&config["mcpServers"]));

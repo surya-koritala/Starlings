@@ -12,13 +12,26 @@ impl Drop for TempDirectory {
     }
 }
 
-fn starlings(home: &Path, arguments: &[&str]) -> Output {
+/// Run `starlings` with its configuration file, and so its data directory
+/// and the `imports/` directory beside the file, inside `root`. The
+/// platform configuration directory is never used: on Windows it is the
+/// user's AppData, which no environment variable of a test redirects.
+fn starlings(root: &Path, arguments: &[&str]) -> Output {
+    let config = root.join("config").join("config.toml");
+    if !config.exists() {
+        write(
+            &config,
+            &format!(
+                "llm_provider = \"openai-compatible\"\ndefault_model = \"fixture-model\"\ndata_dir = {:?}\n[api_keys]\n",
+                root.join("data").to_string_lossy()
+            ),
+        );
+    }
     Command::new(env!("CARGO_BIN_EXE_starlings"))
         .args(arguments)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_DATA_HOME", home.join("data"))
-        .env_remove("STARLINGS_CONFIG")
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .env("STARLINGS_CONFIG", &config)
         .output()
         .expect("run starlings")
 }
@@ -67,7 +80,7 @@ fn claude_code_setup_imports_untrusted_and_switched_off() {
     let home_arg = home.to_string_lossy().into_owned();
     let project_arg = project.to_string_lossy().into_owned();
     let dry = starlings(
-        &home,
+        &temp.0,
         &[
             "import",
             "claude-code",
@@ -88,13 +101,10 @@ fn claude_code_setup_imports_untrusted_and_switched_off() {
         dry.contains("(dry run)") && dry.contains("2 profile entries"),
         "{dry}"
     );
-    assert!(
-        find(&home, "starlings.db").is_none(),
-        "a dry run writes nothing"
-    );
+    assert!(!temp.0.join("data").exists(), "a dry run writes nothing");
 
     let run = starlings(
-        &home,
+        &temp.0,
         &[
             "import",
             "claude-code",
@@ -113,12 +123,13 @@ fn claude_code_setup_imports_untrusted_and_switched_off() {
     assert!(report.contains("tidy-imports (disabled"), "{report}");
     assert!(report.contains("2 unverified profile entries"), "{report}");
 
-    let mcp = find(&home, "claude-code-mcp.toml").expect("MCP servers written apart");
+    let mcp = find(&temp.0.join("config"), "claude-code-mcp.toml")
+        .expect("MCP servers written apart, beside config.toml");
     let mcp = std::fs::read_to_string(mcp).unwrap();
     assert!(mcp.contains("name = \"docs\"") && mcp.contains("\"DOCS_TOKEN\""));
     assert!(!mcp.contains("do-not-copy"));
 
-    let listed = starlings(&home, &["skill", "list"]);
+    let listed = starlings(&temp.0, &["skill", "list"]);
     let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     let tidy = listed["skills"]
         .as_array()
@@ -132,7 +143,7 @@ fn claude_code_setup_imports_untrusted_and_switched_off() {
 
     // Importing again adds no duplicate entries.
     let again = starlings(
-        &home,
+        &temp.0,
         &[
             "import",
             "claude-code",
