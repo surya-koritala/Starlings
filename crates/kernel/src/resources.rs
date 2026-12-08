@@ -163,6 +163,9 @@ pub(crate) fn provider_target_spec(
             Some(ProviderTargetSpec::Constant("memory:self"))
         }
         (ResourceType::Memory, "confirm") => Some(ProviderTargetSpec::Argument("id")),
+        (ResourceType::Memory, "conversation_search") => {
+            Some(ProviderTargetSpec::Constant("conversations:tenant"))
+        }
         (ResourceType::Memory, "skill_load" | "skill_file" | "skill_propose") => {
             Some(ProviderTargetSpec::Constant("skill:store"))
         }
