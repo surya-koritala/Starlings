@@ -543,6 +543,7 @@ async fn overhead_numbers() {
     let first = boot(&database);
     first.connect_mcp_servers().await;
     first.shutdown().await.unwrap();
+    drop(first);
     let (mut cached_boot, mut first_call) = (Vec::new(), Vec::new());
     for _ in 0..5 {
         let kernel = boot(&database);
@@ -557,6 +558,7 @@ async fn overhead_numbers() {
             .unwrap();
         first_call.push(began.elapsed().as_secs_f64() * 1000.0);
         kernel.shutdown().await.unwrap();
+        drop(kernel);
     }
     let _ = std::fs::remove_dir_all(&directory);
     println!(
