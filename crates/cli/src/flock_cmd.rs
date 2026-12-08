@@ -305,8 +305,11 @@ pub async fn run(args: &[String]) -> i32 {
 }
 
 async fn execute(parsed: Args) -> Result<FlockReport, String> {
-    let config =
+    let mut config =
         Config::try_load().map_err(|error| format!("failed to load configuration: {error}"))?;
+    if let Some(note) = starlings_cli::providers::complete_for_run(&mut config) {
+        eprintln!("{note}");
+    }
     let kernel = Arc::new(
         AgentKernelImpl::from_config(&config)
             .map_err(|error| format!("failed to initialize kernel: {error}"))?,

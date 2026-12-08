@@ -292,6 +292,209 @@ fn configure_compatible(
     }
 }
 
+/// The configured model, or the provider's default when none is set.
+fn model(config: &Config) -> String {
+    if config.default_model.is_empty() {
+        known_provider(&config.llm_provider)
+            .map(|known| known.default_model.to_string())
+            .unwrap_or_default()
+    } else {
+        config.default_model.clone()
+    }
+}
+
+/// Where a local Ollama server listens by default.
+pub const OLLAMA_DEFAULT_URL: &str = "http://localhost:11434";
+/// Where LM Studio's server listens by default.
+pub const LMSTUDIO_DEFAULT_URL: &str = "http://127.0.0.1:1234/v1";
+
+/// A provider `starlings setup` offers, with where its key comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownProvider {
+    /// The `llm_provider` value.
+    pub id: &'static str,
+    /// Name shown to the user.
+    pub name: &'static str,
+    /// Environment variables read for the API key, in order.
+    pub key_env: &'static [&'static str],
+    /// Whether it works without a key (a server on this machine).
+    pub key_optional: bool,
+    /// Address of a server on this machine, probed by `starlings setup`.
+    pub local_url: Option<&'static str>,
+    /// Model used when none is configured.
+    pub default_model: &'static str,
+    /// Offered in the setup menu; the others are chosen with `--provider`.
+    pub listed: bool,
+}
+
+const fn hosted(
+    id: &'static str,
+    name: &'static str,
+    key_env: &'static [&'static str],
+    default_model: &'static str,
+    listed: bool,
+) -> KnownProvider {
+    KnownProvider {
+        id,
+        name,
+        key_env,
+        key_optional: false,
+        local_url: None,
+        default_model,
+        listed,
+    }
+}
+
+const fn local(
+    id: &'static str,
+    name: &'static str,
+    key_env: &'static [&'static str],
+    local_url: Option<&'static str>,
+) -> KnownProvider {
+    KnownProvider {
+        id,
+        name,
+        key_env,
+        key_optional: true,
+        local_url,
+        default_model: "",
+        listed: true,
+    }
+}
+
+/// Providers in the order `starlings setup` offers them. A key found in the
+/// environment is looked for in this order too.
+pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
+    hosted(
+        "anthropic",
+        "Anthropic (Claude)",
+        &["ANTHROPIC_API_KEY"],
+        "claude-opus-5-5",
+        true,
+    ),
+    hosted("openai", "OpenAI", &["OPENAI_API_KEY"], "gpt-5", true),
+    hosted(
+        "openrouter",
+        "OpenRouter",
+        &["OPENROUTER_API_KEY"],
+        "openrouter/auto",
+        true,
+    ),
+    hosted(
+        "gemini",
+        "Google Gemini",
+        &["GEMINI_API_KEY"],
+        "gemini-flash-latest",
+        true,
+    ),
+    local("local", "Ollama", &[], Some(OLLAMA_DEFAULT_URL)),
+    local(
+        "lmstudio",
+        "LM Studio",
+        &["LMSTUDIO_API_KEY"],
+        Some(LMSTUDIO_DEFAULT_URL),
+    ),
+    local(
+        "vllm",
+        "vLLM",
+        &["VLLM_API_KEY"],
+        Some("http://localhost:8000/v1"),
+    ),
+    local(
+        "llamacpp",
+        "llama.cpp server",
+        &["LLAMACPP_API_KEY"],
+        Some("http://127.0.0.1:8080/v1"),
+    ),
+    local(
+        "openai-compatible",
+        "Another OpenAI-compatible server",
+        &["OPENAI_COMPATIBLE_API_KEY"],
+        None,
+    ),
+    hosted(
+        "groq",
+        "Groq",
+        &["GROQ_API_KEY"],
+        "llama-3.3-70b-versatile",
+        false,
+    ),
+    hosted(
+        "deepseek",
+        "DeepSeek",
+        &["DEEPSEEK_API_KEY"],
+        "deepseek-chat",
+        false,
+    ),
+    hosted(
+        "huggingface",
+        "Hugging Face",
+        &["HUGGINGFACE_API_KEY", "HF_API_KEY"],
+        "",
+        false,
+    ),
+    hosted(
+        "azure-openai",
+        "Azure OpenAI",
+        &["AZURE_OPENAI_API_KEY"],
+        "gpt-4o",
+        false,
+    ),
+    local("glyd", "Glyd", &["GLYD_API_KEY"], None),
+];
+
+/// The catalog entry for `id`.
+pub fn known_provider(id: &str) -> Option<&'static KnownProvider> {
+    KNOWN_PROVIDERS.iter().find(|known| known.id == id)
+}
+
+/// The first environment variable among `known`'s key variables that holds
+/// a value, by name.
+pub fn key_variable(known: &KnownProvider) -> Option<&'static str> {
+    known
+        .key_env
+        .iter()
+        .copied()
+        .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+/// The first hosted provider whose key is in the environment, for a start
+/// with no configuration file. Azure also needs its endpoint.
+pub fn provider_from_environment() -> Option<(&'static KnownProvider, &'static str)> {
+    KNOWN_PROVIDERS
+        .iter()
+        .filter(|known| !known.key_optional)
+        .filter(|known| {
+            known.id != "azure-openai" || std::env::var("AZURE_OPENAI_ENDPOINT").is_ok()
+        })
+        .find_map(|known| key_variable(known).map(|variable| (known, variable)))
+}
+
+/// What a run uses beyond the configuration file: with no provider
+/// configured, the first hosted provider whose key is in the environment
+/// (with `STARLINGS_MODEL`, else its default model); then the key
+/// `starlings setup` stored, when neither the file nor the environment gives
+/// one. Returns a note saying which provider the environment chose. Never
+/// save `config` afterwards: it may hold the stored key.
+pub fn complete_for_run(config: &mut Config) -> Option<String> {
+    let mut note = None;
+    if config.llm_provider.is_empty() {
+        if let Some((known, variable)) = provider_from_environment() {
+            config.llm_provider = known.id.to_string();
+            config.default_model = std::env::var("STARLINGS_MODEL")
+                .ok()
+                .filter(|model| !model.is_empty())
+                .unwrap_or_else(|| known.default_model.to_string());
+            note = Some(format!(
+                "Using {} ({}) from {variable}; `starlings setup` saves a configuration.",
+                known.name, config.default_model
+            ));
+        }
+    }
+    crate::credentials::hydrate(config);
+    note
+}
+
 /// Build the adapter selected by `config.llm_provider` without registering
 /// it. `None` for an unknown provider or one whose required key or endpoint
 /// is missing.
@@ -326,26 +529,20 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
             return None;
         }
         "openai" => {
-            if let Some(key) = config
-                .get_api_key("openai")
-                .map(|s| s.to_string())
-                .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-            {
-                let adapter = OpenAiAdapter::new(key).with_model(config.default_model.clone());
-                return Some(Arc::new(adapter));
+            let key = api_key(config, "openai", &["OPENAI_API_KEY"])?;
+            let mut adapter = OpenAiAdapter::new(key).with_model(model(config));
+            if let Some(url) = config.provider.base_url.clone() {
+                adapter = adapter.with_base_url(url);
             }
-            return None;
+            Arc::new(adapter)
         }
         "anthropic" => {
-            if let Some(key) = config
-                .get_api_key("anthropic")
-                .map(|s| s.to_string())
-                .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-            {
-                let adapter = AnthropicAdapter::new(key).with_model(config.default_model.clone());
-                return Some(Arc::new(adapter));
+            let key = api_key(config, "anthropic", &["ANTHROPIC_API_KEY"])?;
+            let mut adapter = AnthropicAdapter::new(key).with_model(model(config));
+            if let Some(url) = config.provider.base_url.clone() {
+                adapter = adapter.with_base_url(url);
             }
-            return None;
+            Arc::new(adapter)
         }
         "groq" => {
             if let Some(key) = config
@@ -353,7 +550,7 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
                 .map(|s| s.to_string())
                 .or_else(|| std::env::var("GROQ_API_KEY").ok())
             {
-                let adapter = GroqAdapter::new(key).with_model(config.default_model.clone());
+                let adapter = GroqAdapter::new(key).with_model(model(config));
                 return Some(Arc::new(adapter));
             }
             return None;
@@ -364,31 +561,32 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
                 .map(|s| s.to_string())
                 .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok())
             {
-                let adapter = DeepseekAdapter::new(key).with_model(config.default_model.clone());
+                let adapter = DeepseekAdapter::new(key).with_model(model(config));
                 return Some(Arc::new(adapter));
             }
             return None;
         }
         "local" => {
+            // `[provider] base_url`, else the older `[api_keys] local`
+            // slot, which held the address.
             let url = config
-                .get_api_key("local")
-                .unwrap_or("http://localhost:11434")
-                .to_string();
-            return Some(Arc::new(
-                LocalLlmAdapter::new(url, config.default_model.clone())
+                .provider
+                .base_url
+                .clone()
+                .or_else(|| config.get_api_key("local").map(str::to_string))
+                .unwrap_or_else(|| OLLAMA_DEFAULT_URL.to_string());
+            Arc::new(
+                LocalLlmAdapter::new(url, model(config))
                     .with_overrides(config.provider.capabilities.clone()),
-            ));
+            )
         }
         "gemini" => {
-            if let Some(key) = config
-                .get_api_key("gemini")
-                .map(|s| s.to_string())
-                .or_else(|| std::env::var("GEMINI_API_KEY").ok())
-            {
-                let adapter = GeminiAdapter::new(key).with_model(config.default_model.clone());
-                return Some(Arc::new(adapter));
+            let key = api_key(config, "gemini", &["GEMINI_API_KEY"])?;
+            let mut adapter = GeminiAdapter::new(key).with_model(model(config));
+            if let Some(url) = config.provider.base_url.clone() {
+                adapter = adapter.with_base_url(url);
             }
-            return None;
+            Arc::new(adapter)
         }
         "vllm" => {
             // vLLM is self-hosted; the API key is optional. A configured base URL
@@ -398,7 +596,7 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
                 .map(|s| s.to_string())
                 .or_else(|| std::env::var("VLLM_API_KEY").ok())
                 .unwrap_or_default();
-            let mut adapter = VllmAdapter::new(key).with_model(config.default_model.clone());
+            let mut adapter = VllmAdapter::new(key).with_model(model(config));
             if let Some(url) = base_url(config, "VLLM_BASE_URL") {
                 adapter = adapter.with_base_url(url);
             }
@@ -411,8 +609,7 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
                 .or_else(|| std::env::var("HUGGINGFACE_API_KEY").ok())
                 .or_else(|| std::env::var("HF_API_KEY").ok())
             {
-                let mut adapter =
-                    HuggingFaceAdapter::new(key).with_model(config.default_model.clone());
+                let mut adapter = HuggingFaceAdapter::new(key).with_model(model(config));
                 if config.huggingface_api_mode
                     == kernel::config::HuggingFaceApiMode::ChatCompletions
                 {
@@ -460,7 +657,7 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
             let key = api_key(config, "openai-compatible", &["OPENAI_COMPATIBLE_API_KEY"])
                 .unwrap_or_default();
             Arc::new(
-                OpenAiCompatibleAdapter::new(url, config.default_model.clone())
+                OpenAiCompatibleAdapter::new(url, model(config))
                     .with_api_key(key)
                     .with_overrides(config.provider.capabilities.clone()),
             )
@@ -470,7 +667,7 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
             let key = api_key(config, "glyd", &["GLYD_API_KEY"]).unwrap_or_default();
             Arc::new(
                 configure_compatible(
-                    OpenAiCompatibleAdapter::glyd(config.default_model.clone()),
+                    OpenAiCompatibleAdapter::glyd(model(config)),
                     config,
                     "GLYD_BASE_URL",
                 )
@@ -483,16 +680,29 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
                 return None;
             };
             Arc::new(configure_compatible(
-                OpenAiCompatibleAdapter::openrouter(key, config.default_model.clone()),
+                OpenAiCompatibleAdapter::openrouter(key, model(config)),
                 config,
                 "OPENROUTER_BASE_URL",
             ))
+        }
+        "lmstudio" => {
+            let key = api_key(config, "lmstudio", &["LMSTUDIO_API_KEY"]).unwrap_or_default();
+            Arc::new(
+                configure_compatible(
+                    OpenAiCompatibleAdapter::new(LMSTUDIO_DEFAULT_URL, model(config))
+                        .with_id("lmstudio")
+                        .with_name("LM Studio"),
+                    config,
+                    "LMSTUDIO_BASE_URL",
+                )
+                .with_api_key(key),
+            )
         }
         "llamacpp" => {
             let key = api_key(config, "llamacpp", &["LLAMACPP_API_KEY"]).unwrap_or_default();
             Arc::new(
                 configure_compatible(
-                    OpenAiCompatibleAdapter::llamacpp(config.default_model.clone()),
+                    OpenAiCompatibleAdapter::llamacpp(model(config)),
                     config,
                     "LLAMACPP_BASE_URL",
                 )

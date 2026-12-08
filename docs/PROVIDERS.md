@@ -90,12 +90,36 @@ address and starting capabilities filled in; they link no vendor code.
 | `openrouter` | `https://openrouter.ai/api/v1` (`OPENROUTER_BASE_URL`) | required: `OPENROUTER_API_KEY` | native tools; per-model values from its listing | Cloud |
 | `llamacpp` | `http://127.0.0.1:8080/v1` (`LLAMACPP_BASE_URL`) | optional: `LLAMACPP_API_KEY` | native tools, JSON-schema output | Also reads `/props` for the context the server was started with |
 | `vllm` | `http://localhost:8000/v1` (`VLLM_BASE_URL`) | optional: `VLLM_API_KEY` | native tools, JSON-schema output | Unchanged adapter; now also discovers models and honours `base_url` |
-| `local` | `http://localhost:11434` (`api_keys.local`) | none | native tools, JSON-schema output | Ollama. A configured `context_window` is sent as `num_ctx` |
+| `lmstudio` | `http://127.0.0.1:1234/v1` (`LMSTUDIO_BASE_URL`) | optional: `LMSTUDIO_API_KEY` | native tools, streaming | LM Studio's server |
+| `local` | `http://localhost:11434` (`base_url`, else the older `api_keys.local`) | none | native tools, JSON-schema output | Ollama. A configured `context_window` is sent as `num_ctx` |
 
 `[provider] base_url` takes precedence over the environment variable, which
-takes precedence over the default. The other providers (`azure-openai`,
-`openai`, `anthropic`, `groq`, `deepseek`, `gemini`, `huggingface`,
+takes precedence over the default. It also replaces the address of the
+`anthropic`, `openai` and `gemini` adapters (a gateway or proxy in front of
+them). The other providers (`azure-openai`, `groq`, `deepseek`, `huggingface`,
 `on-device`) are configured as before.
+
+### Setting a provider up
+
+`starlings setup` writes these settings: it offers the providers whose key is
+in the environment and the local servers that answer (Ollama on 11434, LM
+Studio on 1234, vLLM on 8000, llama.cpp on 8080, or the addresses in
+`OLLAMA_HOST`, `LMSTUDIO_BASE_URL`, `VLLM_BASE_URL`, `LLAMACPP_BASE_URL`)
+first, takes the key, lists the provider's models, makes one test call and
+changes only the `llm_provider`, `default_model` and `[provider] base_url`
+lines of the configuration. A typed key goes to the operating system's
+credential store (service `com.starlings.desktop.provider`, account = the
+provider id, shared with the desktop app), or to the owner-only
+`credentials.json` beside the configuration where there is no store, or when
+`STARLINGS_CREDENTIAL_STORE=file`. At run time a key comes from
+`[api_keys]`, then the variable named by `api_key_env`, then the provider's
+variable, then that store. `starlings model` changes the model, `/model
+[PROVIDER:]MODEL [--save]` changes it for the rest of a session, and
+`starlings doctor` checks the result. With no configuration file and no
+terminal, `starlings` uses the first hosted provider whose key is in the
+environment (Anthropic, OpenAI, OpenRouter, Gemini, Groq, DeepSeek, Hugging
+Face, Azure OpenAI with its endpoint), with `STARLINGS_MODEL` or the
+provider's default model. There is no built-in default provider.
 
 ```toml
 llm_provider = "glyd"
