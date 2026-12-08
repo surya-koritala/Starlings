@@ -1,0 +1,38 @@
+[package]
+name = "starlings-gateway"
+version = "0.4.0-rc.1"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+description = "Messaging gateway and job scheduler of the Starlings agent runtime: chat platforms as clients of the conversation hub."
+
+[lib]
+name = "gateway"
+path = "src/lib.rs"
+
+[dependencies]
+kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }
+harness-server = { package = "starlings-harness-server", path = "../harness-server", version = "=0.4.0-rc.1" }
+starlings-sdk = { path = "../sdk", version = "=0.4.0-rc.1" }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+reqwest = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }
+tracing = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+async-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+
+[dev-dependencies]
+harness = { package = "starlings-harness", path = "../harness", version = "=0.4.0-rc.1" }
+tokio-util = { workspace = true }
+tempfile = { workspace = true }
+wiremock = { workspace = true }

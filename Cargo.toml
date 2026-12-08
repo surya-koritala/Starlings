@@ -10,6 +10,7 @@ members = [
     "crates/coding-agent",
     "crates/harness",
     "crates/harness-server",
+    "crates/gateway",
     "tests",
     "examples",
     "benchmarks",
@@ -53,6 +54,13 @@ chromiumoxide = { version = "0.8", features = ["tokio-runtime"] }
 atspi = { version = "0.30", default-features = false, features = ["proxies", "connection", "zbus", "tokio"] }
 x11rb = { version = "0.14", default-features = false }
 png = { version = "0.18", default-features = false }
+# Server roots for the gateway's own TLS connections (chat platform
+# WebSockets, IMAP and SMTP).
+rustls-native-certs = "0.8"
+# WebSocket client of the gateway (Discord gateway, Slack Socket Mode); TLS is
+# the workspace rustls, set up by the gateway.
+async-tungstenite = { version = "0.32", features = ["tokio-runtime"] }
+futures-util = "0.3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 # 0.23.46 is the floor: it fixes RUSTSEC-2026-0346..0349. Cargo.lock holds
 # 0.23.47 on purpose. 0.23.48 carries no further security fix but deprecates
