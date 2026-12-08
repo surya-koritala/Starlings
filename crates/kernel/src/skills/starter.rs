@@ -1,0 +1,184 @@
+//! The starter skill library shipped inside the `starlings` binary.
+//!
+//! Linux analogue: in-tree modules. They are built into the same artefact as
+//! the kernel, so the binary itself is what vouches for them: they install
+//! `Bundled` and trusted, without a separate signature. Like every skill they
+//! grant nothing; and because they are unsigned they cannot be exported.
+
+use super::*;
+
+/// `(name, SKILL.md)` of every starter skill.
+pub const STARTER_SKILLS: [(&str, &str); 20] = [
+    (
+        "write-tests",
+        include_str!("../../starter-skills/write-tests/SKILL.md"),
+    ),
+    (
+        "fix-failing-test",
+        include_str!("../../starter-skills/fix-failing-test/SKILL.md"),
+    ),
+    (
+        "debug-issue",
+        include_str!("../../starter-skills/debug-issue/SKILL.md"),
+    ),
+    (
+        "refactor-safely",
+        include_str!("../../starter-skills/refactor-safely/SKILL.md"),
+    ),
+    (
+        "code-review",
+        include_str!("../../starter-skills/code-review/SKILL.md"),
+    ),
+    (
+        "changelog-entry",
+        include_str!("../../starter-skills/changelog-entry/SKILL.md"),
+    ),
+    (
+        "release-notes",
+        include_str!("../../starter-skills/release-notes/SKILL.md"),
+    ),
+    (
+        "write-docs",
+        include_str!("../../starter-skills/write-docs/SKILL.md"),
+    ),
+    (
+        "commit-hygiene",
+        include_str!("../../starter-skills/commit-hygiene/SKILL.md"),
+    ),
+    (
+        "git-branch-workflow",
+        include_str!("../../starter-skills/git-branch-workflow/SKILL.md"),
+    ),
+    (
+        "shell-safety",
+        include_str!("../../starter-skills/shell-safety/SKILL.md"),
+    ),
+    (
+        "dependency-update",
+        include_str!("../../starter-skills/dependency-update/SKILL.md"),
+    ),
+    (
+        "performance-investigation",
+        include_str!("../../starter-skills/performance-investigation/SKILL.md"),
+    ),
+    (
+        "research-with-citations",
+        include_str!("../../starter-skills/research-with-citations/SKILL.md"),
+    ),
+    (
+        "explore-codebase",
+        include_str!("../../starter-skills/explore-codebase/SKILL.md"),
+    ),
+    (
+        "implement-feature",
+        include_str!("../../starter-skills/implement-feature/SKILL.md"),
+    ),
+    (
+        "ci-failure",
+        include_str!("../../starter-skills/ci-failure/SKILL.md"),
+    ),
+    (
+        "security-review",
+        include_str!("../../starter-skills/security-review/SKILL.md"),
+    ),
+    (
+        "pull-request-description",
+        include_str!("../../starter-skills/pull-request-description/SKILL.md"),
+    ),
+    (
+        "write-script",
+        include_str!("../../starter-skills/write-script/SKILL.md"),
+    ),
+];
+
+impl SkillStore {
+    /// Install the starter skills `tenant` does not have yet, and upgrade the
+    /// ones an earlier release installed when this release ships a newer
+    /// version (keeping whether they are enabled). A name the tenant already
+    /// uses for another skill is left alone, and so is a starter skill the
+    /// user disabled. Returns how many records were written.
+    pub fn install_starter(&self, tenant: &str) -> Result<usize, SkillError> {
+        if !self.config().enabled || !self.config().starter {
+            return Ok(0);
+        }
+        let existing = self.list(tenant)?;
+        let mut written = 0;
+        for (name, skill_md) in STARTER_SKILLS {
+            let bundle = SkillBundle::from_parts(skill_md, None, Vec::new())?;
+            let enabled = match existing.iter().find(|record| record.name == name) {
+                None => true,
+                Some(record)
+                    if record.source == SkillSource::Bundled
+                        && record.scope == SkillScope::Global
+                        && record.version < bundle.version =>
+                {
+                    record.enabled
+                }
+                Some(_) => continue,
+            };
+            self.install(InstallInput {
+                tenant,
+                actor: "system",
+                bundle: &bundle,
+                scope: SkillScope::Global,
+                signer: SkillSigner::Unsigned,
+                claimed_signer: None,
+                trust: SkillTrust::Trusted,
+                source: SkillSource::Bundled,
+                enabled,
+                proposed_by: None,
+                archive: None,
+                action: "skill-starter",
+                probation: None,
+                provenance: None,
+            })?;
+            written += 1;
+        }
+        Ok(written)
+    }
+}
+
+impl crate::AgentKernelImpl {
+    /// Start-up maintenance of the local tenant's skills: install the starter
+    /// library ([`SkillStore::install_starter`]) and curate self-written
+    /// skills by disuse ([`SkillStore::curate`]). Entry points call it once;
+    /// it asks no model. Returns the starter records written and the
+    /// curation counts (stale, archived, reactivated).
+    pub fn maintain_skills(&self) -> Result<(usize, (usize, usize, usize)), SkillError> {
+        let store = SkillStore::from_store(self.context_manager.clone());
+        let tenant = crate::context::DEFAULT_TENANT;
+        let installed = store.install_starter(tenant)?;
+        let curated = store.curate(tenant, Utc::now())?;
+        Ok((installed, curated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_starter_skill_parses_and_is_named_after_its_directory() {
+        assert!((15..=25).contains(&STARTER_SKILLS.len()));
+        for (name, skill_md) in STARTER_SKILLS {
+            let bundle = SkillBundle::from_parts(skill_md, None, Vec::new())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(bundle.manifest.name, name);
+            assert!(
+                bundle.manifest.description.chars().count() <= 100,
+                "{name}: the description is listed in every prompt"
+            );
+            assert!(bundle.declaration.is_some(), "{name} declares its tools");
+            assert_eq!(
+                lint_self_written(
+                    name,
+                    &bundle.manifest.description,
+                    &bundle.body,
+                    &SkillWritingContext::default()
+                ),
+                Ok(()),
+                "{name} follows the writing rules self-written skills follow"
+            );
+        }
+    }
+}

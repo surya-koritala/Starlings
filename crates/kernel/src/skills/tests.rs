@@ -552,6 +552,9 @@ fn the_prompt_listing_is_bounded_and_separates_untrusted_skills() {
         updated_at: String::new(),
         probation: None,
         provenance: None,
+        use_count: 0,
+        last_used_at: None,
+        lifecycle: Default::default(),
     };
     let config = SkillConfig::default();
     let mut disabled = record("hidden", SkillTrust::Trusted, "never listed");
@@ -899,4 +902,158 @@ fn a_skill_payload_round_trips_and_other_packages_are_not_skills() {
     agent_package.files.clear();
     assert!(!is_skill_payload(&agent_package));
     assert!(SkillBundle::from_payload(&agent_package).is_err());
+}
+
+fn self_written(name: &str) -> SelfWrittenSkill {
+    SelfWrittenSkill {
+        name: name.into(),
+        description: "Bump a version number everywhere it is declared.".into(),
+        body: "1. Find every file that declares the version.\n2. Change them together.\n\nPitfalls:\n- Update the lock file too: a stale lock fails the build.".into(),
+        tools: vec!["edit_file".into()],
+    }
+}
+
+#[test]
+fn a_self_written_skill_is_enabled_on_probation_and_the_user_ends_it() {
+    let rig = rig();
+    let agent = agent(&rig);
+    let context = SkillWritingContext::default();
+    let record = rig
+        .store
+        .write_self_written(agent, &self_written("bump-version"), &context)
+        .unwrap();
+    assert!(record.enabled && record.on_probation() && record.self_written());
+    assert_eq!(record.scope, SkillScope::Global);
+    assert!(rig.store.has_visible_skill(agent));
+    // Probation always restricts, whatever the configuration says.
+    rig.context.set_skill_config(SkillConfig {
+        restrict_to_declared: Some(false),
+        ..SkillConfig::default()
+    });
+    assert_eq!(
+        rig.store.turn_restriction(agent, "bump-version"),
+        Some(vec!["edit_file".to_string()])
+    );
+    // A second skill of that name is refused; so is taking over another's.
+    assert!(rig
+        .store
+        .write_self_written(agent, &self_written("bump-version"), &context)
+        .is_err());
+    rig.store
+        .install_unsigned(
+            TENANT,
+            "system",
+            &SkillBundle::from_dir(declared_dir(false).path()).unwrap(),
+            SkillScope::Global,
+        )
+        .unwrap();
+    assert!(rig
+        .store
+        .patch_self_written(agent, "release-notes", "Write", "Draft", &context)
+        .is_err());
+    // A patch needs text that occurs exactly once.
+    assert!(rig
+        .store
+        .patch_self_written(agent, "bump-version", "absent text", "x", &context)
+        .is_err());
+    // The user standing behind it ends the probation.
+    let trusted = rig
+        .store
+        .set_user_trust(TENANT, "system", None, "bump-version", true)
+        .unwrap();
+    assert!(!trusted.on_probation());
+    assert_eq!(rig.store.turn_restriction(agent, "bump-version"), None);
+    assert!(rig
+        .store
+        .patch_self_written(agent, "bump-version", "Change", "Edit", &context)
+        .is_err());
+}
+
+#[test]
+fn self_written_skills_go_stale_then_archived_by_disuse_and_come_back() {
+    let rig = rig();
+    let agent = agent(&rig);
+    rig.store
+        .write_self_written(
+            agent,
+            &self_written("bump-version"),
+            &SkillWritingContext::default(),
+        )
+        .unwrap();
+    rig.store
+        .install_unsigned(
+            TENANT,
+            "system",
+            &SkillBundle::from_dir(declared_dir(false).path()).unwrap(),
+            SkillScope::Global,
+        )
+        .unwrap();
+    let now = Utc::now();
+    assert_eq!(rig.store.curate(TENANT, now).unwrap(), (0, 0, 0));
+    assert_eq!(
+        rig.store.curate(TENANT, now + Duration::days(15)).unwrap(),
+        (1, 0, 0)
+    );
+    let stale = rig.store.get(TENANT, None, "bump-version").unwrap();
+    assert_eq!(stale.lifecycle, SkillLifecycle::Stale);
+    assert!(stale.enabled, "a stale skill is still listed");
+    // Using it makes it active again.
+    rig.store.tool_load(agent, "bump-version", None).unwrap();
+    let used = rig.store.get(TENANT, None, "bump-version").unwrap();
+    assert_eq!(
+        (used.lifecycle, used.use_count),
+        (SkillLifecycle::Active, 1)
+    );
+    assert_eq!(
+        rig.store.curate(TENANT, now + Duration::days(31)).unwrap(),
+        (0, 1, 0)
+    );
+    let archived = rig.store.get(TENANT, None, "bump-version").unwrap();
+    assert_eq!(archived.lifecycle, SkillLifecycle::Archived);
+    assert!(!archived.enabled);
+    assert!(rig
+        .store
+        .visible_to_agent(agent)
+        .unwrap()
+        .iter()
+        .all(|record| record.name != "bump-version"));
+    // Installed skills are never curated.
+    let installed = rig.store.get(TENANT, None, "release-notes").unwrap();
+    assert_eq!(installed.lifecycle, SkillLifecycle::Active);
+    assert!(installed.enabled);
+    // Enabling brings an archived skill back.
+    let back = rig
+        .store
+        .set_enabled(TENANT, "system", None, "bump-version", true)
+        .unwrap();
+    assert_eq!(back.lifecycle, SkillLifecycle::Active);
+}
+
+#[test]
+fn the_starter_library_installs_once_trusted_and_respects_a_disabled_skill() {
+    let rig = rig();
+    let first = rig.store.install_starter(TENANT).unwrap();
+    assert_eq!(first, starter::STARTER_SKILLS.len());
+    assert_eq!(rig.store.install_starter(TENANT).unwrap(), 0);
+    let record = rig.store.get(TENANT, None, "write-tests").unwrap();
+    assert_eq!(record.source, SkillSource::Bundled);
+    assert_eq!(record.trust, SkillTrust::Trusted);
+    assert!(record.enabled);
+    assert!(rig
+        .store
+        .export_archive(TENANT, None, "write-tests")
+        .is_err());
+    rig.store
+        .set_enabled(TENANT, "system", None, "write-tests", false)
+        .unwrap();
+    assert_eq!(rig.store.install_starter(TENANT).unwrap(), 0);
+    assert!(!rig.store.get(TENANT, None, "write-tests").unwrap().enabled);
+    rig.context.set_skill_config(SkillConfig {
+        starter: false,
+        ..SkillConfig::default()
+    });
+    rig.store
+        .remove(TENANT, "system", None, "code-review")
+        .unwrap();
+    assert_eq!(rig.store.install_starter(TENANT).unwrap(), 0);
 }
