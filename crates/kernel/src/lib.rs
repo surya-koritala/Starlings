@@ -1308,6 +1308,10 @@ pub struct AgentKernelImpl {
     prompt_cache: std::sync::atomic::AtomicBool,
     /// Provider serving the smaller auxiliary model, when one is set.
     auxiliary_provider: std::sync::RwLock<Option<ProviderId>>,
+    /// Provider of the model that writes compaction summaries.
+    compaction_provider: std::sync::RwLock<Option<ProviderId>>,
+    /// Provider sub-agents run on when their spawn names none.
+    subagent_provider: std::sync::RwLock<Option<ProviderId>>,
     /// Background memory and skill reviews (`crate::context::review`).
     pub(crate) review: crate::context::review::ReviewDaemon,
     /// Process-wide prompt-cache token counters for the metrics endpoint.
@@ -2120,6 +2124,8 @@ impl AgentKernelImpl {
             agent_reasoning_effort: DashMap::new(),
             prompt_cache: std::sync::atomic::AtomicBool::new(true),
             auxiliary_provider: std::sync::RwLock::new(None),
+            compaction_provider: std::sync::RwLock::new(None),
+            subagent_provider: std::sync::RwLock::new(None),
             review: Default::default(),
             prompt_cache_counters: PromptCacheCounters::default(),
             turn_admission: Arc::new(if budgets.max_waiting_turns == 0 {
@@ -6342,6 +6348,21 @@ impl AgentKernelImpl {
                 ),
             }
         }
+        if let Some(compaction) = self.compaction_provider() {
+            match self
+                .connector
+                .connect_resilient(agent_id, &compaction)
+                .await
+            {
+                Ok(session) => executor.set_compaction_session(Some(session)),
+                Err(error) => tracing::warn!(
+                    agent_id = %agent_id,
+                    provider = %compaction,
+                    %error,
+                    "the compaction model is unavailable; the agent's own model writes summaries"
+                ),
+            }
+        }
         if let Some(pid) = self.syscall_gate.pid_of(agent_id) {
             let nice = self.os.cfs.lock().await.nice_of(pid).unwrap_or(0);
             executor.set_llm_scheduler(self.llm_scheduler.clone(), pid, nice);
@@ -6865,6 +6886,42 @@ impl AgentKernelImpl {
     /// The provider serving the auxiliary model, when one is set.
     pub fn auxiliary_provider(&self) -> Option<ProviderId> {
         self.auxiliary_provider
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Write compaction summaries with the model `provider` serves, or with
+    /// each agent's own model with `None`. Applies to executors created
+    /// afterwards; the call is admitted and charged like any other.
+    pub fn set_compaction_provider(&self, provider: Option<ProviderId>) {
+        *self
+            .compaction_provider
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = provider;
+    }
+
+    /// The provider writing compaction summaries, when one is set.
+    pub fn compaction_provider(&self) -> Option<ProviderId> {
+        self.compaction_provider
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Run sub-agents whose spawn names no provider on `provider` instead of
+    /// their parent's. Capabilities are attenuated as always: a provider
+    /// carries no authority.
+    pub fn set_subagent_provider(&self, provider: Option<ProviderId>) {
+        *self
+            .subagent_provider
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = provider;
+    }
+
+    /// The default provider of sub-agents, when one is set.
+    pub fn subagent_provider(&self) -> Option<ProviderId> {
+        self.subagent_provider
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
