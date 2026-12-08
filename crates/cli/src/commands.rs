@@ -45,6 +45,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/memory", "what the agent remembers"),
     (
+        "/mcp",
+        "MCP servers and their tools (manage with `starlings mcp`)",
+    ),
+    (
         "/cost",
         "tokens and cost of this conversation (also /usage)",
     ),
@@ -389,6 +393,7 @@ impl Chat {
                 _ => Outcome::text("Use: /skill enable|disable NAME [SCOPE]"),
             },
             "/memory" => self.memory(),
+            "/mcp" => self.mcp().await,
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
                     [] => !self.dry_run,
@@ -696,6 +701,37 @@ impl Chat {
                 new: false,
             },
         }
+    }
+
+    /// `/mcp`: each configured server's state and tool count.
+    async fn mcp(&self) -> Outcome {
+        let statuses = self.kernel.mcp().status().await;
+        if statuses.is_empty() {
+            return Outcome::text("No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).");
+        }
+        Outcome::lines(
+            statuses
+                .into_iter()
+                .map(|status| {
+                    let state = if status.running {
+                        "running"
+                    } else if status.on_demand {
+                        "starts on first call"
+                    } else {
+                        "stopped"
+                    };
+                    format!(
+                        "  {}  {state}  {} tools{}",
+                        status.name,
+                        status.tools.len(),
+                        status
+                            .last_error
+                            .map(|error| format!("  error: {}", kernel::mcp::printable(&error)))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect(),
+        )
     }
 
     fn memory(&self) -> Outcome {

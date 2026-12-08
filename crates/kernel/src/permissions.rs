@@ -398,11 +398,15 @@ impl PermissionManager {
         }
 
         // MCP: `standard` and `elevated` may call MCP tools; `read-only` may
-        // call only the ones the operator chose to trust as read-only. The
-        // syscall gate still applies each tool's capability, MAC and
-        // approval declaration whatever the profile.
+        // call only the ones the operator chose to trust as read-only and
+        // read a stdio server's resources and prompts. The syscall gate
+        // still applies each tool's capability, MAC and approval
+        // declaration whatever the profile.
+        let read_only: Vec<&str> = std::iter::once("call_read_only")
+            .chain(crate::mcp::LOCAL_PROTOCOL_OPERATIONS.iter().copied())
+            .collect();
         for (profile, operations) in [
-            ("read-only", &["call_read_only"][..]),
+            ("read-only", &read_only[..]),
             ("standard", crate::mcp::MCP_OPERATIONS),
             ("elevated", crate::mcp::MCP_OPERATIONS),
         ] {

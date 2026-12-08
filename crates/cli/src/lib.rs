@@ -24,6 +24,9 @@ pub mod doctor;
 pub mod first_run;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// MCP servers from the operator's side: credentials, configuration edits
+/// and the `mcpServers` import.
+pub mod mcp;
 /// `/model` in the interactive session.
 pub mod model_switch;
 /// Model and capability listing for the configured provider.

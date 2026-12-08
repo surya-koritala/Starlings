@@ -30,6 +30,25 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 - `flake.nix` builds the five programs from source with the pinned toolchain.
 - `starlings --version` and `starlings update|uninstall` answer before the async
   runtime starts.
+- MCP client parity (`docs/MCP.md`): stdio MCP servers run on macOS (a
+  Seatbelt profile policed by `starlings-sandbox-supervisor`) and Windows (an
+  AppContainer of their own and a job), as on Linux, with network only
+  through the per-server egress proxy (refused on Windows). `starlings mcp
+  add|add-json|import|list|get|test|remove|enable|disable|login|logout|
+  resources|read|prompts|prompt` manages servers, keeps the rest of the
+  configuration file, starts a new server once and prints its tools and
+  timings, and imports the `mcpServers` JSON block after showing what each
+  server may reach. HTTP servers sign in with OAuth (authorization code with
+  PKCE, RFC 9728/8414 discovery, dynamic client registration, refresh before
+  expiry and on 401), every sign-in request under the server's egress
+  policy. Credentials (OAuth tokens, environment values, bearer tokens) live
+  in the macOS Keychain or Windows Credential Manager, or owner-only files,
+  never in the configuration. Servers that offer resources or prompts get
+  `list_resources`, `read_resource`, `list_prompts` and `get_prompt` tools
+  (with the server's approval unless its hints are trusted). Tool lists are
+  cached: with `[mcp] lazy` (default) a server registers from its cache and
+  starts at its first call; servers start concurrently. Errors name the step
+  and include the server's last output; `/mcp` shows server state.
 - First run, setup and doctor. `starlings setup` chooses a provider (keys in
   the environment and Ollama, LM Studio, vLLM and llama.cpp servers on this
   machine are offered first), takes its key, lists the provider's models,

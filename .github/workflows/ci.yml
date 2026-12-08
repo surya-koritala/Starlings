@@ -297,13 +297,32 @@ jobs:
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Kernel warnings on this platform are errors
-        run: cargo clippy -p starlings-kernel --all-targets --locked -- -D warnings
+      - name: Kernel and CLI warnings on this platform are errors
+        run: cargo clippy -p starlings-kernel -p starlings-cli --all-targets --locked -- -D warnings
       - name: Escape, cleanup, and limit tests with the backend required
         run: >-
           ${{ matrix.python }} scripts/native_sandbox_qualification.py
           --platform ${{ matrix.platform }}
           --output target/qualification/${{ matrix.platform }}-process-sandbox.json
+      # A stdio MCP server in the platform sandbox: listed, gated, confined,
+      # restarted, network only through its proxy (refused on Windows), with
+      # start and per-call times printed as MCP_NUMBERS.
+      - name: MCP servers in the native sandbox with the backend required
+        env:
+          STARLINGS_REQUIRE_NATIVE_SANDBOX: "1"
+        run: >-
+          cargo test -p starlings-kernel --test mcp_client --locked
+          -- --test-threads=1 --nocapture
+      - name: MCP credentials in the system credential store
+        run: >-
+          cargo test -p starlings-cli --lib
+          mcp::tests::system_credential_store_round_trip
+          --locked -- --ignored --exact
+      - name: Command-line MCP management with a real server
+        shell: bash
+        run: |
+          cargo build -p starlings-kernel --bin starlings-mcp-fake-server --locked
+          cargo test -p starlings-cli --test mcp_commands --locked -- --nocapture
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

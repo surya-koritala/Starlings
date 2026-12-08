@@ -311,11 +311,15 @@ async fn main() {
     let _runtime = kernel.start_runtime();
     // MCP servers from `[mcp]`: stdio servers start only in the process
     // sandbox. One that cannot start is reported and its tools are absent.
+    kernel
+        .mcp()
+        .set_secret_store(starlings_cli::mcp::secret_store(&config.data_dir));
     for status in kernel.connect_mcp_servers().await {
         if let Some(error) = &status.last_error {
             eprintln!(
-                "starlings-server: MCP server '{}' unavailable: {error}",
-                status.name
+                "starlings-server: MCP server '{}' unavailable: {}",
+                status.name,
+                kernel::mcp::printable(error)
             );
         }
     }
