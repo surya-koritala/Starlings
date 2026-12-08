@@ -1775,6 +1775,85 @@ async fn verification_delegation_admits_only_commands_of_an_approved_plan() {
     assert!(locked(gate.clone(), verifier, "run_command").await);
 }
 
+/// Live path, shipped defaults: a verifier's command is contained, so it
+/// runs without a person, but on a private copy of the workspace, and the
+/// parent's files are unchanged. Where this host's process sandbox does not
+/// work the command is refused instead (covered by the sandbox suites).
+#[tokio::test]
+async fn live_path_a_verifiers_contained_command_never_touches_the_parent_workspace() {
+    use kernel::supervisor::VerifierSpec;
+
+    let kernel = kernel::AgentKernelImpl::new().unwrap();
+    let settings = kernel.sandbox_manager.process_settings();
+    assert!(settings.contained_commands.approve);
+    if !kernel::process_sandbox::backend_available(&settings) {
+        return;
+    }
+    let parent = kernel
+        .create_agent_full(agent_cfg("worker", "elevated"))
+        .await
+        .unwrap()
+        .id;
+    kernel.enter_research_mode(parent, "conv-1").unwrap();
+    kernel
+        .record_plan(parent, "conv-1", 1, "sha256:aa")
+        .unwrap();
+    kernel
+        .approve_plan(parent, "conv-1", 1, "sha256:aa")
+        .unwrap();
+    execute_kernel_tool(
+        &kernel,
+        parent,
+        "write_file",
+        serde_json::json!({"path": "note.txt", "content": "hello"}),
+    )
+    .await
+    .expect("the approved parent writes");
+    let verifier = kernel
+        .spawn_verifier_agent(
+            parent,
+            VerifierSpec {
+                name: "verifier".into(),
+                task: "verify".into(),
+                llm_provider: None,
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+    kernel
+        .grant_verification_commands(parent, verifier)
+        .unwrap();
+    execute_kernel_tool(
+        &kernel,
+        verifier,
+        "run_command",
+        serde_json::json!({"command": "rm", "args": ["note.txt"]}),
+    )
+    .await
+    .expect("a contained command needs no person");
+    let read = execute_kernel_tool(
+        &kernel,
+        parent,
+        "read_file",
+        serde_json::json!({"path": "note.txt"}),
+    )
+    .await
+    .expect("the parent's file is still there");
+    assert!(format!("{read:?}").contains("hello"), "{read:?}");
+    // Writing is still refused to the verifier.
+    let error = execute_kernel_tool(
+        &kernel,
+        verifier,
+        "write_file",
+        serde_json::json!({"path": "note.txt", "content": "changed"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("plan has not been approved"), "{error}");
+}
+
 /// Live path: an independent verifier is read-only whatever its parent is
 /// allowed, and reads the same workspace.
 #[tokio::test]
@@ -1783,6 +1862,9 @@ async fn live_path_a_verifier_is_read_only_even_under_an_approved_plan() {
     use kernel::AgentKernelImpl;
 
     let kernel = AgentKernelImpl::new().unwrap();
+    // Contained commands not approved by policy: a verifier's command then
+    // needs the exact approval of that call (below).
+    crate::core_tools::pin_filesystem_sandbox(&kernel);
     let parent = kernel
         .create_agent_full(agent_cfg("worker", "elevated"))
         .await

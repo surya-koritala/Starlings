@@ -305,8 +305,8 @@ fn openai_entry(entry: &Value) -> Option<DiscoveredModel> {
         .filter(|id| !id.is_empty() && id.len() <= MAX_MODEL_ID_BYTES)?;
     // In order: OpenRouter (`context_length`, `top_provider.context_length`),
     // Groq and others (`context_window`), vLLM and Glyd (`max_model_len`),
-    // llama.cpp (`meta.n_ctx_train`, the training window), and assorted
-    // gateways.
+    // llama.cpp (`meta.n_ctx_train`, the training window), assorted
+    // gateways, and Anthropic (`max_input_tokens`).
     let context_window = first_positive(
         entry,
         &[
@@ -320,6 +320,7 @@ fn openai_entry(entry: &Value) -> Option<DiscoveredModel> {
             "/meta/n_ctx_train",
             "/limits/context_tokens",
             "/inputTokenLimit",
+            "/max_input_tokens",
         ],
     );
     let max_output_tokens = first_positive(

@@ -67,13 +67,48 @@ const MAX_ESCALATION_WANTS: usize = 8;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DefaultIsolation {
-    /// Workspace-confined filesystem tools; commands cannot run. The default.
+    /// `process` where this host's native process sandbox passes its
+    /// self-test ([`backend_available`]), `filesystem` everywhere else. The
+    /// default.
     #[default]
+    Auto,
+    /// Workspace-confined filesystem tools; commands cannot run.
     Filesystem,
     /// Filesystem confinement plus the native process sandbox for commands
     /// (Linux bubblewrap, macOS Seatbelt, Windows AppContainer).
     Process,
 }
+
+/// Whether this host's native process sandbox can run commands with
+/// `settings`: its backend is found and passes its self-test, which runs
+/// once per process. `false` on platforms without a backend.
+pub fn backend_available(settings: &ProcessSandboxSettings) -> bool {
+    backend_check(settings).is_ok()
+}
+
+/// [`backend_available`], with the reason when it is not.
+pub fn backend_check(settings: &ProcessSandboxSettings) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        availability(settings).map(|_| ())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = settings;
+        Err("this platform has no native process sandbox".into())
+    }
+}
+
+/// The native process sandbox of this platform, by name.
+pub const BACKEND_NAME: &str = if cfg!(target_os = "linux") {
+    "bubblewrap"
+} else if cfg!(target_os = "macos") {
+    "Seatbelt"
+} else if cfg!(windows) {
+    "AppContainer"
+} else {
+    "none"
+};
 
 /// Directory under the data directory that holds managed workspaces when
 /// `[sandbox] workspace_root` is unset.
@@ -96,14 +131,23 @@ pub struct EscalationPolicy {
 /// sub-agent's private copy or a verifier's copy) or in one of `workspaces`.
 /// Every other command still needs its approval, and every other stage of
 /// the gate and the cgroup limits apply to all of them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContainedCommands {
-    /// Approve contained commands without a person. Off by default.
+    /// Approve contained commands without a person. On by default.
     pub approve: bool,
     /// Workspaces the operator names (with everything below them) where a
     /// contained command needs no person either.
     pub workspaces: Vec<PathBuf>,
+}
+
+impl Default for ContainedCommands {
+    fn default() -> Self {
+        Self {
+            approve: true,
+            workspaces: Vec::new(),
+        }
+    }
 }
 
 /// Operator settings for the native process sandbox (`[sandbox]` in the
@@ -136,9 +180,7 @@ pub struct ProcessSandboxSettings {
     pub supervisor_path: Option<PathBuf>,
     /// Escalations granted without approval.
     pub escalation: EscalationPolicy,
-    /// Commands that need no person because they run contained. When on,
-    /// agents created from the default sandbox use process isolation even
-    /// where `isolation` is `filesystem`.
+    /// Commands that need no person because they run contained.
     pub contained_commands: ContainedCommands,
     /// Directory that holds managed agent workspaces. Unset means
     /// `<data_dir>/workspaces`, so workspaces live on the same durable volume

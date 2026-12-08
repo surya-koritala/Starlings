@@ -37,7 +37,7 @@ cargo run --package os-benchmark --bin os-benchmark
 cargo run --package os-benchmark --bin stress-test
 ```
 
-LLM provider config is via env vars (see `.env.example`) and the `[provider]` config table; Azure OpenAI is the default. Other supported providers include `openai`, `anthropic`, `local` (Ollama), `vllm`, the generic `openai-compatible`, and its presets `glyd`, `openrouter`, `llamacpp` (see `docs/PROVIDERS.md`). `starlings models` lists what the configured provider reports. The CLI reads `config.llm_provider` to decide which adapter to register — see `crates/cli/src/main.rs` `register_providers`.
+LLM provider config is via the configuration file `starlings setup` writes (provider, key, model, one test call; `starlings model` and in-session `/model` change it, `starlings doctor` checks it) and the `[provider]` config table; there is no built-in default provider (with no file, a provider key in the environment is used). Supported providers include `anthropic`, `openai`, `openrouter`, `gemini`, `local` (Ollama), `lmstudio`, `vllm`, `llamacpp`, the generic `openai-compatible`, `glyd`, `groq`, `deepseek`, `huggingface` and `azure-openai` (see `docs/PROVIDERS.md`; the setup catalog is `KNOWN_PROVIDERS` in `crates/cli/src/providers.rs`). `starlings models` lists what the configured provider reports. The CLI reads `config.llm_provider` to decide which adapter to register — see `crates/cli/src/main.rs` `register_providers`.
 
 ## Architecture
 

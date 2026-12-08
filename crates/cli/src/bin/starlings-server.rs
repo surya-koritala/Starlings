@@ -280,7 +280,11 @@ async fn main() {
             runtime.transport_catalog_sha256(),
         );
     }
-    // Make SendMessage syscalls functional against the configured backend.
+    // Make SendMessage syscalls functional against the configured backend,
+    // with a key kept by `starlings setup` when the file and the
+    // environment give none (in memory only).
+    let mut config = config;
+    starlings_cli::credentials::hydrate(&mut config);
     register_providers(&kernel, &config);
     starlings_cli::providers::register_auxiliary_model(&kernel, &config);
     // Project guidance from the agents' default workspace (its repository

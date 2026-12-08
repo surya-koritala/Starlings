@@ -453,6 +453,18 @@ pub fn register_as(
     recorder
 }
 
+/// Whether a verifier's commands run on this host: its native process
+/// sandbox works here and makes the private workspace copy they run on
+/// (Linux and macOS; the Windows sandbox makes none, so a verifier's
+/// command is refused there). With the default settings a verifier gets
+/// that sandbox even when its parent's isolation runs no command.
+pub fn verifier_commands_run() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+        && kernel::process_sandbox::backend_available(
+            &kernel::process_sandbox::ProcessSandboxSettings::default(),
+        )
+}
+
 /// A kernel on `data_dir` with the token budgets lifted: every request is
 /// charged at least the size of the offered tool definitions (about 20k
 /// tokens), so the defaults (50k a minute per agent, 100k provider-wide)
