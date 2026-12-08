@@ -14,7 +14,8 @@ use harness::{HarnessConfig, OrchestratorEvent, VerificationRun, Verifier, Verif
 use serde_json::{json, Value};
 
 use crate::common::{
-    done, drain, json_reply, main_phase, register_as, step_done, Call, Reply, Rig,
+    done, drain, json_reply, main_phase, register_as, step_done, verifier_commands_run, Call,
+    Reply, Rig,
 };
 
 const WORKER_SECRET: &str = "WORKER-ONLY-ACCOUNT-7731";
@@ -261,11 +262,11 @@ fn command_checks() -> Value {
     ])
 }
 
-/// The isolation the command-check tests give the main agent. Commands run
-/// only inside the native process sandbox, which exists on Linux alone;
-/// asking for it anywhere else fails when the sandbox is created. Other
-/// hosts therefore get the filesystem sandbox, where a command check must
-/// come back `not_verified` and nothing may be executed.
+/// The isolation the command-check tests give the main agent: the process
+/// sandbox on Linux, the filesystem one elsewhere. The verifier's commands
+/// run in its own process sandbox wherever [`verifier_commands_run`] says
+/// so; elsewhere a command check must come back `not_verified` and nothing
+/// may be executed.
 fn command_isolation() -> kernel::IsolationLevel {
     if cfg!(target_os = "linux") {
         kernel::IsolationLevel::Process
@@ -296,7 +297,7 @@ async fn a_command_written_as_one_line_runs_as_its_words() {
         .find(|check| check.id == "c1")
         .unwrap()
         .clone();
-    if cfg!(target_os = "linux") {
+    if verifier_commands_run() {
         assert_eq!(check.status, CheckStatus::Passed, "{check:?}");
         assert!(check
             .evidence
@@ -330,9 +331,12 @@ async fn false_completion_is_caught_when_the_test_command_fails() {
     let note = by_id("c2");
     // Whatever the host offers, a command that did not succeed never passes.
     assert_ne!(tests.status, CheckStatus::Passed, "{tests:?}");
-    // Without the Linux process sandbox no command is ever executed.
-    #[cfg(not(target_os = "linux"))]
-    assert_eq!(note.status, CheckStatus::NotVerified, "{note:?}");
+    // Without a process sandbox for the verifier no command is executed.
+    assert_eq!(
+        note.status == CheckStatus::NotVerified,
+        !verifier_commands_run(),
+        "{note:?}"
+    );
     if note.status == CheckStatus::NotVerified {
         // No process sandbox on this host: both are not verified, with the
         // reason, and the run is not reported as verified.
