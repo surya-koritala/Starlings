@@ -175,9 +175,11 @@ impl SecurityAction {
                 | "ask_parent"
                 | "spawn_agent",
             ) => Some(Self::Ipc),
-            (ResourceType::Mcp, "call") => Some(Self::Execute),
+            (ResourceType::Mcp, "call" | "protocol_call") => Some(Self::Execute),
             (ResourceType::Mcp, "call_read_only") => Some(Self::Read),
-            (ResourceType::Mcp, "remote_call" | "remote_read_only") => Some(Self::Network),
+            (ResourceType::Mcp, "remote_call" | "remote_read_only" | "remote_protocol_call") => {
+                Some(Self::Network)
+            }
             (ResourceType::Mcp, operation)
                 if crate::mcp::LOCAL_PROTOCOL_OPERATIONS.contains(&operation) =>
             {

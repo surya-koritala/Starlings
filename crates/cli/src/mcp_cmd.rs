@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kernel::config::Config;
-use kernel::mcp::oauth::{start_login, TokenSet, LOGIN_TIMEOUT};
+use kernel::mcp::oauth::{start_login, LoginError, TokenSet, LOGIN_TIMEOUT};
 use kernel::mcp::secrets::{McpSecretStore, ENV_KEY_PREFIX, OAUTH_KEY};
 use kernel::mcp::{McpConfig, McpManager, McpServerConfig, McpTestReport, McpTransport};
 use kernel::tools::ApprovalPolicy;
@@ -238,7 +238,17 @@ fn print_report(server: &McpServerConfig, report: &McpTestReport) {
         );
         println!("  tools ({}):", report.tools.len());
         for (tool, description) in &report.tools {
-            let description: String = description.chars().take(80).collect();
+            let description: String = description
+                .chars()
+                .map(|character| {
+                    if character.is_control() {
+                        ' '
+                    } else {
+                        character
+                    }
+                })
+                .take(80)
+                .collect();
             println!("    {tool:<40} {description}");
         }
         for reason in &report.skipped {
@@ -333,9 +343,30 @@ async fn login(context: &Context, name: &str, browser: bool) -> i32 {
                         .flatten()
                 })
         });
-    let pending = match start_login(&server, secret.as_deref().map(String::as_str)).await {
-        Ok(pending) => pending,
-        Err(error) => return fail(format!("sign-in to '{name}' could not start: {error}")),
+    // The server names the hosts of its sign-in; each one not yet on its
+    // allow-list is contacted only once the operator adds it.
+    let settings = context.config.sandbox.resolved(&context.config.data_dir);
+    let pending = loop {
+        match start_login(&server, &settings, secret.as_deref().map(String::as_str)).await {
+            Ok(pending) => break pending,
+            Err(LoginError::HostNotAllowed(host))
+                if interactive()
+                    && confirm(&format!(
+                        "The sign-in of '{name}' uses {host}, which is not on its allowed_hosts. Allow {host} for this server?"
+                    )) =>
+            {
+                server.allowed_hosts.push(host);
+                if let Err(error) = file.upsert(&server).and_then(|_| file.save()) {
+                    return fail(error);
+                }
+            }
+            Err(LoginError::HostNotAllowed(host)) => {
+                return fail(format!(
+                    "the sign-in of '{name}' uses {host}, which is not on its allowed_hosts; add it (`starlings mcp get {name}` shows the entry) and sign in again"
+                ))
+            }
+            Err(error) => return fail(format!("sign-in to '{name}' could not start: {error}")),
+        }
     };
     eprintln!(
         "Sign in to MCP server '{name}' in your browser:\n\n  {}\n",

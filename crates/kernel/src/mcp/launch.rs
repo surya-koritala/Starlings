@@ -71,7 +71,10 @@ fn environment(server: &McpServerConfig, secrets: &dyn McpSecretStore) -> Vec<(S
         .collect()
 }
 
-fn egress_policy(server: &McpServerConfig, settings: &ProcessSandboxSettings) -> EgressPolicy {
+pub(super) fn egress_policy(
+    server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
+) -> EgressPolicy {
     EgressPolicy::new(
         server.allowed_hosts.iter().cloned(),
         settings.denied_network_hosts.iter().cloned(),
@@ -422,9 +425,7 @@ pub(super) async fn connect_http(
             })?,
         ))),
         (None, Some(_)) => Some(Arc::new(super::oauth::OAuthBearer::load(
-            server,
-            secrets,
-            &settings.denied_network_hosts,
+            server, secrets, settings,
         )?)),
         (None, None) => None,
     };

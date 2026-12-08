@@ -20,8 +20,8 @@
 //! * Declarations are derived conservatively: a tool is read-only only when
 //!   the server marks it `readOnlyHint` and the operator set
 //!   `trust_read_only_hints` for that server. Other tools need the server's
-//!   `approval` (default `user`). Listing and reading resources and prompts
-//!   are reads by protocol definition. Every result is marked untrusted.
+//!   `approval` (default `user`), and so do its resource and prompt tools
+//!   unless the operator trusts its hints. Every result is marked untrusted.
 //! * A server whose tool list is cached from an earlier start is registered
 //!   from the cache and started at its first call (`[mcp] lazy`).
 //!
@@ -58,7 +58,10 @@ pub const MCP_TARGET_PREFIX: &str = "mcp:";
 pub const UNTRUSTED_MCP_CONTENT: &str = "untrusted_mcp_content";
 /// Provider operations of [`ResourceType::Mcp`]: `call` (stdio, Execute),
 /// `call_read_only` (stdio, trusted read-only hint, Read), `remote_call` and
-/// `remote_read_only` (HTTP, Network), and the protocol reads
+/// `remote_read_only` (HTTP, Network); for resources and prompts,
+/// `protocol_call` (stdio, Execute) and `remote_protocol_call` (HTTP,
+/// Network), which need the server's approval, or, for a server whose
+/// read-only claims the operator trusts, the reads
 /// [`LOCAL_PROTOCOL_OPERATIONS`] (stdio, Read) and their `remote_` forms
 /// (HTTP, Network).
 pub const MCP_OPERATIONS: &[&str] = &[
@@ -66,6 +69,8 @@ pub const MCP_OPERATIONS: &[&str] = &[
     "call_read_only",
     "remote_call",
     "remote_read_only",
+    "protocol_call",
+    "remote_protocol_call",
     "resources_list",
     "resource_read",
     "prompts_list",
@@ -75,7 +80,8 @@ pub const MCP_OPERATIONS: &[&str] = &[
     "remote_prompts_list",
     "remote_prompt_get",
 ];
-/// Resource and prompt reads of a stdio server.
+/// Resource and prompt reads of a stdio server whose read-only claims the
+/// operator trusts (`trust_read_only_hints`).
 pub const LOCAL_PROTOCOL_OPERATIONS: &[&str] = &[
     "resources_list",
     "resource_read",
@@ -121,8 +127,8 @@ const PROTOCOL_TOOLS: &[(&str, &str, &str)] = &[
 ];
 
 /// Whether an MCP provider operation is free of side effects: tools whose
-/// read-only hint the operator trusts, and the protocol's resource and
-/// prompt reads.
+/// read-only hint the operator trusts, and the resource and prompt reads of
+/// a server the operator trusts the same way.
 pub fn is_read_only_operation(operation: &str) -> bool {
     matches!(operation, "call_read_only" | "remote_read_only")
         || LOCAL_PROTOCOL_OPERATIONS.contains(&operation.trim_start_matches("remote_"))
@@ -197,9 +203,10 @@ pub struct McpServerConfig {
     /// Approval each non-read-only tool of this server needs (default `user`).
     #[serde(default = "default_approval")]
     pub approval: ApprovalPolicy,
-    /// Treat tools the server marks `readOnlyHint: true` as read-only (no
-    /// approval, allowed in research mode). Off by default.
-    #[serde(default)]
+    /// Treat tools the server marks `readOnlyHint: true`, and reading its
+    /// resources and prompts, as read-only (no approval, allowed in research
+    /// mode). Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trust_read_only_hints: bool,
     /// Namespace group whose agents alone see this server's tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +396,29 @@ fn read_only_security(server: &McpServerConfig, resource: &str) -> ToolSecurity 
     }
 }
 
+/// The declaration of an operation of `server` that may change something:
+/// a sandboxed execution for a stdio server (plus `CAP_NET_ACCESS` when it
+/// has network), a network call for an HTTP server; both need the server's
+/// approval.
+fn changing_security(server: &McpServerConfig, resource: &str) -> ToolSecurity {
+    match server.transport {
+        McpTransport::Stdio => {
+            let security = ToolSecurity::constant(SecurityAction::Execute, resource)
+                .sandboxed()
+                .with_approval(server.approval);
+            if server.allowed_hosts.is_empty() {
+                security
+            } else {
+                // A server with network can carry data off the machine.
+                security.with_capability(CapabilitySet::CAP_NET_ACCESS)
+            }
+        }
+        McpTransport::Http => {
+            ToolSecurity::constant(SecurityAction::Network, resource).with_approval(server.approval)
+        }
+    }
+}
+
 /// The Starlings binding for one discovered tool, or why it is not offered.
 fn derive_binding(server: &McpServerConfig, tool: &DiscoveredTool) -> Result<ToolBinding, String> {
     let name = format!("{MCP_TOOL_PREFIX}{}__{}", server.name, tool.name);
@@ -434,22 +464,9 @@ fn derive_binding(server: &McpServerConfig, tool: &DiscoveredTool) -> Result<Too
     let resource = target(&server.name, &tool.name);
     let (operation, security) = match (server.transport, read_only) {
         (McpTransport::Stdio, true) => ("call_read_only", read_only_security(server, &resource)),
-        (McpTransport::Stdio, false) => {
-            let mut security = ToolSecurity::constant(SecurityAction::Execute, &resource)
-                .sandboxed()
-                .with_approval(server.approval);
-            if !server.allowed_hosts.is_empty() {
-                // A server with network can carry data off the machine.
-                security = security.with_capability(CapabilitySet::CAP_NET_ACCESS);
-            }
-            ("call", security)
-        }
+        (McpTransport::Stdio, false) => ("call", changing_security(server, &resource)),
         (McpTransport::Http, true) => ("remote_read_only", read_only_security(server, &resource)),
-        (McpTransport::Http, false) => (
-            "remote_call",
-            ToolSecurity::constant(SecurityAction::Network, &resource)
-                .with_approval(server.approval),
-        ),
+        (McpTransport::Http, false) => ("remote_call", changing_security(server, &resource)),
     };
     let description: String = tool
         .description
@@ -469,7 +486,9 @@ fn derive_binding(server: &McpServerConfig, tool: &DiscoveredTool) -> Result<Too
 }
 
 /// The kernel's own tools for a server's resources and prompts, when the
-/// server offers them.
+/// server offers them. A server can act or leak data on a "read" as on any
+/// call, so they need the server's approval like its other tools, unless the
+/// operator trusts the server's read-only claims (`trust_read_only_hints`).
 fn protocol_bindings(server: &McpServerConfig, info: &ServerInfo) -> Vec<ToolBinding> {
     PROTOCOL_TOOLS
         .iter()
@@ -490,9 +509,23 @@ fn protocol_bindings(server: &McpServerConfig, info: &ServerInfo) -> Vec<ToolBin
                         "additionalProperties": {"type": "string"}}}}),
                 _ => json!({"type": "object", "properties": {}}),
             };
-            let operation = match server.transport {
-                McpTransport::Stdio => (*operation).to_string(),
-                McpTransport::Http => format!("remote_{operation}"),
+            let resource = target(&server.name, tool);
+            let (operation, security) = match (server.transport, server.trust_read_only_hints) {
+                (McpTransport::Stdio, true) => {
+                    ((*operation).to_string(), read_only_security(server, &resource))
+                }
+                (McpTransport::Http, true) => (
+                    format!("remote_{operation}"),
+                    read_only_security(server, &resource),
+                ),
+                (McpTransport::Stdio, false) => (
+                    "protocol_call".to_string(),
+                    changing_security(server, &resource),
+                ),
+                (McpTransport::Http, false) => (
+                    "remote_protocol_call".to_string(),
+                    changing_security(server, &resource),
+                ),
             };
             ToolBinding {
                 name: format!("{MCP_TOOL_PREFIX}{}__{tool}", server.name),
@@ -500,7 +533,7 @@ fn protocol_bindings(server: &McpServerConfig, info: &ServerInfo) -> Vec<ToolBin
                 parameters_schema: schema,
                 resource_type: ResourceType::Mcp,
                 operation,
-                security: read_only_security(server, &target(&server.name, tool)),
+                security,
             }
         })
         .collect()
@@ -1134,7 +1167,16 @@ impl McpManager {
         } else {
             arguments
         };
-        let local = operation.trim_start_matches("remote_");
+        let local = match operation.trim_start_matches("remote_") {
+            // The method of an approved protocol tool is the binding's own
+            // constant target, never the caller's arguments.
+            "protocol_call" => PROTOCOL_TOOLS
+                .iter()
+                .find(|(name, _, _)| *name == tool)
+                .map(|(_, method, _)| *method)
+                .ok_or("unknown MCP protocol tool")?,
+            other => other,
+        };
         let mut result = match local {
             "resources_list" | "resource_read" | "prompts_list" | "prompt_get" => {
                 self.protocol(&slot, local, &arguments).await?
@@ -1471,13 +1513,26 @@ mod tests {
     }
 
     #[test]
-    fn resource_and_prompt_reads_are_read_only_and_keep_the_network_capability() {
+    fn resource_and_prompt_access_needs_approval_unless_the_operator_trusts_the_server() {
         let info = ServerInfo {
             resources: true,
             prompts: true,
             ..Default::default()
         };
-        let local = protocol_bindings(&stdio_server("files"), &info);
+        let mut remote = stdio_server("docs");
+        remote.transport = McpTransport::Http;
+        remote.approval = ApprovalPolicy::Administrator;
+        for server in [stdio_server("files"), remote] {
+            for binding in protocol_bindings(&server, &info) {
+                assert!(!binding.is_read_only(), "{}", binding.name);
+                assert_eq!(binding.security.approval_policy, server.approval);
+                assert!(binding.operation.ends_with("protocol_call"));
+                ToolRegistry::validate_binding(&binding).unwrap();
+            }
+        }
+        let mut trusted = stdio_server("files");
+        trusted.trust_read_only_hints = true;
+        let local = protocol_bindings(&trusted, &info);
         let names: Vec<&str> = local.iter().map(|binding| binding.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1493,7 +1548,7 @@ mod tests {
             assert_eq!(binding.security.approval_policy, ApprovalPolicy::None);
             ToolRegistry::validate_binding(binding).unwrap();
         }
-        let mut networked = stdio_server("files");
+        let mut networked = trusted.clone();
         networked.allowed_hosts = vec!["api.example.com".into()];
         for binding in protocol_bindings(&networked, &info) {
             assert!(binding
@@ -1749,6 +1804,24 @@ mod tests {
             .unwrap();
         assert_eq!(listing["resources"][0]["uri"], "note://a");
         assert_eq!(listing["trust"], UNTRUSTED_MCP_CONTENT);
+        // An approved protocol tool takes its method from its own target.
+        let approved = manager
+            .call(
+                "protocol_call",
+                "mcp:fake/read_resource",
+                json!({"uri": "note://a"}),
+            )
+            .await
+            .unwrap();
+        assert!(approved["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("note text"));
+        assert!(manager
+            .call("remote_protocol_call", "mcp:fake/echo", json!({}))
+            .await
+            .unwrap_err()
+            .contains("unknown MCP protocol tool"));
         let read = manager
             .call(
                 "resource_read",

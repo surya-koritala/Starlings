@@ -272,6 +272,66 @@ async fn an_isolated_server_is_listed_gated_called_and_marked_untrusted() {
     assert!(!kernel.tool_registry.has_tool("mcp__fake__echo"));
 }
 
+/// Resources and prompts of a server whose read-only claims are not
+/// trusted need its approval like its other tools; trusting it lifts that.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn resource_and_prompt_access_needs_the_servers_approval_unless_trusted() {
+    if !backend("resource_and_prompt_access_needs_the_servers_approval_unless_trusted") {
+        return;
+    }
+    let kernel = kernel_with(server(false), 0);
+    assert!(kernel.connect_mcp_servers().await[0].running);
+    let standard = agent(&kernel, "standard").await;
+    let read_only = agent(&kernel, "read-only").await;
+    for (tool, arguments) in [
+        ("mcp__fake__read_resource", json!({"uri": "note://readme"})),
+        (
+            "mcp__fake__get_prompt",
+            json!({"name": "review", "arguments": {"file": "a"}}),
+        ),
+        ("mcp__fake__list_resources", json!({})),
+    ] {
+        assert_eq!(
+            kernel.tool_registry.is_read_only(tool),
+            Some(false),
+            "{tool}"
+        );
+        let unapproved = kernel
+            .tool_registry
+            .authorize_and_acquire_call(&kernel.syscall_gate, standard, tool, &arguments)
+            .await;
+        assert!(
+            matches!(
+                unapproved,
+                Err(ToolAuthorizationError::Denied(
+                    GateDenial::ApprovalRequired { .. }
+                ))
+            ),
+            "{tool}"
+        );
+        let denied = call(&kernel, read_only, tool, arguments.clone())
+            .await
+            .unwrap_err();
+        assert!(denied.contains("MissingCapability"), "{tool}: {denied}");
+        let approved = approved_call(&kernel, standard, tool, arguments)
+            .await
+            .unwrap();
+        assert_eq!(approved["trust"], UNTRUSTED_MCP_CONTENT);
+    }
+    kernel.shutdown().await.unwrap();
+
+    let trusted = kernel_with(server(true), 0);
+    trusted.connect_mcp_servers().await;
+    assert_eq!(
+        trusted
+            .tool_registry
+            .is_read_only("mcp__fake__read_resource"),
+        Some(true)
+    );
+    trusted.shutdown().await.unwrap();
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn a_crashing_server_is_restarted_up_to_its_bound() {
@@ -463,12 +523,50 @@ async fn overhead_numbers() {
         gated.push(began.elapsed().as_secs_f64() * 1000.0);
         pings.push(kernel.mcp().ping("fake").await.unwrap());
     }
+    // Boot with the tool list cached by an earlier boot on the same data
+    // directory: the tools are registered without starting the server, and
+    // the first call starts it.
+    let directory =
+        std::env::temp_dir().join(format!("starlings-mcp-boot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("starlings.db");
+    let boot = |database: &std::path::Path| {
+        let kernel = AgentKernelImpl::with_db_path(database).unwrap();
+        kernel
+            .configure_mcp(McpConfig {
+                servers: vec![server(true)],
+                ..Default::default()
+            })
+            .unwrap();
+        kernel
+    };
+    let first = boot(&database);
+    first.connect_mcp_servers().await;
+    first.shutdown().await.unwrap();
+    let (mut cached_boot, mut first_call) = (Vec::new(), Vec::new());
+    for _ in 0..5 {
+        let kernel = boot(&database);
+        let began = std::time::Instant::now();
+        let status = kernel.connect_mcp_servers().await;
+        cached_boot.push(began.elapsed().as_secs_f64() * 1000.0);
+        assert!(status[0].on_demand && !status[0].running, "{status:?}");
+        let caller = agent(&kernel, "standard").await;
+        let began = std::time::Instant::now();
+        call(&kernel, caller, "mcp__fake__echo", json!({"text": "first"}))
+            .await
+            .unwrap();
+        first_call.push(began.elapsed().as_secs_f64() * 1000.0);
+        kernel.shutdown().await.unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&directory);
     println!(
         "MCP_NUMBERS {}",
         json!({
             "platform": std::env::consts::OS,
             "start_bare_ms": median(bare),
             "start_sandboxed_ms": median(sandboxed),
+            "boot_with_cache_ms": median(cached_boot),
+            "first_call_after_cached_boot_ms": median(first_call),
             "ping_ms": median(pings),
             "gate_authorize_ms": median(gate),
             "echo_through_gate_ms": median(gated),
@@ -637,7 +735,7 @@ mod http {
 mod oauth {
     use super::*;
     use base64::Engine;
-    use kernel::mcp::oauth::{start_login, TokenSet};
+    use kernel::mcp::oauth::{start_login, LoginError, TokenSet};
     use kernel::mcp::McpOAuthConfig;
     use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -740,14 +838,16 @@ mod oauth {
         server
     }
 
-    fn remote(mcp: &MockServer) -> McpServerConfig {
+    /// The MCP server, with the authorization server's port explicitly
+    /// allowed (both listen on 127.0.0.1).
+    fn remote(mcp: &MockServer, authorization: &MockServer) -> McpServerConfig {
         McpServerConfig {
             name: "remote".into(),
             transport: McpTransport::Http,
             url: Some(format!("{}/mcp", mcp.uri())),
             oauth: Some(McpOAuthConfig::default()),
             allowed_hosts: vec!["127.0.0.1".into()],
-            allowed_ports: vec![mcp.address().port()],
+            allowed_ports: vec![mcp.address().port(), authorization.address().port()],
             ..Default::default()
         }
     }
@@ -756,9 +856,11 @@ mod oauth {
     async fn sign_in_with_pkce_then_refresh_when_the_server_refuses_the_token() {
         let authorization = authorization_server().await;
         let mcp = protected_mcp(&authorization).await;
-        let server = remote(&mcp);
+        let server = remote(&mcp, &authorization);
 
-        let pending = start_login(&server, None).await.unwrap();
+        let pending = start_login(&server, &ProcessSandboxSettings::default(), None)
+            .await
+            .unwrap();
         let asked = query(pending.url());
         assert!(pending
             .url()
@@ -848,7 +950,7 @@ mod oauth {
         let kernel = AgentKernelImpl::new().unwrap();
         kernel
             .configure_mcp(McpConfig {
-                servers: vec![remote(&mcp)],
+                servers: vec![remote(&mcp, &authorization)],
                 ..Default::default()
             })
             .unwrap();
@@ -877,6 +979,84 @@ mod oauth {
             error.contains("refresh failed") && error.contains("starlings mcp login remote"),
             "{error}"
         );
+    }
+
+    /// An MCP server whose 401 names `hint` as its metadata document.
+    async fn hinting(hint: &str) -> MockServer {
+        let mcp = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                format!("Bearer resource_metadata=\"{hint}\"").as_str(),
+            ))
+            .mount(&mcp)
+            .await;
+        mcp
+    }
+
+    /// URLs the server chooses are reached only through its egress policy:
+    /// metadata addresses, private and loopback addresses behind a name, and
+    /// hosts that are not on its allow-list are refused before any request.
+    #[tokio::test]
+    async fn sign_in_urls_from_the_server_cannot_reach_other_hosts() {
+        let settings = ProcessSandboxSettings {
+            denied_network_hosts: vec!["blocked.example.com".into()],
+            ..Default::default()
+        };
+        for (hint, extra_host, expected) in [
+            (
+                "https://169.254.169.254/latest/meta-data",
+                None,
+                "egress policy",
+            ),
+            ("http://169.254.169.254/latest/meta-data", None, "https"),
+            (
+                "https://10.0.0.5/.well-known/oauth-protected-resource",
+                None,
+                "egress policy",
+            ),
+            // A name on the allow-list that resolves to a loopback address.
+            (
+                "https://localhost/.well-known/oauth-protected-resource",
+                Some("localhost"),
+                "non-public",
+            ),
+            (
+                "https://blocked.example.com/.well-known/oauth-protected-resource",
+                Some("blocked.example.com"),
+                "deny list",
+            ),
+        ] {
+            let mcp = hinting(hint).await;
+            let mut server = remote(&mcp, &mcp);
+            // 443 is allowed, so the host itself is what is judged.
+            server.allowed_ports.push(443);
+            server.allowed_hosts.extend(extra_host.map(str::to_string));
+            let error = match start_login(&server, &settings, None).await {
+                Err(LoginError::Failed(reason)) => reason,
+                other => panic!("{hint}: {:?}", other.map(|_| ())),
+            };
+            assert!(error.contains(expected), "{hint}: {error}");
+        }
+        // Another host is not contacted; the operator is asked to allow it.
+        let mcp = hinting("https://auth.example.net/.well-known/oauth-protected-resource").await;
+        let mut server = remote(&mcp, &mcp);
+        server.allowed_ports.push(443);
+        assert_eq!(
+            start_login(&server, &settings, None).await.err(),
+            Some(LoginError::HostNotAllowed("auth.example.net".into()))
+        );
+        // An authorization server on another host, named by same-host
+        // metadata, is refused the same way.
+        let authorization = authorization_server().await;
+        let mcp = protected_mcp(&authorization).await;
+        let mut server = remote(&mcp, &authorization);
+        server
+            .allowed_ports
+            .retain(|port| *port == mcp.address().port());
+        let error = start_login(&server, &settings, None).await.err().unwrap();
+        assert!(error.to_string().contains("egress policy"), "{error}");
+        assert!(authorization.received_requests().await.unwrap().is_empty());
     }
 
     fn url_form(body: &str) -> std::collections::HashMap<String, String> {

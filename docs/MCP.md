@@ -166,13 +166,24 @@ tool results or status reports.
    `state` does not match, and exchanges the code with the PKCE verifier and
    the server URL as the resource indicator (RFC 8707).
 
+Every URL of a sign-in comes from the server's answers, so every request
+(the probe, the metadata documents, registration, the token endpoint) and
+the authorization page itself must pass the server's own egress policy:
+`https` only (plain `http` only to a loopback IP literal the server lists),
+a host and port on `allowed_hosts`/`allowed_ports`, never a host on the
+deny list, and public addresses only unless an IP literal is listed; the
+admitted addresses are pinned and redirects and ambient proxies are off. An
+authorization server on another host (`auth.example.com` for
+`mcp.example.com`) is therefore contacted only once it is on the server's
+`allowed_hosts`: `starlings mcp login` names the host and, on a terminal,
+offers to add it.
+
 When the kernel connects, the access token is sent as a bearer token. It is
 refreshed a minute before it expires and once more when the server answers
 401 (the request is then sent again: the server refused it before acting on
-it). A refresh that fails, or a sign-in that is missing, is reported with the
-command to run: `starlings mcp login NAME`. The token endpoint is reached
-through the server's egress policy plus the token endpoint recorded at
-sign-in; redirects and ambient proxies are off.
+it), through the same egress policy. A refresh that fails, or a sign-in that
+is missing, is reported with the command to run: `starlings mcp login
+NAME`.
 
 ## Isolation
 
@@ -228,16 +239,18 @@ declaration itself:
 |---|---|---|---|---|---|
 | stdio | default | `call` | `exec` | `CAP_EXEC` (+ `CAP_NET_ACCESS` with `allowed_hosts`) | `approval` (default `user`) |
 | stdio | `readOnlyHint: true` and `trust_read_only_hints = true` | `call_read_only` | `read` | none (+ `CAP_NET_ACCESS` with `allowed_hosts`) | none |
-| stdio | `list_resources`, `read_resource`, `list_prompts`, `get_prompt` | `resources_list`, `resource_read`, `prompts_list`, `prompt_get` | `read` | none (+ `CAP_NET_ACCESS` with `allowed_hosts`) | none |
+| stdio | `list_resources`, `read_resource`, `list_prompts`, `get_prompt` | `protocol_call` | `exec` | `CAP_EXEC` (+ `CAP_NET_ACCESS` with `allowed_hosts`) | `approval` (default `user`) |
+| stdio | the same, with `trust_read_only_hints = true` | `resources_list`, `resource_read`, `prompts_list`, `prompt_get` | `read` | none (+ `CAP_NET_ACCESS` with `allowed_hosts`) | none |
 | http | default | `remote_call` | `net` | `CAP_NET_ACCESS` | `approval` (default `user`) |
 | http | `readOnlyHint: true` and `trust_read_only_hints = true` | `remote_read_only` | `net` | `CAP_NET_ACCESS` | none |
-| http | `list_resources`, `read_resource`, `list_prompts`, `get_prompt` | `remote_resources_list`, ... | `net` | `CAP_NET_ACCESS` | none |
+| http | `list_resources`, `read_resource`, `list_prompts`, `get_prompt` | `remote_protocol_call` | `net` | `CAP_NET_ACCESS` | `approval` (default `user`) |
+| http | the same, with `trust_read_only_hints = true` | `remote_resources_list`, ... | `net` | `CAP_NET_ACCESS` | none |
 
 The MAC resource of every MCP tool is `mcp:<server>/<tool>`, so MAC rules
 can name a server or a tool. `syscall_gate::classify_tool` labels any
 `mcp__` name `exec`. Only read-only tools are allowed in research mode and
 dry runs; the `read-only` permission profile may call trusted read-only
-tools and the resource and prompt reads of stdio servers. Tools whose names
+tools and the trusted resource and prompt reads of stdio servers. Tools whose names
 are not `[A-Za-z0-9_-]`, whose full name would exceed 64 bytes, or whose
 input schema is not an object (or is over 16 KiB) are not offered; they are
 listed under `skipped` in the server's status, as is a server tool whose
@@ -258,10 +271,13 @@ replaced by a placeholder.
 ## Resources and prompts
 
 When a server says in `initialize` that it offers resources or prompts, the
-kernel adds four read-only tools for it: `mcp__<server>__list_resources`
-(resources and URI templates), `mcp__<server>__read_resource` (`uri`),
+kernel adds four tools for it: `mcp__<server>__list_resources` (resources
+and URI templates), `mcp__<server>__read_resource` (`uri`),
 `mcp__<server>__list_prompts` and `mcp__<server>__get_prompt` (`name`,
-`arguments` as strings). The operator has the same through
+`arguments` as strings). A server can act or leak data on a "read" as on
+any call, so these need the server's `approval` like its other tools; with
+`trust_read_only_hints = true` (the operator trusts the server's read-only
+claims) they are read-only. The operator has the same through
 `starlings mcp resources|read|prompts|prompt`.
 
 ## Lifecycle

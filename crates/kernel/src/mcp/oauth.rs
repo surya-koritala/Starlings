@@ -6,9 +6,16 @@
 //! The operator signs in with [`start_login`] (the CLI opens the browser);
 //! the token set is kept in the [`McpSecretStore`]. When the kernel
 //! connects, [`OAuthBearer`] sends the access token, refreshes it shortly
-//! before it expires, and once more when the server answers 401. The token
-//! endpoint is reached only through the server's egress policy plus the
-//! token endpoint recorded at sign-in.
+//! before it expires, and once more when the server answers 401.
+//!
+//! Every URL of a sign-in comes from the server's answers, so every request
+//! (the metadata documents, registration, the token endpoint) goes through
+//! the server's own egress policy: `https` only (plain `http` only to a
+//! loopback IP literal the server lists), a host and port on its allow-list,
+//! public addresses only unless an IP literal is listed, the deny list, and
+//! the admitted addresses pinned, with no redirects or ambient proxy. A host
+//! the server names that is not on its allow-list is reported as
+//! [`LoginError::HostNotAllowed`] and not contacted.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +28,8 @@ use zeroize::Zeroizing;
 use super::channel::BearerSource;
 use super::secrets::{McpSecretStore, OAUTH_KEY};
 use super::McpServerConfig;
+use crate::netfilter::{EgressDenial, EgressPolicy};
+use crate::process_sandbox::ProcessSandboxSettings;
 
 /// How long a sign-in waits for the browser to come back.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -134,13 +143,97 @@ pub(super) fn checked_url(text: &str, what: &str) -> Result<reqwest::Url, String
     }
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .map_err(|_| "HTTP client unavailable".to_string())
+/// Why a sign-in could not proceed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginError {
+    /// The server (or its authorization server) named this host, which is
+    /// not on the server's allow-list. It is contacted only after the
+    /// operator adds it to `allowed_hosts`.
+    HostNotAllowed(String),
+    /// Anything else, with the reason.
+    Failed(String),
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HostNotAllowed(host) => write!(
+                formatter,
+                "the sign-in needs {host}, which is not on the server's allowed_hosts"
+            ),
+            Self::Failed(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl From<String> for LoginError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl From<&str> for LoginError {
+    fn from(reason: &str) -> Self {
+        Self::Failed(reason.to_string())
+    }
+}
+
+/// Makes every request of a sign-in under the server's egress policy.
+struct Fetcher {
+    policy: EgressPolicy,
+}
+
+impl Fetcher {
+    /// `text` as a URL the policy admits (before any name resolution).
+    fn admit(&self, text: &str, what: &str) -> Result<reqwest::Url, LoginError> {
+        let url = checked_url(text, what)?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| format!("{what} has no host"))?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| format!("{what} has no port"))?;
+        match self.policy.check_target(&host, port) {
+            Ok(_) => Ok(url),
+            Err(EgressDenial::NotAllowed) => Err(LoginError::HostNotAllowed(host)),
+            Err(denial) => Err(LoginError::Failed(format!(
+                "{what} {url} is refused by the server's egress policy: {denial}"
+            ))),
+        }
+    }
+
+    /// A client for `url`, pinned to the addresses the policy admits.
+    async fn client(&self, url: &reqwest::Url) -> Result<reqwest::Client, LoginError> {
+        super::launch::pinned_client(url, &self.policy)
+            .await
+            .map_err(|error| LoginError::Failed(format!("{url}: {error}")))
+    }
+
+    /// GET a JSON document; `Ok(None)` on 404 and other client errors.
+    async fn get_json(&self, url: &reqwest::Url) -> Result<Option<Value>, LoginError> {
+        let response = self
+            .client(url)
+            .await?
+            .get(url.clone())
+            .timeout(HTTP_TIMEOUT)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|error| format!("{url}: {}", error.without_url()))?;
+        if response.status().is_client_error() {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(format!("{url}: HTTP {}", response.status()).into());
+        }
+        json_body(response)
+            .await
+            .map(Some)
+            .map_err(|error| format!("{url}: {error}").into())
+    }
 }
 
 async fn json_body(response: reqwest::Response) -> Result<Value, String> {
@@ -152,26 +245,6 @@ async fn json_body(response: reqwest::Response) -> Result<Value, String> {
         return Err("the answer is too large".into());
     }
     serde_json::from_slice(&bytes).map_err(|_| "the answer is not JSON".into())
-}
-
-/// GET a JSON document; `Ok(None)` on 404 and other client errors.
-async fn get_json(client: &reqwest::Client, url: &reqwest::Url) -> Result<Option<Value>, String> {
-    let response = client
-        .get(url.clone())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|error| format!("{url}: {}", error.without_url()))?;
-    if response.status().is_client_error() {
-        return Ok(None);
-    }
-    if !response.status().is_success() {
-        return Err(format!("{url}: HTTP {}", response.status()));
-    }
-    json_body(response)
-        .await
-        .map(Some)
-        .map_err(|error| format!("{url}: {error}"))
 }
 
 /// `{origin}/.well-known/{name}{path}` for each candidate the specifications
@@ -229,12 +302,15 @@ fn resource_metadata_hint(response: &reqwest::Response) -> Option<String> {
 
 /// Find the authorization server of the MCP server at `url`.
 async fn discover(
-    client: &reqwest::Client,
+    fetcher: &Fetcher,
     url: &reqwest::Url,
-) -> Result<AuthorizationServer, String> {
+) -> Result<AuthorizationServer, LoginError> {
     // An unauthenticated request: a 401 may name the metadata document.
-    let probe = client
+    let probe = fetcher
+        .client(url)
+        .await?
         .post(url.clone())
+        .timeout(HTTP_TIMEOUT)
         .header(
             reqwest::header::ACCEPT,
             "application/json, text/event-stream",
@@ -247,12 +323,12 @@ async fn discover(
         .map_err(|error| format!("the MCP server could not be reached: {}", error.without_url()))?;
     let mut candidates = Vec::new();
     if let Some(hint) = resource_metadata_hint(&probe) {
-        candidates.push(checked_url(&hint, "the resource metadata URL")?);
+        candidates.push(fetcher.admit(&hint, "the resource metadata URL")?);
     }
     candidates.extend(well_known(url, "oauth-protected-resource", false));
     let mut resource_metadata = None;
     for candidate in &candidates {
-        if let Some(document) = get_json(client, candidate).await? {
+        if let Some(document) = fetcher.get_json(candidate).await? {
             resource_metadata = Some(document);
             break;
         }
@@ -269,13 +345,13 @@ async fn discover(
         // the authorization server.
         None => (url.origin().ascii_serialization(), Vec::new()),
     };
-    let issuer_url = checked_url(&issuer, "the authorization server")?;
+    let issuer_url = fetcher.admit(&issuer, "the authorization server")?;
     let mut metadata = None;
     for candidate in well_known(&issuer_url, "oauth-authorization-server", false)
         .into_iter()
         .chain(well_known(&issuer_url, "openid-configuration", true))
     {
-        if let Some(document) = get_json(client, &candidate).await? {
+        if let Some(document) = fetcher.get_json(&candidate).await? {
             metadata = Some(document);
             break;
         }
@@ -292,7 +368,8 @@ async fn discover(
                 if stated.trim_end_matches('/') != issuer.trim_end_matches('/') {
                     return Err(format!(
                         "the authorization server metadata names issuer {stated}, not {issuer}"
-                    ));
+                    )
+                    .into());
                 }
             }
             let methods = strings(document.get("code_challenge_methods_supported"));
@@ -326,16 +403,15 @@ async fn discover(
             }
         }
         None => {
-            return Err(format!(
-                "no authorization server metadata was found for {issuer}"
-            ))
+            return Err(format!("no authorization server metadata was found for {issuer}").into())
         }
     };
-    for endpoint in [&server.authorization_endpoint, &server.token_endpoint]
-        .into_iter()
-        .chain(server.registration_endpoint.as_ref())
-    {
-        checked_url(endpoint, "an authorization server endpoint")?;
+    // The endpoints are hosts the server chose: each must pass the same
+    // policy before the browser is sent there or anything is posted.
+    fetcher.admit(&server.authorization_endpoint, "the authorization endpoint")?;
+    fetcher.admit(&server.token_endpoint, "the token endpoint")?;
+    if let Some(endpoint) = &server.registration_endpoint {
+        fetcher.admit(endpoint, "the registration endpoint")?;
     }
     Ok(AuthorizationServer { scopes, ..server })
 }
@@ -387,6 +463,7 @@ async fn token_request(
 ) -> Result<TokenSet, String> {
     let response = client
         .post(endpoint)
+        .timeout(HTTP_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/json")
         .form(form)
         .send()
@@ -438,6 +515,7 @@ async fn token_request(
 /// A sign-in waiting for the browser: open [`PendingLogin::url`], then
 /// await [`PendingLogin::finish`].
 pub struct PendingLogin {
+    fetcher: Fetcher,
     listener: tokio::net::TcpListener,
     url: String,
     state: String,
@@ -447,20 +525,24 @@ pub struct PendingLogin {
 }
 
 /// Discover the server's authorization server, register a client when none
-/// is configured, and listen on the loopback redirect URI. `client_secret`
-/// is the value of `oauth.client_secret_env`, if any.
+/// is configured, and listen on the loopback redirect URI. Every request
+/// goes through the server's egress policy (`settings` supplies the deny
+/// list). `client_secret` is the value of `oauth.client_secret_env`, if any.
 pub async fn start_login(
     server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
     client_secret: Option<&str>,
-) -> Result<PendingLogin, String> {
+) -> Result<PendingLogin, LoginError> {
     let options = server.oauth.clone().unwrap_or_default();
     let text = server
         .url
         .as_deref()
         .ok_or("OAuth sign-in needs an HTTP server with a url")?;
-    let url = checked_url(text, "the MCP server url")?;
-    let client = http_client()?;
-    let authorization = discover(&client, &url).await?;
+    let fetcher = Fetcher {
+        policy: super::launch::egress_policy(server, settings),
+    };
+    let url = fetcher.admit(text, "the MCP server url")?;
+    let authorization = discover(&fetcher, &url).await?;
     let listener = tokio::net::TcpListener::bind((
         std::net::Ipv4Addr::LOCALHOST,
         options.callback_port.unwrap_or(0),
@@ -495,8 +577,12 @@ pub async fn start_login(
             if !scopes.is_empty() {
                 request["scope"] = Value::String(scopes.join(" "));
             }
-            let response = client
+            let endpoint = fetcher.admit(endpoint, "the registration endpoint")?;
+            let response = fetcher
+                .client(&endpoint)
+                .await?
                 .post(endpoint)
+                .timeout(HTTP_TIMEOUT)
                 .json(&request)
                 .send()
                 .await
@@ -507,7 +593,8 @@ pub async fn start_login(
                 return Err(format!(
                     "client registration was refused: {}",
                     oauth_error(status, &body)
-                ));
+                )
+                .into());
             }
             let id = body
                 .get("client_id")
@@ -541,6 +628,7 @@ pub async fn start_login(
         }
     }
     Ok(PendingLogin {
+        fetcher,
         listener,
         url: authorize.to_string(),
         state,
@@ -648,7 +736,15 @@ impl PendingLogin {
         })
         .await
         .map_err(|_| format!("no sign-in arrived within {} seconds", timeout.as_secs()))??;
-        let client = http_client()?;
+        let endpoint = self
+            .fetcher
+            .admit(&self.template.token_endpoint, "the token endpoint")
+            .map_err(|error| error.to_string())?;
+        let client = self
+            .fetcher
+            .client(&endpoint)
+            .await
+            .map_err(|error| error.to_string())?;
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
@@ -676,7 +772,7 @@ impl PendingLogin {
 pub(crate) struct OAuthBearer {
     server: String,
     store: Arc<dyn McpSecretStore>,
-    policy: crate::netfilter::EgressPolicy,
+    policy: EgressPolicy,
     tokens: tokio::sync::Mutex<TokenSet>,
 }
 
@@ -685,7 +781,7 @@ impl OAuthBearer {
     pub(crate) fn load(
         server: &McpServerConfig,
         store: Arc<dyn McpSecretStore>,
-        denied_hosts: &[String],
+        settings: &ProcessSandboxSettings,
     ) -> Result<Self, String> {
         let url = server.url.as_deref().unwrap_or_default();
         let tokens = TokenSet::load(store.as_ref(), &server.name, url)?.ok_or_else(|| {
@@ -694,22 +790,10 @@ impl OAuthBearer {
                 server.name, server.name
             )
         })?;
-        // The token endpoint was accepted by the operator at sign-in.
-        let endpoint = reqwest::Url::parse(&tokens.token_endpoint)
-            .map_err(|_| "the stored token endpoint is not a URL".to_string())?;
-        let hosts = server
-            .allowed_hosts
-            .iter()
-            .cloned()
-            .chain(endpoint.host_str().map(str::to_string));
-        let mut ports = server.allowed_ports.clone();
-        if !ports.is_empty() {
-            ports.extend(endpoint.port_or_known_default());
-        }
         Ok(Self {
             server: server.name.clone(),
             store,
-            policy: crate::netfilter::EgressPolicy::new(hosts, denied_hosts.iter().cloned(), ports),
+            policy: super::launch::egress_policy(server, settings),
             tokens: tokio::sync::Mutex::new(tokens),
         })
     }
@@ -737,9 +821,16 @@ impl OAuthBearer {
             .ok_or_else(|| {
                 login_again("the access token expired and there is no refresh token".into())
             })?;
-        let endpoint = reqwest::Url::parse(&tokens.token_endpoint)
-            .map_err(|_| "the stored token endpoint is not a URL".to_string())?;
-        let client = super::launch::pinned_client(&endpoint, &self.policy).await?;
+        let fetcher = Fetcher {
+            policy: self.policy.clone(),
+        };
+        let endpoint = fetcher
+            .admit(&tokens.token_endpoint, "the token endpoint")
+            .map_err(|error| login_again(error.to_string()))?;
+        let client = fetcher
+            .client(&endpoint)
+            .await
+            .map_err(|error| login_again(error.to_string()))?;
         let mut form = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh.as_str()),
