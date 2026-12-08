@@ -48,7 +48,6 @@ pub fn status(chat: &Chat) -> StatusInfo {
         tokens,
         cost,
         context: chat.context(),
-        price: crate::pricing::list_price(&chat.model).map(|price| (price.input, price.output)),
         orchestrated: chat.orchestrated,
         dry_run: chat.dry_run,
     }
@@ -72,6 +71,7 @@ fn start_turn(
             Err(error) => {
                 let _ = updates.send(ChatUpdate::TurnEnded {
                     error: Some(error.message),
+                    cost: None,
                 });
                 return;
             }
@@ -90,7 +90,7 @@ fn start_turn(
             .outcome()
             .is_none()
             .then(|| "the turn ended without a result".to_string());
-        let _ = updates.send(ChatUpdate::TurnEnded { error });
+        let _ = updates.send(ChatUpdate::TurnEnded { error, cost: None });
     });
 }
 
@@ -177,18 +177,26 @@ impl<W: Write> Loop<'_, W> {
     }
 
     /// Fold in an update; `Some` is a queued message to send next.
-    fn update(&mut self, update: ChatUpdate) -> Option<ChatAction> {
+    fn update(&mut self, mut update: ChatUpdate) -> Option<ChatAction> {
         let opened = matches!(update, ChatUpdate::TurnOpened { .. });
-        let ended = matches!(update, ChatUpdate::TurnEnded { .. });
+        if let ChatUpdate::TurnEnded { cost, .. } = &mut update {
+            // The turn's cost: what this conversation's total grew by.
+            let before = self.view.status.cost;
+            self.refresh_status();
+            *cost = match (before, self.view.status.cost) {
+                (Some((before, _)), Some((after, estimated))) => {
+                    Some(((after - before).max(0.0), estimated))
+                }
+                (None, after) => after,
+                _ => None,
+            };
+            self.peripherals.clear();
+        }
         let next = self.view.apply(update, Instant::now());
         if opened && std::mem::take(&mut self.interrupt_pending) {
             if let Some(turn_id) = self.view.turn_id().map(str::to_string) {
                 self.interrupt(turn_id);
             }
-        }
-        if ended {
-            self.refresh_status();
-            self.peripherals.clear();
         }
         next
     }

@@ -500,6 +500,9 @@ impl AgentExecutor {
         &mut self,
         focus: Option<&str>,
     ) -> Result<CompactionReport, crate::KernelError> {
+        // The prompt shrinks; its size is known again after the next request.
+        self.last_prompt_tokens
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let Some(spill) = self.page_out(&[], 0, true).await? else {
             return Ok(CompactionReport::nothing(true));
         };

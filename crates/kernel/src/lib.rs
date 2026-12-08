@@ -5899,9 +5899,11 @@ impl AgentKernelImpl {
             .try_lock()
             .map_err(|_| KernelError::Policy("a turn is running; compact after it ends".into()))?;
         drop(lifecycle_guard);
-        // A tap or stream left from an earlier turn must not see this call.
+        // A tap or stream left from an earlier turn must not see this call,
+        // and an interrupt that ended that turn must not cancel it.
         executor.set_turn_observer(None);
         executor.clear_event_channel();
+        executor.renew_cancel_token();
         executor.compact_now(focus).await
     }
 

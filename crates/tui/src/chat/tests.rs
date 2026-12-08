@@ -16,7 +16,6 @@ fn view() -> ChatView {
         tokens: 1_234,
         cost: Some((0.0042, true)),
         context: Some((20_000, 200_000)),
-        price: Some((1.0, 5.0)),
         ..StatusInfo::default()
     };
     view
@@ -295,7 +294,13 @@ fn typing_during_a_turn_steers_it_and_a_refused_message_waits() {
     );
     // The queued message goes next.
     assert_eq!(
-        view.apply(ChatUpdate::TurnEnded { error: None }, Instant::now()),
+        view.apply(
+            ChatUpdate::TurnEnded {
+                error: None,
+                cost: None
+            },
+            Instant::now()
+        ),
         Some(ChatAction::Submit("check the tests".into()))
     );
     assert!(view.in_turn());
@@ -432,6 +437,10 @@ fn the_status_line_fits_the_width() {
     let narrow = view.frame(40, Instant::now()).live.last().unwrap().text();
     assert!(narrow.width() <= 40, "{narrow}");
     assert!(narrow.starts_with("haiku"), "{narrow}");
+    // Without the model's window, the prompt size alone.
+    view.status.context = Some((240, 0));
+    let line = view.frame(120, Instant::now()).live.last().unwrap().text();
+    assert!(line.starts_with("haiku · ctx 240 · 1.2k tok"), "{line}");
 }
 
 #[test]
@@ -458,6 +467,13 @@ fn a_turn_ends_with_a_footer_of_time_tokens_and_cost() {
             },
             receipt_id: None,
         },
+    );
+    view.apply(
+        ChatUpdate::TurnEnded {
+            error: None,
+            cost: Some((0.002, true)),
+        },
+        Instant::now(),
     );
     let commit = texts(&view.frame(80, Instant::now()).commit);
     assert!(commit.contains(&"● Hello!".to_string()), "{commit:?}");
@@ -538,7 +554,13 @@ fn screen_snapshot_of_a_session() {
             receipt_id: None,
         },
     );
-    view.apply(ChatUpdate::TurnEnded { error: None }, Instant::now());
+    view.apply(
+        ChatUpdate::TurnEnded {
+            error: None,
+            cost: Some((0.0014, true)),
+        },
+        Instant::now(),
+    );
     type_text(&mut view, "thanks");
     paint(&mut view);
     let text = screen.text();

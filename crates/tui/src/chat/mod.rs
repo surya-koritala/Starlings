@@ -116,10 +116,9 @@ pub struct StatusInfo {
     pub tokens: u64,
     /// Cost of this conversation in USD, and whether it is an estimate.
     pub cost: Option<(f64, bool)>,
-    /// Prompt tokens of the latest request and the context size.
+    /// Prompt tokens of the latest request and the model's context window
+    /// (0 when the window is not known).
     pub context: Option<(u32, u32)>,
-    /// USD per million input and output tokens, for a turn's estimate.
-    pub price: Option<(f64, f64)>,
     pub orchestrated: bool,
     pub dry_run: bool,
 }
@@ -170,9 +169,11 @@ pub enum ChatUpdate {
     },
     /// An item or server request of the turn.
     Turn(Box<TurnEvent>),
-    /// The turn's stream ended; `error` when it could not run or broke.
+    /// The turn's stream ended; `error` when it could not run or broke,
+    /// `cost` what it cost (USD, and whether that is an estimate).
     TurnEnded {
         error: Option<String>,
+        cost: Option<(f64, bool)>,
     },
     /// The running turn did not take a steering message.
     SteerRefused(String),
@@ -208,6 +209,8 @@ struct Turn {
     interrupting: bool,
     completed: bool,
     shown_text: bool,
+    /// How the turn ended, for its footer once its cost is known.
+    footer: Option<(StopReason, TurnUsage, Duration)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -412,6 +415,15 @@ pub fn readable_result(preview: &str) -> String {
     trimmed.to_string()
 }
 
+/// `text` indented and padded to `width` columns, with at least two spaces
+/// before what follows.
+pub fn column(text: &str, width: usize) -> String {
+    format!(
+        "  {text}{}",
+        " ".repeat(width.saturating_sub(text.width()).max(2))
+    )
+}
+
 /// Tokens as `1.2k`.
 pub fn compact_number(value: u64) -> String {
     match value {
@@ -545,8 +557,13 @@ impl ChatView {
                 }
             }
             ChatUpdate::Turn(event) => self.apply_event(*event, now),
-            ChatUpdate::TurnEnded { error } => {
+            ChatUpdate::TurnEnded { error, cost } => {
                 self.end_message();
+                if let Some((stop, usage, elapsed)) =
+                    self.turn.as_mut().and_then(|turn| turn.footer.take())
+                {
+                    self.footer(stop, &usage, elapsed, cost);
+                }
                 if let Some(error) = error {
                     self.note(format!("✗ {error}"), Tone::Error);
                 }
@@ -805,12 +822,9 @@ impl ChatView {
                 if !shown && !content.trim().is_empty() && stop_reason != StopReason::Failed {
                     self.show_message(&content);
                 }
-                let elapsed = self
-                    .turn
-                    .as_ref()
-                    .map(|turn| now.saturating_duration_since(turn.started));
-                self.footer(stop_reason, &usage, elapsed);
                 if let Some(turn) = &mut self.turn {
+                    let elapsed = now.saturating_duration_since(turn.started);
+                    turn.footer = Some((stop_reason, usage, elapsed));
                     turn.completed = true;
                     turn.tools.clear();
                 }
@@ -880,23 +894,28 @@ impl ChatView {
         }
     }
 
-    fn footer(&mut self, stop: StopReason, usage: &TurnUsage, elapsed: Option<Duration>) {
+    fn footer(
+        &mut self,
+        stop: StopReason,
+        usage: &TurnUsage,
+        elapsed: Duration,
+        cost: Option<(f64, bool)>,
+    ) {
         let mut parts = Vec::new();
         if stop != StopReason::Completed {
             parts.push(stop_name(stop).to_string());
         }
-        if let Some(elapsed) = elapsed {
-            parts.push(format!("{:.1}s", elapsed.as_secs_f64()));
-        }
+        parts.push(format!("{:.1}s", elapsed.as_secs_f64()));
         parts.push(format!(
             "{} tokens",
             compact_number(u64::from(usage.total_tokens))
         ));
-        if let Some((input, output)) = self.status.price {
-            let cost = (f64::from(usage.input_tokens) * input
-                + f64::from(usage.output_tokens) * output)
-                / 1_000_000.0;
-            parts.push(format!("≈{}", dollars(cost)));
+        if let Some((cost, estimated)) = cost {
+            parts.push(format!(
+                "{}{}",
+                if estimated { "≈" } else { "" },
+                dollars(cost)
+            ));
         }
         if usage.tool_calls > 0 {
             parts.push(format!("{} tool call(s)", usage.tool_calls));
@@ -1013,6 +1032,7 @@ impl ChatView {
             interrupting: false,
             completed: false,
             shown_text: false,
+            footer: None,
         });
         self.notice = None;
         ChatAction::Submit(text)
@@ -1330,7 +1350,7 @@ impl ChatView {
         for (usage, description) in self.commands {
             self.commit(
                 StyledLine::new()
-                    .push(format!("  {usage:<32}"), Tone::Accent)
+                    .push(column(usage, 32), Tone::Accent)
                     .push(*description, Tone::Plain)
                     .hang(34),
             );
@@ -1361,7 +1381,7 @@ impl ChatView {
         ] {
             self.commit(
                 StyledLine::new()
-                    .push(format!("  {keys:<32}"), Tone::Accent)
+                    .push(column(keys, 32), Tone::Accent)
                     .push(description, Tone::Plain)
                     .hang(34),
             );
@@ -1493,7 +1513,7 @@ impl ChatView {
             for (usage, description) in matches.iter().take(8) {
                 live.push(
                     StyledLine::new()
-                        .push(format!("  {usage:<28}"), Tone::Accent)
+                        .push(column(usage, 28), Tone::Accent)
                         .push(truncate(description, width.saturating_sub(32)), Tone::Dim),
                 );
             }
@@ -1565,6 +1585,12 @@ impl ChatView {
         let mut left: Vec<(String, Tone)> = Vec::new();
         if !status.model.is_empty() {
             left.push((status.model.clone(), Tone::Accent));
+        }
+        if let Some((used, 0)) = status.context {
+            left.push((
+                format!("ctx {}", compact_number(u64::from(used))),
+                Tone::Dim,
+            ));
         }
         if let Some((used, max)) = status.context.filter(|(_, max)| *max > 0) {
             let percent = (f64::from(used) * 100.0 / f64::from(max)).round() as u64;

@@ -2750,7 +2750,8 @@ impl AgentExecutor {
         turn: &mut TurnState,
     ) -> crate::connector::LlmResponse {
         turn.usage.record(&call);
-        if call.usage.input_tokens > 0 {
+        // A summary call's prompt is the spilled span, not the context.
+        if call.usage.input_tokens > 0 && !self.suppress_token_events {
             self.last_prompt_tokens.store(
                 call.usage.input_tokens,
                 std::sync::atomic::Ordering::Relaxed,

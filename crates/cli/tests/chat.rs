@@ -251,6 +251,29 @@ async fn escape_stops_a_turn_and_the_next_one_runs() {
 }
 
 #[tokio::test]
+async fn compressing_after_an_interrupted_turn_still_summarises() {
+    let rig = Rig::new(|call| {
+        if call.prompt.contains("wait") {
+            Reply::Hold("thinking".into())
+        } else {
+            Reply::Text("Summary: said hello.".into())
+        }
+    })
+    .await;
+    let term = start(chat_for(&rig), None);
+    term.type_text("hello\n");
+    term.wait_turns(1).await;
+    term.type_text("wait for me\n");
+    term.wait_for("thinking").await;
+    term.key(Key::plain(KeyCode::Esc));
+    term.wait_turns(2).await;
+    term.type_text("/compress\n");
+    let screen = term.wait_for("context compacted").await;
+    assert!(screen.contains("older message(s) summarised"), "{screen}");
+    term.quit().await;
+}
+
+#[tokio::test]
 async fn a_multiline_paste_is_sent_whole() {
     let rig =
         Rig::new(|call| Reply::Text(format!("got {} lines", call.prompt.lines().count()))).await;

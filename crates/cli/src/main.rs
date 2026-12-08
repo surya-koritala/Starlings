@@ -219,6 +219,18 @@ async fn main() {
         eprintln!("starlings: {guidance}");
         std::process::exit(1);
     }
+    // The chat owns the terminal: from here on log lines go to a file, so
+    // the kernel's start-up notes do not land on its screen.
+    let full_screen = !acp
+        && !argv.iter().any(|argument| argument == "--plain")
+        && atty_is_terminal()
+        && unsafe { libc::isatty(1) != 0 }
+        && std::env::var("TERM").map_or(true, |term| term != "dumb")
+        && starlings_cli::session::headless_prompt(&argv, None).is_none();
+    if full_screen {
+        let _ = std::fs::create_dir_all(&config.data_dir);
+        let _ = logging::redirect_to_file(&config.data_dir.join("starlings.log"));
+    }
     // Startup failures (unwritable data dir, corrupt DB, unreachable provider)
     // degrade to a clear message + non-zero exit rather than a panic backtrace.
     let kernel = match AgentKernelImpl::from_config(&config) {
@@ -493,13 +505,7 @@ async fn main() {
     chat.refresh_model();
     // A resumed orchestrated conversation shows a plan left waiting again.
     let continue_run = orchestrated && conversation_id.is_some();
-    let full_screen = !args.iter().any(|argument| argument == "--plain")
-        && atty_is_terminal()
-        && unsafe { libc::isatty(1) != 0 }
-        && std::env::var("TERM").map_or(true, |term| term != "dumb");
     if full_screen {
-        // The chat owns the terminal: log lines go to a file meanwhile.
-        let _ = logging::redirect_to_file(&config.data_dir.join("starlings.log"));
         let options = starlings_cli::chat::Options {
             version: env!("CARGO_PKG_VERSION"),
             mode,

@@ -195,10 +195,14 @@ pub fn sessions(
     threads: &[kernel::conversation::ThreadInfo],
     current: AgentId,
 ) -> Vec<Session> {
-    // Newest first, so the first conversation seen per agent is its latest.
+    // Newest first: the first conversation seen per agent gives the time,
+    // the last (its oldest, which a rewind or retry forked from) the title.
     let mut latest: std::collections::HashMap<String, (String, String)> = Default::default();
     for (conversation, agent, updated) in kernel.context_manager.list_conversations() {
-        latest.entry(agent).or_insert((conversation, updated));
+        latest
+            .entry(agent)
+            .and_modify(|(oldest, _)| *oldest = conversation.clone())
+            .or_insert((conversation, updated));
     }
     let mut found: Vec<(Session, String)> = threads
         .iter()
@@ -307,13 +311,12 @@ impl Chat {
     }
 
     /// Prompt tokens of the latest request against the context size.
+    /// The provider-reported prompt of the latest request and the model's
+    /// window (0 when unknown). The compaction budget is not used here: it
+    /// counts a conservative estimate, not the provider's tokens.
     pub fn context(&self) -> Option<(u32, u32)> {
         let usage = self.kernel.context_usage(self.thread)?;
-        let max = usage
-            .context_window
-            .filter(|window| *window > 0)
-            .unwrap_or(usage.budget_tokens);
-        (max > 0 && usage.prompt_tokens > 0).then_some((usage.prompt_tokens, max))
+        (usage.prompt_tokens > 0).then(|| (usage.prompt_tokens, usage.context_window.unwrap_or(0)))
     }
 
     /// Run one command line. `None` when `line` is not a command.
@@ -333,7 +336,9 @@ impl Chat {
             "/help" | "/?" => Outcome::lines(
                 COMMANDS
                     .iter()
-                    .map(|(usage, description)| format!("  {usage:<44}{description}"))
+                    .map(|(usage, description)| {
+                        format!("{}{description}", starlings_tui::chat::column(usage, 30))
+                    })
                     .collect(),
             ),
             "/id" => Outcome::text(self.thread.to_string()),
@@ -458,7 +463,7 @@ impl Chat {
                     .unwrap_or_default(),
                 if usage.budget_tokens > 0 {
                     format!(
-                        "; older messages are paged out past {}",
+                        "; older messages are paged out past an estimated {}",
                         usage.budget_tokens
                     )
                 } else {
