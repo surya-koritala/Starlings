@@ -11,8 +11,11 @@ use std::sync::Arc;
 
 use adapters::anthropic::AnthropicAdapter;
 use adapters::azure_openai::AzureOpenAiAdapter;
+use adapters::deepseek::DeepseekAdapter;
 use adapters::gemini::GeminiAdapter;
+use adapters::groq::GroqAdapter;
 use adapters::huggingface::HuggingFaceAdapter;
+use adapters::local::LocalLlmAdapter;
 use adapters::openai::OpenAiAdapter;
 use adapters::openai_compatible::OpenAiCompatibleAdapter;
 use adapters::vllm::VllmAdapter;
@@ -141,8 +144,16 @@ fn image_url_part() -> Value {
 async fn each_vision_adapter_sends_the_users_image_in_its_request_shape() {
     let server = chat_server().await;
     let uri = server.uri();
-    let openai_shaped: [(&str, Arc<dyn LlmProviderAdapter>); 4] = [
+    let openai_shaped: [(&str, Arc<dyn LlmProviderAdapter>); 5] = [
         ("/v1/chat/completions", openai_compatible(&server)),
+        (
+            "/azure/openai/deployments/vision-deployment/chat/completions",
+            Arc::new(AzureOpenAiAdapter::new(
+                format!("{uri}/azure"),
+                "vision-deployment".into(),
+                "key".into(),
+            )),
+        ),
         (
             "/openai/chat/completions",
             Arc::new(OpenAiAdapter::new("key".into()).with_base_url(format!("{uri}/openai"))),
@@ -236,13 +247,9 @@ async fn a_target_that_cannot_take_the_users_image_refuses_it_without_a_request(
         );
     }
     let blind: [Arc<dyn LlmProviderAdapter>; 3] = [
-        Arc::new(AzureOpenAiAdapter::new(
-            uri.clone(),
-            "deployment".into(),
-            "key".into(),
-        )),
-        Arc::new(GeminiAdapter::new("key".into()).with_base_url(uri.clone())),
         Arc::new(HuggingFaceAdapter::new("key".into()).with_base_url(uri.clone())),
+        Arc::new(GroqAdapter::new("key".into()).with_base_url(uri.clone())),
+        Arc::new(DeepseekAdapter::new("key".into()).with_base_url(uri.clone())),
     ];
     for adapter in blind {
         assert!(!adapter.sends_image_attachments(), "{}", adapter.id());
@@ -252,6 +259,85 @@ async fn a_target_that_cannot_take_the_users_image_refuses_it_without_a_request(
         );
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// Gemini carries the user's image as an `inlineData` part of the user's
+/// content, and a tool's image after the function responses of its turn.
+#[tokio::test]
+async fn gemini_request_carries_inline_data_parts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12}
+        })))
+        .mount(&server)
+        .await;
+    let adapter = || -> Arc<dyn LlmProviderAdapter> {
+        Arc::new(
+            GeminiAdapter::new("key".into())
+                .with_base_url(server.uri())
+                .with_model("gemini-flash-latest".into()),
+        )
+    };
+    assert!(adapter().sends_image_attachments());
+    assert!(adapter().capabilities().vision);
+    send(adapter(), None, conversation).await.expect("send");
+    let body = bodies(
+        &server,
+        "/v1beta/models/gemini-flash-latest:generateContent",
+    )
+    .await
+    .pop()
+    .unwrap();
+    let contents = body["contents"].as_array().unwrap();
+    assert_eq!(
+        contents[0],
+        json!({"role": "user", "parts": [
+            {"text": QUESTION},
+            {"inlineData": {"mimeType": "image/png", "data": IMAGE_BASE64}}
+        ]})
+    );
+    let results = contents.last().unwrap();
+    assert_eq!(results["role"], "user");
+    let parts = results["parts"].as_array().unwrap();
+    assert!(parts[0].get("functionResponse").is_some());
+    assert!(parts[1]["text"].as_str().unwrap().contains("untrusted"));
+    assert_eq!(parts[2]["inlineData"]["mimeType"], "image/png");
+    assert!(!body.to_string().contains("data_ref"));
+}
+
+/// Ollama carries images base64 in the message's `images`; a tool's images
+/// follow its results in a user message.
+#[tokio::test]
+async fn ollama_request_carries_images_on_the_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "llava", "message": {"role": "assistant", "content": "ok"}, "done": true,
+            "prompt_eval_count": 10, "eval_count": 2
+        })))
+        .mount(&server)
+        .await;
+    let adapter: Arc<dyn LlmProviderAdapter> =
+        Arc::new(LocalLlmAdapter::new(server.uri(), "llava".into()));
+    assert!(adapter.sends_image_attachments());
+    send(adapter, Some(vision(true)), conversation)
+        .await
+        .expect("send");
+    let body = bodies(&server, "/api/chat").await.pop().unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[0],
+        json!({"role": "user", "content": QUESTION, "images": [IMAGE_BASE64]})
+    );
+    let tool = messages.iter().find(|m| m["role"] == "tool").unwrap();
+    assert!(tool.get("images").is_none());
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(last["content"].as_str().unwrap().contains("untrusted"));
+    assert_eq!(last["images"].as_array().unwrap().len(), 1);
 }
 
 /// An image whose media type is not declared is refused, not noted, even for
