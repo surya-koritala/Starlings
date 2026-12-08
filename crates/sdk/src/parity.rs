@@ -347,8 +347,10 @@ pub fn render_parity_matrix(surfaces: &[SurfaceCapabilities]) -> String {
          The declarations rest on the tests named under each surface. The `starlings` CLI\n\
          (with `--orchestrate`), `starlings-server` with the SDK `ThreadClient`, and ACP with a\n\
          scripted client were also run against real models on 2026-12-04; what worked and what\n\
-         failed is in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md). The TUI, the desktop app and\n\
-         `starlings-code` have not been run against a live model.\n\n",
+         failed is in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md). The web dashboard ran its first-run\n\
+         setup, streamed turns, a tool call, `/cost` and the skills panel against\n\
+         `claude-haiku-5-5` on 2026-12-08. The TUI, the desktop window and `starlings-code` have\n\
+         not been run against a live model.\n\n",
     );
     text.push_str("## Surfaces\n\n");
     for surface in surfaces {

@@ -14,8 +14,10 @@ without full support must say why. The others are newer kernel features.
 The declarations rest on the tests named under each surface. The `starlings` CLI
 (with `--orchestrate`), `starlings-server` with the SDK `ThreadClient`, and ACP with a
 scripted client were also run against real models on 2026-12-04; what worked and what
-failed is in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md). The TUI, the desktop app and
-`starlings-code` have not been run against a live model.
+failed is in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md). The web dashboard ran its first-run
+setup, streamed turns, a tool call, `/cost` and the skills panel against
+`claude-haiku-5-5` on 2026-12-08. The TUI, the desktop window and `starlings-code` have
+not been run against a live model.
 
 ## Surfaces
 

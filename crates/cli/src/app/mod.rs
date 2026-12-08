@@ -1,11 +1,11 @@
 //! The chat backend of the desktop app and the web dashboard.
 //!
-//! Both windowed clients call one dispatcher, [`App::call`], with a command
+//! Both windowed clients call one dispatcher, `App::call`, with a command
 //! name and JSON arguments; the desktop through a Tauri command, the web
-//! dashboard through `POST /api/call` ([`web`]). Turns, answers, steering and
+//! dashboard through `POST /api/call` (`web`). Turns, answers, steering and
 //! interrupts go to the conversation hub over the wire protocol, on an
 //! authenticated loopback syscall service, as the TUI's do. Slash commands
-//! run through [`Chat::run`](crate::commands::Chat::run), the code the
+//! run through `Chat::run`, the code the
 //! terminal chat uses, so every surface behaves the same. Setup runs
 //! `starlings setup`'s own steps, and a model switch is `/model`.
 
