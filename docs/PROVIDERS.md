@@ -222,9 +222,9 @@ listing answers with a typed error, not an empty list.
 
 ### The context window is used
 
-When the model's context window is known and the agent's context budget
-(`budgets.max_context_tokens`, default 65536; unbounded in the interactive
-`starlings` CLI) does not fit in it, the budget is clamped. The executor's
+By default (`budgets.max_context_tokens = 0`) each agent's context budget is
+sized from this window; see [CONTEXT_PRESSURE.md](CONTEXT_PRESSURE.md). When
+a budget set there does not fit in the model's known window, it is clamped. The executor's
 existing paging (`compact_to_token_budget`) then evicts old turns itself,
 instead of the server silently truncating the prompt or refusing it. The clamp
 is logged as a warning and recorded in the agent's activity log as

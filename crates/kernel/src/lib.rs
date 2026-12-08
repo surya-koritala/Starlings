@@ -1275,7 +1275,8 @@ pub struct AgentKernelImpl {
     /// price + ceiling. Installed on each executor in `send_message`.
     pub budget_enforcer: Arc<crate::budget::BudgetEnforcer>,
     /// Active-context token budget applied to each executor (from
-    /// `budgets.max_context_tokens`; 0 = unbounded). Drives context paging.
+    /// `budgets.max_context_tokens`; 0 = sized from the model's context
+    /// window, see [`Self::sized_context_budget`]). Drives context paging.
     context_budget_tokens: u32,
     /// Atomic per-agent/tenant/global admission for active provider prompts.
     context_admission: Arc<crate::context_paging::ActiveContextManager>,
@@ -6249,6 +6250,20 @@ impl AgentKernelImpl {
             .await
             .map_err(KernelError::Connector)?;
         let model_info = session.model_info();
+        // Native replay parts belong to the provider and model that wrote
+        // them; after a model switch they are dropped, as the provider would
+        // drop them, instead of failing every later call.
+        let restored_history = restored_history.map(|(conversation, mut messages)| {
+            for message in &mut messages {
+                if message.provider_metadata.as_ref().is_some_and(|metadata| {
+                    metadata.provider_id() != session.provider_id().as_str()
+                        || metadata.model_id() != session.model_id()
+                }) {
+                    message.provider_metadata = None;
+                }
+            }
+            (conversation, messages)
+        });
         let mut executor = AgentExecutor::new(
             agent_id,
             session,
@@ -6271,13 +6286,17 @@ impl AgentKernelImpl {
         executor.set_activity_hook(Arc::new(move || activity.record_activity(agent_id)));
         // A model with a smaller window than the configured budget is paged
         // by the executor instead of being truncated by its server.
-        executor.set_context_budget(self.connector.fit_context_budget(
-            agent_id,
-            &provider_id,
-            self.context_budget_tokens,
-            model_info.as_ref(),
-            self.max_output_tokens_per_request,
-        ));
+        executor.set_context_budget(if self.context_budget_tokens == 0 {
+            self.sized_context_budget(&provider_id, model_info.as_ref())
+        } else {
+            self.connector.fit_context_budget(
+                agent_id,
+                &provider_id,
+                self.context_budget_tokens,
+                model_info.as_ref(),
+                self.max_output_tokens_per_request,
+            )
+        });
         let tenant_id = self
             .context_manager
             .agent_tenant(agent_id)?
@@ -6745,6 +6764,43 @@ impl AgentKernelImpl {
         Ok(())
     }
 
+    /// Serve `agent`'s next turns from `provider`, a registered provider:
+    /// the operator's model switch (`/model` in the interactive CLI). The
+    /// conversation is kept: the next turn opens a session with the provider
+    /// and restores the history. Calling it with the agent's own provider
+    /// after that provider was registered again (another model) makes the
+    /// next turn use the new registration. Refused while a turn runs. The
+    /// agent's stored record keeps the provider it was created with.
+    pub fn set_agent_provider(
+        &self,
+        agent: AgentId,
+        provider: &ProviderId,
+    ) -> Result<(), KernelError> {
+        if !self
+            .connector
+            .list_providers()
+            .iter()
+            .any(|registered| &registered.id == provider)
+        {
+            return Err(KernelError::Policy(format!(
+                "provider '{provider}' is not registered"
+            )));
+        }
+        let mut config = self
+            .agent_manager
+            .get_agent_config(agent)
+            .ok_or(AgentError::NotFound(agent))?;
+        if self.agent_manager.get_agent_state(agent) == Some(AgentState::Running) {
+            return Err(KernelError::Policy(
+                "the provider cannot change while a turn runs".into(),
+            ));
+        }
+        config.llm_provider = provider.clone();
+        self.agent_manager.update_agent_config(agent, config);
+        self.executors.remove(&agent);
+        Ok(())
+    }
+
     /// The reasoning effort `agent`'s provider calls ask for.
     pub fn agent_reasoning_effort(
         &self,
@@ -6828,6 +6884,39 @@ impl AgentKernelImpl {
             approvals: interaction.tool_approvals || self.dry_run(agent_id),
         };
         self.agent_tool_names_for(agent_id, attendance).await
+    }
+
+    /// The prompt budget of an agent when `budgets.max_context_tokens` is 0:
+    /// what the serving model's context window holds (the window less the
+    /// output allowance, at the provider's `context_bytes_per_token`), or
+    /// [`crate::config::UNKNOWN_WINDOW_CONTEXT_TOKENS`] when the window is
+    /// unknown. It is capped so that two requests of that size, with the
+    /// output allowance, fit in what the per-agent and provider token rates
+    /// admit a minute, since a larger request could never be admitted; the
+    /// cap never goes below the unknown-window budget.
+    fn sized_context_budget(
+        &self,
+        provider: &ProviderId,
+        model: Option<&crate::connector::ModelInfo>,
+    ) -> u32 {
+        let fallback = crate::config::UNKNOWN_WINDOW_CONTEXT_TOKENS;
+        let output = u64::from(self.max_output_tokens_per_request);
+        let window = crate::connector::clamp_context_budget(
+            0,
+            model.and_then(|model| model.context_window),
+            self.max_output_tokens_per_request,
+            self.connector
+                .tool_settings(provider)
+                .context_bytes_per_token,
+        )
+        .map_or(fallback, |sized| u64::from(sized.budget));
+        let budgets = &self.cgroup_budgets;
+        let cap = [budgets.agent_tokens_per_min, budgets.tpm]
+            .into_iter()
+            .filter(|limit| *limit > 0)
+            .min()
+            .map(|limit| (limit / 2).saturating_sub(output).max(fallback));
+        u32::try_from(cap.map_or(window, |cap| window.min(cap))).unwrap_or(u32::MAX)
     }
 
     /// Names of the tools `agent_id`'s model would be offered in a turn
@@ -7530,6 +7619,101 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_prompt_budget_is_sized_from_the_model_window() {
+        let kernel = AgentKernelImpl::new().unwrap();
+        assert_eq!(kernel.context_budget_tokens, 0);
+        let provider: ProviderId = "fixture".into();
+        let window = |tokens| {
+            crate::connector::ModelInfo::new(
+                "fixture-model",
+                crate::connector::ProviderCapabilities {
+                    context_window: Some(tokens),
+                    ..Default::default()
+                },
+                crate::connector::ModelSource::Discovered,
+            )
+        };
+        // Unknown window: the earlier fixed budget.
+        assert_eq!(kernel.sized_context_budget(&provider, None), 65_536);
+        // What the window holds at three bytes per token, the output
+        // allowance kept free.
+        assert_eq!(
+            kernel.sized_context_budget(&provider, Some(&window(16_384))),
+            (16_384 - 4_096) * 3
+        );
+        assert_eq!(
+            kernel.sized_context_budget(&provider, Some(&window(200_000))),
+            587_712
+        );
+        // A window larger than two requests a minute can carry is capped at
+        // half the per-agent rate, less the output allowance.
+        assert_eq!(
+            kernel.sized_context_budget(&provider, Some(&window(1_000_000))),
+            1_200_000 / 2 - 4_096
+        );
+    }
+
+    #[tokio::test]
+    async fn the_operator_moves_a_conversation_to_another_registered_provider() {
+        let kernel = AgentKernelImpl::new().unwrap();
+        let agent = kernel
+            .create_agent_full(lifecycle_test_config("model-switch"))
+            .await
+            .unwrap();
+        let error = kernel
+            .set_agent_provider(agent.id, &"unregistered".to_string())
+            .unwrap_err();
+        assert!(error.to_string().contains("not registered"), "{error}");
+        assert_eq!(
+            kernel.agent_manager.get_agent_provider(agent.id).as_deref(),
+            Some("test")
+        );
+        struct Offline(ProviderId);
+        #[async_trait::async_trait]
+        impl LlmProviderAdapter for Offline {
+            fn id(&self) -> &ProviderId {
+                &self.0
+            }
+            fn name(&self) -> &str {
+                "offline"
+            }
+            fn provider_type(&self) -> crate::connector::ProviderType {
+                crate::connector::ProviderType::Local
+            }
+            async fn is_available(&self) -> bool {
+                false
+            }
+            async fn create_session(
+                &self,
+            ) -> Result<Box<dyn crate::connector::LlmSession>, ConnectorError> {
+                Err(ConnectorError::ProviderUnavailable(self.0.clone()))
+            }
+            fn translate_to_provider(
+                &self,
+                message: &crate::connector::StandardMessage,
+            ) -> serde_json::Value {
+                serde_json::json!({"role": message.role, "content": message.content})
+            }
+            fn translate_from_provider(
+                &self,
+                _value: &serde_json::Value,
+            ) -> Option<crate::connector::StandardMessage> {
+                None
+            }
+        }
+        kernel
+            .register_provider(Arc::new(Offline("second".into())))
+            .unwrap();
+        kernel
+            .set_agent_provider(agent.id, &"second".to_string())
+            .unwrap();
+        assert_eq!(
+            kernel.agent_manager.get_agent_provider(agent.id).as_deref(),
+            Some("second")
+        );
+    }
 
     fn lifecycle_test_config(name: &str) -> AgentConfig {
         AgentConfig {
