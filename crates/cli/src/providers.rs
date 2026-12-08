@@ -440,7 +440,10 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         "gpt-4o",
         false,
     ),
-    local("glyd", "Glyd", &["GLYD_API_KEY"], None),
+    KnownProvider {
+        listed: false,
+        ..local("glyd", "Glyd", &["GLYD_API_KEY"], None)
+    },
 ];
 
 /// The catalog entry for `id`.
