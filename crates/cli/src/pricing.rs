@@ -14,8 +14,29 @@ pub struct Price {
     pub cached: f64,
 }
 
-/// Anthropic first-party list prices (USD per million tokens).
+const fn price(input: f64, output: f64, cached: f64) -> Price {
+    Price {
+        input,
+        output,
+        cached,
+    }
+}
+
+/// List prices (USD per million tokens) of models served by first-party
+/// APIs: Anthropic's, and the default models of other providers. A provider
+/// may charge differently (batch, regional or long-context rates); a
+/// configured price always wins.
 const PRICES: &[(&str, Price)] = &[
+    ("gpt-5", price(1.25, 10.0, 0.125)),
+    ("gpt-5-mini", price(0.25, 2.0, 0.025)),
+    ("gpt-5-nano", price(0.05, 0.4, 0.005)),
+    ("grok-4", price(3.0, 15.0, 0.75)),
+    ("deepseek-chat", price(0.28, 0.42, 0.028)),
+    ("deepseek-reasoner", price(0.28, 0.42, 0.028)),
+    ("llama-3.3-70b-versatile", price(0.59, 0.79, 0.59)),
+    ("mistral-medium-latest", price(0.4, 2.0, 0.4)),
+    ("sonar-pro", price(3.0, 15.0, 3.0)),
+    ("sonar", price(1.0, 1.0, 1.0)),
     (
         "claude-fable-5-2",
         Price {
@@ -133,7 +154,20 @@ const PRICES: &[(&str, Price)] = &[
 /// The list price of `model`, matching a provider prefix (`anthropic.`,
 /// `us.anthropic.`) and a date suffix (`-20260101`) loosely.
 pub fn list_price(model: &str) -> Option<Price> {
+    // `openai/gpt-5` (OpenRouter), `us.anthropic.claude-...` (Bedrock).
+    let model = model.rsplit('/').next().unwrap_or(model);
     let model = model.rsplit('.').next().unwrap_or(model);
+    // Bedrock's version suffix: `-v1:0`.
+    let model = model
+        .rsplit_once("-v")
+        .filter(|(_, version)| {
+            version.split_once(':').is_some_and(|(major, minor)| {
+                [major, minor]
+                    .iter()
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+            })
+        })
+        .map_or(model, |(name, _)| name);
     PRICES
         .iter()
         .filter(|(name, _)| {
@@ -187,6 +221,16 @@ mod tests {
         // `claude-opus-5` is not `claude-opus-5-5`, and unknown models have none.
         assert_eq!(list_price("claude-opus-5").unwrap().input, 5.0);
         assert!(list_price("gpt-unknown").is_none());
+        // Bedrock, Vertex and OpenRouter spellings of the same models.
+        assert_eq!(
+            list_price("us.anthropic.claude-haiku-4-5-20251001-v1:0")
+                .unwrap()
+                .input,
+            1.0
+        );
+        assert_eq!(list_price("claude-haiku-4-5@20251001").unwrap().output, 5.0);
+        assert_eq!(list_price("openai/gpt-5").unwrap().input, 1.25);
+        assert_eq!(list_price("grok-4").unwrap().output, 15.0);
         assert!(list_price("claude-opus-5-5-preview").is_none());
     }
 

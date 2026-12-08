@@ -341,7 +341,7 @@ async fn run(argv: Vec<String>) {
     #[cfg(feature = "browser")]
     kernel.install_browser_driver(Arc::new(resources::cdp::ChromiumDriver::new()));
     register_providers(&kernel, &config);
-    starlings_cli::providers::register_auxiliary_model(&kernel, &config);
+    starlings_cli::providers::register_task_models(&kernel, &config);
     // Reasoning effort for this run: the flag, else `[provider]
     // reasoning_effort` (already the kernel default).
     if let Some(effort) = reasoning_effort_flag(&argv) {

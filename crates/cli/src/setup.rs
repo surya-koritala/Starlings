@@ -440,8 +440,31 @@ fn choose_provider(
         };
         io.say(format!("  {:>2}) {}{notes}", index + 1, known.name));
     }
-    let index = io.choose("Provider", menu.len(), default)?;
-    Ok(menu[index])
+    let more: Vec<&'static KnownProvider> = KNOWN_PROVIDERS
+        .iter()
+        .filter(|known| !menu.contains(known) && known.id != "glyd")
+        .collect();
+    io.say(format!(
+        "  {:>2}) More: {}",
+        menu.len() + 1,
+        more.iter()
+            .map(|known| known.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let index = io.choose("Provider", menu.len() + 1, default)?;
+    if index < menu.len() {
+        return Ok(menu[index]);
+    }
+    for (index, known) in more.iter().enumerate() {
+        let note = key_variable(known)
+            .filter(|_| !known.key_optional)
+            .map(|variable| format!("  (key found in {variable})"))
+            .unwrap_or_default();
+        io.say(format!("  {:>2}) {}{note}", index + 1, known.name));
+    }
+    let index = io.choose("Provider", more.len(), 0)?;
+    Ok(more[index])
 }
 
 /// The key to use and whether it is new (to be stored).
@@ -542,8 +565,10 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
         .flatten();
     let base_url = match (&options.base_url, known.key_optional) {
         (Some(url), _) => Some(url.clone()),
-        (None, false) => current_url,
-        (None, true) => {
+        // Hosted services with their own credentials (Bedrock, Vertex)
+        // have a default model and no address to ask for.
+        (None, optional) if !optional || !known.default_model.is_empty() => current_url,
+        (None, _) => {
             let default = current_url
                 .or(detected_url)
                 .or_else(|| local_address(known))

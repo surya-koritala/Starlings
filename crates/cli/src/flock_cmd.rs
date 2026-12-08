@@ -316,18 +316,29 @@ async fn execute(parsed: Args) -> Result<FlockReport, String> {
     );
     let _runtime = kernel.start_runtime();
     register_providers(&kernel, &config);
-    let role = |id: &str, role: &Role| {
+    // Flags win; `[models] flock_lead` / `flock_follower` fill in the rest.
+    let role = |id: &str, task: &str, role: &Role| {
+        let (configured_provider, configured_model) = config
+            .models
+            .task(task)
+            .map(starlings_cli::providers::split_model_spec)
+            .map_or((None, None), |(provider, model)| (provider, Some(model)));
+        let flagged = role.provider.is_some() || role.model.is_some();
         register_role_provider(
             &kernel,
             &config,
             id,
-            role.provider.as_deref(),
-            role.model.as_deref(),
+            role.provider
+                .as_deref()
+                .or(configured_provider.filter(|_| !flagged)),
+            role.model
+                .as_deref()
+                .or(configured_model.filter(|_| role.provider.is_none())),
             role.base_url.as_deref(),
         )
     };
-    let lead_provider = role("flock-lead", &parsed.lead)?;
-    let follower_provider = role("flock-follower", &parsed.follower)?;
+    let lead_provider = role("flock-lead", "flock_lead", &parsed.lead)?;
+    let follower_provider = role("flock-follower", "flock_follower", &parsed.follower)?;
     let harness = HarnessConfig::from_settings(&config.orchestrator)
         .map_err(|error| format!("invalid [orchestrator] configuration: {error}"))?;
     let defaults = FlockConfig::default();

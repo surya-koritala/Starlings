@@ -431,6 +431,61 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                 ),
             }
         }
+        let pool = crate::providers::pool_keys(&config).len();
+        if !config.provider.api_key_envs.is_empty() {
+            checks.push(check(
+                "key pool",
+                if pool > 0 { Status::Ok } else { Status::Warn },
+                format!(
+                    "{} keys ({} of {} api_key_envs set); a rate-limited key cools down and the next one serves",
+                    pool + 1,
+                    pool,
+                    config.provider.api_key_envs.len()
+                ),
+            ));
+        }
+        for (index, entry) in config.fallback.iter().enumerate() {
+            let mut fallback = config.clone();
+            fallback.llm_provider = entry.provider.clone();
+            fallback.default_model = entry.model.clone().unwrap_or_default();
+            fallback.provider = kernel::config::ProviderSettings {
+                base_url: entry.base_url.clone(),
+                ..Default::default()
+            };
+            let name = format!(
+                "{}{}",
+                entry.provider,
+                entry
+                    .model
+                    .as_deref()
+                    .map(|model| format!(" {model}"))
+                    .unwrap_or_default()
+            );
+            checks.push(match provider_from_config(&fallback) {
+                Some(_) => check("fallback", Status::Ok, format!("{}: {name}", index + 1)),
+                None => check(
+                    "fallback",
+                    Status::Warn,
+                    format!("{}: {name} cannot be set up and is skipped", index + 1),
+                )
+                .fix(format!(
+                    "run `starlings setup --provider {}` or export its key",
+                    entry.provider
+                )),
+            });
+        }
+        if provider_from_config(&config).is_none() && !provider.is_empty() {
+            checks.push(
+                check(
+                    "provider setup",
+                    Status::Fail,
+                    format!(
+                        "{provider} cannot be set up: a key, address, region or project is missing"
+                    ),
+                )
+                .fix("see docs/PROVIDERS.md for what it needs"),
+            );
+        }
         if let Some(adapter) = provider_from_config(&config) {
             let started = Instant::now();
             let listing = tokio::time::timeout(LISTING_TIMEOUT, adapter.list_models()).await;
