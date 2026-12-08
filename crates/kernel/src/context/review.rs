@@ -529,7 +529,8 @@ impl crate::AgentKernelImpl {
                 .saturating_add(self.record_review_usage(agent, &outcome));
             reply = parse_reply(&outcome.response.content).map_err(|error| {
                 format!(
-                    "the reply was not usable ({error}): {}",
+                    "the reply was not usable ({error}; finish reason {}): {}",
+                    outcome.response.finish_reason.as_deref().unwrap_or("none"),
                     clip(&outcome.response.content, 160)
                 )
             });

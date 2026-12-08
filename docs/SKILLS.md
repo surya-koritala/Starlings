@@ -15,8 +15,9 @@ is checked against a trusted key before it loads, and an unsigned one taints
 the kernel and is marked as such. The turn restriction below is the analogue
 of `PR_SET_NO_NEW_PRIVS` with a seccomp filter: it can only narrow.
 
-The tests use a scripted in-process provider. The starter library and the
-skill index were also run against Claude Haiku 5.5.
+The tests use a scripted in-process provider. The starter library, the
+skill index and a review-written skill (loaded by a later session) were also
+run against Claude Haiku 5.5.
 
 ## Format
 
