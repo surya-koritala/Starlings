@@ -366,7 +366,6 @@ mod tests {
         let defs = registry.definitions();
         let def = defs.iter().find(|d| d.name == "shared_search").unwrap();
         assert!(def.description.starts_with("does a thing"));
-        assert!(def.description.contains("Security constraints:"));
         assert_eq!(def.parameters["required"][0], "command");
 
         // Installing an unknown name is a no-op that reports failure.

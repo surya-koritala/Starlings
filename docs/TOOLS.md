@@ -20,7 +20,9 @@ it. This page lists the built-in set.
 - **Core** tools (`tools::CORE_TOOL_NAMES`, 25 of them) are the ones offered to
   a model by default. The others stay registered and callable; they are left
   out of the offered list to keep it small, and the model loads the ones it
-  needs with `tool_search` (below).
+  needs with `tool_search` (below). A model is shown each tool's name,
+  description and parameters; the security declaration is enforced by the
+  gate and is not sent with every request.
   `ToolRegistry::set_offer_all_builtin_tools(true)` offers everything. Tools
   from MCP servers, packages and `tools.toml` are always offered.
 - A tool that cannot succeed in the agent's configuration is not offered

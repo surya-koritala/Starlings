@@ -330,25 +330,6 @@ impl ToolSecurity {
                 .ok_or_else(|| format!("resource argument '{name}' must be a non-empty string")),
         }
     }
-
-    fn summary(&self) -> String {
-        let capabilities = if self.required_capabilities.is_empty() {
-            "none".to_string()
-        } else {
-            self.required_capabilities
-                .iter()
-                .map(|cap| format!("0x{cap:x}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        format!(
-            "action={}; capabilities={capabilities}; approval={:?}; sandbox={:?}; visibility={:?}",
-            self.action.as_str(),
-            self.approval_policy,
-            self.sandbox_requirement,
-            self.namespace_visibility
-        )
-    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -1345,15 +1326,12 @@ impl ToolRegistry {
     }
 
     fn definition(binding: &ToolBinding) -> ToolDefinition {
+        // The model is shown what the tool does; the security declaration is
+        // the gate's to enforce (`security`, `security_catalog`) and would
+        // only add prompt tokens to every request.
         ToolDefinition {
             name: binding.name.clone(),
-            description: format!(
-                "{}\nSecurity constraints: resource={:?}; operation={}; {}",
-                binding.description,
-                binding.resource_type,
-                binding.operation,
-                binding.security.summary()
-            ),
+            description: binding.description.clone(),
             parameters: binding.parameters_schema.clone(),
         }
     }
@@ -3052,10 +3030,7 @@ mod tests {
         assert!(defs.windows(2).all(|pair| pair[0].name < pair[1].name));
         let read = defs.iter().find(|d| d.name == "read_file").unwrap();
         assert!(read.description.contains("Read"));
-        assert!(read.description.contains("Security constraints:"));
-        assert!(read.description.contains("resource=Filesystem"));
-        assert!(read.description.contains("operation=read"));
-        assert!(read.description.contains("action=read"));
+        assert!(!read.description.contains("Security constraints:"));
         assert!(read.parameters["properties"]["path"].is_object());
     }
 
@@ -3092,7 +3067,7 @@ mod tests {
     }
 
     #[test]
-    fn llm_security_summary_never_exposes_constant_resource_values() {
+    fn llm_definition_never_exposes_constant_resource_values() {
         let reg = ToolRegistry::new();
         reg.register_command_tool(
             ToolBinding {
@@ -3117,7 +3092,7 @@ mod tests {
             .into_iter()
             .find(|definition| definition.name == "secret_target")
             .unwrap();
-        assert!(definition.description.contains("action=exec"));
+        assert_eq!(definition.description, "execute a locally configured target");
         assert!(!definition.description.contains("must-not-reach-the-model"));
     }
 
