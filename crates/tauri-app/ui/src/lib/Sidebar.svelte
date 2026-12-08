@@ -4,7 +4,8 @@
 
   export let agents = [];
   export let activeAgentId = null;
-  export let view = 'dashboard';
+  export let view = 'chat';
+  export let desktop = true;
 
   const dispatch = createEventDispatcher();
   let newAgentName = '';
@@ -46,6 +47,12 @@
   </div>
 
   <nav aria-label="Primary">
+    {#each [['chat', '💬', 'Chat'], ['usage', '💲', 'Usage'], ['jobs', '⏱', 'Jobs']] as [id, icon, label]}
+      <button class="nav-item" class:active={view === id} aria-current={view === id ? 'page' : undefined} on:click={() => dispatch('view', id)}>
+        <span aria-hidden="true">{icon}</span> {label}
+      </button>
+    {/each}
+    {#if desktop}
     <button class="nav-item" class:active={view === 'dashboard'} aria-current={view === 'dashboard' ? 'page' : undefined} on:click={() => dispatch('dashboard')}>
       <span aria-hidden="true">📊</span> Dashboard
     </button>
@@ -55,7 +62,10 @@
     <button class="nav-item" class:active={view === 'settings'} aria-current={view === 'settings' ? 'page' : undefined} on:click={() => dispatch('settings')}>
       <span aria-hidden="true">⚙️</span> Settings
     </button>
+    {/if}
   </nav>
+
+  {#if desktop}
 
   <div class="section-header">
     <h2 id="agents-heading">Agents</h2>
@@ -87,8 +97,8 @@
       <li>
         <button
           class="agent-item"
-          class:active={agent.id === activeAgentId && view === 'chat'}
-          aria-current={agent.id === activeAgentId && view === 'chat' ? 'true' : undefined}
+          class:active={agent.id === activeAgentId && view === 'agent'}
+          aria-current={agent.id === activeAgentId && view === 'agent' ? 'true' : undefined}
           aria-label={`${agent.name}, ${agent.state}`}
           on:click={() => dispatch('select', agent.id)}
         >
@@ -101,6 +111,7 @@
       <li class="empty-agents">No agents</li>
     {/if}
   </ul>
+  {/if}
 </aside>
 
 <style>

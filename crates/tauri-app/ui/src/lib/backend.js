@@ -1,0 +1,68 @@
+// One way to reach the chat backend (`starlings_cli::app`) from either
+// shell: the desktop's `app_call` Tauri command, or the web dashboard's
+// `POST /api/call`, whose response is newline-delimited JSON.
+
+import { Channel, invoke } from '@tauri-apps/api/core';
+
+export const isDesktop = () => typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
+
+const TOKEN_KEY = 'starlings-web-token';
+
+// The token arrives once in the URL fragment; keep it for this tab only and
+// take it out of the address bar.
+export function webToken() {
+  if (typeof window === 'undefined') return '';
+  const match = /(?:^#|&)token=([^&]+)/.exec(window.location.hash);
+  if (match) {
+    sessionStorage.setItem(TOKEN_KEY, decodeURIComponent(match[1]));
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  }
+  return sessionStorage.getItem(TOKEN_KEY) ?? '';
+}
+
+// Split a growing NDJSON buffer into complete lines and the rest.
+export function splitLines(buffer) {
+  const at = buffer.lastIndexOf('\n');
+  if (at < 0) return [[], buffer];
+  return [buffer.slice(0, at).split('\n').filter(Boolean), buffer.slice(at + 1)];
+}
+
+async function webCall(command, args, onEvent) {
+  const response = await fetch('/api/call', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${webToken()}` },
+    body: JSON.stringify({ command, args }),
+  });
+  if (!response.ok) {
+    let message = `${response.status} ${response.statusText}`;
+    try { message = (await response.json()).error ?? message; } catch {}
+    throw new Error(message);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let last = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    let lines;
+    [lines, buffer] = splitLines(buffer + decoder.decode(value, { stream: true }));
+    for (const line of lines) {
+      const message = JSON.parse(line);
+      if ('event' in message) onEvent(message.event);
+      else last = message;
+    }
+  }
+  if (buffer.trim()) last = JSON.parse(buffer);
+  if (!last) throw new Error('the server closed the call without an answer');
+  if ('error' in last) throw new Error(last.error);
+  return last.result;
+}
+
+// Run one backend command; `onEvent` receives a turn's items as they come.
+export async function call(command, args = {}, onEvent = () => {}) {
+  if (!isDesktop()) return webCall(command, args, onEvent);
+  const channel = new Channel();
+  channel.onmessage = onEvent;
+  return invoke('app_call', { command, args, onEvent: channel });
+}

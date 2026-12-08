@@ -1,14 +1,9 @@
 <script>
   import { Channel, invoke } from '@tauri-apps/api/core';
   import { createEventDispatcher, tick } from 'svelte';
-  import {
-    TURN_MODES,
-    answerFor,
-    applyItem,
-    createTurn,
-    offersSessionRule,
-    reportText,
-  } from './turnState.js';
+  import TurnView from './TurnView.svelte';
+  import { TURN_MODES, answerFor, applyItem, createTurn } from './turnState.js';
+  import { applyBatch, frameBatcher } from './chatLogic.js';
 
   export let agentId = null;
 
@@ -21,8 +16,6 @@
   let active = null;
   let interruptPending = false;
   let answering = false;
-  let feedback = '';
-  let answerText = '';
   let status = '';
   let files = null;
   let openFile = null;
@@ -41,6 +34,11 @@
     await tick();
     if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
   }
+
+  const batcher = frameBatcher(batch => {
+    turns = applyBatch(turns, batch, applyItem);
+    scrollDown();
+  });
 
   function updateTurn(turnId, change) {
     turns = turns.map(turn => (turn.turnId === turnId ? change(turn) : turn));
@@ -62,12 +60,14 @@
     active = { turnId, threadId };
     dispatch('operation', { label: operation, active: true });
     const onItem = new Channel();
-    onItem.onmessage = item => updateTurn(turnId, turn => applyItem(turn, item));
+    onItem.onmessage = item => batcher.push([turnId, item]);
     try {
       const outcome = await invoke('start_turn', { agentId: threadId, turnId, input: text, mode, onItem });
+      batcher.flush();
       updateTurn(turnId, turn => (turn.running ? applyItem(turn, { item: 'turn_completed', ...outcome }) : turn));
       dispatch('messageSent');
     } catch (error) {
+      batcher.flush();
       updateTurn(turnId, turn => ({
         ...turn,
         running: false,
@@ -119,8 +119,6 @@
         answer: answerFor(request, choice, text),
       });
       status = `Request ${resolution}`;
-      feedback = '';
-      answerText = '';
     } catch (error) {
       status = `Answer failed: ${String(error)}`;
     } finally {
@@ -183,110 +181,11 @@
         <button class="secondary" on:click={() => { files = null; openFile = null; }}>Close session files</button>
       </section>
     {/if}
-    <div class="messages" bind:this={messagesEl} role="log" aria-live="polite" aria-relevant="additions text">
+    <!-- A scrollable log must be reachable from the keyboard. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="messages" bind:this={messagesEl} tabindex="0" aria-label="Messages" role="log" aria-live="polite" aria-relevant="additions text">
       {#each turns as turn (turn.turnId)}
-        <div class="message user">
-          <div class="avatar" aria-hidden="true">👤</div>
-          <div class="bubble">
-            <span class="visually-hidden">You:</span>
-            <div class="content">{turn.input}</div>
-            {#if turn.mode !== 'direct'}<div class="meta">mode: {turn.mode}</div>{/if}
-          </div>
-        </div>
-        <div class="message assistant">
-          <div class="avatar" aria-hidden="true">🤖</div>
-          <div class="bubble">
-            <span class="visually-hidden">Agent:</span>
-            {#each turn.entries as entry}
-              {#if entry.kind === 'agent'}
-                <div class="content">{entry.text}</div>
-              {:else if entry.kind === 'tool'}
-                <div class="tool {entry.status}">
-                  <span aria-hidden="true">🔧</span> {entry.name} <code>{entry.arguments}</code>
-                  <span class="tool-status">{entry.status}{entry.detail ? ` · ${entry.detail}` : ''}</span>
-                </div>
-              {:else if entry.kind === 'subagent'}
-                <div class="subagent">
-                  Sub-agent {entry.role} on step {entry.stepId}{entry.readOnly ? ' (read-only)' : ''}:
-                  {entry.status ?? 'running'}{entry.summary ? ` · ${entry.summary}` : ''}
-                </div>
-              {:else if entry.kind === 'report'}
-                <details class="report">
-                  <summary>Report, plan version {entry.report.plan_version}</summary>
-                  <pre>{reportText(entry.report)}</pre>
-                </details>
-              {:else if entry.kind === 'error'}
-                <div class="error-text" role="alert">{entry.text}</div>
-              {:else if entry.kind === 'request'}
-                {@const request = entry.request}
-                {@const body = request.body}
-                <div class="request" role="group" aria-labelledby={`request-${request.request_id}`}>
-                  <h4 id={`request-${request.request_id}`}>
-                    {#if body.kind === 'tool_approval'}
-                      Approve {body.tool}?{body.origin ? ` Asked by the ${body.origin.role} sub-agent on step ${body.origin.step_id}.` : ''}
-                    {:else if body.kind === 'plan_approval'}
-                      Plan version {body.plan_version} needs a decision
-                    {:else}
-                      The agent asks
-                    {/if}
-                  </h4>
-                  {#if body.kind === 'tool_approval'}
-                    <pre>{body.arguments_summary}</pre>
-                  {:else if body.kind === 'plan_approval'}
-                    <p>{body.prompt}</p>
-                    <pre>{reportText(body.report)}</pre>
-                  {:else}
-                    <p>{body.question}</p>
-                  {/if}
-                  {#if entry.resolution}
-                    <p class="meta">Resolved: {entry.resolution}</p>
-                  {:else if turn.pending?.request_id === request.request_id}
-                    {#if body.kind === 'tool_approval'}
-                      <div class="actions">
-                        <button on:click={() => answer(request, 'approve')} disabled={answering}>Allow once</button>
-                        {#if offersSessionRule(request)}
-                          <button on:click={() => answer(request, 'approve_session')} disabled={answering}>Allow for this session</button>
-                        {/if}
-                        <button class="danger" on:click={() => answer(request, 'deny')} disabled={answering}>Deny</button>
-                      </div>
-                    {:else if body.kind === 'plan_approval'}
-                      <label for={`feedback-${request.request_id}`}>What to change (for "Request changes")</label>
-                      <textarea id={`feedback-${request.request_id}`} bind:value={feedback} rows="2"></textarea>
-                      <div class="actions">
-                        <button on:click={() => answer(request, 'approve')} disabled={answering}>Approve plan</button>
-                        <button on:click={() => answer(request, 'request_changes', feedback.trim())} disabled={answering || !feedback.trim()}>Request changes</button>
-                        <button class="danger" on:click={() => answer(request, 'reject')} disabled={answering}>Reject plan</button>
-                      </div>
-                    {:else}
-                      {#if body.choices?.length}
-                        <div class="actions">
-                          {#each body.choices as choice}
-                            <button on:click={() => answer(request, 'answer', choice)} disabled={answering}>{choice}</button>
-                          {/each}
-                        </div>
-                      {/if}
-                      <label for={`answer-${request.request_id}`}>Your answer</label>
-                      <input id={`answer-${request.request_id}`} bind:value={answerText} />
-                      <div class="actions">
-                        <button on:click={() => answer(request, 'answer', answerText.trim())} disabled={answering || !answerText.trim()}>Send answer</button>
-                      </div>
-                    {/if}
-                  {/if}
-                </div>
-              {:else}
-                <div class="note">{entry.text}</div>
-              {/if}
-            {/each}
-            {#if turn.streaming}<div class="content">{turn.streaming}</div>{/if}
-            {#if !turn.running}
-              <div class="meta">
-                <span>turn {turn.stopReason}</span>
-                {#if turn.usage}<span>· {turn.usage.tool_calls} tool call{turn.usage.tool_calls === 1 ? '' : 's'} · {turn.usage.total_tokens} tokens</span>{/if}
-                {#if turn.receiptId}<span>· receipt <code>{turn.receiptId}</code></span>{/if}
-              </div>
-            {/if}
-          </div>
-        </div>
+        <TurnView {turn} {answering} on:answer={event => answer(event.detail.request, event.detail.choice, event.detail.text)} />
       {/each}
       {#if current && !current.pending}
         <div class="message assistant" role="status">
@@ -347,25 +246,10 @@
   .messages { flex: 1; overflow-y: auto; padding: 1.5rem; display: flex; flex-direction: column; gap: 1rem; }
   .message { display: flex; gap: 0.75rem; align-items: flex-start; }
   .avatar { width: 32px; height: 32px; border-radius: 8px; background: #1a1a2e; display: flex; align-items: center; justify-content: center; font-size: 0.9rem; flex-shrink: 0; }
-  .message.user { flex-direction: row-reverse; }
-  .message.user .avatar { background: #1e2a44; }
-  .bubble { max-width: 75%; padding: 0.75rem 1rem; border-radius: 12px; display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
-  .message.user .bubble { background: #1e2a44; border: 1px solid #2a3a55; }
-  .message.assistant .bubble { background: #1a1a2e; border: 1px solid #2a2a44; }
-  .content { white-space: pre-wrap; line-height: 1.5; }
-  .meta, .note, .tool-status { font-size: 0.75rem; color: #b9b9c8; display: flex; gap: 0.25rem; flex-wrap: wrap; }
-  .tool, .subagent { font-size: 0.8rem; color: #d6d6e4; overflow-wrap: anywhere; }
-  .tool.refused { color: #fca5a5; }
-  .error-text { color: #f87171; }
-  .request { border: 1px solid #6b531c; background: #241d0c; border-radius: 8px; padding: 0.6rem 0.75rem; display: flex; flex-direction: column; gap: 0.4rem; }
-  .request h4 { margin: 0; font-size: 0.85rem; color: #fde68a; }
-  .request p { margin: 0; }
+  .bubble { max-width: 75%; padding: 0.75rem 1rem; border-radius: 12px; background: #1a1a2e; border: 1px solid #2a2a44; }
+  .secondary { min-height: 36px; padding: 0.35rem 0.75rem; border-radius: 8px; border: 1px solid #66667a; background: #1e2a44; color: #eee; cursor: pointer; }
   pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.75rem; background: #0f0f1a; padding: 0.5rem; border-radius: 6px; }
-  .actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
-  .actions button, .secondary { min-height: 36px; padding: 0.35rem 0.75rem; border-radius: 8px; border: 1px solid #66667a; background: #1e2a44; color: #eee; cursor: pointer; }
-  .actions button.danger { background: #7f1d1d; border-color: #dc2626; }
   .link { background: none; border: none; color: #8bc5ff; text-decoration: underline; cursor: pointer; padding: 0; min-height: 24px; }
-  .request input, .request textarea { padding: 0.4rem 0.6rem; border-radius: 6px; border: 1px solid #66667a; background: #1a1a2e; color: #eee; }
   .thinking { color: #b9b9c8; font-style: italic; display: flex; align-items: center; gap: 0.5rem; }
   .status-line { margin: 0; color: #b9b9c8; font-size: 0.8rem; }
   .dot-pulse { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #4a90d9; animation: pulse 1s infinite; }
@@ -382,7 +266,6 @@
   .send-button:hover:not(:disabled) { background: #5a9fe9; }
   .cancel-button:hover:not(:disabled) { background: #991b1b; }
   @media (max-width: 700px) {
-    .bubble { max-width: 100%; }
-    .input-area { flex-wrap: wrap; }
+      .input-area { flex-wrap: wrap; }
   }
 </style>

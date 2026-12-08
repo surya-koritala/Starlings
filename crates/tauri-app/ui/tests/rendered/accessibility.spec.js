@@ -293,6 +293,28 @@ async function installTauriFixture(page, { setupComplete = true } = {}) {
               content: '# Plan\n\n- s1 write the note',
             });
           }
+          if (command === 'app_call') {
+            const answers = {
+              bootstrap: {
+                surface: 'desktop', version: 'fixture', setup_complete: complete, provider: 'anthropic', model: 'claude-haiku-5-5',
+                commands: [{ usage: '/help', description: 'commands and keys' }, { usage: '/model [PROVIDER:]MODEL [--save]', description: 'show the models, or switch' }],
+                image_types: ['image/png'], max_images: 4, max_image_bytes: 5242880,
+              },
+              sessions: [],
+              usage: { models: [], conversations: [], tokens: 0, cost_usd: null, cost_estimated: false },
+              jobs: { available: false, jobs: [], note: 'Scheduled jobs are not part of this build yet.' },
+              mcp: [],
+              setup_catalog: {
+                provider: 'anthropic', model: '', setup_complete: complete, config_path: '/tmp/fixture/config.toml',
+                providers: [
+                  { id: 'anthropic', name: 'Anthropic (Claude)', needs_key: true, takes_key: true, key_optional: false, local_url: null, default_model: 'claude-haiku-5-5', has_key: true },
+                  { id: 'local', name: 'Ollama', needs_key: false, takes_key: false, key_optional: true, local_url: 'http://localhost:11434', default_model: '', has_key: false },
+                ],
+              },
+            };
+            if (args.command in answers) return Promise.resolve(answers[args.command]);
+            return Promise.reject(new Error(`Unexpected rendered-test backend command: ${args.command}`));
+          }
           if (command === 'load_config') return Promise.resolve(config);
           if (command === 'get_operator_view') return Promise.resolve(snapshot);
           if (command === 'list_checkpoints') return Promise.resolve(checkpointFixtures);
@@ -372,6 +394,12 @@ async function installTauriFixture(page, { setupComplete = true } = {}) {
   );
 }
 
+// The window opens on the chat; the operator views are one click away.
+async function openDashboard(page) {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Dashboard' }).click();
+}
+
 async function expectWcagAxeClean(page) {
   const results = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
@@ -382,7 +410,7 @@ async function expectWcagAxeClean(page) {
 
 test('production dashboard, status, and settings views pass rendered WCAG checks', async ({ page }) => {
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
 
   await expect(page.getByRole('heading', { name: 'Starlings' })).toBeVisible();
   await expectWcagAxeClean(page);
@@ -410,7 +438,7 @@ test('production dashboard, status, and settings views pass rendered WCAG checks
 test('skip link and primary navigation are keyboard operable with visible focus', async ({ page }) => {
   await installTauriFixture(page);
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'Starlings' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Conversations' })).toBeVisible();
 
   await page.keyboard.press('Tab');
   const skipLink = page.getByRole('link', { name: 'Skip to main content' });
@@ -421,11 +449,11 @@ test('skip link and primary navigation are keyboard operable with visible focus'
   await expect(page.locator('#main-content')).toBeFocused();
 
   await page.reload();
-  await expect(page.getByRole('heading', { name: 'Starlings' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Conversations' })).toBeVisible();
   await page.keyboard.press('Tab');
   await expect(skipLink).toBeFocused();
   await page.keyboard.press('Tab');
-  await expect(page.getByRole('button', { name: 'Dashboard' })).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Chat', exact: true })).toBeFocused();
 });
 
 test('setup dialog is named, axe-clean, and contains keyboard focus', async ({ page }) => {
@@ -448,7 +476,7 @@ test('setup dialog is named, axe-clean, and contains keyboard focus', async ({ p
 test('dashboard reflows at a 320 CSS-pixel viewport without page-level horizontal scrolling', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
   await expect(page.getByRole('heading', { name: 'Starlings' })).toBeVisible();
 
   const dimensions = await page.evaluate(() => ({
@@ -461,7 +489,7 @@ test('dashboard reflows at a 320 CSS-pixel viewport without page-level horizonta
 test('reduced-motion preference suppresses nonessential transitions', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
   const agentCard = page.getByRole('button', { name: /Open Research agent/ });
   await expect(agentCard).toBeVisible();
 
@@ -479,7 +507,7 @@ test('reduced-motion preference suppresses nonessential transitions', async ({ p
 
 test('checkpoint controls are axe-clean and require exact-target deletion confirmation', async ({ page }) => {
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
   await page.getByRole('button', { name: /Open Research agent/ }).click();
 
   await expect(
@@ -508,7 +536,7 @@ test('checkpoint controls are axe-clean and require exact-target deletion confir
 
 test('service controls freeze the target and require exact-name confirmation', async ({ page }) => {
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
   await page.getByRole('button', { name: 'Agent status' }).click();
 
   await expect(page.getByRole('heading', { name: 'Services' })).toBeVisible();
@@ -540,7 +568,7 @@ test('service controls freeze the target and require exact-name confirmation', a
 
 test('tunable controls freeze revisions, bound updates, and require exact rollback targets', async ({ page }) => {
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
   await page.getByRole('button', { name: 'Agent status' }).click();
 
   await expect(page.getByRole('heading', { name: 'Operator tunables' })).toBeVisible();
@@ -580,7 +608,7 @@ test('tunable controls freeze revisions, bound updates, and require exact rollba
 
 test('system audit is axe-clean and exposes standalone partial state without fake emptiness', async ({ page }) => {
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
   await page.getByRole('button', { name: 'Agent status' }).click();
 
   await page.getByRole('button', { name: 'Load system audit' }).click();
@@ -604,7 +632,7 @@ test('system audit is axe-clean and exposes standalone partial state without fak
 
 test('signed package controls are axe-clean and submit the frozen version and digest', async ({ page }) => {
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
   await page.getByRole('button', { name: 'Agent status' }).click();
 
   await expect(
@@ -646,7 +674,7 @@ test('signed package controls are axe-clean and submit the frozen version and di
 
 test('a turn asks for tool approval, plan approval and a question in the chat view and sends exact answers', async ({ page }) => {
   await installTauriFixture(page);
-  await page.goto('/');
+  await openDashboard(page);
   await page.getByRole('button', { name: /Open Research agent/ }).click();
   const message = page.getByRole('textbox', { name: 'Message to the selected agent' });
   const answers = () => page.evaluate(() =>

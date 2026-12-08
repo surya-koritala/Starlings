@@ -1051,39 +1051,11 @@ impl Drop for DesktopUpdateInstallGuard<'_> {
 
 /// What the desktop app can do, for the parity matrix (`docs/PARITY.md`).
 pub fn surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities {
-    use starlings_sdk::parity::{Feature, Support, SurfaceCapabilities, UnbuiltReasons};
-    SurfaceCapabilities::new(
+    starlings_sdk::parity::chat_window(starlings_sdk::parity::SurfaceCapabilities::new(
         "desktop",
         "tauri-app",
-        "the Tauri app: its chat view drives turns through `start_turn`, `answer_server_request`, `steer_turn` and `interrupt_turn`; covered by `crates/harness-server/tests/desktop.rs` (`DesktopClient` against a real server) and by the Svelte reducer and rendered tests in `crates/tauri-app/ui` against a scripted backend; not run in a desktop window",
-    )
-    .with(Feature::Streaming, Support::Supported)
-    .with(Feature::Interrupt, Support::Supported)
-    .with(
-        Feature::Steering,
-        Support::Partial("direct turns only, as on the server"),
-    )
-    .with(Feature::UserQuestions, Support::Supported)
-    .with(Feature::ToolApprovals, Support::Supported)
-    .with(Feature::PlanMode, Support::Supported)
-    .with(Feature::SubagentVisibility, Support::Supported)
-    .with(
-        Feature::MemoryCommands,
-        Support::Pending("no memory commands in the desktop backend"),
-    )
-    .with(
-        Feature::Receipts,
-        Support::Partial("a turn's receipt id is shown in the chat view; there is no list or verify view"),
-    )
-    .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
-    .with(
-        Feature::SessionApprovalRules,
-        Support::Partial("\"Allow for this session\" installs the rule the server suggests; the prefix cannot be edited and rules are not listed or revoked"),
-    )
-    .with(
-        Feature::Compaction,
-        Support::Partial("automatic compaction is shown as a note in the chat view; no desktop command calls `thread_compact`"),
-    )
+        "the Tauri app: its chat window runs on the chat backend shared with the web dashboard (`starlings_cli::app`), with turns over the wire on an authenticated loopback service; covered by `crates/cli/tests/app.rs` (the backend against a scripted model), `crates/harness-server/tests/desktop.rs` (`DesktopClient` against a real server) and the Svelte unit and rendered tests in `crates/tauri-app/ui`",
+    ))
 }
 
 #[cfg(test)]

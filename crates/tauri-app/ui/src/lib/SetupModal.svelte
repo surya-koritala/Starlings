@@ -1,21 +1,25 @@
 <script>
-  import { invoke } from '@tauri-apps/api/core';
+  // First run: the steps of `starlings setup` (provider, key, model, one
+  // test call, then the configuration file), run by the backend.
   import { createEventDispatcher, onMount, tick } from 'svelte';
+  import { call } from './backend.js';
 
   const dispatch = createEventDispatcher();
 
   let step = 1;
-  let provider = 'azure-openai';
-  let configuredProviders = [];
-  let credentialStoreAvailable = true;
-  let providerCredential = '';
-  let azureEndpoint = '';
-  let azureDeployment = 'gpt-4o';
-  let localEndpoint = 'http://localhost:11434';
-  let testing = false;
-  let testResult = null;
+  let providers = [];
+  let provider = 'anthropic';
+  let model = '';
+  let baseUrl = '';
+  let apiKey = '';
+  let test = true;
+  let saving = false;
+  let failure = '';
+  let saved = null;
   let modal;
   let firstControl;
+
+  $: chosen = providers.find(item => item.id === provider);
 
   function focusableControls() {
     if (!modal) return [];
@@ -39,47 +43,50 @@
     }
   }
 
-  async function loadSettings() {
+  async function loadCatalog() {
     try {
-      const config = await invoke('load_config');
-      configuredProviders = config.configured_providers || [];
-      credentialStoreAvailable = config.credential_store_available !== false;
-      provider = config.llm_provider || provider;
-      azureEndpoint = config.azure_endpoint || '';
-      azureDeployment = config.azure_deployment || azureDeployment;
-      localEndpoint = config.local_endpoint || localEndpoint;
-    } catch (e) {}
+      const catalog = await call('setup_catalog');
+      providers = catalog.providers;
+      provider = providers.some(item => item.id === catalog.provider) ? catalog.provider : providers[0]?.id ?? provider;
+      model = catalog.model || '';
+    } catch (error) {
+      failure = `Setup is unavailable: ${error}`;
+    }
   }
 
-  async function testAndSave() {
-    testing = true;
-    testResult = null;
-    const submittedCredential = providerCredential;
-    providerCredential = '';
+  function changedProvider() {
+    model = '';
+    baseUrl = chosen?.local_url ?? '';
+  }
+
+  async function save() {
+    saving = true;
+    failure = '';
+    const key = apiKey;
+    apiKey = '';
     try {
-      await invoke('save_config', {
-        llmProvider: provider,
-        providerCredential: submittedCredential || null,
-        defaultModel: provider === 'azure-openai' ? azureDeployment : null,
-        azureEndpoint,
-        azureDeployment,
-        localEndpoint,
+      saved = await call('setup_save', {
+        provider,
+        model: model.trim() || null,
+        base_url: baseUrl.trim() || null,
+        api_key: key.trim() || null,
+        test,
       });
-      testResult = 'success';
       step = 2;
       await tick();
       firstControl?.focus();
-    } catch (e) {
-      testResult = `Failed: ${e}`;
+    } catch (error) {
+      failure = String(error);
+    } finally {
+      saving = false;
     }
-    testing = false;
   }
 
   function complete() {
     dispatch('complete');
   }
 
-  loadSettings();
+  loadCatalog();
 
   onMount(async () => {
     await tick();
@@ -96,81 +103,70 @@
     aria-modal="true"
     aria-labelledby="setup-title"
     aria-describedby="setup-description"
-    aria-busy={testing}
+    aria-busy={saving}
     on:keydown={trapFocus}
   >
     {#if step === 1}
       <div class="step-indicator">Step 1 of 2</div>
       <h1 id="setup-title">Welcome to Starlings</h1>
-      <p id="setup-description">Connect your LLM provider to get started.</p>
+      <p id="setup-description">Choose a model provider. Starlings checks it with one short call before saving, as <code>starlings setup</code> does.</p>
 
       <label>
         Provider
-        <select bind:this={firstControl} bind:value={provider}>
-          <option value="azure-openai">Azure OpenAI (recommended)</option>
-          <option value="openai">OpenAI</option>
-          <option value="anthropic">Anthropic</option>
-          <option value="local">Local (Ollama)</option>
+        <select bind:this={firstControl} bind:value={provider} on:change={changedProvider}>
+          {#each providers as item (item.id)}
+            <option value={item.id}>{item.name}</option>
+          {/each}
         </select>
       </label>
 
-      {#if provider === 'azure-openai'}
+      {#if chosen?.key_optional || provider === 'openai-compatible'}
         <label>
-          Azure Endpoint
-          <input bind:value={azureEndpoint} placeholder="https://your-resource.openai.azure.com" />
-        </label>
-        <label>
-          Deployment Name
-          <input bind:value={azureDeployment} placeholder="gpt-4o" />
-        </label>
-      {:else if provider === 'local'}
-        <label>
-          Ollama URL
-          <input bind:value={localEndpoint} placeholder="http://localhost:11434" />
+          Server address
+          <input bind:value={baseUrl} placeholder={chosen?.local_url ?? 'http://127.0.0.1:8000/v1'} />
         </label>
       {/if}
 
-      {#if provider !== 'local'}
+      {#if chosen?.takes_key}
         <label>
-          Provider credential
+          API key
           <input
             type="password"
-            bind:value={providerCredential}
+            bind:value={apiKey}
             autocomplete="new-password"
-            placeholder={configuredProviders.includes(provider) ? 'Leave blank to keep the current source' : 'Enter a credential'}
-            disabled={!credentialStoreAvailable}
+            placeholder={chosen.has_key ? 'Leave blank to keep the key already found' : 'Paste the key'}
           />
         </label>
-        <p class="credential-note">
-          Provider secrets are sent only to the native app and are never returned to this screen.
-          {#if configuredProviders.includes(provider)}
-            A credential source is already configured; leave the field blank to keep it.
-          {:else if !credentialStoreAvailable}
-            The platform credential store is unavailable. Set {provider === 'azure-openai' ? 'AZURE_OPENAI_API_KEY' : provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY'} before starting the app.
-          {:else}
-            The credential will be stored by the operating system, not in the Starlings config file.
-          {/if}
-        </p>
+        <p class="credential-note">The key goes to the operating system's credential store (or Starlings' owner-only key file), never into the configuration file, and is never shown again.</p>
       {/if}
 
-      {#if testResult && testResult !== 'success'}
-        <div class="result error" role="alert">{testResult}</div>
+      <label>
+        Model
+        <input bind:value={model} placeholder={chosen?.default_model || 'the first model the server lists'} />
+      </label>
+      <label class="check">
+        <input type="checkbox" bind:checked={test} />
+        Make one test call before saving
+      </label>
+
+      {#if failure}
+        <div class="result error" role="alert"><pre>{failure}</pre></div>
       {/if}
 
       <button
         class="primary"
-        on:click={testAndSave}
-        disabled={testing || (provider !== 'local' && !configuredProviders.includes(provider) && !providerCredential.trim())}
+        on:click={save}
+        disabled={saving || !chosen || (chosen.needs_key && !chosen.has_key && !apiKey.trim())}
       >
-        {testing ? 'Saving...' : 'Save & Continue →'}
+        {saving ? 'Checking…' : 'Save & Continue →'}
       </button>
 
     {:else}
       <div class="step-indicator">Step 2 of 2</div>
       <div class="success-icon" aria-hidden="true">✓</div>
       <h1 id="setup-title">You're all set!</h1>
-      <p id="setup-description">Your {provider === 'azure-openai' ? 'Azure OpenAI' : provider} connection is configured. Create an agent to start working.</p>
-      <button class="primary" bind:this={firstControl} on:click={complete}>Launch Dashboard →</button>
+      <p id="setup-description">{chosen?.name ?? saved.provider} with {saved.model}{saved.tested_ms != null ? `, answered in ${(saved.tested_ms / 1000).toFixed(1)} s` : ''}.{saved.key_stored ? ` The key is kept in ${saved.key_stored}.` : ''}</p>
+      <button class="primary" bind:this={firstControl} on:click={complete}>Start chatting →</button>
     {/if}
   </div>
 </div>
@@ -188,6 +184,9 @@
   .primary:hover { opacity: 0.9; }
   .primary:disabled { opacity: 0.4; cursor: not-allowed; }
   .result.error { margin-top: 0.5rem; padding: 0.6rem; border-radius: 8px; font-size: 0.8rem; background: #2a1a1a; color: #fca5a5; border: 1px solid #7f1d1d; }
+  .check { display: flex; gap: 0.5rem; align-items: center; }
+  .check input { width: auto; min-height: 0; margin: 0; }
+  .result pre { margin: 0; white-space: pre-wrap; font-family: inherit; }
   .credential-note { font-size: 0.8rem; color: #c7c7d2; margin-bottom: 1rem; }
   .success-icon { font-size: 3rem; color: #4ade80; text-align: center; margin-bottom: 1rem; background: #1a3a2e; width: 80px; height: 80px; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 1.5rem; }
 </style>
