@@ -12079,7 +12079,13 @@ mod tests {
                 .iter()
                 .map(|fixture| fixture.tag.as_str())
                 .collect::<Vec<_>>(),
-            ["v0.1.0", "v0.2.0", "v0.3.0", "v0.4.0-rc.1"],
+            [
+                "v0.1.0",
+                "v0.2.0",
+                "v0.3.0",
+                "v0.4.0-rc.1",
+                "v0.5.0-preview.1"
+            ],
             "the fixture manifest must enumerate every immutable release fixture"
         );
         assert_eq!(

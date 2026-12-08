@@ -1,6 +1,6 @@
 [package]
 name = "starlings-harness-server"
-version = "0.4.0-rc.1"
+version = "0.5.0-preview.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,8 @@ name = "harness_server"
 path = "src/lib.rs"
 
 [dependencies]
-kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }
-harness = { package = "starlings-harness", path = "../harness", version = "=0.4.0-rc.1" }
+kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.5.0-preview.1" }
+harness = { package = "starlings-harness", path = "../harness", version = "=0.5.0-preview.1" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
@@ -26,6 +26,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }
-starlings-sdk = { path = "../sdk", version = "=0.4.0-rc.1" }
-starlings-tui = { path = "../tui", version = "=0.4.0-rc.1" }
-tauri-app = { path = "../tauri-app", version = "=0.4.0-rc.1", default-features = false }
+starlings-sdk = { path = "../sdk", version = "=0.5.0-preview.1" }
+starlings-tui = { path = "../tui", version = "=0.5.0-preview.1" }
+tauri-app = { path = "../tauri-app", version = "=0.5.0-preview.1", default-features = false }

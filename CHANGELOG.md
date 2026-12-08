@@ -10,6 +10,8 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+## [0.5.0-preview.1] - 2026-12-08
+
 - One-line installers and a preview channel: `curl -fsSL .../scripts/install.sh | sh`
   (Linux, macOS; POSIX `sh`) and `irm .../scripts/install.ps1 | iex` (Windows)
   pick the archive for the platform from the newest release on the `stable` or

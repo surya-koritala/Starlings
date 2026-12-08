@@ -1,6 +1,6 @@
 [package]
 name = "starlings-tui"
-version = "0.4.0-rc.1"
+version = "0.5.0-preview.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ name = "starlings-tui"
 path = "src/main.rs"
 
 [dependencies]
-starlings-sdk = { path = "../sdk", version = "=0.4.0-rc.1" }
+starlings-sdk = { path = "../sdk", version = "=0.5.0-preview.1" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
@@ -19,6 +19,6 @@ ratatui = "0.30.2"
 unicode-width = "0.2"
 
 [dev-dependencies]
-kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }
+kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.5.0-preview.1" }
 async-trait = { workspace = true }
 tokio-util = { workspace = true }

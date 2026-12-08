@@ -1,6 +1,6 @@
 [package]
 name = "integration-tests"
-version = "0.4.0-rc.1"
+version = "0.5.0-preview.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
@@ -27,10 +27,10 @@ browser = ["resources/browser"]
 desktop = ["resources/desktop"]
 
 [dependencies]
-kernel = { package = "starlings-kernel", path = "../crates/kernel", version = "=0.4.0-rc.1" }
-starlings-sdk = { path = "../crates/sdk", version = "=0.4.0-rc.1" }
-adapters = { package = "starlings-adapters", path = "../crates/adapters", version = "=0.4.0-rc.1" }
-resources = { package = "starlings-resources", path = "../crates/resources", version = "=0.4.0-rc.1" }
+kernel = { package = "starlings-kernel", path = "../crates/kernel", version = "=0.5.0-preview.1" }
+starlings-sdk = { path = "../crates/sdk", version = "=0.5.0-preview.1" }
+adapters = { package = "starlings-adapters", path = "../crates/adapters", version = "=0.5.0-preview.1" }
+resources = { package = "starlings-resources", path = "../crates/resources", version = "=0.5.0-preview.1" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -43,10 +43,10 @@ semver = { workspace = true }
 base64 = { workspace = true }
 
 [dev-dependencies]
-starlings-cli = { path = "../crates/cli", version = "=0.4.0-rc.1" }
-starlings-tui = { path = "../crates/tui", version = "=0.4.0-rc.1" }
-tauri-app = { path = "../crates/tauri-app", version = "=0.4.0-rc.1", default-features = false }
-coding-agent = { path = "../crates/coding-agent", version = "=0.4.0-rc.1" }
+starlings-cli = { path = "../crates/cli", version = "=0.5.0-preview.1" }
+starlings-tui = { path = "../crates/tui", version = "=0.5.0-preview.1" }
+tauri-app = { path = "../crates/tauri-app", version = "=0.5.0-preview.1", default-features = false }
+coding-agent = { path = "../crates/coding-agent", version = "=0.5.0-preview.1" }
 proptest = { workspace = true }
 wiremock = { workspace = true }
 futures = "0.3"

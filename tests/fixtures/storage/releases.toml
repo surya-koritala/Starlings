@@ -57,3 +57,18 @@ usage_tokens = 41
 usage_cost_micros = 500000
 tenant_id = "tenant-v040-rc1"
 kv_marker = "v0.4-rc1-kv"
+
+[[release]]
+tag = "v0.5.0-preview.1"
+source_commit = "20541729be5f0ad53cff583d0fb00c5579312c29"
+sql_file = "v0.5.0-preview.1.sql"
+sql_sha256 = "92d0849a96629651db5e5c56a50c15b319cb38c69e064f84abdcfd8db5cfb197"
+legacy_schema_version = 18
+agent_id = "00000000-0000-0000-0000-000000000401"
+context_marker = "v0.5-preview1-context"
+memory_marker = "v0.5-preview1-memory"
+conversation_marker = "v0.5-preview1-conversation"
+usage_tokens = 41
+usage_cost_micros = 500000
+tenant_id = "tenant-v040-rc1"
+kv_marker = "v0.5-preview1-kv"
