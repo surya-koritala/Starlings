@@ -313,8 +313,9 @@ async fn main() {
     for status in kernel.connect_mcp_servers().await {
         if let Some(error) = &status.last_error {
             eprintln!(
-                "starlings-server: MCP server '{}' unavailable: {error}",
-                status.name
+                "starlings-server: MCP server '{}' unavailable: {}",
+                status.name,
+                kernel::mcp::printable(error)
             );
         }
     }

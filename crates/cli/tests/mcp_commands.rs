@@ -220,4 +220,34 @@ fn a_real_server_is_tested_in_the_sandbox() {
         "{}",
         text(&prompt)
     );
+
+    // Escape sequences from a server reach the terminal as inert text: in
+    // a resource, a prompt, an error message and a start failure.
+    let inert = |output: &Output, marker: &str| {
+        let shown = text(output);
+        assert!(
+            !shown.contains('\x1b') && !shown.contains('\x07'),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains(marker) && shown.contains("\u{241b}[2J"),
+            "{shown:?}"
+        );
+    };
+    inert(
+        &scratch.run(&["read", "fake", "note://hostile"]),
+        "resource",
+    );
+    inert(&scratch.run(&["prompt", "fake", "hostile"]), "prompt");
+    let error = scratch.run(&["read", "fake", "note://error"]);
+    assert_eq!(error.status.code(), Some(1));
+    inert(&error, "missing");
+    let hostile = scratch.run(&["add", "hostile", "--", &fake.to_string_lossy(), "--hostile"]);
+    assert_eq!(hostile.status.code(), Some(1));
+    inert(&hostile, "starting");
+    // JSON keeps the exact text, escaped.
+    let json = scratch.run(&["read", "fake", "note://hostile", "--json"]);
+    assert!(!text(&json).contains('\x1b'));
+    let parsed: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(parsed["content"], "resource\x1b[2J\x1b]0;pwned\x07");
 }

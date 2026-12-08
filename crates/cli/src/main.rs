@@ -226,7 +226,7 @@ async fn handle_slash(
                     status.tools.len(),
                     status
                         .last_error
-                        .map(|error| format!("  error: {error}"))
+                        .map(|error| format!("  error: {}", kernel::mcp::printable(&error)))
                         .unwrap_or_default()
                 );
             }
@@ -472,8 +472,9 @@ async fn main() {
     for status in kernel.connect_mcp_servers().await {
         if let Some(error) = &status.last_error {
             eprintln!(
-                "starlings: MCP server '{}' unavailable: {error}",
-                status.name
+                "starlings: MCP server '{}' unavailable: {}",
+                status.name,
+                kernel::mcp::printable(error)
             );
         }
     }

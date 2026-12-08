@@ -5,7 +5,7 @@
 //!
 //! The operator signs in with [`start_login`] (the CLI opens the browser);
 //! the token set is kept in the [`McpSecretStore`]. When the kernel
-//! connects, [`OAuthBearer`] sends the access token, refreshes it shortly
+//! connects, the bearer source sends the access token, refreshes it shortly
 //! before it expires, and once more when the server answers 401.
 //!
 //! Every URL of a sign-in comes from the server's answers, so every request
@@ -441,8 +441,7 @@ fn oauth_error(status: reqwest::StatusCode, body: &Value) -> String {
         .get("error_description")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let text: String = format!("{error} {description}")
-        .trim()
+    let text: String = super::printable(format!("{error} {description}").trim())
         .chars()
         .take(300)
         .collect();
@@ -724,7 +723,7 @@ impl PendingLogin {
                 if let Some(error) = value("error") {
                     answer(&mut stream, "200 OK", "Sign-in was not completed. You can close this window.").await;
                     let description = value("error_description").unwrap_or_default();
-                    let text: String = format!("{error} {description}").trim().chars().take(300).collect();
+                    let text: String = super::printable(format!("{error} {description}").trim()).chars().take(300).collect();
                     return Err(format!("the authorization server refused the sign-in: {text}"));
                 }
                 if let Some(code) = value("code") {

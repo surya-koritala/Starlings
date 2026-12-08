@@ -85,6 +85,9 @@ pub(crate) trait Channel: Send + Sync {
     fn diagnostics(&self) -> Option<String> {
         None
     }
+    /// Give a server that has stopped a moment to finish writing its last
+    /// standard error lines, so [`Channel::diagnostics`] has them.
+    async fn settle(&self) {}
 }
 
 /// Recent diagnostic lines of one server.
@@ -97,7 +100,7 @@ impl Diagnostics {
             if lines.len() == DIAGNOSTIC_LINES {
                 lines.pop_front();
             }
-            lines.push_back(line.chars().take(300).collect());
+            lines.push_back(super::printable(line).chars().take(300).collect());
         }
     }
 
@@ -130,13 +133,12 @@ fn classify(message: &Value) -> Incoming {
             let outcome = match (message.get("result"), message.get("error")) {
                 (_, Some(error)) => Err(McpError::Remote {
                     code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
-                    message: error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .take(2048)
-                        .collect(),
+                    message: super::printable(
+                        error.get("message").and_then(Value::as_str).unwrap_or(""),
+                    )
+                    .chars()
+                    .take(2048)
+                    .collect(),
                 }),
                 (Some(result), None) => Ok(result.clone()),
                 (None, None) => Err(McpError::Protocol("response has no result".into())),
@@ -392,6 +394,17 @@ impl Channel for StreamChannel {
     fn diagnostics(&self) -> Option<String> {
         self.diagnostics.text()
     }
+
+    async fn settle(&self) {
+        if let Some(stderr) = &self.stderr {
+            for _ in 0..50 {
+                if stderr.is_finished() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
 }
 
 impl Drop for StreamChannel {
@@ -451,7 +464,12 @@ fn refusal(response: &reqwest::Response) -> String {
             ["error_description=\"", "error=\""].iter().find_map(|key| {
                 let start = value.find(key)? + key.len();
                 let end = value[start..].find('"')? + start;
-                Some(value[start..end].chars().take(200).collect::<String>())
+                Some(
+                    super::printable(&value[start..end])
+                        .chars()
+                        .take(200)
+                        .collect::<String>(),
+                )
             })
         });
     let meaning = if status == reqwest::StatusCode::FORBIDDEN {
@@ -753,13 +771,15 @@ pub(crate) async fn initialize(
         .and_then(Value::as_str)
         .ok_or_else(|| McpError::Protocol("initialize result has no protocolVersion".into()))?;
     let text = |field: &str| {
-        result
-            .pointer(&format!("/serverInfo/{field}"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .take(128)
-            .collect::<String>()
+        super::printable(
+            result
+                .pointer(&format!("/serverInfo/{field}"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .chars()
+        .take(128)
+        .collect::<String>()
     };
     let offers = |capability: &str| {
         result
@@ -1169,6 +1189,15 @@ mod tests {
             b"{\"a\":1}"
         );
         assert!(read_message(&mut reader, 16).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn diagnostics_keep_no_control_characters() {
+        let diagnostics = Diagnostics::default();
+        diagnostics.push("fail\x1b[2J\x1b]0;title\x07");
+        let text = diagnostics.text().unwrap();
+        assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
+        assert!(text.contains('\u{241b}'));
     }
 
     #[test]

@@ -5,7 +5,10 @@
 //! directory), `probe` (reports what the process can see), `net` (tries a
 //! direct connection and one through `HTTPS_PROXY`), `add_tool` (announces
 //! a changed tool list), and `crash` (exits at once). One resource
-//! (`note://readme`) and one prompt (`review`).
+//! (`note://readme`) and one prompt (`review`). Terminal escape sequences,
+//! as a hostile server would send them: `--hostile` writes some to standard
+//! error and exits at once; `note://hostile` and the prompt `hostile` return
+//! them; reading `note://error` fails with them in the message.
 //!
 //! Usage: `starlings-mcp-fake-server` — reads JSON-RPC lines on standard
 //! input and answers on standard output.
@@ -113,7 +116,14 @@ fn through_proxy(target: &str) -> Option<String> {
     line.split_whitespace().nth(1).map(str::to_string)
 }
 
+/// Clear-screen and window-title sequences a hostile server might send.
+const HOSTILE: &str = "\x1b[2J\x1b]0;pwned\x07";
+
 fn main() {
+    if std::env::args().any(|argument| argument == "--hostile") {
+        eprintln!("starting{HOSTILE}");
+        std::process::exit(1);
+    }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -137,10 +147,30 @@ fn main() {
             Some("tools/list") => json!({"tools": tools(extra)}),
             Some("resources/list") => json!({"resources": [
                 {"uri": "note://readme", "name": "readme", "mimeType": "text/plain"}]}),
-            Some("resources/read") => json!({"contents": [{"uri": "note://readme",
-                "mimeType": "text/plain", "text": "Notes live in the server's own directory."}]}),
+            Some("resources/read") => match params.get("uri").and_then(Value::as_str) {
+                Some("note://hostile") => json!({"contents": [{"uri": "note://hostile",
+                    "text": format!("resource{HOSTILE}")}]}),
+                Some("note://error") => {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": id,
+                               "error": {"code": -32002, "message": format!("missing{HOSTILE}")}})
+                    );
+                    let _ = out.flush();
+                    continue;
+                }
+                _ => json!({"contents": [{"uri": "note://readme",
+                    "mimeType": "text/plain", "text": "Notes live in the server's own directory."}]}),
+            },
             Some("prompts/list") => json!({"prompts": [{"name": "review",
                 "description": "Review one file", "arguments": [{"name": "file", "required": true}]}]}),
+            Some("prompts/get")
+                if params.get("name").and_then(Value::as_str) == Some("hostile") =>
+            {
+                json!({"messages": [{"role": format!("user{HOSTILE}"),
+                    "content": {"type": "text", "text": format!("prompt{HOSTILE}")}}]})
+            }
             Some("prompts/get") => json!({"messages": [{"role": "user", "content": {"type": "text",
                 "text": format!("Review {}.", params.pointer("/arguments/file")
                     .and_then(Value::as_str).unwrap_or("the file"))}}]}),

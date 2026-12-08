@@ -11,7 +11,7 @@ use std::sync::Arc;
 use kernel::config::Config;
 use kernel::mcp::oauth::{start_login, LoginError, TokenSet, LOGIN_TIMEOUT};
 use kernel::mcp::secrets::{McpSecretStore, ENV_KEY_PREFIX, OAUTH_KEY};
-use kernel::mcp::{McpConfig, McpManager, McpServerConfig, McpTestReport, McpTransport};
+use kernel::mcp::{printable, McpConfig, McpManager, McpServerConfig, McpTestReport, McpTransport};
 use kernel::tools::ApprovalPolicy;
 use serde_json::{json, Value};
 use starlings_cli::mcp::{
@@ -210,9 +210,19 @@ fn auth(store: &dyn McpSecretStore, server: &McpServerConfig) -> String {
     }
 }
 
+/// JSON for a terminal. `serde_json` escapes C0 controls; DEL and C1
+/// controls (which can start escape sequences) are escaped here too, so the
+/// text stays exact for a program and inert on a terminal.
 fn print_json(value: &impl serde::Serialize) -> i32 {
     match serde_json::to_string_pretty(value) {
         Ok(text) => {
+            let text: String = text
+                .chars()
+                .map(|character| match character {
+                    '\u{7f}'..='\u{9f}' => format!("\\u{:04x}", character as u32),
+                    character => character.to_string(),
+                })
+                .collect();
             println!("{text}");
             0
         }
@@ -220,45 +230,46 @@ fn print_json(value: &impl serde::Serialize) -> i32 {
     }
 }
 
+/// Every message may carry text from a server: it is printed inert.
 fn fail(message: impl std::fmt::Display) -> i32 {
-    eprintln!("starlings mcp: {message}");
+    eprintln!("starlings mcp: {}", printable(&message.to_string()));
     1
 }
 
 fn print_report(server: &McpServerConfig, report: &McpTestReport) {
-    println!("MCP server '{}' ({})", server.name, describe(server));
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let _ = writeln!(text, "MCP server '{}' ({})", server.name, describe(server));
     let ms = |value: Option<f64>| value.map_or("-".to_string(), |ms| format!("{ms:.1} ms"));
     if let Some(name) = &report.server {
-        println!(
+        let _ = writeln!(
+            text,
             "  connected   {name}, protocol {}",
             report.protocol_version.as_deref().unwrap_or("?")
         );
-        println!(
+        let _ = writeln!(
+            text,
             "  timings     start {} · tools/list {} · ping {}",
             ms(report.start_ms),
             ms(report.list_ms),
             ms(report.ping_ms)
         );
-        println!("  tools ({}):", report.tools.len());
+        let _ = writeln!(text, "  tools ({}):", report.tools.len());
         for (tool, description) in &report.tools {
+            // One line per tool: a description's own line breaks are spaces.
             let description: String = description
+                .replace(['\n', '\t'], " ")
                 .chars()
-                .map(|character| {
-                    if character.is_control() {
-                        ' '
-                    } else {
-                        character
-                    }
-                })
                 .take(80)
                 .collect();
-            println!("    {tool:<40} {description}");
+            let _ = writeln!(text, "    {tool:<40} {description}");
         }
         for reason in &report.skipped {
-            println!("    not offered: {reason}");
+            let _ = writeln!(text, "    not offered: {reason}");
         }
         if report.resources.is_some() || report.prompts.is_some() {
-            println!(
+            let _ = writeln!(
+                text,
                 "  resources {} · prompts {}",
                 report.resources.map_or("-".into(), |n| n.to_string()),
                 report.prompts.map_or("-".into(), |n| n.to_string())
@@ -266,8 +277,9 @@ fn print_report(server: &McpServerConfig, report: &McpTestReport) {
         }
     }
     if let Some(error) = &report.error {
-        println!("  FAILED      {error}");
+        let _ = writeln!(text, "  FAILED      {error}");
     }
+    print!("{}", printable(&text));
 }
 
 /// Start `server` in its sandbox and report. When a remote server asks
@@ -376,7 +388,7 @@ async fn login(context: &Context, name: &str, browser: bool) -> i32 {
     };
     eprintln!(
         "Sign in to MCP server '{name}' in your browser:\n\n  {}\n",
-        pending.url()
+        printable(pending.url())
     );
     if browser && open_browser(pending.url()) {
         eprintln!(
@@ -747,7 +759,10 @@ async fn import(context: &Context, source: &str, replace: bool, test: bool, yes:
         match import_entry(&raw, &entry) {
             Ok(imported) => accepted.push(imported),
             Err(error) => {
-                eprintln!("starlings mcp: skipped {raw}: {error}");
+                eprintln!(
+                    "starlings mcp: skipped {}",
+                    printable(&format!("{raw}: {error}"))
+                );
                 status = 1;
             }
         }
@@ -757,7 +772,7 @@ async fn import(context: &Context, source: &str, replace: bool, test: bool, yes:
     }
     println!("From {source}:");
     for imported in &accepted {
-        println!("{}", summary(imported));
+        println!("{}", printable(&summary(imported)));
     }
     let question = format!(
         "Add {} server(s){}?",
@@ -780,7 +795,7 @@ async fn import(context: &Context, source: &str, replace: bool, test: bool, yes:
     for imported in accepted {
         let code = save_and_test(context, imported.server, imported.secrets, replace, test).await;
         for note in &imported.notes {
-            println!("  note: {note}");
+            println!("  note: {}", printable(note));
         }
         status = status.max(code);
     }
@@ -882,7 +897,7 @@ pub async fn run(argv: &[String]) -> i32 {
             match import_entry(&rest[0], &entry) {
                 Ok(imported) => {
                     for note in &imported.notes {
-                        println!("note: {note}");
+                        println!("note: {}", printable(note));
                     }
                     save_and_test(&context, imported.server, imported.secrets, replace, test).await
                 }
@@ -941,7 +956,7 @@ pub async fn run(argv: &[String]) -> i32 {
                 let tools = row["cached_tools"]
                     .as_u64()
                     .map_or("-".into(), |n| n.to_string());
-                let target: String = describe(server).chars().take(70).collect();
+                let target: String = printable(&describe(server)).chars().take(70).collect();
                 println!(
                     "{:<20} {:<9} {:<26} {:<24} {:>5}  {target}",
                     server.name,
@@ -951,7 +966,7 @@ pub async fn run(argv: &[String]) -> i32 {
                         "disabled"
                     },
                     network(server).chars().take(26).collect::<String>(),
-                    auth(context.store.as_ref(), server),
+                    printable(&auth(context.store.as_ref(), server)),
                     tools
                 );
             }
@@ -976,7 +991,10 @@ pub async fn run(argv: &[String]) -> i32 {
                 );
             }
             print!("{}", toml::to_string(&server).unwrap_or_default());
-            println!("# auth: {}", auth(context.store.as_ref(), &server));
+            println!(
+                "# auth: {}",
+                printable(&auth(context.store.as_ref(), &server))
+            );
             println!(
                 "# cached tools: {}",
                 cached.map_or("none (starts at boot)".into(), |n| n.to_string())
@@ -1108,15 +1126,21 @@ pub async fn run(argv: &[String]) -> i32 {
             match outcome {
                 Ok(value) if json => print_json(&value),
                 Ok(value) if command == "read" => {
-                    println!("{}", value["content"].as_str().unwrap_or_default());
+                    println!(
+                        "{}",
+                        printable(value["content"].as_str().unwrap_or_default())
+                    );
                     0
                 }
                 Ok(value) if command == "prompt" => {
                     for message in value["messages"].as_array().into_iter().flatten() {
                         println!(
-                            "[{}]\n{}\n",
-                            message["role"].as_str().unwrap_or("?"),
-                            message["text"].as_str().unwrap_or_default()
+                            "{}",
+                            printable(&format!(
+                                "[{}]\n{}\n",
+                                message["role"].as_str().unwrap_or("?"),
+                                message["text"].as_str().unwrap_or_default()
+                            ))
                         );
                     }
                     0

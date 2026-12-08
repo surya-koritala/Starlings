@@ -333,6 +333,12 @@ server wrote to standard error (or stray standard output) when it stopped:
 - a call that timed out (`[mcp] call_timeout_secs`), or a server that
   stopped during a call (not retried) or reached its restart limit.
 
+Text that comes from a server (its error messages and standard error, the
+names it reports, resources and prompts printed by `starlings mcp`) is
+shown with control characters made visible (`␛` for ESC, U+FFFD for C1
+and bidirectional controls), so it cannot move the cursor, clear the screen
+or retitle the terminal. `--json` output keeps the exact text, escaped.
+
 ## Limits
 
 - Requests from the server are refused except `ping`: no sampling, roots or

@@ -134,6 +134,23 @@ pub fn is_read_only_operation(operation: &str) -> bool {
         || LOCAL_PROTOCOL_OPERATIONS.contains(&operation.trim_start_matches("remote_"))
 }
 
+/// `text` with every control character except newline and tab made visible
+/// (C0 as the Control Pictures U+2400 to U+241F, DEL as U+2421, C1 and
+/// bidirectional overrides as U+FFFD), so text that came from a server
+/// cannot drive a terminal (escape sequences, title changes, reordering).
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '\n' | '\t' => character,
+            '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + character as u32).unwrap_or('\u{fffd}'),
+            '\u{7f}' => '\u{2421}',
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            character if character.is_control() => '\u{fffd}',
+            character => character,
+        })
+        .collect()
+}
+
 /// How the kernel talks to an MCP server.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -431,7 +448,7 @@ fn derive_binding(server: &McpServerConfig, tool: &DiscoveredTool) -> Result<Too
     {
         return Err(format!(
             "tool '{}' has a name that cannot be offered (letters, digits, '_' and '-'; at most {MAX_NAME_BYTES} bytes with the prefix)",
-            tool.name.chars().take(80).collect::<String>()
+            printable(&tool.name.chars().take(80).collect::<String>())
         ));
     }
     let mut schema = match &tool.input_schema {
@@ -672,7 +689,10 @@ fn private_state_dir(root: &Path, server: &str) -> Result<PathBuf, String> {
 fn explain(error: String, channel: Option<&dyn Channel>) -> String {
     match channel.and_then(|channel| channel.diagnostics()) {
         Some(output) => {
-            let output: String = output.replace('\n', " | ").chars().take(800).collect();
+            let output: String = printable(&output.replace('\n', " | "))
+                .chars()
+                .take(800)
+                .collect();
             format!("{error}; the server's last output: {output}")
         }
         None => error,
@@ -978,6 +998,7 @@ impl McpManager {
                         McpError::Auth(_) => slot.config.with_auth_hint(error.to_string()),
                         other => format!("`initialize` failed: {other}"),
                     };
+                    channel.settle().await;
                     let reason = explain(reason, Some(channel.as_ref()));
                     channel.close().await;
                     Err(reason)
@@ -1571,6 +1592,19 @@ mod tests {
             2
         );
         assert!(protocol_bindings(&stdio_server("x"), &ServerInfo::default()).is_empty());
+    }
+
+    #[test]
+    fn server_text_is_made_inert_for_a_terminal() {
+        let hostile = "a\x1b[2J\x1b]0;pwned\x07b\r\u{9b}31m\u{202e}\x7f\nnext\tcol";
+        let shown = printable(hostile);
+        assert_eq!(
+            shown,
+            "a\u{241b}[2J\u{241b}]0;pwned\u{2407}b\u{240d}\u{fffd}31m\u{fffd}\u{2421}\nnext\tcol"
+        );
+        assert!(!shown
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t'));
     }
 
     #[test]
