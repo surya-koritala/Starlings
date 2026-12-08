@@ -2209,11 +2209,25 @@ impl AgentExecutor {
         self.set_turn_taint(None);
         // A skill restriction lasts for one turn; a new user message lifts it.
         self.syscall_gate.clear_skill_scope(self.agent_id);
-        // Add the relevant long-term memory as a labelled, bounded block:
-        // trusted entries first, everything else inside a delimited data block
-        // that says it is unverified and not instructions.
+        // Long-term memory and the skill index enter a conversation once, as
+        // labelled, bounded blocks: trusted entries first, everything else
+        // inside a delimited data block that says it is unverified and not
+        // instructions. Later turns leave them as they are, so the prompt
+        // prefix stays the same and provider prompt caches keep hitting.
         let settings = self.context_manager.memory_config();
-        if settings.prompt_max_entries > 0 && settings.prompt_token_budget > 0 {
+        let first_turn = !self.messages.iter().any(|message| message.role == "user");
+        if first_turn {
+            if let Ok(Some(block)) = self
+                .context_manager
+                .memory_snapshot(self.agent_id, user_message)
+                .await
+            {
+                self.messages.push(StandardMessage::system(block));
+            }
+        } else if settings.recall_each_turn
+            && settings.prompt_max_entries > 0
+            && settings.prompt_token_budget > 0
+        {
             let mut query = crate::context::MemoryQuery::new(user_message);
             query.limit = settings.prompt_max_entries;
             if let Ok(hits) = self
@@ -2231,10 +2245,12 @@ impl AgentExecutor {
 
         // List the agent's enabled skills by name and description only; the
         // body is read on demand with the `skill` tool.
-        if let Some(block) = crate::skills::SkillStore::from_store(self.context_manager.clone())
-            .prompt_block(self.agent_id)
-        {
-            self.messages.push(StandardMessage::system(block));
+        if !self.has_system_block(crate::skills::SKILL_BLOCK_HEADER) {
+            if let Some(block) = crate::skills::SkillStore::from_store(self.context_manager.clone())
+                .prompt_block(self.agent_id)
+            {
+                self.messages.push(StandardMessage::system(block));
+            }
         }
         if let Some(message) = self.apply_pinned_skill() {
             self.messages.push(StandardMessage::system(message));
@@ -2248,6 +2264,14 @@ impl AgentExecutor {
         // with a count placeholder, silently losing semantics. Pressure is now
         // handled in `compact_to_token_budget`: full evicted messages are durably
         // spilled and a retrievable reference remains in the active prompt.
+    }
+
+    /// Whether the conversation already holds a system block starting with
+    /// `header`.
+    fn has_system_block(&self, header: &str) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.role == "system" && message.content.starts_with(header))
     }
 
     /// Pause-aware run of a turn for `user_message`.
@@ -2484,6 +2508,18 @@ impl AgentExecutor {
                     tools.extend(self.tool_registry.definition_of(name));
                 }
             }
+        }
+        // Search over earlier conversations is offered once there is one.
+        let search = crate::tools::SESSION_SEARCH_TOOL;
+        if tools.iter().all(|tool| tool.name != search)
+            && self
+                .syscall_gate
+                .tool_visible_to_agent(self.agent_id, search)
+            && self
+                .context_manager
+                .has_earlier_conversations(self.agent_id, &self.conversation_id)
+        {
+            tools.extend(self.tool_registry.definition_of(search));
         }
         let limit = self
             .turn_shape

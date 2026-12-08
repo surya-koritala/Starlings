@@ -49,6 +49,24 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   cached: with `[mcp] lazy` (default) a server registers from its cache and
   starts at its first call; servers start concurrently. Errors name the step
   and include the server's last output; `/mcp` shows server state.
+- Memory fills itself: every `memory.review_interval_turns` (10) user turns of
+  a conversation, a background review stores what is worth keeping as
+  unverified entries with provenance, in the user's profile (global scope) or
+  the project's memory (the session's git repository). A conversation starts
+  with one memory snapshot and one skill index that later turns never rewrite,
+  so the prompt prefix stays stable for prompt caching. `/memory list|show|
+  forget|pin` in the terminal (`docs/MEMORY.md`).
+- `session_search`: a read-only tool over the user's earlier conversations,
+  offered once there is one.
+- Self-written skills: after tool-heavy turns the review may write a skill
+  (enabled on probation, restricted to the tools the run used) or patch one it
+  wrote from a failing run. Writing rules are enforced; unused self-written
+  skills go stale (14 days) and are archived (30 days). A starter library of 20
+  skills ships with Starlings, and `starlings skill install` takes git URLs and
+  skill collections (`docs/SKILLS.md`).
+- `starlings import claude-code|codex|openclaw|cursor` brings another agent's
+  skills, memory, instruction files and MCP servers over, untrusted and switched
+  off until enabled (`docs/IMPORT.md`).
 - First run, setup and doctor. `starlings setup` chooses a provider (keys in
   the environment and Ollama, LM Studio, vLLM and llama.cpp servers on this
   machine are offered first), takes its key, lists the provider's models,

@@ -54,6 +54,7 @@ rustls = { workspace = true }
 ring = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
+tempfile = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 zeroize = { workspace = true }
@@ -63,7 +64,6 @@ keyring = { workspace = true }
 
 [dev-dependencies]
 tokio-util = { workspace = true }
-tempfile = { workspace = true }
 tokio-rustls = { workspace = true }
 wiremock = { workspace = true }
 rcgen = { workspace = true }

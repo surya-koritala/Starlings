@@ -29,7 +29,9 @@ mod fact_bytes;
 pub(crate) mod fact_index;
 #[path = "context/memory_store.rs"]
 pub mod memory_store;
+pub mod review;
 mod run_receipts;
+mod session_search;
 pub use approval_rules::ApprovalRuleRecord;
 #[path = "context/shared_spills.rs"]
 mod shared_spills;
@@ -46,8 +48,9 @@ pub use consolidation::{
 pub use memory_store::{
     render_memory_block, MemoryActor, MemoryConfig, MemoryHistoryEntry, MemoryHit, MemoryKind,
     MemoryListFilter, MemoryQuery, MemoryRevision, MemoryScope, MemorySource, MemoryStatus,
-    MemoryTrust, MemoryTurnContext, NewMemory, MEMORY_PROJECT_KV_KEY,
+    MemoryTrust, MemoryTurnContext, NewMemory, MEMORY_PROJECT_KV_KEY, MEMORY_SNAPSHOT_HEADER,
 };
+pub use session_search::{ConversationHit, MAX_SESSION_HITS, MAX_SESSION_READ_BYTES};
 
 /// A message in the agent's conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -4661,8 +4664,11 @@ impl SqliteContextManager {
         crash_multi_table_mutation_after_step_for_test("conversation.conversations");
         let tail_messages: Vec<crate::connector::StandardMessage> = serde_json::from_str(&tail)
             .map_err(|error| ContextError::PersistenceFailed(error.to_string()))?;
+        // The searchable text is what was said: the system prompt and the
+        // blocks the kernel adds (memory, skill index) are left out.
         let text_content: String = tail_messages
             .iter()
+            .filter(|m| m.role != "system")
             .map(|m| m.content.as_str())
             .collect::<Vec<_>>()
             .join(" ");

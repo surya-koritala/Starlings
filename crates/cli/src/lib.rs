@@ -22,11 +22,15 @@ pub mod credentials;
 pub mod doctor;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
+/// `starlings import`: skills, memory, instructions and MCP servers from other agents.
+pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
+/// `/memory`: list, show, forget and pin memory entries.
+pub mod memory_cmd;
 /// `/model` in the interactive session.
 pub mod model_switch;
 /// Model and capability listing for the configured provider.
@@ -35,6 +39,7 @@ pub mod models;
 pub mod orchestrate;
 /// `/peripheral`: the trusted local operator surface for peripheral grants.
 pub mod peripheral;
+/// Policy authoring reports for `starlings policy` and `starlingsctl policy-*`.
 pub mod policy;
 /// List prices of well-known models, for cost estimates.
 pub mod pricing;

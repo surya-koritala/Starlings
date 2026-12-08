@@ -332,7 +332,7 @@ async fn slash_commands_report_switch_models_retry_and_resume() {
     let screen = term.wait_for("  total ").await;
     assert!(screen.contains("scripted-model"), "{screen}");
     term.type_text("/memory\n");
-    term.wait_for("Nothing remembered yet.").await;
+    term.wait_for("No memory entries yet.").await;
     term.type_text("/skills\n");
     term.wait_for("No skills apply to this conversation.").await;
 

@@ -676,6 +676,8 @@ impl ConversationHub {
                 "no thread has been started on this agent",
             ));
         }
+        // A user's conversation: its turns are reviewed for memory and skills.
+        kernel.enable_review_for(thread);
         if mode == TurnMode::Direct && input.trim().is_empty() {
             return Err(ConversationError::invalid("the input is empty"));
         }

@@ -6647,6 +6647,7 @@ dependencies = [
  "keyring",
  "libc",
  "rcgen",
+ "reqwest 0.12.28",
  "ring",
  "rustls",
  "serde",
@@ -6662,11 +6663,13 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "toml",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
  "uuid",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

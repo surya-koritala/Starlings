@@ -43,7 +43,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/skills",
         "skills for this conversation; /skill enable|disable NAME",
     ),
-    ("/memory", "what the agent remembers"),
+    (
+        crate::memory_cmd::MEMORY_USAGE,
+        "what Starlings remembers about you and this project",
+    ),
     (
         "/mcp",
         "MCP servers and their tools (manage with `starlings mcp`)",
@@ -187,6 +190,10 @@ pub async fn new_conversation(
     hub.start_thread(Some(handle.id), Some("cli-agent".into()))
         .await
         .map_err(|error| format!("failed to start the conversation: {error}"))?;
+    // Conversations started in the same repository share project memory.
+    if let Err(error) = kernel.adopt_workspace_project(handle.id) {
+        tracing::warn!(%error, "project memory is off for this conversation");
+    }
     AgentConnector::connect(&*kernel.connector, handle.id, &provider.to_string())
         .await
         .map_err(|error| format!("failed to connect to LLM provider '{provider}': {error}"))?;
@@ -392,7 +399,9 @@ impl Chat {
                 }
                 _ => Outcome::text("Use: /skill enable|disable NAME [SCOPE]"),
             },
-            "/memory" => self.memory(),
+            "/memory" => {
+                Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
+            }
             "/mcp" => self.mcp().await,
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
@@ -707,7 +716,9 @@ impl Chat {
     async fn mcp(&self) -> Outcome {
         let statuses = self.kernel.mcp().status().await;
         if statuses.is_empty() {
-            return Outcome::text("No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).");
+            return Outcome::text(
+                "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).",
+            );
         }
         Outcome::lines(
             statuses
@@ -733,40 +744,6 @@ impl Chat {
                 .collect(),
         )
     }
-
-    fn memory(&self) -> Outcome {
-        let filter = kernel::context::MemoryListFilter {
-            limit: 30,
-            ..Default::default()
-        };
-        match self.kernel.context_manager.list_memory(self.thread, &filter) {
-            Ok(entries) if entries.is_empty() => Outcome::text(
-                "Nothing remembered yet. Entries are listed, corrected and forgotten with `starlingsctl memory`.",
-            ),
-            Ok(entries) => {
-                let mut lines: Vec<String> = entries
-                    .iter()
-                    .map(|entry| {
-                        format!(
-                            "  {} [{:?}, {}%] {}",
-                            entry.id.to_string().get(..8).unwrap_or_default(),
-                            entry.category,
-                            entry.confidence,
-                            entry.content.split_whitespace().collect::<Vec<_>>().join(" ")
-                        )
-                    })
-                    .collect();
-                lines.push(format!(
-                    "  {} entr{} · correct or forget one with `starlingsctl memory edit|retract {} ID`",
-                    entries.len(),
-                    if entries.len() == 1 { "y" } else { "ies" },
-                    self.thread
-                ));
-                Outcome::lines(lines)
-            }
-            Err(error) => Outcome::text(format!("Memory unavailable: {error}")),
-        }
-    }
 }
 
 /// Whether standard input is a terminal: only a person at one may grant a
@@ -777,8 +754,9 @@ fn on_terminal() -> bool {
 }
 
 fn skill_line(skill: &kernel::conversation::ThreadSkill) -> String {
+    use kernel::skills::SkillSource;
     format!(
-        "  {} {} [{}] {}{} — {}",
+        "  {} {} [{}] {}{}{} — {}",
         skill.name,
         skill.version,
         skill.scope,
@@ -787,6 +765,12 @@ fn skill_line(skill: &kernel::conversation::ThreadSkill) -> String {
             " (shadowed)"
         } else {
             ""
+        },
+        match skill.source {
+            SkillSource::Installed => "",
+            SkillSource::AgentAuthored => " · agent-written",
+            SkillSource::Bundled => " · starter",
+            SkillSource::Imported => " · imported",
         },
         skill.description
     )

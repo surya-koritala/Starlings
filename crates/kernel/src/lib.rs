@@ -1308,6 +1308,8 @@ pub struct AgentKernelImpl {
     prompt_cache: std::sync::atomic::AtomicBool,
     /// Provider serving the smaller auxiliary model, when one is set.
     auxiliary_provider: std::sync::RwLock<Option<ProviderId>>,
+    /// Background memory and skill reviews (`crate::context::review`).
+    pub(crate) review: crate::context::review::ReviewDaemon,
     /// Process-wide prompt-cache token counters for the metrics endpoint.
     prompt_cache_counters: PromptCacheCounters,
     /// CFS-ordered turn admission: bounds concurrent turns to
@@ -2118,6 +2120,7 @@ impl AgentKernelImpl {
             agent_reasoning_effort: DashMap::new(),
             prompt_cache: std::sync::atomic::AtomicBool::new(true),
             auxiliary_provider: std::sync::RwLock::new(None),
+            review: Default::default(),
             prompt_cache_counters: PromptCacheCounters::default(),
             turn_admission: Arc::new(if budgets.max_waiting_turns == 0 {
                 TurnAdmission::new(budgets.max_concurrent as usize)
@@ -7347,7 +7350,15 @@ impl AgentKernelImpl {
         run_result: Result<TurnResult, KernelError>,
     ) -> Result<AgentOutput, KernelError> {
         let output = match run_result {
-            Ok(TurnResult::Completed(output)) => output,
+            Ok(TurnResult::Completed(output)) => {
+                self.note_completed_turn(
+                    agent_id,
+                    &executor.conversation_id,
+                    executor.messages(),
+                    output.tool_calls_made,
+                );
+                output
+            }
             Err(error) => {
                 if let Some(spent) = executor.take_failed_turn() {
                     drop(executor);
@@ -7605,6 +7616,7 @@ impl AgentKernelImpl {
             Ok(count) => tracing::info!(count, "revoked session approval rules of an earlier run"),
             Err(error) => tracing::warn!(%error, "could not mark earlier session rules revoked"),
         }
+        self.enable_background_review();
         let runtime = crate::runtime::KernelRuntime::new(self.clone());
         let _handles = runtime.start();
         // Handles are intentionally dropped — `running` flag drives the loop

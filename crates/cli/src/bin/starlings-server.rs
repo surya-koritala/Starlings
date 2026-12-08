@@ -287,6 +287,10 @@ async fn main() {
     starlings_cli::credentials::hydrate(&mut config);
     register_providers(&kernel, &config);
     starlings_cli::providers::register_auxiliary_model(&kernel, &config);
+    // The starter skill library, and curation of self-written skills.
+    if let Err(error) = kernel.maintain_skills() {
+        tracing::warn!(%error, "skills were not maintained");
+    }
     // Project guidance from the agents' default workspace (its repository
     // root down to it), unless `[project_instructions] enabled = false`.
     let workspace = kernel.sandbox_manager.default_agent_config().workspace_dir;

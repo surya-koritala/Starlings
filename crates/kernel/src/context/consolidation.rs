@@ -1338,81 +1338,102 @@ pub struct ModelJudge<'a> {
 
 impl ModelJudge<'_> {
     async fn ask(&self, first: &Fact, second: &Fact) -> Result<String, String> {
-        use crate::connector::{LlmRequestOptions, SendMode, StandardMessage};
+        use crate::connector::StandardMessage;
         let prompt = format!(
             "Entry A:\n<<<\n{}\n>>>\n\nEntry B:\n<<<\n{}\n>>>",
             first.content, second.content
         );
-        let estimate = u64::try_from((JUDGE_INSTRUCTION.len() + prompt.len()) / 3)
-            .unwrap_or(u64::MAX)
-            .saturating_add(u64::from(JUDGE_MAX_OUTPUT_TOKENS));
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let gate = &self.kernel.syscall_gate;
-        let snapshot = gate
-            .cgroup_quota_constraints(self.agent)
-            .map_err(|denial| denial.message())?;
-        let mut guard = self
-            .kernel
-            .rate_limiter
-            .try_acquire_attempts_with_cgroups_cancellable(
-                1,
-                estimate,
-                &snapshot.constraints,
-                None,
-                &cancellation,
-            )
-            .await
-            .map_err(|error| format!("the judge call was not admitted: {error}"))?;
-        match gate.with_verified_cgroup_quota_snapshot(
+        side_request(
+            self.kernel,
             self.agent,
-            snapshot.membership_revision,
-            || guard.mark_invoked(),
-        ) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                let _ = guard.refund();
-                return Err(format!("the judge call was not admitted: {error}"));
-            }
-            Err(denial) => {
-                let _ = guard.refund();
-                return Err(denial.message());
-            }
+            &self.provider,
+            vec![
+                StandardMessage::system(JUDGE_INSTRUCTION),
+                StandardMessage::user(prompt),
+            ],
+            JUDGE_MAX_OUTPUT_TOKENS,
+        )
+        .await
+        .map(|outcome| outcome.response.content)
+        .map_err(|error| format!("the judge call failed: {error}"))
+    }
+}
+
+/// One non-streamed model request made for `agent` outside its turns (a
+/// consolidation judge or a background review). It is admitted and charged
+/// against the agent's cgroup token quota like the agent's own requests.
+pub(crate) async fn side_request(
+    kernel: &crate::AgentKernelImpl,
+    agent: AgentId,
+    provider: &crate::ProviderId,
+    messages: Vec<crate::connector::StandardMessage>,
+    max_output_tokens: u32,
+) -> Result<crate::connector::SendOutcome, String> {
+    use crate::connector::{LlmRequestOptions, SendMode};
+    let bytes: usize = messages.iter().map(|message| message.content.len()).sum();
+    let estimate = u64::try_from(bytes / 3)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::from(max_output_tokens));
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let gate = &kernel.syscall_gate;
+    let snapshot = gate
+        .cgroup_quota_constraints(agent)
+        .map_err(|denial| denial.message())?;
+    let mut guard = kernel
+        .rate_limiter
+        .try_acquire_attempts_with_cgroups_cancellable(
+            1,
+            estimate,
+            &snapshot.constraints,
+            None,
+            &cancellation,
+        )
+        .await
+        .map_err(|error| format!("not admitted: {error}"))?;
+    match gate.with_verified_cgroup_quota_snapshot(agent, snapshot.membership_revision, || {
+        guard.mark_invoked()
+    }) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = guard.refund();
+            return Err(format!("not admitted: {error}"));
         }
-        let outcome = self
-            .kernel
-            .connector
-            .send_with_failover_controlled(
-                &self.provider,
-                vec![
-                    StandardMessage::system(JUDGE_INSTRUCTION),
-                    StandardMessage::user(prompt),
-                ],
-                &[],
-                SendMode::NonStreaming,
-                LlmRequestOptions {
-                    max_output_tokens: Some(JUDGE_MAX_OUTPUT_TOKENS),
-                    timeout: Some(std::time::Duration::from_secs(60)),
-                    ..Default::default()
-                },
-                &cancellation,
-            )
-            .await;
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // The request may have been billed: keep the estimate.
-                let _ = guard.retain_estimate();
-                return Err(format!("the judge call failed: {error}"));
-            }
-        };
-        let usage = outcome.response.usage;
-        let tokens = if usage.provider_reported && usage.total() > 0 {
-            usage.total()
-        } else {
-            outcome.response.tokens_used
-        };
-        let _ = guard.reconcile(u64::from(tokens));
-        Ok(outcome.response.content)
+        Err(denial) => {
+            let _ = guard.refund();
+            return Err(denial.message());
+        }
+    }
+    let outcome = kernel
+        .connector
+        .send_with_failover_controlled(
+            provider,
+            messages,
+            &[],
+            SendMode::NonStreaming,
+            LlmRequestOptions {
+                max_output_tokens: Some(max_output_tokens),
+                timeout: Some(std::time::Duration::from_secs(90)),
+                ..Default::default()
+            },
+            &cancellation,
+        )
+        .await;
+    match outcome {
+        Ok(outcome) => {
+            let usage = outcome.response.usage;
+            let tokens = if usage.provider_reported && usage.total() > 0 {
+                usage.total()
+            } else {
+                outcome.response.tokens_used
+            };
+            let _ = guard.reconcile(u64::from(tokens));
+            Ok(outcome)
+        }
+        Err(error) => {
+            // The request may have been billed: keep the estimate.
+            let _ = guard.retain_estimate();
+            Err(error.to_string())
+        }
     }
 }
 

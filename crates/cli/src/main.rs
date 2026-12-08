@@ -65,6 +65,12 @@ USAGE:
   starlings update [--check]         Install the newest release of this installation's
                                      channel (starlings update --help, docs/INSTALL.md)
   starlings uninstall [--purge]      Remove what the installer added
+  starlings skill install <GIT_URL|PATH>  Install Agent Skills (a skill directory or a
+                                     repository of them); also list, show, enable, ...
+                                     (starlings skill --help, docs/SKILLS.md)
+  starlings import <claude-code|codex|openclaw|cursor> [--dry-run]
+                                     Bring over another agent's skills, memory, instruction
+                                     files and MCP servers, untrusted until you enable them
 
 OPTIONS:
   -c <COMMAND>                   Run one command and exit
@@ -194,8 +200,11 @@ async fn run(argv: Vec<String>) {
     if argv.get(1).map(String::as_str) == Some("mcp") {
         std::process::exit(mcp_cmd::run(&argv).await);
     }
-    // `setup`, `model` and `doctor` read and write the configuration only.
+    // `skill` and `import` open the local store themselves; `setup`, `model`
+    // and `doctor` read and write the configuration only.
     match argv.get(1).map(String::as_str) {
+        Some("skill") => std::process::exit(starlings_cli::skill_commands::run_cli(&argv[2..])),
+        Some("import") => std::process::exit(starlings_cli::import_cmd::run(&argv[2..]).await),
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
         _ => {}
@@ -361,6 +370,11 @@ async fn run(argv: Vec<String>) {
     // Computer use runs the helper only in an isolated session of its own.
     starlings_cli::providers::install_computer_use(&kernel, &config);
 
+    // The starter skill library, and curation of self-written skills by
+    // disuse. Neither asks a model.
+    if let Err(error) = kernel.maintain_skills() {
+        eprintln!("starlings: skills were not maintained: {error}");
+    }
     if acp {
         let hub_config = HubConfig::from_config(&config)
             .unwrap_or_else(|error| fail(format!("invalid [orchestrator] configuration: {error}")));
@@ -561,7 +575,9 @@ async fn run(argv: Vec<String>) {
         if report.outcome.stop_reason == StopReason::AwaitingApproval {
             eprintln!("\x1b[90mConversation: {thread}\x1b[0m");
         }
-        // The process ends here: spans still queued would never be sent.
+        // The process ends here: a background review still running would be
+        // cut off, and spans still queued would never be sent.
+        finish_background_reviews(&kernel).await;
         kernel.flush_telemetry().await;
         std::process::exit(report.exit_code());
     }
@@ -597,6 +613,7 @@ async fn run(argv: Vec<String>) {
         let chat = starlings_cli::chat::run_terminal(chat, options)
             .await
             .unwrap_or_else(|error| fail(format!("the terminal failed: {error}")));
+        finish_background_reviews(&kernel).await;
         kernel.flush_telemetry().await;
         eprintln!(
             "\x1b[90mSaved. Continue with: starlings --conversation {}\x1b[0m",
@@ -713,8 +730,24 @@ async fn run(argv: Vec<String>) {
             Err(e) => eprintln!("\x1b[31m  Error: {}\x1b[0m\n", inert(&e.to_string())),
         }
     }
+    finish_background_reviews(&kernel).await;
     kernel.flush_telemetry().await;
     eprintln!("\n\x1b[90mSaved: {}\x1b[0m", chat.thread);
+}
+
+/// Let a memory or skill review that is still running finish before the
+/// process exits, for at most a minute.
+async fn finish_background_reviews(kernel: &AgentKernelImpl) {
+    if kernel.background_reviews_running() == 0 {
+        return;
+    }
+    eprintln!("\x1b[90mSaving what this session taught…\x1b[0m");
+    if !kernel
+        .wait_for_background_reviews(std::time::Duration::from_secs(60))
+        .await
+    {
+        eprintln!("\x1b[90mThe review did not finish in time; nothing was saved from it.\x1b[0m");
+    }
 }
 
 /// Print the end of an interactive turn.
