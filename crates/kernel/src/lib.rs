@@ -6790,7 +6790,12 @@ impl AgentKernelImpl {
             .agent_manager
             .get_agent_config(agent)
             .ok_or(AgentError::NotFound(agent))?;
-        if self.agent_manager.get_agent_state(agent) == Some(AgentState::Running) {
+        // A turn holds its executor's lock for as long as it runs.
+        if self
+            .executors
+            .get(&agent)
+            .is_some_and(|executor| executor.value().try_lock().is_err())
+        {
             return Err(KernelError::Policy(
                 "the provider cannot change while a turn runs".into(),
             ));
