@@ -63,7 +63,29 @@ async fn kernel_with(
     overrides: CapabilityOverrides,
     settings: ProviderToolSettings,
 ) -> (AgentKernelImpl, AgentHandle) {
-    let kernel = AgentKernelImpl::new().unwrap();
+    kernel_with_budget(server, overrides, settings, None).await
+}
+
+/// [`kernel_with`], with `budgets.max_context_tokens` set when given (the
+/// default, 0, sizes each agent's budget from its model's window).
+async fn kernel_with_budget(
+    server: &MockServer,
+    overrides: CapabilityOverrides,
+    settings: ProviderToolSettings,
+    max_context_tokens: Option<u64>,
+) -> (AgentKernelImpl, AgentHandle) {
+    let defaults = kernel::config::Config::default();
+    let mut budgets = defaults.budgets.clone();
+    if let Some(tokens) = max_context_tokens {
+        budgets.max_context_tokens = tokens;
+    }
+    let kernel = AgentKernelImpl::with_context_manager(
+        Arc::new(kernel::context::SqliteContextManager::in_memory().unwrap()),
+        &budgets,
+        defaults.mac_enforcing,
+        &defaults.mac_rules,
+    )
+    .unwrap();
     let provider: String = PROVIDER.into();
     // The same wiring `register_providers` performs from `[provider]`.
     kernel.connector.set_tool_settings(&provider, settings);
@@ -438,14 +460,15 @@ async fn models(server: &MockServer, max_model_len: u32) {
 }
 
 #[tokio::test]
-async fn context_budget_is_clamped_to_a_discovered_window_and_audited() {
+async fn a_configured_context_budget_is_clamped_to_a_discovered_window_and_audited() {
     let server = MockServer::start().await;
     models(&server, 16_384).await;
     script(&server, text("hello"), text("hello")).await;
-    let (kernel, agent) = kernel_with(
+    let (kernel, agent) = kernel_with_budget(
         &server,
         CapabilityOverrides::default(),
         ProviderToolSettings::default(),
+        Some(65_536),
     )
     .await;
     let output = kernel.send_message(agent.id, "hi").await.unwrap();
@@ -467,16 +490,23 @@ async fn context_budget_is_clamped_to_a_discovered_window_and_audited() {
 
 #[tokio::test]
 async fn a_window_larger_than_the_budget_and_an_unknown_window_leave_it_alone() {
-    for listing in [Some(262_144), None] {
+    for (listing, configured) in [
+        (Some(262_144), Some(65_536)),
+        (None, Some(65_536)),
+        // The default budget is sized from the window: nothing to clamp.
+        (Some(16_384), None),
+        (None, None),
+    ] {
         let server = MockServer::start().await;
         if let Some(window) = listing {
             models(&server, window).await;
         }
         script(&server, text("hello"), text("hello")).await;
-        let (kernel, agent) = kernel_with(
+        let (kernel, agent) = kernel_with_budget(
             &server,
             CapabilityOverrides::default(),
             ProviderToolSettings::default(),
+            configured,
         )
         .await;
         kernel.send_message(agent.id, "hi").await.unwrap();
@@ -490,7 +520,7 @@ async fn a_configured_window_wins_over_the_discovered_one_when_clamping() {
     let server = MockServer::start().await;
     models(&server, 262_144).await;
     script(&server, text("hello"), text("hello")).await;
-    let (kernel, agent) = kernel_with(
+    let (kernel, agent) = kernel_with_budget(
         &server,
         CapabilityOverrides {
             context_window: Some(40_000),
@@ -501,6 +531,7 @@ async fn a_configured_window_wins_over_the_discovered_one_when_clamping() {
             context_bytes_per_token: 1,
             ..Default::default()
         },
+        Some(65_536),
     )
     .await;
     kernel.send_message(agent.id, "hi").await.unwrap();

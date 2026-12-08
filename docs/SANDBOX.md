@@ -15,13 +15,15 @@ missing, the command is refused.
 
 | Platform | Backend | `IsolationLevel` | Status |
 |---|---|---|---|
-| Linux | Process sandbox: bubblewrap namespaces + seccomp + egress proxy | `Process` | Implemented, opt-in. Escape-tested in `crates/kernel/tests/process_sandbox.rs`. Not yet part of the qualified contract and not independently reviewed (#127). |
+| Linux | Process sandbox: bubblewrap namespaces + seccomp + egress proxy | `Process` | Implemented; the default where it passes its self-test. Escape-tested in `crates/kernel/tests/process_sandbox.rs`. Not yet part of the qualified contract and not independently reviewed (#127). |
 | Linux | Rootless Docker, digest-pinned image | `Container` | Implemented and qualified (existing; see SANDBOX_QUALIFICATION.md). No network, no escalation. |
-| macOS | Process sandbox: deny-by-default Seatbelt profile applied by `starlings-sandbox-supervisor` | `Process` | Implemented, opt-in (#335). Escape-tested on hosted macOS runners in `crates/kernel/tests/process_sandbox_native.rs`. Why Seatbelt: [MACOS_PROCESS_ISOLATION.md](MACOS_PROCESS_ISOLATION.md). `Container` is refused. |
-| Windows | Process sandbox: AppContainer per agent sandbox + Job Object per command | `Process` | Implemented, opt-in (#336). Escape-tested on hosted Windows runners in the same test file. `Container` is refused. |
+| macOS | Process sandbox: deny-by-default Seatbelt profile applied by `starlings-sandbox-supervisor` | `Process` | Implemented; the default where it passes its self-test (#335). Escape-tested on hosted macOS runners in `crates/kernel/tests/process_sandbox_native.rs`. Why Seatbelt: [MACOS_PROCESS_ISOLATION.md](MACOS_PROCESS_ISOLATION.md). `Container` is refused. |
+| Windows | Process sandbox: AppContainer per agent sandbox + Job Object per command | `Process` | Implemented; the default where it passes its self-test (#336). Escape-tested on hosted Windows runners in the same test file. `Container` is refused. |
 
-With the default `Filesystem` isolation no command runs on any platform; only
-the workspace-confined file tools and allow-listed HTTP work.
+With `Filesystem` isolation, the fallback where no backend works, no command
+runs on any platform and the command tools are not offered to the model; only
+the workspace-confined file tools and allow-listed HTTP work. `starlings
+doctor` reports which isolation this machine gets and why.
 
 **MCP servers.** A stdio MCP server configured under `[[mcp.servers]]` is
 started only in this sandbox (as a long-lived service: `process_sandbox::spawn_service`),
@@ -35,15 +37,21 @@ sandbox, with the workspace read-only and no network.
 **Not covered.** Browser automation is not confined by this
 sandbox either.
 
-## Selecting process isolation
+## Selecting the isolation
 
-The default isolation level is unchanged (`Filesystem`). To run commands
-without Docker on Linux, install bubblewrap (`bwrap`) and set, in the
-configuration file:
+By default (`isolation = "auto"`) agents created without an explicit
+`SandboxConfig` get process isolation wherever this platform's backend is
+found and passes its self-test, and filesystem isolation everywhere else, so
+commands run out of the box where they can and are never offered where they
+cannot. The self-test starts in the background when the kernel is configured.
+`"process"` asks for process isolation regardless (a command then fails with
+`process sandbox unavailable: …` where the backend does not work, and the
+command tools are not offered); `"filesystem"` never runs commands. On Linux
+the backend is bubblewrap (`bwrap`):
 
 ```toml
 [sandbox]
-isolation = "process"            # default: "filesystem"
+isolation = "auto"               # "auto" (default), "process" or "filesystem"
 allowed_network_hosts = []       # empty: commands have no network
 denied_network_hosts = []        # deny wins over every allow list
 allowed_ports = []               # empty: 80 and 443
@@ -76,14 +84,14 @@ with `process sandbox unavailable: …` when it cannot.
 
 ## Commands that need no person
 
-`run_command` needs a person's approval for every call. An operator can
-approve, by policy, the commands that run contained, so that unattended runs
-(`starlings -c`, `starlings flock run`, a server without a client that
-answers) can build and test:
+`run_command` needs a person's approval for every call, except the commands
+that run contained, which the operator approves by policy so that unattended
+runs (`starlings -c`, `starlings flock run`, a server without a client that
+answers) can build and test. This is on by default:
 
 ```toml
 [sandbox.contained_commands]
-approve = true                 # default: false
+approve = true                 # default: true; false asks for every command
 workspaces = ["/srv/tasks"]    # operator-named workspaces, with everything below them
 ```
 
@@ -100,12 +108,15 @@ without a person, when all of these hold:
 Every other command still needs its approval, and a contained command still
 passes every earlier stage of the gate (run mode, skill scope, capability,
 MAC, hooks) and the cgroup limits after it. Its receipt records
-`approval_source = "policy:contained_command"`. With `approve` on, agents
-created from the default sandbox (`starlings -c`, the flock's root agent,
-agents created over the wire) and a sub-agent with a private copy or a
-verifier use process isolation even where `isolation` is `filesystem`. The
-current directory of `starlings -c` is contained only when it is in
-`workspaces`.
+`approval_source = "policy:contained_command"`. The isolation of agents
+created from the default sandbox follows `isolation` alone (`approve` no
+longer switches an explicit `"filesystem"` to process isolation). With
+`approve` on, a sub-agent with a private copy and a verifier run their
+commands in the process sandbox even when their parent's isolation runs none,
+unless `isolation` is `"filesystem"`. The current
+directory of `starlings` and `starlings -c` is contained only when it is in
+`workspaces`: in an interactive session each of its commands asks for
+approval, and a headless run is not offered `run_command` there.
 
 ## Where workspaces live
 

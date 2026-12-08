@@ -1504,7 +1504,17 @@ pub struct BudgetConfig {
     /// `0` means unlimited.
     #[serde(default)]
     pub max_concurrent_tool_calls: u32,
-    #[serde(default = "default_max_context_tokens")]
+    /// Each agent's prompt budget, in the kernel's conservative estimate
+    /// (about one per byte): beyond it older turns are paged out. `0`, the
+    /// default, sizes it from the serving model's context window (the window
+    /// less the output allowance, times `context_bytes_per_token`), or
+    /// [`UNKNOWN_WINDOW_CONTEXT_TOKENS`] when the window is unknown, and never
+    /// larger than half of what the per-agent and provider token rates admit
+    /// a minute, so a request of that size can always be admitted. A value
+    /// set here is used as it is, clamped to the window when that is smaller.
+    /// The per-agent active-prompt admission and the agent cgroup's context
+    /// limit take this value (`0`: each agent is bounded by its own budget).
+    #[serde(default)]
     pub max_context_tokens: u64,
     /// Maximum concurrently admitted active-prompt tokens for one tenant.
     /// This is independent from the durable per-agent prompt compaction bound.
@@ -1591,7 +1601,7 @@ impl Default for BudgetConfig {
             summarize_on_budget_stop: true,
             compaction_summary_max_tokens: default_compaction_summary_max_tokens(),
             max_concurrent_tool_calls: 0,
-            max_context_tokens: default_max_context_tokens(),
+            max_context_tokens: 0,
             tenant_max_context_tokens: default_tenant_max_context_tokens(),
             global_max_context_tokens: default_global_max_context_tokens(),
             max_context_storage_bytes: default_max_context_storage_bytes(),
@@ -1691,8 +1701,11 @@ impl BudgetConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            llm_provider: "azure-openai".to_string(),
-            default_model: "gpt-4o".to_string(),
+            // No implicit provider: a start without a configuration file
+            // runs `starlings setup` (or uses a key found in the
+            // environment) instead of a provider the user never chose.
+            llm_provider: String::new(),
+            default_model: String::new(),
             embeddings: None,
             provider_routing: HashMap::new(),
             huggingface_api_mode: HuggingFaceApiMode::default(),
@@ -1867,28 +1880,29 @@ fn default_max_malformed_tool_calls() -> u32 {
     crate::execution::DEFAULT_MAX_MALFORMED_TOOL_CALLS
 }
 
-/// Per-agent token budget per minute. Sized from the live acceptance
-/// transcripts: one orchestrated model request was charged 17,000 to 60,000
-/// estimated tokens (prompt, offered tools and the output allowance), so the
-/// earlier 50,000 admitted about one request a minute and refused a single
-/// large one outright. A re-run at 200,000 still waited five times, with the
-/// agent asking for about 260,000 a minute at its peak. 300,000 admits that
-/// and every request the default context bound (`max_context_tokens` plus
-/// the output allowance) can produce, while still bounding a runaway agent.
+/// The prompt budget of an agent whose model's context window is unknown,
+/// when `max_context_tokens` is `0`.
+pub const UNKNOWN_WINDOW_CONTEXT_TOKENS: u64 = 65_536;
+
+/// Per-agent token budget per minute, in the kernel's estimate (about one
+/// per byte, so roughly three and a half times the provider's count). It
+/// admits two requests a minute of the budget sized from a 200,000-token
+/// window (every Claude model has at least that): 587,712 for the prompt plus
+/// the output allowance. The live acceptance transcripts charged 17,000 to
+/// 60,000 per orchestrated request at an 18,000-token budget, and a model
+/// with prompt caching reads most of a long prompt from its cache.
 fn default_agent_tokens_per_min() -> u64 {
-    300_000
+    1_200_000
 }
 
-fn default_max_context_tokens() -> u64 {
-    65_536
-}
-
+/// Three agents (the default `max_concurrent`) each with a prompt of the
+/// budget sized from a 200,000-token window.
 fn default_tenant_max_context_tokens() -> u64 {
-    262_144
+    2_097_152
 }
 
 fn default_global_max_context_tokens() -> u64 {
-    1_048_576
+    8_388_608
 }
 
 fn default_max_context_storage_bytes() -> u64 {
@@ -1914,7 +1928,7 @@ fn default_rpm() -> u32 {
 /// Provider-wide token budget per minute: three agents (the default
 /// `max_concurrent`) each at the default per-agent budget.
 fn default_tpm() -> u64 {
-    900_000
+    3_600_000
 }
 
 fn default_max_concurrent() -> u32 {
@@ -2396,7 +2410,8 @@ mod tests {
     #[test]
     fn default_config() {
         let cfg = Config::default();
-        assert_eq!(cfg.llm_provider, "azure-openai");
+        assert_eq!(cfg.llm_provider, "");
+        assert_eq!(cfg.default_model, "");
         assert!(!cfg.setup_complete);
         assert!(cfg.api_keys.is_empty());
         assert!(!cfg.cluster_raft.enabled);
@@ -2765,7 +2780,7 @@ mod tests {
     #[test]
     fn load_missing_file_returns_default() {
         let cfg = Config::load_from(Path::new("/nonexistent/path/config.toml"));
-        assert_eq!(cfg.llm_provider, "azure-openai");
+        assert_eq!(cfg.llm_provider, "");
     }
 
     #[test]
@@ -2805,9 +2820,25 @@ mod tests {
         )
         .unwrap()
         .budgets;
-        let largest = budgets.max_context_tokens + u64::from(budgets.max_output_tokens_per_request);
+        // The default prompt budget is sized from the model's window; a
+        // 200,000-token window (every Claude model's at least) gives this.
+        assert_eq!(budgets.max_context_tokens, 0);
+        let prompt = crate::connector::clamp_context_budget(
+            0,
+            Some(200_000),
+            budgets.max_output_tokens_per_request,
+            crate::connector::DEFAULT_CONTEXT_BYTES_PER_TOKEN,
+        )
+        .unwrap()
+        .budget;
+        let largest = u64::from(prompt) + u64::from(budgets.max_output_tokens_per_request);
         assert!(budgets.agent_tokens_per_min >= 2 * largest, "{budgets:?}");
         assert!(budgets.tpm >= budgets.agent_tokens_per_min, "{budgets:?}");
+        assert!(
+            budgets.tenant_max_context_tokens >= u64::from(budgets.max_concurrent) * largest,
+            "{budgets:?}"
+        );
+        assert!(budgets.global_max_context_tokens >= budgets.tenant_max_context_tokens);
     }
 
     #[test]
@@ -2816,8 +2847,8 @@ mod tests {
         let toml =
             "llm_provider = \"local\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n";
         let cfg: Config = toml::from_str(toml).unwrap();
-        assert_eq!(cfg.budgets.agent_tokens_per_min, 300_000);
-        assert_eq!(cfg.budgets.tpm, 900_000);
+        assert_eq!(cfg.budgets.agent_tokens_per_min, 1_200_000);
+        assert_eq!(cfg.budgets.tpm, 3_600_000);
         assert_eq!(cfg.budgets.tenant_tokens_per_min, 0);
         assert_eq!(cfg.budgets.rpm, 60);
         assert_eq!(cfg.budgets.max_tool_calls, 0);

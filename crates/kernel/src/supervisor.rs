@@ -221,15 +221,14 @@ impl AgentKernelImpl {
         let private = spec.private_workspace && !spec.read_only && verifier.is_none();
         // Commands of a private copy or a verifier's copy run contained: when
         // the operator approves contained commands, they run in the process
-        // sandbox even where the parent's isolation runs none.
+        // sandbox even where the parent's isolation runs none, unless the
+        // operator chose `isolation = "filesystem"`.
+        let settings = self.sandbox_manager.process_settings();
         if (private || verifier.is_some())
             && sandbox_config.isolation_level == crate::IsolationLevel::Filesystem
             && cfg!(any(target_os = "linux", target_os = "macos", windows))
-            && self
-                .sandbox_manager
-                .process_settings()
-                .contained_commands
-                .approve
+            && settings.contained_commands.approve
+            && settings.isolation != crate::process_sandbox::DefaultIsolation::Filesystem
         {
             sandbox_config.isolation_level = crate::IsolationLevel::Process;
         }

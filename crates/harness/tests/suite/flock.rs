@@ -13,7 +13,9 @@ use kernel::context::{FactCategory, MemoryListFilter, MemoryScope, MemorySource}
 use kernel::skills::{ProbationState, SkillRecord, SkillScope, SkillStore, SkillTrust};
 use serde_json::{json, Value};
 
-use crate::common::{json_reply, main_config, register_as, Call, Recorder, Reply, Rig};
+use crate::common::{
+    json_reply, main_config, register_as, verifier_commands_run, Call, Recorder, Reply, Rig,
+};
 
 const FLOCK: &str = "flock:greetings";
 const SKILL: &str = "write-greeting";
@@ -1004,10 +1006,11 @@ async fn an_answer_given_as_an_object_keeps_the_reports_sources() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn command_checks_are_run_on_the_workspace_before_the_skill_is_accepted() {
-    // Commands run only inside the native process sandbox, which exists on
-    // Linux alone; elsewhere nothing can be run, so nothing is refused.
-    let linux = cfg!(target_os = "linux");
-    let isolation = if linux {
+    // The checks run in the verifier's process sandbox where this host has
+    // one that makes a private workspace copy; elsewhere nothing can be
+    // run, so nothing is refused.
+    let commands = verifier_commands_run();
+    let isolation = if cfg!(target_os = "linux") {
         kernel::IsolationLevel::Process
     } else {
         kernel::IsolationLevel::Filesystem
@@ -1046,7 +1049,7 @@ async fn command_checks_are_run_on_the_workspace_before_the_skill_is_accepted() 
     let research = setup.lead.transcripts_for("flock-research");
     assert!(research[0].contains("pyproject.toml"), "{}", research[0]);
     let checks: Vec<String> = setup.skill().done_checks().into_keys().collect();
-    if !linux {
+    if !commands {
         assert_eq!(checks, ["added", "fixed", "tests"]);
         return;
     }

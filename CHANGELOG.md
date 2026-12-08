@@ -28,6 +28,38 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 - `starlings import claude-code|codex|openclaw|cursor` brings another agent's
   skills, memory, instruction files and MCP servers over, untrusted and switched
   off until enabled (`docs/IMPORT.md`).
+- First run, setup and doctor. `starlings setup` chooses a provider (keys in
+  the environment and Ollama, LM Studio, vLLM and llama.cpp servers on this
+  machine are offered first), takes its key, lists the provider's models,
+  makes one test call and writes only the provider lines of the
+  configuration; every answer can come from flags (`--provider`, `--model`,
+  `--base-url`, `--api-key-stdin`, `--non-interactive`) or the environment.
+  A typed key is kept in the system credential store (the desktop app's), or
+  in an owner-only `credentials.json`; never in `config.toml`. `starlings
+  model` and the session's `/model [PROVIDER:]MODEL [--save]` switch the
+  model or provider and keep the conversation (replay parts of another model
+  are dropped instead of failing). `starlings doctor [--call] [--json]`
+  checks the configuration, the key (never shown), the provider and model,
+  the process sandbox, the data directory and disk, MCP servers and git, with
+  a fix for each problem. New `lmstudio` preset; `[provider] base_url` also
+  applies to the `anthropic`, `openai`, `gemini` and `local` adapters.
+- Defaults for a new user. There is no implicit `azure-openai` provider: a
+  first start in a terminal runs `setup`, and one without a terminal uses a
+  provider key from the environment or explains what to run.
+  `[sandbox] isolation` defaults to `auto`, the native process sandbox
+  wherever it passes its self-test (filesystem isolation elsewhere), and
+  `[sandbox.contained_commands] approve` defaults to on, so contained
+  commands run while every other command still asks in an interactive
+  session; `approve` no longer turns an explicit `isolation = "filesystem"`
+  into process isolation. `budgets.max_context_tokens` defaults to 0, which
+  sizes each agent's prompt budget from its model's context window (65,536
+  when the window is unknown; the Anthropic adapter reports 200,000 and
+  Anthropic listings report `max_input_tokens`), and the per-agent and
+  provider token rates and the tenant and kernel active-context limits are
+  raised to fit (`agent_tokens_per_min` 1,200,000, `tpm` 3,600,000,
+  `tenant_max_context_tokens` 2,097,152, `global_max_context_tokens`
+  8,388,608). Command tools are not offered where the process sandbox does
+  not work, nor the git tools outside a git repository.
 
 ## [0.4.0-rc.1] - 2026-12-07
 

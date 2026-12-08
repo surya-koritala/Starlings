@@ -60,13 +60,16 @@ pub async fn run(args: &[String]) -> i32 {
         Some(path) => Config::try_load_from(Path::new(path)),
         None => Config::try_load(),
     };
-    let config = match config {
+    let mut config = match config {
         Ok(config) => config,
         Err(error) => {
             eprintln!("starlings models: {error}");
             return 1;
         }
     };
+    if let Some(note) = starlings_cli::providers::complete_for_run(&mut config) {
+        eprintln!("{note}");
+    }
     match models::list_models(&config).await {
         Ok(listing) if json => match serde_json::to_string_pretty(&listing) {
             Ok(text) => {

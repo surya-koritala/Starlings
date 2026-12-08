@@ -1065,9 +1065,17 @@ impl crate::tools::SandboxView for ResourceBrokerImpl {
             return true;
         };
         match (&binding.resource_type, binding.operation.as_str()) {
-            (ResourceType::Application, "launch") => manager
-                .intercept_action(sandbox, &SandboxAction::ProcessExec(String::new()))
-                .is_ok(),
+            (ResourceType::Application, "launch") => {
+                let git = matches!(
+                    &binding.security.resource_extractor,
+                    crate::tools::ResourceExtractor::Constant(program) if program == "git"
+                );
+                manager
+                    .intercept_action(sandbox, &SandboxAction::ProcessExec(String::new()))
+                    .is_ok()
+                    && manager.commands_can_run(sandbox)
+                    && (!git || manager.holds_git_repository(sandbox))
+            }
             (ResourceType::Network, "search") => {
                 use crate::web::SearchBackend as _;
                 self.web
