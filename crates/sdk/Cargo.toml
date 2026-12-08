@@ -1,6 +1,6 @@
 [package]
 name = "starlings-sdk"
-version = "0.4.0-rc.1"
+version = "0.5.0-preview.1"
 edition = "2021"
 description = "Embeddable Rust SDK for building agents against the Starlings kernel over its syscall server."
 license.workspace = true
@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 chrono = { workspace = true }
-kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }
+kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.5.0-preview.1" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -21,7 +21,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true }
-adapters = { package = "starlings-adapters", path = "../adapters", version = "=0.4.0-rc.1" }
+adapters = { package = "starlings-adapters", path = "../adapters", version = "=0.5.0-preview.1" }
 wiremock = { workspace = true }
 async-trait = { workspace = true }
 rcgen = { workspace = true }

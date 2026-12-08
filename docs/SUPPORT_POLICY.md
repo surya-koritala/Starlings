@@ -43,6 +43,7 @@ for a listed release fails CI.
 | `v0.2.0` | `tests/fixtures/storage/v0.2.0.sql` |
 | `v0.3.0` | `tests/fixtures/storage/v0.3.0.sql` |
 | `v0.4.0-rc.1` | `tests/fixtures/storage/v0.4.0-rc.1.sql` |
+| `v0.5.0-preview.1` | `tests/fixtures/storage/v0.5.0-preview.1.sql` |
 
 There is no supported in-place downgrade; rollback is an offline restore of a
 verified pre-upgrade backup ([DURABILITY.md](DURABILITY.md)).

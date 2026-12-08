@@ -93,7 +93,7 @@ Every release carries its own `install.sh` and `install.ps1`, signed and atteste
 like the archives. To run only a verified installer:
 
 ```bash
-tag=v0.4.0-preview.1   # the release you want
+tag=v0.5.0-preview.1   # the release you want
 gh release download "$tag" --repo surya-koritala/Starlings --pattern 'install.sh*'
 cosign verify-blob --bundle install.sh.sigstore.json \
   --certificate-identity "https://github.com/surya-koritala/Starlings/.github/workflows/release.yml@refs/tags/$tag" \
@@ -122,7 +122,7 @@ and suggests the preview channel.
 starlings update --check            # is there a newer release on my channel?
 starlings update                    # install it, verified like a first install
 starlings update --channel preview  # switch channel (kept for later updates)
-starlings update --version v0.4.0   # exactly this release, also an older one
+starlings update --version v0.5.0   # exactly this release, also an older one
 ```
 
 `starlings update` runs the installer built into the installed binary against its
@@ -159,8 +159,8 @@ Every release publishes two images to the GitHub container registry, for
 | `ghcr.io/surya-koritala/starlings:<version>` | `starlings`, `starlings-server` and `starlingsctl`; agents get workspace file tools, commands are refused |
 | `ghcr.io/surya-koritala/starlings:<version>-sandbox` | plus bubblewrap and git: agents can run commands in the process sandbox (needs the container options in [SANDBOX.md](SANDBOX.md)) |
 
-`<version>` is the release without the `v` (for example `0.4.0` or
-`0.4.0-preview.1`). The moving tags `latest` (newest stable release) and
+`<version>` is the release without the `v` (for example `0.5.0` or
+`0.5.0-preview.1`). The moving tags `latest` (newest stable release) and
 `preview` (newest preview build) follow the channels; the release notes pin each
 image by digest, and [SUPPORTED_PLATFORMS.md](SUPPORTED_PLATFORMS.md#verify-a-published-release)
 shows how to verify it.
