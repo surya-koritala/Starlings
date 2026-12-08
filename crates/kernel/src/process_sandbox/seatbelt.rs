@@ -722,7 +722,8 @@ mod launcher {
     ) -> std::process::Command {
         // RLIMIT_NPROC counts every process of the user, so it is only a
         // fork-bomb backstop above what is running now; the supervisor
-        // enforces the sandbox's own count.
+        // enforces the sandbox's own count. A long-lived service gets none:
+        // the user's own process count drifts over hours.
         let backstop = (user_processes().len() as u64)
             .saturating_add(2 * u64::from(limits.max_processes))
             .saturating_add(64);
@@ -756,7 +757,9 @@ mod launcher {
                 }
                 set_limit(libc::RLIMIT_NOFILE, 1024)?;
                 set_limit(libc::RLIMIT_CORE, 0)?;
-                set_limit(libc::RLIMIT_NPROC, backstop)?;
+                if control.is_none() {
+                    set_limit(libc::RLIMIT_NPROC, backstop)?;
+                }
                 if let Some(bytes) = max_file_bytes {
                     set_limit(libc::RLIMIT_FSIZE, bytes)?;
                 }
@@ -1067,8 +1070,8 @@ mod launcher {
     }
 
     /// What starts a long-lived server (an MCP server speaking over standard
-    /// input and output) under its own profile.
-    #[derive(Debug, Clone)]
+    /// input and output) under its own profile. No `Debug`: `environment`
+    /// may hold credentials.
     pub struct ServiceSpec<'a> {
         /// Canonical path of the supervisor, as returned by [`availability`].
         pub supervisor: &'a Path,
@@ -1097,7 +1100,8 @@ mod launcher {
         control: Option<OwnedFd>,
         status: Option<File>,
         pid: Option<u32>,
-        _scratch: PrivateDirectory,
+        /// The server's temporary directory, removed once it has stopped.
+        scratch: Option<PrivateDirectory>,
     }
 
     impl Drop for Service {
@@ -1106,8 +1110,10 @@ mod launcher {
             let (Some(mut status), pid) = (self.status.take(), self.pid) else {
                 return;
             };
+            let scratch = self.scratch.take();
             // Not on the async runtime: the report can take a moment.
             std::thread::spawn(move || {
+                let _scratch = scratch;
                 let confirmed = read_report(&mut status, STOP_DEADLINE)
                     .is_some_and(|report| !report.starts_with("failed"));
                 if !confirmed {
@@ -1198,7 +1204,7 @@ mod launcher {
                 control: Some(control_write),
                 status: Some(status),
                 pid,
-                _scratch: scratch,
+                scratch: Some(scratch),
             },
         ))
     }

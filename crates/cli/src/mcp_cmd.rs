@@ -24,7 +24,8 @@ Usage:
   starlings mcp add NAME [OPTIONS] -- COMMAND [ARG...]   Add a local (stdio) server
   starlings mcp add NAME [OPTIONS] URL                   Add a remote (Streamable HTTP) server
   starlings mcp add-json NAME JSON                       Add one entry of an mcpServers block
-  starlings mcp import FILE|-                            Add every server of an mcpServers block
+  starlings mcp import FILE|- [--yes]                    Add every server of an mcpServers block
+                                                         (shows what each may reach; asks first)
   starlings mcp list                                     Servers, transport, network, sign-in, tools
   starlings mcp get NAME                                 One server's entry and state
   starlings mcp test NAME                                Start it, list its tools, time each phase
@@ -119,16 +120,18 @@ fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-/// Ask a yes/no question on the terminal; Enter means yes.
-fn confirm(question: &str) -> bool {
-    eprint!("{question} [Y/n] ");
+/// Ask a yes/no question on the terminal; Enter takes `default`.
+fn confirm(question: &str, default: bool) -> bool {
+    eprint!("{question} {} ", if default { "[Y/n]" } else { "[y/N]" });
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer).is_ok()
-        && matches!(
-            answer.trim().to_ascii_lowercase().as_str(),
-            "" | "y" | "yes"
-        )
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "" => default,
+        answer => matches!(answer, "y" | "yes"),
+    }
 }
 
 fn open_browser(url: &str) -> bool {
@@ -351,9 +354,12 @@ async fn login(context: &Context, name: &str, browser: bool) -> i32 {
             Ok(pending) => break pending,
             Err(LoginError::HostNotAllowed(host))
                 if interactive()
-                    && confirm(&format!(
-                        "The sign-in of '{name}' uses {host}, which is not on its allowed_hosts. Allow {host} for this server?"
-                    )) =>
+                    && confirm(
+                        &format!(
+                            "The sign-in of '{name}' uses {host}, which is not on its allowed_hosts. Allow {host} for this server?"
+                        ),
+                        false,
+                    ) =>
             {
                 server.allowed_hosts.push(host);
                 if let Err(error) = file.upsert(&server).and_then(|_| file.save()) {
@@ -477,7 +483,10 @@ async fn save_and_test(
         && server.oauth.is_none()
         && server.bearer_token_env.is_none()
         && interactive()
-        && confirm("The server asks for a sign-in. Sign in with OAuth now?")
+        && confirm(
+            "The server asks for a sign-in. Sign in with OAuth now?",
+            true,
+        )
         && login(context, &server.name, true).await == 0
     {
         server = file_server(context, &server.name).unwrap_or(server);
@@ -672,7 +681,46 @@ fn parse_add(args: &[String]) -> Result<AddRequest, String> {
     })
 }
 
-async fn import(context: &Context, source: &str, replace: bool, test: bool) -> i32 {
+/// One line saying what an imported entry will be allowed to do.
+fn summary(imported: &starlings_cli::mcp::Imported) -> String {
+    let server = &imported.server;
+    let mut line = format!("  {:<20} {}", server.name, describe(server));
+    if !server.allowed_hosts.is_empty() {
+        line.push_str(&format!(
+            "\n  {:<20} network: {}",
+            "",
+            server.allowed_hosts.join(", ")
+        ));
+    }
+    if !server.env.is_empty() {
+        line.push_str(&format!(
+            "\n  {:<20} environment: {}",
+            "",
+            server.env.join(", ")
+        ));
+    }
+    if let Some(variable) = &server.bearer_token_env {
+        line.push_str(&format!("\n  {:<20} bearer token from: {variable}", ""));
+    }
+    if !imported.secrets.is_empty() {
+        line.push_str(&format!(
+            "\n  {:<20} values to store: {}",
+            "",
+            imported
+                .secrets
+                .iter()
+                .map(|(key, _)| key.trim_start_matches(ENV_KEY_PREFIX))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    line
+}
+
+/// Import an `mcpServers` block. The file decides which hosts a server
+/// reaches and which variables it receives, so nothing is saved or started
+/// before the operator has seen the list and said yes (`--yes`).
+async fn import(context: &Context, source: &str, replace: bool, test: bool, yes: bool) -> i32 {
     let text = if source == "-" {
         let mut text = String::new();
         if let Err(error) = std::io::stdin().read_to_string(&mut text) {
@@ -694,21 +742,47 @@ async fn import(context: &Context, source: &str, replace: bool, test: bool) -> i
         Err(error) => return fail(error),
     };
     let mut status = 0;
+    let mut accepted = Vec::new();
     for (raw, entry) in entries {
         match import_entry(&raw, &entry) {
-            Ok(imported) => {
-                let code =
-                    save_and_test(context, imported.server, imported.secrets, replace, test).await;
-                for note in &imported.notes {
-                    println!("  note: {note}");
-                }
-                status = status.max(code);
-            }
+            Ok(imported) => accepted.push(imported),
             Err(error) => {
                 eprintln!("starlings mcp: skipped {raw}: {error}");
                 status = 1;
             }
         }
+    }
+    if accepted.is_empty() {
+        return status.max(1);
+    }
+    println!("From {source}:");
+    for imported in &accepted {
+        println!("{}", summary(imported));
+    }
+    let question = format!(
+        "Add {} server(s){}?",
+        accepted.len(),
+        if test {
+            " and start each once to check it"
+        } else {
+            ""
+        }
+    );
+    if !yes {
+        if !interactive() {
+            return fail("nothing was imported: check the list above, then run again with --yes");
+        }
+        if !confirm(&question, false) {
+            println!("Nothing was imported.");
+            return status;
+        }
+    }
+    for imported in accepted {
+        let code = save_and_test(context, imported.server, imported.secrets, replace, test).await;
+        for note in &imported.notes {
+            println!("  note: {note}");
+        }
+        status = status.max(code);
     }
     status
 }
@@ -819,8 +893,9 @@ pub async fn run(argv: &[String]) -> i32 {
             let mut rest = rest.to_vec();
             let replace = take_flag(&mut rest, "--replace");
             let test = !take_flag(&mut rest, "--no-test");
+            let yes = take_flag(&mut rest, "--yes");
             match rest.as_slice() {
-                [source] => import(&context, source, replace, test).await,
+                [source] => import(&context, source, replace, test, yes).await,
                 _ => usage_error("import takes one FILE, or - for standard input".into()),
             }
         }

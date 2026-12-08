@@ -38,7 +38,7 @@ and how long each step took. A server that does not start is saved with
 | `mcp add NAME [OPTIONS] -- COMMAND [ARG...]` | Add a stdio server |
 | `mcp add NAME [OPTIONS] URL` | Add a Streamable HTTP server; its host goes on its allow-list |
 | `mcp add-json NAME JSON` | Add one entry of an `mcpServers` block |
-| `mcp import FILE\|-` | Add every entry of an `mcpServers` (or `servers`) block |
+| `mcp import FILE\|- [--yes]` | Add every entry of an `mcpServers` (or `servers`) block, after showing what each may reach and asking |
 | `mcp list`, `mcp get NAME` | Entries, network, sign-in state, cached tool count |
 | `mcp test NAME` | Start the server, list its tools, time start, `tools/list` and `ping` |
 | `mcp remove NAME` | Remove the entry and its stored credentials (its directory is kept) |
@@ -127,8 +127,14 @@ the JSON block many MCP clients share: `{"mcpServers": {NAME: {...}}}`, or
 | `cwd`, other headers | not carried over; a note says so |
 
 Names are made valid (`"Local Files"` becomes `local-files`). An existing
-entry of the same name is kept unless `--replace` is given. Each imported
-server is started once, as with `add`, unless `--no-test` is given.
+entry of the same name is kept unless `--replace` is given. The file
+decides which hosts a server reaches and which variables it receives, so
+`import` first lists, per server, its command or URL, network hosts,
+environment names, bearer variable and the values it would store, and saves
+nothing until the operator answers yes (or passes `--yes`). A reference to
+another variable (`"KEY": "${OTHER}"`) is never resolved by the import.
+Each imported server is then started once, as with `add`, unless
+`--no-test` is given.
 
 ## Credentials
 
@@ -207,6 +213,10 @@ NAME`.
   The state directory is `<data_dir>/mcp/<server>` (mode 0700, kept across
   restarts). The server does not see agent workspaces, the Starlings
   database, the credential store or the user's home.
+- `readonly_paths` (and `[sandbox] readonly_paths`) must be existing
+  absolute paths that neither contain nor lie inside the Starlings data
+  directory or `<data_dir>/mcp`, so no server can read the database, the
+  credential files or another server's directory.
 - Its environment is the sandbox's (`PATH`, `HOME`, `TMPDIR`, `LANG`) plus
   the variables named in `env`. `PATH`, `HOME`, `TMPDIR`, proxy variables,
   `LD_*` and `DYLD_*` cannot be passed.
@@ -295,7 +305,9 @@ claims) they are read-only. The operator has the same through
   breaks, the call in flight fails with a message saying it may not have
   completed; it is not retried. The next call restarts the server, at most
   `max_restarts` times per kernel lifetime; after that its tools report the
-  limit until the kernel restarts.
+  limit until the kernel restarts. A start that fails before the server
+  ever ran (a missing sign-in, an unreachable host) is not a restart: the
+  next call tries again.
 - `notifications/tools/list_changed` marks the list stale; the next call
   to that server re-reads `tools/list` and replaces the server's tools.
 - `AgentKernelImpl::shutdown` stops every server and removes its tools.

@@ -101,7 +101,24 @@ fn servers_are_added_imported_listed_disabled_and_removed() {
             "legacy": {"type": "sse", "url": "https://old.example.com/sse"}}}"#,
     )
     .unwrap();
-    let imported = scratch.run(&["import", &import.to_string_lossy(), "--no-test"]);
+    // Nothing is imported until the operator has seen the list and agreed.
+    let unconfirmed = scratch.run(&["import", &import.to_string_lossy(), "--no-test"]);
+    assert_eq!(unconfirmed.status.code(), Some(1), "{}", text(&unconfirmed));
+    assert!(
+        text(&unconfirmed).contains("--yes"),
+        "{}",
+        text(&unconfirmed)
+    );
+    assert!(
+        text(&unconfirmed).contains("environment: FILES_KEY"),
+        "{}",
+        text(&unconfirmed)
+    );
+    assert_eq!(
+        scratch.json(&["list", "--json"]).as_array().unwrap().len(),
+        1
+    );
+    let imported = scratch.run(&["import", &import.to_string_lossy(), "--no-test", "--yes"]);
     assert_eq!(imported.status.code(), Some(1), "{}", text(&imported));
     assert!(text(&imported).contains("Added MCP server 'local-files'"));
     assert!(text(&imported).contains("HTTP+SSE"));

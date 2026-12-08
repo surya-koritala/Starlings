@@ -599,7 +599,12 @@ struct SlotState {
     channel: Option<Arc<dyn Channel>>,
     /// Restarts after the first start.
     restarts: u32,
+    /// A start was attempted.
     started_once: bool,
+    /// A connection was open once: starting again is a restart, counted
+    /// against `max_restarts`. Failed starts (a missing sign-in, a network
+    /// error) are not.
+    ran: bool,
     /// Registered binding name → the server's own tool name.
     published: HashMap<String, String>,
     /// What `initialize` and `tools/list` said last (or the cache).
@@ -984,6 +989,7 @@ impl McpManager {
             Ok((channel, info)) => {
                 state.start_ms = Some(began.elapsed().as_millis() as u64);
                 state.channel = Some(channel.clone());
+                state.ran = true;
                 let changed = state.info.as_ref() != Some(&info);
                 state.info = Some(info);
                 state.last_error = None;
@@ -1118,7 +1124,7 @@ impl McpManager {
                 if let Some(dead) = state.channel.take() {
                     dead.close().await;
                 }
-                if state.started_once {
+                if state.ran {
                     if state.restarts >= self.max_restarts() {
                         return Err(format!(
                             "MCP server '{}' stopped and its restart limit ({}) is reached",
@@ -1664,6 +1670,8 @@ mod tests {
     struct FakeOpener {
         opened: AtomicUsize,
         crash_after: usize,
+        /// Opens that fail before one succeeds.
+        failures: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1674,6 +1682,15 @@ mod tests {
             _secrets: Arc<dyn McpSecretStore>,
         ) -> Result<Arc<dyn Channel>, String> {
             self.opened.fetch_add(1, Ordering::SeqCst);
+            if self
+                .failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err("MCP server 'fake' needs a sign-in".into());
+            }
             let crash_after = self.crash_after;
             let (client, server) = tokio::io::duplex(64 * 1024);
             let (read, mut write) = tokio::io::split(server);
@@ -1738,6 +1755,7 @@ mod tests {
         let opener = Arc::new(FakeOpener {
             opened: AtomicUsize::new(0),
             crash_after,
+            failures: AtomicUsize::new(0),
         });
         manager.set_opener(opener.clone());
         manager
@@ -1921,6 +1939,27 @@ mod tests {
             .any(|(name, _)| name == "mcp__fake__echo"));
         let unknown = manager.test("nope").await;
         assert!(!unknown.ok && unknown.error.unwrap().contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn failed_starts_do_not_use_up_the_restart_budget() {
+        let (manager, opener) = manager(usize::MAX, 1);
+        opener.failures.store(3, Ordering::SeqCst);
+        let status = manager.connect_all().await;
+        assert!(status[0].last_error.as_deref().unwrap().contains("sign-in"));
+        for _ in 0..2 {
+            let error = manager
+                .call("call", "mcp:fake/echo", json!({}))
+                .await
+                .unwrap_err();
+            assert!(error.contains("could not start"), "{error}");
+        }
+        manager
+            .call("call", "mcp:fake/echo", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(manager.status().await[0].restarts, 0);
+        assert_eq!(opener.opened.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]

@@ -140,6 +140,52 @@ fn check_command(command: &str, search: &str) -> Result<(), String> {
     }
 }
 
+/// The read-only paths of a stdio server (the sandbox's and its own):
+/// existing absolute paths that neither contain nor lie inside Starlings'
+/// own data (the database, the credential store, other servers'
+/// directories).
+fn readonly_paths(
+    server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
+    state_dir: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let protected: Vec<std::path::PathBuf> = settings
+        .protected_host_paths
+        .iter()
+        .cloned()
+        .chain(state_dir.parent().map(std::path::Path::to_path_buf))
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+    let paths: Vec<std::path::PathBuf> = settings
+        .readonly_paths
+        .iter()
+        .chain(&server.readonly_paths)
+        .cloned()
+        .collect();
+    for path in &paths {
+        let canonical = std::fs::canonicalize(path)
+            .ok()
+            .filter(|_| path.is_absolute())
+            .ok_or_else(|| {
+                format!(
+                    "MCP read-only path {} must be an existing absolute path",
+                    path.display()
+                )
+            })?;
+        if let Some(clash) = protected
+            .iter()
+            .find(|protected| canonical.starts_with(protected) || protected.starts_with(&canonical))
+        {
+            return Err(format!(
+                "MCP read-only path {} would expose Starlings' own data ({}); list narrower paths",
+                path.display(),
+                clash.display()
+            ));
+        }
+    }
+    Ok(paths)
+}
+
 /// Start a stdio server in its own bubblewrap sandbox.
 #[cfg(target_os = "linux")]
 pub(super) async fn launch_stdio(
@@ -160,19 +206,10 @@ pub(super) async fn launch_stdio(
         command,
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     )?;
-    let mut readonly_paths: Vec<PathBuf> = settings.readonly_paths.clone();
-    readonly_paths.extend(server.readonly_paths.iter().cloned());
+    let mut readonly_paths = readonly_paths(server, settings, state_dir)?;
     if Path::new(command).is_absolute() {
         // Only the executable itself becomes visible, read-only.
         readonly_paths.push(PathBuf::from(command));
-    }
-    for path in &readonly_paths {
-        if !path.is_absolute() || !path.exists() {
-            return Err(format!(
-                "MCP read-only path {} must be an existing absolute path",
-                path.display()
-            ));
-        }
     }
     let environment = environment(server, secrets);
     let policy = egress_policy(server, settings);
@@ -245,18 +282,9 @@ pub(super) async fn launch_stdio(
         .as_deref()
         .ok_or("a stdio MCP server needs a command")?;
     check_command(command, seatbelt::SANDBOX_PATH)?;
-    let mut readonly_paths: Vec<PathBuf> = settings.readonly_paths.clone();
-    readonly_paths.extend(server.readonly_paths.iter().cloned());
+    let mut readonly_paths = readonly_paths(server, settings, state_dir)?;
     if Path::new(command).is_absolute() {
         readonly_paths.push(PathBuf::from(command));
-    }
-    for path in &readonly_paths {
-        if !path.is_absolute() || !path.exists() {
-            return Err(format!(
-                "MCP read-only path {} must be an existing absolute path",
-                path.display()
-            ));
-        }
     }
     let policy = egress_policy(server, settings);
     let proxy = if policy.is_empty() {
@@ -300,7 +328,6 @@ pub(super) async fn launch_stdio(
     secrets: &dyn McpSecretStore,
 ) -> Result<StreamChannel, String> {
     use crate::process_sandbox as native;
-    use std::path::PathBuf;
 
     if !egress_policy(server, settings).is_empty() {
         return Err(format!(
@@ -313,16 +340,7 @@ pub(super) async fn launch_stdio(
         .command
         .as_deref()
         .ok_or("a stdio MCP server needs a command")?;
-    let mut readonly_paths: Vec<PathBuf> = settings.readonly_paths.clone();
-    readonly_paths.extend(server.readonly_paths.iter().cloned());
-    for path in &readonly_paths {
-        if !path.is_absolute() || !path.exists() {
-            return Err(format!(
-                "MCP read-only path {} must be an existing absolute path",
-                path.display()
-            ));
-        }
-    }
+    let readonly_paths = readonly_paths(server, settings, state_dir)?;
     let memory = server.memory_mb.unwrap_or(super::DEFAULT_MEMORY_MB) * 1024 * 1024;
     let (service, stdin, stdout, stderr) = native::spawn_service(native::ServiceSpec {
         workspace: state_dir,
@@ -435,6 +453,53 @@ pub(super) async fn connect_http(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_paths_cannot_expose_starlings_data_or_other_servers() {
+        let data = std::env::temp_dir().join(format!("starlings-ro-{}", uuid::Uuid::new_v4()));
+        let state_dir = data.join("mcp").join("files");
+        let tools = data.join("tools");
+        for directory in [&state_dir, &tools, &data.join("mcp").join("other")] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let settings = ProcessSandboxSettings::default().resolved(&data);
+        let with = |path: &std::path::Path| McpServerConfig {
+            name: "files".into(),
+            command: Some("/bin/true".into()),
+            readonly_paths: vec![path.to_path_buf()],
+            ..Default::default()
+        };
+        assert!(readonly_paths(
+            &with(&tools),
+            &ProcessSandboxSettings::default(),
+            &state_dir
+        )
+        .is_ok());
+        for exposing in [
+            data.clone(),
+            data.join("mcp"),
+            data.join("mcp").join("other"),
+            data.parent().unwrap().to_path_buf(),
+        ] {
+            let error = readonly_paths(&with(&exposing), &settings, &state_dir).unwrap_err();
+            assert!(error.contains("Starlings' own data"), "{error}");
+        }
+        // Without the kernel's protected paths, the state root still is.
+        let error = readonly_paths(
+            &with(&data.join("mcp")),
+            &ProcessSandboxSettings::default(),
+            &state_dir,
+        )
+        .unwrap_err();
+        assert!(error.contains("own data"), "{error}");
+        assert!(readonly_paths(
+            &with(std::path::Path::new("relative")),
+            &settings,
+            &state_dir
+        )
+        .is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn the_environment_allow_list_cannot_replace_sandbox_variables() {

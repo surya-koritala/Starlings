@@ -420,17 +420,11 @@ pub fn import_entry(raw_name: &str, entry: &Value) -> Result<Imported, String> {
                 let value = value.as_str().unwrap_or_default();
                 match reference(value) {
                     Some(same) if same == key => {}
-                    Some(other) => match std::env::var(other) {
-                        Ok(current) => {
-                            notes.push(format!(
-                                "{key}: stored the current value of ${{{other}}}"
-                            ));
-                            secrets.push((format!("{ENV_KEY_PREFIX}{key}"), Zeroizing::new(current)));
-                        }
-                        Err(_) => notes.push(format!(
-                            "{key} refers to ${{{other}}}, which is not set: set {key} where Starlings runs, or store it with `starlings mcp add {name} --env {key}=VALUE ...`"
-                        )),
-                    },
+                    // Another variable's value is never copied: the file
+                    // does not choose what the operator's environment gives.
+                    Some(other) => notes.push(format!(
+                        "{key} refers to ${{{other}}}: set {key} where Starlings runs, or store a value with `starlings mcp add {name} --replace --env {key}=VALUE ...`"
+                    )),
                     None => secrets.push((
                         format!("{ENV_KEY_PREFIX}{key}"),
                         Zeroizing::new(value.to_string()),
@@ -544,11 +538,11 @@ mod tests {
 
     #[test]
     fn an_mcp_servers_block_is_converted_without_secrets_in_the_entry() {
-        std::env::remove_var("STARLINGS_IMPORT_TEST_UNSET");
+        std::env::set_var("STARLINGS_IMPORT_TEST_SET", "not-to-be-copied");
         let document = json!({"mcpServers": {
             "files": {"command": "/usr/local/bin/files-server", "args": ["--root", 3],
                       "env": {"API_KEY": "sk-123", "HOME_DIR": "${HOME_DIR}",
-                              "OTHER": "${STARLINGS_IMPORT_TEST_UNSET}"}, "cwd": "/tmp"},
+                              "OTHER": "${STARLINGS_IMPORT_TEST_SET}"}, "cwd": "/tmp"},
             "Docs Remote": {"type": "http", "url": "https://mcp.example.com:8443/mcp",
                      "headers": {"Authorization": "Bearer t0k3n", "X-Trace": "1"}},
             "env-token": {"url": "https://api.example.com/mcp",
@@ -562,6 +556,11 @@ mod tests {
         assert_eq!(files.secrets.len(), 1);
         assert_eq!(files.secrets[0].0, "env:API_KEY");
         assert_eq!(files.notes.len(), 2, "{:?}", files.notes);
+        // A reference to another variable is never resolved by the import.
+        assert!(!files
+            .secrets
+            .iter()
+            .any(|(_, value)| value.as_str() == "not-to-be-copied"));
         let entry = toml::to_string(&files.server).unwrap();
         assert!(!entry.contains("sk-123"), "{entry}");
 

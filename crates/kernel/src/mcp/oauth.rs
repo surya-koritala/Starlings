@@ -855,8 +855,12 @@ impl OAuthBearer {
                 return Err(login_again(format!("the token refresh failed ({error})")));
             }
         };
-        refreshed.save(self.store.as_ref(), &self.server)?;
+        // The old refresh token may be spent: keep the new tokens in memory
+        // even when they cannot be stored.
         *tokens = refreshed;
+        if let Err(error) = tokens.save(self.store.as_ref(), &self.server) {
+            tracing::warn!(server = %self.server, "the refreshed MCP sign-in could not be stored: {error}");
+        }
         Ok(())
     }
 }

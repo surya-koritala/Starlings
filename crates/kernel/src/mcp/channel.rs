@@ -24,6 +24,8 @@ const MAX_LIST_PAGES: usize = 32;
 const MAX_TOOLS_PER_SERVER: usize = 512;
 /// Most resources or prompts one listing returns.
 const MAX_LISTED: usize = 512;
+/// How long an HTTP server may take to accept a notification.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Lines of a server's standard error (and stray standard output) kept to
 /// explain a failure.
 const DIAGNOSTIC_LINES: usize = 12;
@@ -665,10 +667,25 @@ impl Channel for HttpChannel {
         result
     }
 
+    /// A notification is answered with `202 Accepted`; the body, if any,
+    /// is not read, so a server that keeps a stream open cannot hold the
+    /// caller.
     async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
-        self.exchange(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+        if !self.alive() {
+            return Err(McpError::Transport("the HTTP session has ended".into()));
+        }
+        let body = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        let response = tokio::time::timeout(NOTIFY_TIMEOUT, self.send(&body))
             .await
-            .map(|_| ())
+            .map_err(|_| McpError::Timeout)??;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(McpError::Protocol(format!(
+                "HTTP status {} for {method}",
+                response.status()
+            )))
+        }
     }
 
     fn alive(&self) -> bool {
