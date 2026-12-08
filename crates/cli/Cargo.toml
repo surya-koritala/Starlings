@@ -53,6 +53,11 @@ tracing-subscriber = { workspace = true }
 rustls = { workspace = true }
 ring = { workspace = true }
 uuid = { workspace = true }
+# Provider keys entered in `starlings setup`: macOS Keychain, Windows
+# Credential Manager, Linux Secret Service (the store the desktop app uses).
+keyring = { version = "=4.1.5" }
+# Edits the provider lines of an existing configuration, keeping the rest.
+toml_edit = "0.25"
 
 [dev-dependencies]
 tokio-util = { workspace = true }

@@ -25,7 +25,10 @@ it. This page lists the built-in set.
   from MCP servers, packages and `tools.toml` are always offered.
 - A tool that cannot succeed in the agent's configuration is not offered
   (`tools::SandboxView`): command tools (`run_command`, the git tools,
-  `search_files`) where the sandbox runs no command, network tools where it
+  `search_files`) where the sandbox runs no command or this host's process
+  sandbox does not pass its self-test, the git tools where the workspace is
+  not a git repository (it has no `.git` entry, and a command sees only its
+  workspace), network tools where it
   reaches no host, and `web_search` where no search provider is configured or
   the sandbox cannot reach it. In a turn, tools are also left out when
   nobody could make them succeed: a tool that needs an approval when no

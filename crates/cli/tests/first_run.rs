@@ -18,9 +18,21 @@ fn unconfigured_start_prints_guidance_and_creates_nothing() {
     ] {
         command.env(key, &home);
     }
-    // The default provider would become usable with a key from a developer shell.
-    command.env_remove("AZURE_OPENAI_API_KEY");
-    command.env_remove("STARLINGS_CONFIG");
+    // With no configuration a provider key in the environment would be used.
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "HUGGINGFACE_API_KEY",
+        "HF_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "STARLINGS_CONFIG",
+    ] {
+        command.env_remove(key);
+    }
     let output = command.output().expect("run starlings");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let entries: Vec<_> = std::fs::read_dir(&home)
@@ -36,6 +48,7 @@ fn unconfigured_start_prints_guidance_and_creates_nothing() {
         "{stderr}"
     );
     assert!(stderr.contains("docs/QUICKSTART.md"), "{stderr}");
+    assert!(stderr.contains("starlings setup"), "{stderr}");
     assert!(stderr.contains("config.toml"), "{stderr}");
     assert!(output.stdout.is_empty());
     assert!(entries.is_empty(), "first run left files: {entries:?}");

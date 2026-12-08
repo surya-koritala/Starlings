@@ -19,8 +19,8 @@ use crate::rewind::{
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "commands and keys"),
     (
-        "/model [NAME]",
-        "show the model, or switch this conversation to NAME",
+        "/model [PROVIDER:]MODEL [--save]",
+        "show the models, or switch this conversation (--save keeps it)",
     ),
     ("/retry", "take back the last exchange and ask it again"),
     ("/undo [--force]", "undo the last file change"),
@@ -301,16 +301,19 @@ impl Chat {
         )
     }
 
-    /// The model the provider reported for the latest turn, when there is one.
+    /// The model to show: the configured one, else the one the provider
+    /// reported for the latest turn.
     pub fn refresh_model(&mut self) {
-        if let Some(record) = self.kernel.context_manager.latest_usage(self.thread) {
-            if !record.model.is_empty() && record.provider == self.provider {
+        let configured = configured_model(&self.config);
+        if !configured.is_empty() {
+            self.model = configured;
+        } else if let Some(record) = self.kernel.context_manager.latest_usage(self.thread) {
+            if !record.model.is_empty() {
                 self.model = record.model;
             }
         }
     }
 
-    /// Prompt tokens of the latest request against the context size.
     /// The provider-reported prompt of the latest request and the model's
     /// window (0 when unknown). The compaction budget is not used here: it
     /// counts a conservative estimate, not the provider's tokens.
@@ -344,7 +347,7 @@ impl Chat {
             "/id" => Outcome::text(self.thread.to_string()),
             "/status" => self.status(),
             "/cost" | "/usage" => self.cost(),
-            "/model" => self.model(argument).await,
+            "/model" => self.model(line).await,
             "/retry" => self.retry().await,
             "/undo" | "/rewind" | "/checkpoints" => self.rewind(line).await,
             "/compress" | "/compact" => {
@@ -521,77 +524,25 @@ impl Chat {
         Outcome::lines(lines)
     }
 
-    async fn model(&mut self, name: &str) -> Outcome {
-        if name.is_empty() {
-            self.refresh_model();
-            let mut lines = vec![format!(
-                "  current: {} (provider {})",
-                self.model, self.provider
-            )];
-            match crate::models::list_models(&self.config).await {
-                Ok(listing) if !listing.models.is_empty() => {
-                    lines.push("  available:".into());
-                    lines.extend(listing.models.iter().map(|model| {
-                        format!(
-                            "    {}{}",
-                            model.id,
-                            model
-                                .context_window
-                                .map(|window| format!("  ({window} tokens)"))
-                                .unwrap_or_default()
-                        )
-                    }));
-                }
-                Ok(_) => {}
-                Err(error) => lines.push(format!("  models unavailable: {error}")),
-            }
-            lines.push("  /model NAME switches this conversation".into());
-            return Outcome::lines(lines);
-        }
-        let registered = AgentConnector::list_providers(&*self.kernel.connector)
-            .iter()
-            .any(|provider| provider.id == name);
-        let provider = if registered {
-            name.to_string()
-        } else if name == configured_model(&self.config) {
-            self.config.llm_provider.clone()
-        } else {
-            if let Ok(listing) = crate::models::list_models(&self.config).await {
-                if listing.discovery_error.is_none()
-                    && listing.models.len() > 1
-                    && !listing.models.iter().any(|model| model.id == name)
-                {
-                    return Outcome::text(format!(
-                        "{name} is not a model of {}; /model lists them.",
-                        self.config.llm_provider
-                    ));
-                }
-            }
-            let id = format!("{}@{name}", self.config.llm_provider);
-            match crate::providers::register_role_provider(
-                &self.kernel,
-                &self.config,
-                &id,
-                None,
-                Some(name),
-                None,
-            ) {
-                Ok(id) => id,
-                Err(error) => return Outcome::text(error),
-            }
+    /// `/model`: the session's model switch (`model_switch`), shared with
+    /// `starlings model`'s `--save`.
+    async fn model(&mut self, line: &str) -> Outcome {
+        let command = match crate::model_switch::parse(line) {
+            Some(Ok(command)) => command,
+            Some(Err(usage)) => return Outcome::text(usage),
+            None => return Outcome::text(crate::model_switch::USAGE),
         };
-        match self
-            .kernel
-            .switch_agent_provider(self.thread, &provider)
-            .await
-        {
-            Ok(()) => {
-                self.provider = provider;
-                self.model = name.to_string();
-                Outcome::text(format!("Model: {name}. The conversation continues on it."))
-            }
-            Err(error) => Outcome::text(format!("Could not switch: {error}")),
-        }
+        let text = crate::model_switch::run(
+            &self.kernel,
+            self.thread,
+            &mut self.config,
+            command,
+            &kernel::config::config_file_path(),
+        )
+        .await;
+        self.provider = self.config.llm_provider.clone();
+        self.model = configured_model(&self.config);
+        Outcome::text(text)
     }
 
     async fn retry(&mut self) -> Outcome {
@@ -833,6 +784,18 @@ mod tests {
                 body.contains(&format!("\"{name}\"")),
                 "{name} is not handled"
             );
+        }
+    }
+
+    #[test]
+    fn removed_commands_stay_unknown() {
+        // `/plan` and `/learn` once printed success without doing anything.
+        let source = include_str!("commands.rs");
+        let start = source.find("Some(match name {").unwrap();
+        let body = &source[start..start + source[start..].find("fn status(").unwrap()];
+        for removed in ["/plan", "/learn", "/unlearn"] {
+            assert!(!body.contains(&format!("\"{removed}\"")), "{removed}");
+            assert!(!COMMANDS.iter().any(|(usage, _)| usage.starts_with(removed)));
         }
     }
 

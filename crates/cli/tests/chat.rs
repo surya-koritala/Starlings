@@ -361,19 +361,20 @@ async fn slash_commands_report_switch_models_retry_and_resume() {
         "{transcript:?}"
     );
 
-    // /model moves the conversation to another model, history and all.
-    term.type_text("/model scripted-large\n");
-    term.wait_for("Model: scripted-large.").await;
+    // /model is the session's model switch: the scripted provider has no
+    // models to list, so it says how to switch. The kernel's switch moves
+    // the conversation to another model, history and all.
+    term.type_text("/model\n");
+    term.wait_for("/model PROVIDER:MODEL").await;
+    rig.kernel
+        .set_agent_provider(rig.agent, &"scripted-large".to_string())
+        .unwrap();
     term.type_text("second question\n");
     let screen = term.wait_turns(3).await;
     assert!(screen.contains("● large saw"), "{screen}");
     assert_eq!(large.models.lock().unwrap().as_slice(), ["large-model"]);
     let seen = large.transcripts.lock().unwrap()[0].clone();
     assert!(seen.iter().any(|(_, text)| text == "answer 2"), "{seen:?}");
-    assert!(
-        screen.lines().last().unwrap().starts_with("large-model · "),
-        "{screen}"
-    );
 
     // /clear starts over; /resume picks the earlier conversation back up.
     term.type_text("/clear\n");

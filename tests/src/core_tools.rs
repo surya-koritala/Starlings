@@ -13,6 +13,24 @@ use kernel::tools::ToolAuthorizationError;
 use kernel::{AgentConfig, AgentKernelImpl, IsolationLevel, Priority, SandboxConfig};
 use serde_json::{json, Value};
 
+/// Pin the sandbox settings tests of approval and sandbox mechanics were
+/// written for: default agents get filesystem isolation and every command
+/// needs its own approval. The shipped defaults (`isolation = "auto"`,
+/// contained commands approved) are covered by their own tests.
+pub(crate) fn pin_filesystem_sandbox(kernel: &AgentKernelImpl) {
+    use kernel::process_sandbox::{ContainedCommands, DefaultIsolation, ProcessSandboxSettings};
+    kernel
+        .sandbox_manager
+        .configure_process_sandbox(ProcessSandboxSettings {
+            isolation: DefaultIsolation::Filesystem,
+            contained_commands: ContainedCommands {
+                approve: false,
+                workspaces: Vec::new(),
+            },
+            ..kernel.sandbox_manager.process_settings()
+        });
+}
+
 pub(crate) fn temp_workspace(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "starlings-core-tools-{label}-{}",
@@ -1197,8 +1215,9 @@ mod ask_user {
 }
 
 /// A tool that cannot succeed in the agent's configuration is not offered to
-/// its model: commands where the sandbox runs none, fetches where it reaches
-/// no host, and a search that is not configured.
+/// its model: commands where the sandbox runs none (or its backend does not
+/// work on this host), git outside a git repository, fetches where it
+/// reaches no host, and a search that is not configured.
 #[tokio::test]
 async fn tools_that_cannot_succeed_are_not_offered() {
     let kernel = AgentKernelImpl::new().unwrap();
@@ -1216,12 +1235,8 @@ async fn tools_that_cannot_succeed_are_not_offered() {
         .await
         .unwrap()
         .id;
-    let mut config = agent_config(
-        "open",
-        "standard",
-        &temp_workspace("open"),
-        IsolationLevel::Process,
-    );
+    let open_workspace = temp_workspace("open");
+    let mut config = agent_config("open", "standard", &open_workspace, IsolationLevel::Process);
     config
         .sandbox_config
         .as_mut()
@@ -1250,11 +1265,38 @@ async fn tools_that_cannot_succeed_are_not_offered() {
             ..Default::default()
         },
     );
+    let commands =
+        kernel::process_sandbox::backend_available(&kernel.sandbox_manager.process_settings());
     let names = offered(open).await;
-    for tool in ["run_command", "git_status", "git_diff", "web_fetch"] {
-        assert!(names.contains(&tool.to_string()), "{tool} not in {names:?}");
+    assert!(names.contains(&"web_fetch".to_string()), "{names:?}");
+    assert_eq!(names.contains(&"run_command".to_string()), commands);
+    // Not a git repository: git cannot work there.
+    for tool in ["git_status", "git_diff"] {
+        assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
+    }
+    std::fs::create_dir(open_workspace.join(".git")).unwrap();
+    let names = offered(open).await;
+    for tool in ["git_status", "git_diff"] {
+        assert_eq!(names.contains(&tool.to_string()), commands, "{tool}");
     }
     assert!(!names.contains(&"web_search".to_string()), "not configured");
+    // A process sandbox whose backend cannot be found runs no command.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let settings = kernel.sandbox_manager.process_settings();
+        kernel.sandbox_manager.configure_process_sandbox(
+            kernel::process_sandbox::ProcessSandboxSettings {
+                bwrap_path: Some("/nonexistent/bwrap".into()),
+                supervisor_path: Some("/nonexistent/starlings-sandbox-supervisor".into()),
+                ..settings.clone()
+            },
+        );
+        let names = offered(open).await;
+        for tool in ["run_command", "git_status"] {
+            assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
+        }
+        kernel.sandbox_manager.configure_process_sandbox(settings);
+    }
 
     kernel
         .resource_broker

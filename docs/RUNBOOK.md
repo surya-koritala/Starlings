@@ -102,7 +102,7 @@ docker run --rm starlings:latest stress-test
 
 ## Tier 2 — Full interactive CLI against Ollama (keyless LLM)
 
-The `starlings` CLI's default provider is `azure-openai`, which needs a cloud key.
+The `starlings` CLI has no default provider (`starlings setup` chooses one).
 The **keyless** route is the `local` (Ollama) provider. The container's
 entrypoint wires this up for you from environment variables (set in
 `docker-compose.yml`): it writes a `config.toml` with `llm_provider = "local"`
@@ -223,7 +223,7 @@ Cloud-provider keys are read directly from the process environment by the CLI
 
 | Provider (`STARLINGS_LLM_PROVIDER`) | Required env vars |
 |-----------------------------------|-------------------|
-| `azure-openai` (app default) | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` |
+| `azure-openai` | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` |
 | `openai` | `OPENAI_API_KEY` |
 | `anthropic` | `ANTHROPIC_API_KEY` |
 | `local` (keyless, default here) | none — uses `OLLAMA_BASE_URL` + `STARLINGS_MODEL` |

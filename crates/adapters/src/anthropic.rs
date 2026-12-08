@@ -270,6 +270,11 @@ impl LlmProviderAdapter for AnthropicAdapter {
             prompt_caching: true,
             reasoning_effort: ReasoningEffortParameter::Native,
             model_discovery: true,
+            // Every Claude model's window is at least 200,000 tokens (most
+            // current ones take 1,000,000); an operator can raise it with
+            // `[provider.capabilities] context_window`. The kernel sizes each
+            // agent's prompt budget from it.
+            context_window: Some(200_000),
             ..Default::default()
         }
     }

@@ -1214,6 +1214,8 @@ fn rule_world() -> &'static RuleWorld {
             sandbox_config: None,
         };
         let kernel = kernel::AgentKernelImpl::new().unwrap();
+        // Every command needs an approval here, so a rule is the only way in.
+        crate::core_tools::pin_filesystem_sandbox(&kernel);
         let (owner, other) = runtime.block_on(async {
             let owner = kernel.create_agent_full(config("owner")).await.unwrap().id;
             let other = kernel.create_agent_full(config("other")).await.unwrap().id;

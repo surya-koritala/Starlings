@@ -262,14 +262,52 @@ proptest! {
     }
 }
 
-/// Property 11 extension: selecting process isolation is an explicit operator
-/// choice; the default stays filesystem-only with no network.
+/// Property 11 extension: default agents get the native process sandbox
+/// exactly where this host's backend passes its self-test, and never the
+/// network; `filesystem` and `process` are explicit operator choices.
 #[test]
-fn process_isolation_is_opt_in_for_default_agents() {
+fn default_agents_get_the_process_sandbox_only_where_it_works() {
     let mgr = SandboxManagerImpl::new();
+    let settings = mgr.process_settings();
+    assert_eq!(
+        settings.isolation,
+        kernel::process_sandbox::DefaultIsolation::Auto
+    );
     let default = mgr.default_agent_config();
-    assert_eq!(default.isolation_level, IsolationLevel::Filesystem);
+    assert_eq!(
+        default.isolation_level,
+        if kernel::process_sandbox::backend_available(&settings) {
+            IsolationLevel::Process
+        } else {
+            IsolationLevel::Filesystem
+        }
+    );
     assert_eq!(default.allowed_network_hosts, Some(Vec::new()));
+
+    // A backend that cannot be found: no process isolation by default.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        mgr.configure_process_sandbox(ProcessSandboxSettings {
+            bwrap_path: Some("/nonexistent/bwrap".into()),
+            supervisor_path: Some("/nonexistent/starlings-sandbox-supervisor".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            mgr.default_agent_config().isolation_level,
+            IsolationLevel::Filesystem
+        );
+    }
+    // `filesystem` is kept even with contained commands approved (the
+    // default).
+    mgr.configure_process_sandbox(ProcessSandboxSettings {
+        isolation: kernel::process_sandbox::DefaultIsolation::Filesystem,
+        ..Default::default()
+    });
+    assert!(mgr.process_settings().contained_commands.approve);
+    assert_eq!(
+        mgr.default_agent_config().isolation_level,
+        IsolationLevel::Filesystem
+    );
 
     mgr.configure_process_sandbox(ProcessSandboxSettings {
         isolation: kernel::process_sandbox::DefaultIsolation::Process,

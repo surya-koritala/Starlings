@@ -3,7 +3,7 @@ use starlings_sdk::{SessionRuleOffer, SessionRuleRequest, TimeoutPolicy};
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands"),
-    ("/model [NAME]", "show or switch the model"),
+    ("/model [PROVIDER:]MODEL", "show or switch the model"),
     ("/memory", "what the agent remembers"),
     ("/resume [ID]", "resume a conversation"),
     ("/retry", "ask again"),
@@ -352,7 +352,8 @@ fn slash_commands_complete_and_reach_the_event_loop() {
     type_text(&mut view, "/m");
     let live = texts(&view.frame(80, now).live);
     assert!(
-        live.iter().any(|line| line.contains("/model [NAME]")),
+        live.iter()
+            .any(|line| line.contains("/model [PROVIDER:]MODEL")),
         "{live:?}"
     );
     assert!(live.iter().any(|line| line.contains("/memory")), "{live:?}");

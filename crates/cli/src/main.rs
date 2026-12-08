@@ -36,12 +36,17 @@ mod flock_cmd;
 mod logging;
 mod models_cmd;
 mod policy_cmd;
+mod setup_cmd;
 /// Canonical `starlings` usage text, mirroring the module documentation above.
 const USAGE: &str = "\
 Starlings — headless terminal agent.
 
 USAGE:
-  starlings                          Interactive chat (the line REPL when not on a terminal)
+  starlings                          Interactive chat (the first start runs setup; the line
+                                     REPL when not on a terminal)
+  starlings setup                    Choose a provider, key and model; test; save
+  starlings model [MODEL]            Change the model (or, with --provider, the provider)
+  starlings doctor [--call]          Check everything a run needs, with a fix for each problem
   starlings \"prompt\"                 One-shot prompt (also reads piped stdin)
   starlings -c \"do something\"        One-shot command
   starlings --conversation ID        Resume a conversation (the ID printed by /id)
@@ -73,9 +78,10 @@ OPTIONS:
   -h, --help                     Print this help and exit
   -V, --version                  Print the exact build version and exit
 
-Provider, data directory, and permission profile come from the environment and
-configuration file; see .env.example and docs/PROVIDERS.md. `starlingsctl` is the
-canonical operator client for an already-running kernel.";
+Provider, model, data directory and permission profile come from the configuration
+file `starlings setup` writes (with no file, a provider key in the environment is
+used); see docs/QUICKSTART.md and docs/PROVIDERS.md. `starlingsctl` is the canonical
+operator client for an already-running kernel.";
 
 /// Options `starlings` understands. Anything else beginning with `-` is a usage
 /// error: without this the argument fell through and was treated as a prompt,
@@ -160,6 +166,12 @@ async fn main() {
     if argv.get(1).map(String::as_str) == Some("models") {
         std::process::exit(models_cmd::run(&argv).await);
     }
+    // `setup`, `model` and `doctor` read and write the configuration only.
+    match argv.get(1).map(String::as_str) {
+        Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
+        Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
+        _ => {}
+    }
     // `flock` takes its own options and boots its own kernel.
     if argv.get(1).map(String::as_str) == Some("flock") {
         logging::init_logging_to_stderr();
@@ -208,25 +220,53 @@ async fn main() {
             path.display()
         ));
     }
-    let config = Config::try_load()
+    let mut config = Config::try_load()
         .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
-    // A first run with nothing configured gets instructions, before the data
+    // An interactive session (a terminal, no prompt given) can ask questions.
+    let session_in_terminal = !acp
+        && atty_is_terminal()
+        && starlings_cli::session::headless_prompt(&argv, None).is_none();
+    let config_path = kernel::config::config_file_path();
+    if config.llm_provider.is_empty() && session_in_terminal {
+        // The first start: set up a provider before anything else.
+        eprintln!("No configuration yet, so `starlings setup` runs first.\n");
+        if let Err(error) = setup_cmd::first_run_setup().await {
+            fail(format!("setup: {error}"));
+        }
+        config = Config::try_load()
+            .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
+    }
+    // No file, but a provider key in the environment: use it. A key setup
+    // stored is added (in memory only).
+    if let Some(note) = starlings_cli::providers::complete_for_run(&mut config) {
+        eprintln!("\x1b[90m{note}\x1b[0m");
+    }
+    // A start with no usable provider gets instructions, before the data
     // directory, database and agent row exist.
-    if let Some(guidance) = starlings_cli::first_run::missing_provider_guidance(
-        &config,
-        &kernel::config::config_file_path(),
-    ) {
-        eprintln!("starlings: {guidance}");
-        std::process::exit(1);
+    if let Some(guidance) =
+        starlings_cli::first_run::missing_provider_guidance(&config, &config_path)
+    {
+        if !session_in_terminal {
+            eprintln!("starlings: {guidance}");
+            std::process::exit(1);
+        }
+        eprintln!(
+            "starlings: provider '{}' cannot be used: its key or address is missing.",
+            config.llm_provider
+        );
+        if let Err(error) = setup_cmd::first_run_setup().await {
+            fail(format!("setup: {error}"));
+        }
+        config = Config::try_load()
+            .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
+        starlings_cli::credentials::hydrate(&mut config);
     }
     // The chat owns the terminal: from here on log lines go to a file, so
     // the kernel's start-up notes do not land on its screen.
-    let full_screen = !acp
+    let full_screen = session_in_terminal
         && !argv.iter().any(|argument| argument == "--plain")
-        && atty_is_terminal()
         && unsafe { libc::isatty(1) != 0 }
-        && std::env::var("TERM").map_or(true, |term| term != "dumb")
-        && starlings_cli::session::headless_prompt(&argv, None).is_none();
+        && std::env::var("TERM").map_or(true, |term| term != "dumb");
     if full_screen {
         let _ = std::fs::create_dir_all(&config.data_dir);
         let _ = logging::redirect_to_file(&config.data_dir.join("starlings.log"));
@@ -363,6 +403,15 @@ async fn main() {
                 .await
                 .unwrap_or_else(|e| fail(format!("failed to resume conversation {id}: {e}")));
             eprintln!("\x1b[90mResumed: {}\x1b[0m", info.thread_id);
+            // The configured provider serves a resumed conversation, so a
+            // model chosen since (`starlings model`) applies to it.
+            if kernel.agent_manager.get_agent_provider(agent).as_deref()
+                != Some(config.llm_provider.as_str())
+            {
+                if let Err(error) = kernel.set_agent_provider(agent, &config.llm_provider) {
+                    eprintln!("\x1b[33mThe conversation keeps its provider: {error}\x1b[0m");
+                }
+            }
             // Fail fast when the provider is unreachable, before the first prompt.
             AgentConnector::connect(&*kernel.connector, agent, &config.llm_provider)
                 .await
@@ -525,8 +574,9 @@ async fn main() {
     }
 
     eprintln!(
-        "\x1b[36m⚡ Starlings\x1b[0m \x1b[90m({}{})\x1b[0m",
+        "\x1b[36m⚡ Starlings\x1b[0m \x1b[90m({}, {}{})\x1b[0m",
         config.llm_provider,
+        config.default_model,
         if orchestrated { ", orchestrated" } else { "" }
     );
     // The peripheral in-use indicator: shown when a use starts, during turns.

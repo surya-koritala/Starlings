@@ -6,7 +6,7 @@ a hosted one (OpenRouter, or any other compatible URL). No particular vendor is
 required.
 
 1. [Install](#1-install) the binaries.
-2. [Point Starlings at a model](#2-point-starlings-at-a-model) and check it with `starlings models`.
+2. [Set up a model](#2-set-up-a-model): `starlings setup`, then `starlings doctor`.
 3. [Run](#3-run): `starlings -c "..."`.
 
 > **What has and has not been exercised.** The installer, the archive layout,
@@ -85,52 +85,70 @@ store, so the `ca-certificates` package must be installed. A fully static
 [SUPPORTED_PLATFORMS.md](SUPPORTED_PLATFORMS.md).
 
 **Running commands needs bubblewrap.** Out of the box
-(`[sandbox] isolation = "filesystem"`) an agent can read and edit files in its
-workspace and make allow-listed HTTP requests, but `run_command` runs nothing.
-To let agents run commands, install bubblewrap (`sudo apt install bubblewrap`,
-`sudo dnf install bubblewrap`) and set `isolation = "process"` as described in
-[SANDBOX.md](SANDBOX.md). Without `bwrap`, or where unprivileged user
-namespaces are disabled, every command is refused with
-`process sandbox unavailable: …`; nothing ever runs unconfined. The archive
+(`[sandbox] isolation = "auto"`) commands run in the process sandbox wherever
+it works on the machine (bubblewrap is installed and passes its self-test).
+A command in a private workspace without network needs no approval; a command
+in your own directory asks for it in an interactive session. Where bubblewrap
+is missing, or unprivileged user namespaces are disabled, agents can still
+read and edit files but `run_command` is not offered at all, and
+`starlings doctor` says why. Install it with `sudo apt install bubblewrap` or
+`sudo dnf install bubblewrap`; see [SANDBOX.md](SANDBOX.md). Nothing ever runs
+unconfined. The archive
 does not include the `starlings-sandbox-forwarder` helper, so sandboxed
 commands started from a prebuilt install have no network even when hosts are
 allow-listed; build the helper from source if you need that
 (`cargo build --release -p starlings-kernel --bin starlings-sandbox-forwarder`).
 
-## 2. Point Starlings at a model
-
-Configuration is one file, `~/.config/starlings/config.toml`
-(`$XDG_CONFIG_HOME/starlings/config.toml` if that is set; set
-`STARLINGS_CONFIG` to an absolute path to use another file). Four keys are
-required: `llm_provider`, `default_model`, `data_dir` and an `[api_keys]`
-table, which may be empty. Create it once:
+## 2. Set up a model
 
 ```bash
-mkdir -p ~/.config/starlings ~/.local/share/starlings
-cat > ~/.config/starlings/config.toml <<EOF
-llm_provider = "llamacpp"
-default_model = "default"
-data_dir = "$HOME/.local/share/starlings"
-
-[api_keys]
-EOF
+starlings setup
 ```
 
-then replace the first two lines with the recipe for your endpoint, and check
-it:
+`setup` offers the providers, with the ones it finds first: a key in
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `GEMINI_API_KEY`,
+and model servers running on this machine (Ollama, LM Studio, vLLM, a
+llama.cpp server). It then takes the API key (typed without echo), lists the
+provider's own models to pick from, makes one short test call, and writes
+`~/.config/starlings/config.toml` (`$XDG_CONFIG_HOME/starlings/config.toml` if
+that is set; `STARLINGS_CONFIG` names another file). When the file exists only
+its provider and model lines change. A key you type is kept in the operating
+system's credential store (macOS Keychain, Windows Credential Manager, Linux
+Secret Service, the store the desktop app uses), or where there is none, such
+as a server without a desktop session, in `credentials.json` beside the
+configuration, readable only by you. It is never written to `config.toml`.
+
+Starting `starlings` in a terminal before this runs `setup` first.
+
+Without a terminal every answer comes from a flag or the environment:
 
 ```bash
-starlings models
+ANTHROPIC_API_KEY=... starlings setup --provider anthropic --model claude-haiku-5-5 --non-interactive
+printf '%s\n' "$KEY" | starlings setup --provider openrouter --model openrouter/auto --api-key-stdin --yes
+starlings setup --provider local --base-url http://localhost:11434 --yes   # Ollama, its first model
 ```
+
+`starlings setup --help` lists every provider and flag. With no configuration
+file at all, `starlings -c "..."` uses the first provider whose key is in the
+environment (`STARLINGS_MODEL` picks the model), says which, and writes
+nothing.
+
+Then check everything a run needs:
+
+```bash
+starlings doctor
+```
+
+It checks the configuration, that a key is present (never shown), that the
+provider answers and lists the model, the process sandbox of this platform,
+the data directory and its disk, MCP servers and git, and prints a fix for each
+problem. `--call` also makes one short model call. `starlings model` changes
+the model later (`starlings model <id>`, or `--provider` for another
+provider), and `/model` does it inside a session.
 
 `starlings models` asks the endpoint for its model list and prints each
 model's context window and capabilities. It starts no agent and writes
-nothing. Use an id it prints as `default_model`. When the endpoint does not
-answer it prints `Discovery failed (...)` with the reason and shows only the
-configured model; it still exits with status 0, so read the output.
-
-If you start `starlings` before doing this, it prints these instructions and
-exits instead of starting.
+nothing.
 
 ### Keep API keys out of your shell history
 
@@ -146,13 +164,14 @@ set -a; . ~/.config/starlings/env; set +a
 A key can instead go under `[api_keys]` in `config.toml`
 (`chmod 600 ~/.config/starlings/config.toml`), where it is stored in clear
 text. `[provider] api_key_env = "NAME"` names the variable to read without
-storing the key. The command-line binaries do not use the system keyring;
-only the desktop application does.
+storing the key. A key in the configuration file or the environment wins over
+one `setup` stored.
 
-### Recipes
+### Writing the file yourself
 
-Each recipe is the part of `config.toml` that changes. None was exercised
-against a live endpoint in development.
+Four keys are required: `llm_provider`, `default_model`, `data_dir` and an
+`[api_keys]` table, which may be empty. Each recipe below is the part of
+`config.toml` that changes.
 
 **llama.cpp server** (`llama-server -m model.gguf --port 8080`). Not exercised
 against a live endpoint in development.
@@ -228,7 +247,7 @@ starlings -c "summarize what this project does"
 
 | Command | What it does |
 |---|---|
-| `starlings` | Chat in the terminal (see below); `--plain` for the line REPL |
+| `starlings` | Chat in the terminal (see below; the first start runs `starlings setup`); `--plain` for the line REPL |
 | `starlings -c "..."` | One prompt, then exit |
 | `starlings --orchestrate` | Plan first: research runs, changes wait for your approval ([HARNESS.md](HARNESS.md)) |
 | `starlings --dry-run -c "..."` | Read-only tools run; changing tool calls are judged, not executed |
@@ -257,7 +276,7 @@ list prices when no pricing is configured), and what the agent is doing.
 
 | Command | What it does |
 |---|---|
-| `/model [NAME]` | Show the model and the provider's models, or move this conversation to NAME |
+| `/model [PROVIDER:]MODEL [--save]` | Show the provider's models, or move this conversation to MODEL (`--save` keeps it in the configuration) |
 | `/retry` | Take back the last exchange and ask it again |
 | `/undo`, `/rewind`, `/checkpoints` | Undo file changes, or rewind files and the conversation ([CHECKPOINTS.md](CHECKPOINTS.md)) |
 | `/compress [FOCUS]` | Summarise older messages now |
@@ -275,15 +294,15 @@ a time. While the chat runs, log lines go to `starlings.log` in `data_dir`.
 
 | You see | Meaning |
 |---|---|
-| `no model provider is configured` | Step 2 is not done, the provider name is misspelled, or a required key or `base_url` is missing |
-| `failed to connect to LLM provider` | The provider is configured but the endpoint did not answer; check the server is running and `base_url` |
+| `no model provider is configured` | Step 2 is not done, the provider name is misspelled, or a required key or `base_url` is missing; run `starlings setup` |
+| `failed to connect to LLM provider` | The provider is configured but the endpoint did not answer; `starlings doctor` says what failed |
 | `starlings: command not found` | `~/.local/bin` is not on `PATH`: `export PATH="$HOME/.local/bin:$PATH"` |
-| `process sandbox unavailable` | bubblewrap is missing or user namespaces are disabled; see above |
+| `process sandbox unavailable` | bubblewrap is missing or user namespaces are disabled; see above and `starlings doctor` |
 | `GLIBC_2.xx not found` | The system is older than the release build host; build from source |
 
 ## Uninstall
 
 ```bash
 bash install.sh --uninstall        # add --prefix <DIR> if you used one
-rm -r ~/.config/starlings ~/.local/share/starlings   # optional: configuration and data
+rm -r ~/.config/starlings ~/.local/share/starlings   # optional: configuration, stored keys and data
 ```

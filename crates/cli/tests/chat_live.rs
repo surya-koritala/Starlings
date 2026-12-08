@@ -492,7 +492,7 @@ async fn live_smoke_session() {
         ("/compress", "compact"),
         ("/skills", "skill"),
         ("/memory", "memory"),
-        ("/model", "  current: "),
+        ("/model", "Switch with /model"),
     ] {
         live.type_text(&format!("{command}\n"));
         let screen = live.wait(|screen| screen.contains(expect), command).await;
