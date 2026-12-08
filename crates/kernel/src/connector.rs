@@ -4750,7 +4750,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_replay_history_does_not_reach_an_incompatible_backup() {
+    async fn native_replay_history_is_dropped_for_a_backup_and_the_primary_still_fails_closed() {
         let connector = fast_connector();
         let primary_attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let backup_attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -4786,18 +4786,44 @@ mod tests {
             )
             .unwrap(),
         );
+        // The backup never sees the primary's replay state: it is dropped
+        // before validation, as a provider drops state it did not write.
+        let outcome = connector
+            .send_with_failover(
+                &"primary".into(),
+                vec![history.clone()],
+                &[],
+                SendMode::NonStreaming,
+            )
+            .await
+            .expect("the backup answers without the foreign state");
+        assert_eq!(outcome.served_by, "backup");
+        assert!(primary_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(backup_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The primary itself still refuses replay state written by another.
+        let mut foreign = history;
+        foreign.provider_metadata = Some(
+            ProviderMessageMetadata::new(
+                "backup".into(),
+                "backup-model".into(),
+                serde_json::json!({"parts": [{"text": "other"}]}),
+            )
+            .unwrap(),
+        );
+        connector.set_backup(&"primary".into(), &"primary".into());
         let error = connector
             .send_with_failover(
                 &"primary".into(),
-                vec![history],
+                vec![foreign],
                 &[],
                 SendMode::NonStreaming,
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, ConnectorError::ProtocolError(_)));
-        assert!(primary_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0);
-        assert_eq!(backup_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            matches!(error, ConnectorError::ProtocolError(_)),
+            "{error:?}"
+        );
     }
 
     fn policy_tools() -> Vec<ToolDefinition> {
