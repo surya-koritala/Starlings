@@ -1,4 +1,9 @@
-//! Anthropic API adapter.
+//! Anthropic API adapter: the Messages API at Anthropic, and Claude on
+//! Google Vertex AI and Amazon Bedrock, which take the same request body
+//! with the model in the URL and their own authentication.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use kernel::connector::*;
 use kernel::{ConnectorError, ProviderId};
@@ -6,12 +11,119 @@ use kernel::{ConnectorError, ProviderId};
 #[path = "anthropic_protocol.rs"]
 mod protocol;
 
+/// Where Claude is served and how requests are authenticated.
+#[derive(Clone)]
+enum Platform {
+    /// Anthropic's API with an `x-api-key`.
+    Direct,
+    /// Vertex AI `rawPredict` / `streamRawPredict` with an OAuth token.
+    Vertex {
+        project: String,
+        region: String,
+        token: Arc<VertexToken>,
+    },
+    /// Bedrock `invoke` with a Bedrock API key or SigV4.
+    Bedrock { region: String, auth: BedrockAuth },
+}
+
+/// How Bedrock requests are authenticated.
+#[derive(Clone)]
+pub enum BedrockAuth {
+    /// A Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), sent as a bearer token.
+    ApiKey(String),
+    /// AWS access keys; every request is signed with Signature Version 4.
+    SigV4(crate::sigv4::AwsCredentials),
+}
+
+/// A Vertex AI access token: given, or printed by a command (by default
+/// `gcloud auth print-access-token`) and reused for 45 minutes.
+pub struct VertexToken {
+    fixed: Option<String>,
+    command: Vec<String>,
+    cached: tokio::sync::Mutex<Option<(String, Instant)>>,
+}
+
+/// How long a token printed by the command is reused (they last an hour).
+const VERTEX_TOKEN_REUSE: Duration = Duration::from_secs(45 * 60);
+
+impl VertexToken {
+    /// A fixed token (for example `GOOGLE_VERTEX_ACCESS_TOKEN`).
+    pub fn fixed(token: impl Into<String>) -> Self {
+        Self {
+            fixed: Some(token.into()),
+            command: Vec::new(),
+            cached: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// A token printed by `command` (program and arguments).
+    pub fn from_command(command: Vec<String>) -> Self {
+        Self {
+            fixed: None,
+            command,
+            cached: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// `gcloud auth print-access-token`.
+    pub fn gcloud() -> Self {
+        Self::from_command(
+            ["gcloud", "auth", "print-access-token"]
+                .map(String::from)
+                .to_vec(),
+        )
+    }
+
+    async fn get(&self, provider: &str) -> Result<String, ConnectorError> {
+        if let Some(token) = &self.fixed {
+            return Ok(token.clone());
+        }
+        let mut cached = self.cached.lock().await;
+        if let Some((token, at)) = cached.as_ref() {
+            if at.elapsed() < VERTEX_TOKEN_REUSE {
+                return Ok(token.clone());
+            }
+        }
+        let failed = |detail: String| {
+            ConnectorError::authentication(
+                provider.into(),
+                format!(
+                    "cannot get a Vertex AI access token from `{}`: {detail}",
+                    self.command.join(" ")
+                ),
+                None,
+            )
+        };
+        let (program, arguments) = self
+            .command
+            .split_first()
+            .ok_or_else(|| failed("no command".into()))?;
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::new(program)
+                .args(arguments)
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await
+        .map_err(|_| failed("timed out".into()))?
+        .map_err(|error| failed(error.to_string()))?;
+        let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() || token.is_empty() {
+            return Err(failed(format!("exit status {}", output.status)));
+        }
+        *cached = Some((token.clone(), Instant::now()));
+        Ok(token)
+    }
+}
+
 pub struct AnthropicAdapter {
     id: ProviderId,
     client: reqwest::Client,
     api_key: String,
     base_url: String,
     model: String,
+    platform: Platform,
 }
 
 impl AnthropicAdapter {
@@ -22,6 +134,40 @@ impl AnthropicAdapter {
             api_key,
             base_url: "https://api.anthropic.com/v1".to_string(),
             model: "claude-3-5-sonnet-20241022".to_string(),
+            platform: Platform::Direct,
+        }
+    }
+
+    /// Claude on Google Vertex AI in `project` and `region` (or `global`).
+    pub fn vertex(
+        project: impl Into<String>,
+        region: impl Into<String>,
+        token: VertexToken,
+    ) -> Self {
+        let region = region.into();
+        let host = if region == "global" {
+            "aiplatform.googleapis.com".to_string()
+        } else {
+            format!("{region}-aiplatform.googleapis.com")
+        };
+        Self {
+            base_url: format!("https://{host}/v1"),
+            platform: Platform::Vertex {
+                project: project.into(),
+                region,
+                token: Arc::new(token),
+            },
+            ..Self::new(String::new()).with_id("vertex")
+        }
+    }
+
+    /// Claude on Amazon Bedrock in `region`.
+    pub fn bedrock(region: impl Into<String>, auth: BedrockAuth) -> Self {
+        let region = region.into();
+        Self {
+            base_url: format!("https://bedrock-runtime.{region}.amazonaws.com"),
+            platform: Platform::Bedrock { region, auth },
+            ..Self::new(String::new()).with_id("bedrock")
         }
     }
 
@@ -48,20 +194,107 @@ struct AnthropicSession {
     api_key: String,
     base_url: String,
     model: String,
+    platform: Platform,
 }
 
 impl AnthropicSession {
-    /// A Messages request with the key, the API version and any beta the
-    /// body needs.
-    fn post(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
-        let request = self
-            .client
-            .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01");
-        match protocol::beta_header(body) {
-            Some(beta) => request.header("anthropic-beta", beta),
-            None => request,
+    /// A Messages request for this platform: the key, the API version and
+    /// any beta the body needs.
+    async fn post(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::RequestBuilder, ConnectorError> {
+        let base = self.base_url.trim_end_matches('/');
+        let beta = protocol::beta_header(body);
+        let stream = body["stream"] == true;
+        match &self.platform {
+            Platform::Direct => {
+                let request = self
+                    .client
+                    .post(format!("{base}/messages"))
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(body);
+                Ok(match beta {
+                    Some(beta) => request.header("anthropic-beta", beta),
+                    None => request,
+                })
+            }
+            Platform::Vertex {
+                project,
+                region,
+                token,
+            } => {
+                let mut body = body.clone();
+                body.as_object_mut().map(|object| object.remove("model"));
+                body["anthropic_version"] = "vertex-2023-10-16".into();
+                let method = if stream {
+                    "streamRawPredict"
+                } else {
+                    "rawPredict"
+                };
+                let request = self
+                    .client
+                    .post(format!(
+                        "{base}/projects/{project}/locations/{region}/publishers/anthropic/models/{}:{method}",
+                        self.model
+                    ))
+                    .bearer_auth(token.get(&self.provider_id).await?)
+                    .json(&body);
+                Ok(match beta {
+                    Some(beta) => request.header("anthropic-beta", beta),
+                    None => request,
+                })
+            }
+            Platform::Bedrock { region, auth } => {
+                let mut body = body.clone();
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("model");
+                    object.remove("stream");
+                }
+                body["anthropic_version"] = "bedrock-2023-05-31".into();
+                if let Some(beta) = beta {
+                    body["anthropic_beta"] = serde_json::json!([beta]);
+                }
+                let payload = serde_json::to_vec(&body)
+                    .map_err(|error| ConnectorError::ProtocolError(error.to_string()))?;
+                let path = format!(
+                    "/model/{}/invoke",
+                    crate::sigv4::encode_segment(&self.model)
+                );
+                let request = self
+                    .client
+                    .post(format!("{base}{path}"))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json");
+                let request = match auth {
+                    BedrockAuth::ApiKey(key) => request.bearer_auth(key),
+                    BedrockAuth::SigV4(credentials) => {
+                        let host = base
+                            .split_once("://")
+                            .map_or(base, |(_, rest)| rest)
+                            .split('/')
+                            .next()
+                            .unwrap_or_default();
+                        let signed = crate::sigv4::sign(
+                            &crate::sigv4::SignedRequest {
+                                method: "POST",
+                                path: &path,
+                                headers: &[("content-type", "application/json"), ("host", host)],
+                                payload: &payload,
+                                region,
+                                service: "bedrock",
+                            },
+                            credentials,
+                            chrono::Utc::now(),
+                        );
+                        signed.into_iter().fold(request, |request, (name, value)| {
+                            request.header(name, value)
+                        })
+                    }
+                };
+                Ok(request.body(payload))
+            }
         }
     }
 
@@ -73,6 +306,26 @@ impl AnthropicSession {
         cancellation: &tokio_util::sync::CancellationToken,
         events: Option<ProviderEventSink>,
     ) -> Result<LlmResponse, ConnectorError> {
+        if matches!(self.platform, Platform::Bedrock { .. }) {
+            // Bedrock streams in AWS's binary event-stream framing; this
+            // adapter asks for the whole reply and passes it on as one delta.
+            let response = crate::streaming::controlled_provider_future(
+                &self.provider_id,
+                options,
+                cancellation,
+                self.send_with_options(messages, tools, options),
+            )
+            .await?;
+            if let Some(events) = events {
+                if !response.content.is_empty() {
+                    events
+                        .emit(ProviderStreamEvent::TextDelta(response.content.clone()))
+                        .await;
+                }
+                events.finish().await;
+            }
+            return Ok(response);
+        }
         let body = protocol::request(
             &messages,
             tools,
@@ -81,7 +334,7 @@ impl AnthropicSession {
             options,
             true,
         )?;
-        let request = self.post(&body).json(&body);
+        let request = self.post(&body).await?;
         let state = protocol::AnthropicStream::new(self.provider_id.clone(), self.model.clone());
         crate::streaming::send_native_sse_controlled(
             &self.provider_id,
@@ -125,7 +378,7 @@ impl LlmSession for AnthropicSession {
             false,
         )?;
 
-        let result = self.post(&body).json(&body).send().await;
+        let result = self.post(&body).await?.send().await;
 
         match result {
             Ok(resp) if resp.status().is_success() => {
@@ -252,7 +505,11 @@ impl LlmProviderAdapter for AnthropicAdapter {
         &self.id
     }
     fn name(&self) -> &str {
-        "Anthropic"
+        match self.platform {
+            Platform::Direct => "Anthropic",
+            Platform::Vertex { .. } => "Claude on Google Vertex AI",
+            Platform::Bedrock { .. } => "Claude on Amazon Bedrock",
+        }
     }
     fn provider_type(&self) -> ProviderType {
         ProviderType::Cloud
@@ -263,8 +520,10 @@ impl LlmProviderAdapter for AnthropicAdapter {
     }
 
     fn capabilities(&self) -> kernel::connector::ProviderCapabilities {
+        let direct = matches!(self.platform, Platform::Direct);
+        let bedrock = matches!(self.platform, Platform::Bedrock { .. });
         kernel::connector::ProviderCapabilities {
-            native_streaming: true,
+            native_streaming: !bedrock,
             tool_calls: true,
             parallel_tool_calls: true,
             prompt_cancellation: true,
@@ -274,7 +533,9 @@ impl LlmProviderAdapter for AnthropicAdapter {
             // is configured with `reasoning_effort = "none"`.
             prompt_caching: true,
             reasoning_effort: ReasoningEffortParameter::Native,
-            model_discovery: true,
+            // Vertex and Bedrock list models in their own consoles, not
+            // through this API.
+            model_discovery: direct,
             // Every Claude model's window is at least 200,000 tokens (most
             // current ones take 1,000,000); an operator can raise it with
             // `[provider.capabilities] context_window`. The kernel sizes each
@@ -285,6 +546,12 @@ impl LlmProviderAdapter for AnthropicAdapter {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
+        if !matches!(self.platform, Platform::Direct) {
+            return Err(ConnectorError::unsupported(
+                self.id.clone(),
+                "model discovery is not supported by this adapter",
+            ));
+        }
         crate::model_discovery::list_anthropic(
             &self.id,
             &self.base_url,
@@ -311,6 +578,7 @@ impl LlmProviderAdapter for AnthropicAdapter {
             api_key: self.api_key.clone(),
             base_url: self.base_url.clone(),
             model: self.model.clone(),
+            platform: self.platform.clone(),
         }))
     }
 
