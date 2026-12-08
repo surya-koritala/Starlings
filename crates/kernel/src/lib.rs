@@ -72,6 +72,7 @@ mod schema;
 #[cfg(target_os = "linux")]
 pub mod seccomp;
 pub mod skills;
+pub mod ssh_sandbox;
 pub mod storage;
 pub mod storage_encryption;
 pub mod supervisor;
@@ -237,6 +238,10 @@ pub enum IsolationLevel {
     Process,
     /// Container-level isolation (Linux namespaces / Windows containers).
     Container,
+    /// Commands run on an allow-listed remote host over SSH
+    /// ([`crate::ssh_sandbox`]); file tools stay confined to the local
+    /// workspace as with `Filesystem`.
+    Remote,
 }
 
 // ─── Agent Config ────────────────────────────────────────────────────────────

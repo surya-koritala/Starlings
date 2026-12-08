@@ -125,8 +125,28 @@ fn sandbox(config: &Config) -> Check {
     } else {
         "see docs/SANDBOX.md"
     };
+    if settings.isolation == DefaultIsolation::Ssh {
+        return match settings.ssh.as_ref().map(|ssh| (ssh, ssh.validate())) {
+            Some((ssh, Ok(()))) => check(
+                "sandbox",
+                Status::Ok,
+                format!(
+                    "commands run on {} over SSH, each with your approval; file tools stay in the local workspace",
+                    ssh.host
+                ),
+            ),
+            Some((_, Err(error))) => check("sandbox", Status::Fail, error)
+                .fix("correct [sandbox.ssh]; see docs/SANDBOX.md"),
+            None => check(
+                "sandbox",
+                Status::Fail,
+                "isolation = \"ssh\" without [sandbox.ssh]: commands are refused",
+            )
+            .fix("add [sandbox.ssh] host and allowed_hosts; see docs/SANDBOX.md"),
+        };
+    }
     match (settings.isolation, backend_check(&settings)) {
-        (DefaultIsolation::Filesystem, _) => check(
+        (DefaultIsolation::Filesystem | DefaultIsolation::Ssh, _) => check(
             "sandbox",
             Status::Info,
             "[sandbox] isolation = \"filesystem\": commands are refused and command tools are not offered",
@@ -446,12 +466,14 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
         }
         for (index, entry) in config.fallback.iter().enumerate() {
             let mut fallback = config.clone();
+            if entry.provider != config.llm_provider {
+                fallback.provider = kernel::config::ProviderSettings::default();
+            }
             fallback.llm_provider = entry.provider.clone();
             fallback.default_model = entry.model.clone().unwrap_or_default();
-            fallback.provider = kernel::config::ProviderSettings {
-                base_url: entry.base_url.clone(),
-                ..Default::default()
-            };
+            if entry.base_url.is_some() {
+                fallback.provider.base_url = entry.base_url.clone();
+            }
             let name = format!(
                 "{}{}",
                 entry.provider,

@@ -17,7 +17,9 @@ missing, the command is refused.
 |---|---|---|---|
 | Linux | Process sandbox: bubblewrap namespaces + seccomp + egress proxy | `Process` | Implemented; the default where it passes its self-test. Escape-tested in `crates/kernel/tests/process_sandbox.rs`. Not yet part of the qualified contract and not independently reviewed (#127). |
 | Linux | Rootless Docker, digest-pinned image | `Container` | Implemented and qualified (existing; see SANDBOX_QUALIFICATION.md). No network, no escalation. |
-| macOS | Process sandbox: deny-by-default Seatbelt profile applied by `starlings-sandbox-supervisor` | `Process` | Implemented; the default where it passes its self-test (#335). Escape-tested on hosted macOS runners in `crates/kernel/tests/process_sandbox_native.rs`. Why Seatbelt: [MACOS_PROCESS_ISOLATION.md](MACOS_PROCESS_ISOLATION.md). `Container` is refused. |
+| macOS | Process sandbox: deny-by-default Seatbelt profile applied by `starlings-sandbox-supervisor` | `Process` | Implemented; the default where it passes its self-test (#335). Escape-tested on hosted macOS runners in `crates/kernel/tests/process_sandbox_native.rs`. Why Seatbelt: [MACOS_PROCESS_ISOLATION.md](MACOS_PROCESS_ISOLATION.md). |
+| macOS | Docker Desktop, digest-pinned image | `Container` | Implemented: the same hardened `docker run` as on Linux, accepted when `docker info` reports Docker Desktop (its daemon is root only inside its own virtual machine, never on the Mac). **Not run** on a Mac in this change; the daemon check is unit-tested. |
+| Any | SSH to an allow-listed host | `Remote` | Implemented; see [SSH run backend](#ssh-run-backend). Tested against a local sshd in a container (`scripts/ssh-backend-check.sh`). |
 | Windows | Process sandbox: AppContainer per agent sandbox + Job Object per command | `Process` | Implemented; the default where it passes its self-test (#336). Escape-tested on hosted Windows runners in the same test file. `Container` is refused. |
 
 With `Filesystem` isolation, the fallback where no backend works, no command
@@ -51,7 +53,7 @@ the backend is bubblewrap (`bwrap`):
 
 ```toml
 [sandbox]
-isolation = "auto"               # "auto" (default), "process" or "filesystem"
+isolation = "auto"               # "auto" (default), "process", "filesystem" or "ssh"
 allowed_network_hosts = []       # empty: commands have no network
 denied_network_hosts = []        # deny wins over every allow list
 allowed_ports = []               # empty: 80 and 443
@@ -81,6 +83,56 @@ executable; it is built with the kernel (`cargo build -p starlings-kernel
 --bin starlings-sandbox-supervisor`). On both platforms the backend proves
 itself once per kernel process with a self-test, and refuses every command
 with `process sandbox unavailable: …` when it cannot.
+
+## SSH run backend
+
+With `isolation = "ssh"`, the commands of agents created without an explicit
+`SandboxConfig` run on another machine over SSH, as the operator:
+
+```toml
+[sandbox]
+isolation = "ssh"
+
+[sandbox.ssh]
+host = "build.example.com"
+allowed_hosts = ["build.example.com"]          # host must be listed here
+user = "agent"                                 # default: your user name
+port = 22
+identity_file = "/home/me/.ssh/id_ed25519"     # absolute; default: ssh's identities
+known_hosts_file = "/home/me/.ssh/known_hosts" # absolute; default: ssh's
+remote_dir = "~/work"                          # where commands start; cwd is relative to it
+timeout_secs = 120
+# ssh_path = "/usr/bin/ssh"
+```
+
+Every `run_command` still passes the syscall gate in full (declaration,
+capability, MAC, hooks) and needs its own exact, single-use approval: a remote
+command is never "contained", so it is never approved without a person.
+`ssh` runs with `BatchMode=yes`, `StrictHostKeyChecking=yes` (the host key
+must already be in `known_hosts`), `-F none` (your `ssh_config`, its
+`ProxyCommand`s and aliases are not read), no agent, X11 or port forwarding,
+an empty environment apart from `PATH` and `HOME`, and every word of the
+command single-quoted for the remote shell, so arguments reach the program
+unchanged. One connection is reused for 60 seconds (`ControlMaster`, socket in
+a private `/tmp/starlings-ssh-<uid>` directory). Output is capped at 1 MiB per
+stream; a command that runs past `timeout_secs` is killed. A host that is not
+in `allowed_hosts`, or settings that do not validate, leave the agent with
+filesystem isolation: commands are refused. `starlings doctor` reports which.
+
+What it isolates: the command runs on the remote host, not on this machine,
+so it cannot read or change local files, local processes or the local
+network. What it does not: on the remote host the command has every right of
+the remote user (its files, its network, its credentials), with no
+namespace, seccomp, Seatbelt or egress filter; isolate that account or host
+yourself (a dedicated user, a throwaway VM or container). File tools keep
+working on the local workspace and nothing is copied either way: the remote
+command sees the remote directory, not the agent's workspace. Background
+commands and per-call escalations are not available on this backend.
+
+Measured on the build box against an Alpine sshd in a container on the same
+machine (`scripts/ssh-backend-check.sh`): from the gate's decision to the
+command's output, 201 ms for the first command (connection set-up) and 7 to
+8 ms for the next ones over the shared connection.
 
 ## Commands that need no person
 

@@ -410,7 +410,7 @@ impl SandboxManagerImpl {
         let store_name = format!("store-{}", identity.store_id);
         // Containers left by a crash of this store. They carry its namespace
         // as their owner label, so no other runtime's containers are touched.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         crate::docker_sandbox::cleanup_orphans_best_effort(&store_name);
         Self::with_namespace(
             store_name,
@@ -640,10 +640,24 @@ impl SandboxManagerImpl {
                 cfg!(any(target_os = "linux", target_os = "macos", windows))
             }
             DefaultIsolation::Auto => crate::process_sandbox::backend_available(&settings),
-            DefaultIsolation::Filesystem => false,
+            DefaultIsolation::Filesystem | DefaultIsolation::Ssh => false,
         };
         if process {
             config.isolation_level = IsolationLevel::Process;
+        }
+        if settings.isolation == DefaultIsolation::Ssh {
+            // An invalid or missing `[sandbox.ssh]` leaves commands refused.
+            match settings
+                .ssh
+                .as_ref()
+                .map(crate::ssh_sandbox::SshSettings::validate)
+            {
+                Some(Ok(())) => config.isolation_level = IsolationLevel::Remote,
+                Some(Err(error)) => tracing::warn!(%error, "commands are refused"),
+                None => {
+                    tracing::warn!("isolation = \"ssh\" needs [sandbox.ssh]; commands are refused")
+                }
+            }
         }
         if !settings.allowed_network_hosts.is_empty() {
             config.allowed_network_hosts = Some(settings.allowed_network_hosts);
@@ -1168,13 +1182,13 @@ impl SandboxManagerImpl {
             ));
         }
         if config.isolation_level == IsolationLevel::Container {
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 return Err(SandboxError::CreationFailed(
                     "container isolation is unsupported on this platform".into(),
                 ));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let image = config.container_image.as_deref().ok_or_else(|| {
                     SandboxError::CreationFailed(
@@ -3247,6 +3261,33 @@ impl SandboxManagerImpl {
         }
     }
 
+    /// One command on the `[sandbox.ssh]` host. Background commands and
+    /// escalations are local-sandbox features and are refused.
+    async fn execute_remote_process(
+        &self,
+        state: &SandboxState,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
+        let (cwd, background) = Self::process_options(parameters)?;
+        if escalation.is_some() || background {
+            return Err(SandboxError::BoundaryViolation(
+                "the SSH backend runs one command at a time without escalations".into(),
+            ));
+        }
+        let settings = self.process_settings().ssh.ok_or_else(|| {
+            SandboxError::BoundaryViolation("[sandbox.ssh] is not configured".into())
+        })?;
+        let _permit = state
+            .process_lock
+            .acquire()
+            .await
+            .map_err(|_| SandboxError::BoundaryViolation("process sandbox closed".into()))?;
+        crate::ssh_sandbox::execute(&settings, cwd.as_deref(), &program, &arguments)
+            .await
+            .map_err(SandboxError::BoundaryViolation)
+    }
+
     async fn execute_process_inner(
         state: &SandboxState,
         owner: &str,
@@ -3282,7 +3323,7 @@ impl SandboxManagerImpl {
             .await
             .map_err(|_| SandboxError::BoundaryViolation("process sandbox closed".into()))?;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             crate::docker_sandbox::execute_hardened(
                 owner,
@@ -3297,7 +3338,7 @@ impl SandboxManagerImpl {
             .await
             .map_err(SandboxError::BoundaryViolation)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (image, owner, program, arguments, working_dir);
             Err(SandboxError::BoundaryViolation(
@@ -3336,7 +3377,7 @@ impl SandboxManager for SandboxManagerImpl {
         } else {
             None
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if state.isolation_level == IsolationLevel::Container {
             crate::docker_sandbox::cleanup_agent_best_effort(state.agent_id);
         }
@@ -3439,7 +3480,7 @@ impl SandboxManager for SandboxManagerImpl {
                 }
                 if !matches!(
                     state.isolation_level,
-                    IsolationLevel::Container | IsolationLevel::Process
+                    IsolationLevel::Container | IsolationLevel::Process | IsolationLevel::Remote
                 ) {
                     return Err(SandboxError::BoundaryViolation(
                         "host process execution is unavailable for untrusted sandboxes: commands run only under process or container isolation ([sandbox] isolation = \"process\")".into(),
@@ -3570,6 +3611,9 @@ impl SandboxManager for SandboxManagerImpl {
         if state.isolation_level == IsolationLevel::Process {
             return self.execute_native_process(&state, parameters).await;
         }
+        if state.isolation_level == IsolationLevel::Remote {
+            return self.execute_remote_process(&state, parameters).await;
+        }
         if state.verification_view {
             return Err(SandboxError::BoundaryViolation(
                 "verification commands need the native process sandbox (an isolated workspace copy without network); it is not available for this agent".into(),
@@ -3629,10 +3673,18 @@ impl SandboxManager for SandboxManagerImpl {
     }
 
     fn commands_can_run(&self, sandbox_id: SandboxId) -> bool {
-        self.sandboxes.get(&sandbox_id).is_none_or(|state| {
-            state.isolation_level != IsolationLevel::Process
-                || crate::process_sandbox::backend_available(&self.process_settings())
-        })
+        self.sandboxes
+            .get(&sandbox_id)
+            .is_none_or(|state| match state.isolation_level {
+                IsolationLevel::Process => {
+                    crate::process_sandbox::backend_available(&self.process_settings())
+                }
+                IsolationLevel::Remote => self
+                    .process_settings()
+                    .ssh
+                    .is_some_and(|ssh| ssh.validate().is_ok()),
+                _ => true,
+            })
     }
 
     fn holds_git_repository(&self, sandbox_id: SandboxId) -> bool {
