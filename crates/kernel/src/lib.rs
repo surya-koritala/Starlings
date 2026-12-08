@@ -6284,7 +6284,7 @@ impl AgentKernelImpl {
             self.tool_registry.clone(),
             self.context_manager.clone(),
             self.syscall_gate.clone(),
-            "You are a helpful AI assistant. Use the available tools to help the user.".into(),
+            crate::execution::DEFAULT_SYSTEM_PROMPT.into(),
         );
         if let Some((conversation_id, messages)) = restored_history {
             executor = executor.with_restored_history(conversation_id, messages);

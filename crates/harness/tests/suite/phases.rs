@@ -359,7 +359,7 @@ async fn the_orchestrator_agent_is_given_its_own_system_prompt() {
             &transcript[..transcript.len().min(200)]
         );
         assert!(
-            !transcript.contains("You are a helpful AI assistant"),
+            !transcript.contains(kernel::execution::DEFAULT_SYSTEM_PROMPT),
             "{phase}"
         );
     }

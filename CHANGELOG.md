@@ -29,6 +29,14 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   workspace is a git repository.
 - Tools: an array or object argument sent as JSON text is read as such
   (`apply_patch` `operations`, `run_command` `args`).
+- Fewer tokens per request: tool definitions no longer carry their
+  security declaration (the gate enforces it), and the agent messaging and
+  delegation tools are loaded with `tool_search` instead of being offered by
+  default (tool definitions 4,181 -> 2,650 tokens per request). The default
+  system prompt now asks for independent calls in one reply, a check before
+  answering, workspace-relative file paths and short answers. On 30 small
+  coding and research tasks with Claude Haiku 5.5: 90% -> 100% passed,
+  tokens per task 52k -> 40k, cost per passed task down 25%.
 - One-line installers and a preview channel: `curl -fsSL .../scripts/install.sh | sh`
   (Linux, macOS; POSIX `sh`) and `irm .../scripts/install.ps1 | iex` (Windows)
   pick the archive for the platform from the newest release on the `stable` or

@@ -102,7 +102,7 @@ mod tests {
     fn the_system_prompt_describes_the_orchestrator_role() {
         assert!(SYSTEM.contains("orchestrator"));
         assert!(SYSTEM.contains("thinking phases"));
-        assert!(!SYSTEM.contains("helpful AI assistant"));
+        assert!(!SYSTEM.contains(kernel::execution::DEFAULT_SYSTEM_PROMPT));
     }
 
     #[test]

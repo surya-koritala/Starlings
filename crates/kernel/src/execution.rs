@@ -22,6 +22,10 @@ pub use compaction::{
 /// [`AgentExecutor::set_max_steps`].
 pub const DEFAULT_MAX_STEPS: u32 = 10;
 
+/// The system prompt an agent starts with when nothing sets its own: what it
+/// does, plus the habits that save model rounds and make answers usable.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a capable assistant working in the user's workspace. Use the tools to look things up, change files and run commands. When several reads, searches or commands do not depend on each other, request them together in one reply. Check your work (for example, run the tests) before you answer. When you name a file, give its path relative to the workspace. Keep the final answer short.";
+
 /// Default number of malformed tool calls answered with an explanatory tool
 /// result in one turn before the turn ends with an error. Override with
 /// [`AgentExecutor::set_max_malformed_tool_calls`].
@@ -5912,6 +5916,7 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
         assert!(!systems
             .iter()
             .any(|text| text.contains("helpful AI assistant")));
+        assert!(!systems.contains(&DEFAULT_SYSTEM_PROMPT));
     }
 
     #[tokio::test]
