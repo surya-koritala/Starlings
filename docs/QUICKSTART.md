@@ -1,9 +1,9 @@
 # Quickstart: a working agent in three commands
 
-For Linux on x86_64. You need a model endpoint that speaks the OpenAI
-chat-completions API: one you run yourself (llama.cpp, Ollama, vLLM, Glyd) or
-a hosted one (OpenRouter, or any other compatible URL). No particular vendor is
-required.
+For Linux on x86_64; macOS and Windows install the same way ([INSTALL.md](INSTALL.md)).
+You need a model endpoint that speaks the OpenAI chat-completions API: one you
+run yourself (llama.cpp, Ollama, vLLM, Glyd) or a hosted one (OpenRouter, or any
+other compatible URL). No particular vendor is required.
 
 1. [Install](#1-install) the binaries.
 2. [Set up a model](#2-set-up-a-model): `starlings setup`, then `starlings doctor`.
@@ -22,44 +22,21 @@ required.
 ### Prebuilt archive
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSLO \
-  https://raw.githubusercontent.com/surya-koritala/AIagentOS/main/scripts/install.sh
-bash install.sh
+curl -fsSL https://raw.githubusercontent.com/surya-koritala/Starlings/main/scripts/install.sh | sh
 ```
 
-Read `install.sh` before running it; it is deliberately not piped into a
-shell. It needs `curl`, `sha256sum` and `unzip` (or `python3`), no root, and:
+The installer detects the platform, downloads the archive for it from the newest
+GitHub release, refuses to install unless its SHA-256 matches `SHA256SUMS`, checks
+the Sigstore signature and build provenance when `cosign` and `gh` are installed,
+and puts `starlings`, `starlings-server`, `starlingsctl`, `starlings-tui` and
+`starlings-code` into `~/.local/bin` on your PATH. [INSTALL.md](INSTALL.md) lists
+its options, the Windows one-liner, the preview channel, `starlings update`,
+`starlings uninstall`, the container image and the Nix flake.
 
-- detects the CPU architecture and C library, and stops with a reason on
-  anything it has no archive for (non-Linux, musl, glibc older than 2.35);
-- downloads `starlings-<tag>-<target>.zip` and `SHA256SUMS` from the GitHub
-  release and **refuses to install unless the SHA-256 matches**;
-- when [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/)
-  is installed, also requires a valid Sigstore signature of `SHA256SUMS` from
-  the release workflow (`--signature require` makes a missing `cosign` an
-  error; without `cosign` it says that only the checksum was checked);
-- installs `starlings`, `starlings-server`, `starlingsctl`, `starlings-tui`
-  and `starlings-code` into `~/.local/bin`.
-
-| Option | Effect |
-|---|---|
-| `--version <TAG>` | Install that release instead of the latest one |
-| `--prefix <DIR>` | Install under `<DIR>/bin` instead of `~/.local/bin` |
-| `--dry-run` | Print the URLs and destination; download and write nothing |
-| `--signature auto\|require\|skip` | Sigstore policy described above |
-| `--uninstall` | Remove the installed binaries (configuration and data are kept) |
-| `--from-source` | Build from the checkout the script is in (see below) |
-
-The repository is being renamed to `starlings`. Until the installer's default
-changes, `STARLINGS_REPO=<owner>/<name> bash install.sh` selects another
-repository.
-
-**Release status.** Published releases up to v0.3.0 carry no binary archives,
-and the stable release workflow does not yet publish (it is held on desktop
-installer qualification). Until a release with CLI archives exists the
-installer stops with "no published release" or "could not download", and the
-source build below is the way in. The restricted release-candidate profile and
-its full verification are described in [LINUX_CLI_RC.md](LINUX_CLI_RC.md).
+**Release status.** Releases up to v0.3.0 carry no binary archives. Until a
+stable release with archives exists the default channel stops with "found no
+published stable release"; add `| sh -s -- --channel preview` to install the
+newest preview build, or build from source below.
 
 ### Build from source
 
@@ -67,13 +44,11 @@ Needs the Rust toolchain (1.97 or newer), a C compiler, `make` and `perl`
 (SQLCipher and its OpenSSL are compiled in).
 
 ```bash
-git clone https://github.com/surya-koritala/AIagentOS.git starlings && cd starlings
-cargo install --locked --path crates/cli        # into ~/.cargo/bin
+cargo install --locked --git https://github.com/surya-koritala/Starlings starlings-cli
 ```
 
-`scripts/install.sh --from-source` does the same into `~/.local/bin` and
-records it for `--uninstall`. Either way you get `starlings`,
-`starlings-server` and `starlingsctl`.
+That installs `starlings`, `starlings-server` and `starlingsctl` into
+`~/.cargo/bin`.
 
 ### What the binaries need at run time
 

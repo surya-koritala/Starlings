@@ -52,6 +52,39 @@ All workspace crates share one version number; bump them together.
    ```
 6. The [`release` workflow](.github/workflows/release.yml) takes over — see below.
 
+### Preview builds
+
+A preview build gives users installable, verified binaries of the current line
+before a stable release. Tag it `vX.Y.Z-preview.N` and cut it exactly like a
+stable release (steps 1 to 6 above, with `X.Y.Z-preview.N` as the version: every
+crate and UI version equal to it, and a `## [X.Y.Z-preview.N] - YYYY-MM-DD`
+changelog section). Semantic versioning orders `X.Y.Z-preview.N` before
+`X.Y.Z-rc.N` and both before `X.Y.Z`.
+
+The tag runs the same [`release` workflow](.github/workflows/release.yml) with
+every gate listed under [What a release must prove](#what-a-release-must-prove-the-gate):
+full required CI, governed-execution acceptance, byte-for-byte reproducible
+binaries for every platform in
+[SUPPORTED_PLATFORMS.md](docs/SUPPORTED_PLATFORMS.md), container
+qualification, SBOMs, license files, release evidence, Sigstore signatures, GitHub
+build provenance and the installer check on every platform. Only three things
+differ, all in the workflow:
+
+- desktop installers are never built or published, whatever
+  `DESKTOP_ASSETS_QUALIFIED` says, and `scripts/verify_release_assets.py --preview`
+  fails if any appear;
+- the GitHub release is a **prerelease** titled `vX.Y.Z-preview.N (preview)`, is
+  never marked latest, and its notes open with a preview label stating that it is
+  not a stable release and carries none of the production qualification in
+  [docs/LINUX_CLI_RC.md](docs/LINUX_CLI_RC.md);
+- the container images get the moving tag `preview` instead of `latest`.
+
+Users install previews with the installer's preview channel
+(`install.sh --channel preview`, `starlings update --channel preview`; see
+[docs/INSTALL.md](docs/INSTALL.md#channels)). The workflow rejects any other tag
+shape: only `vX.Y.Z` and `vX.Y.Z-preview.N` publish here, and `vX.Y.Z-rc.N`
+belongs to the restricted workflow below.
+
 ### Restricted Linux CLI release candidates
 
 An exact `vX.Y.Z-rc.N` tag is intentionally routed to
@@ -115,7 +148,12 @@ of these pass** against the exact tagged commit:
    protocol fixture diff, migration sources, rollback, known limitations,
    checksums/signatures, SBOMs, provenance, and the SHA-256 of any qualification
    report bound to the commit. A missing source fails the run.
-8. **Desktop installers, when switched on** — Linux Debian/AppImage, macOS DMG,
+8. **Installer check** — on each platform's native runner, the release's own
+   `install.sh` or `install.ps1` installs the final archive from the assembled
+   bundle with the checksum, Sigstore signature and GitHub provenance all
+   required, `starlings --version` must report the tag, and `starlings uninstall`
+   must remove it. The installers are release assets, signed like the rest.
+9. **Desktop installers, when switched on** — Linux Debian/AppImage, macOS DMG,
    and Windows MSI/NSIS installers build from the production frontend on their
    native platform, carry a CycloneDX SBOM, and enter the same checksum,
    Sigstore, and provenance bundle. A tag includes them only when
@@ -152,8 +190,9 @@ release that can't contain a rogue agent or boot a server doesn't ship.
 
 Stable public tags publish the CLI archives, container images and supply-chain
 assets now; desktop installers join a release only through the evidence check
-above. Restricted `vX.Y.Z-rc.N` tags use the separately scoped Linux CLI
-prerelease gate above. See [desktop distribution](docs/DESKTOP_DISTRIBUTION.md).
+above. Preview tags publish the same assets, without desktop installers, as a
+labelled prerelease. Restricted `vX.Y.Z-rc.N` tags use the separately scoped
+Linux CLI prerelease gate above. See [desktop distribution](docs/DESKTOP_DISTRIBUTION.md).
 
 ## After 1.0
 

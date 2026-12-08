@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from build_release_evidence import SECTIONS, EvidenceError, render
+from build_release_evidence import SECTIONS, EvidenceError, render, tag_key
 
 
 SOURCES = {
@@ -57,6 +57,12 @@ class ReleaseEvidenceTests(unittest.TestCase):
         target = self.root / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
+
+    def test_preview_and_rc_tags_order_before_their_release(self):
+        ordered = ["v0.3.0", "v0.4.0-preview.1", "v0.4.0-preview.2", "v0.4.0-rc.1", "v0.4.0", "v0.10.0-preview.1"]
+        self.assertEqual(sorted(reversed(ordered), key=tag_key), ordered)
+        with self.assertRaises(EvidenceError):
+            tag_key("v0.4.0-beta.1")
 
     def test_every_section_is_derived_from_the_tag_tree(self):
         text = render(self.root, "v0.2.0", "v0.2.0", None, {}, False, None)

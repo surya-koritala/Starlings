@@ -1,0 +1,160 @@
+name: Installers
+
+# The one-line installers against archives built in this run: lint, the offline
+# suites, then install, update check and uninstall on Linux, macOS and Windows
+# with the real `starlings` binary. release.yml repeats the install step on every
+# platform with the final signed release assets before it publishes.
+
+on:
+  pull_request:
+    branches: [main, 'codex/**']
+    paths:
+      - '.github/workflows/installers.yml'
+      - 'scripts/install.sh'
+      - 'scripts/install.ps1'
+      - 'scripts/build_cli_archive.py'
+      - 'scripts/tests/test_install_*.py'
+      - 'crates/cli/src/installation.rs'
+      - 'crates/cli/src/main.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  scripts:
+    name: Lint and offline installer suites
+    # GitHub's image carries shellcheck and PowerShell 7.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: shellcheck, and parse under dash and busybox sh
+        run: |
+          shellcheck --shell=sh --severity=style scripts/install.sh
+          dash -n scripts/install.sh
+          if command -v busybox > /dev/null; then busybox sh -n scripts/install.sh; fi
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Force -Scope CurrentUser
+          $findings = Invoke-ScriptAnalyzer -Path scripts/install.ps1 -Severity Information,Warning,Error
+          $findings | Format-Table -AutoSize RuleName,Line,Message | Out-String -Width 200
+          if ($findings) { exit 1 }
+      - name: Offline suites (both installers; checksum mismatch, dry run, channels, update, uninstall)
+        run: |
+          set -o pipefail
+          pwsh --version
+          python3 -m unittest -v scripts/tests/test_install_sh.py scripts/tests/test_install_ps1.py 2>&1 | tee suites.log
+          ! grep -q 'skipped' suites.log
+
+  end-to-end:
+    name: Install, update check and uninstall (${{ matrix.os }})
+    needs: scripts
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    # The matrix keeps GitHub's runner names as its labels; Linux and macOS run on
+    # Namespace machines, Windows on GitHub's hosted runner, as in ci.yml.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'nscloud-ubuntu-24.04-amd64-4x16' || matrix.os == 'macos-latest' && 'nscloud-macos-sequoia-arm64-6x14' || matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          save-if: false
+      - name: Build the starlings binary
+        env:
+          # Git Bash's perl lacks modules OpenSSL's Configure needs; release.yml uses the same Perl.
+          OPENSSL_SRC_PERL: ${{ runner.os == 'Windows' && 'C:/Strawberry/perl/bin/perl.exe' || 'perl' }}
+        run: cargo build --locked -p starlings-cli --bin starlings
+      - name: Build a local release the installer can read
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cli/Cargo.toml | head -n 1)"
+          target="$(rustc -vV | sed -n 's/^host: //p')"
+          extension="" python=python3
+          [[ "$RUNNER_OS" != Windows ]] || { extension=".exe"; python=python; }
+          mkdir -p stage licenses "site/v$version" api/repos/surya-koritala/Starlings
+          # Every name in the archive is the real starlings binary: the installer runs only `starlings --version`.
+          for name in starlings starlings-server starlings-tui starlingsctl starlings-code; do
+            cp "target/debug/starlings$extension" "stage/$name$extension"
+          done
+          cp LICENSE NOTICE licenses/
+          echo "third-party licenses (placeholder for this test)" > licenses/THIRD-PARTY-LICENSES.txt
+          archive="starlings-v$version-$target.zip"
+          "$python" scripts/build_cli_archive.py --source stage --license-dir licenses --extension "$extension" \
+            --output "site/v$version/$archive"
+          (cd "site/v$version" && "$python" -c 'import hashlib, sys; name = sys.argv[1]; print(hashlib.sha256(open(name, "rb").read()).hexdigest() + "  ./" + name)' "$archive" > SHA256SUMS)
+          # An older stable release: the update check must find it and refuse to move back.
+          printf '[{"tag_name": "v0.0.1"}]' > api/repos/surya-koritala/Starlings/releases
+          {
+            echo "TAG=v$version"
+            echo "ARCHIVE_BYTES=$(wc -c < "site/v$version/$archive" | tr -d ' ')"
+          } >> "$GITHUB_ENV"
+      - name: Install from the local release (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          export HOME="$RUNNER_TEMP/home" SHELL=/bin/bash
+          export STARLINGS_INSTALL_API_URL="file://$PWD/api"
+          mkdir -p "$HOME"
+          start=$(python3 -c 'import time; print(time.time())')
+          # No cosign or gh check here: this local release is unsigned. The offline suites and
+          # release.yml's installer-smoke job cover those paths.
+          sh scripts/install.sh --base-url "file://$PWD/site" --version "$TAG" --signature skip --provenance skip
+          echo "INSTALL_SECONDS=$(python3 -c "import time; print(round(time.time() - $start, 2))")" >> "$GITHUB_ENV"
+          grep -q 'starlings installer' "$HOME/.bashrc" "$HOME/.profile"
+          # A new login shell finds the command through the PATH entry the installer added.
+          test "$(env -i HOME="$HOME" bash -lc 'command -v starlings')" = "$HOME/.local/bin/starlings"
+          starlings="$HOME/.local/bin/starlings"
+          test "$("$starlings" --version)" = "starlings ${TAG#v}"
+          "$starlings" update --check | tee update.log
+          grep -q "is newer than v0.0.1, the newest stable release; nothing to do" update.log
+          "$starlings" uninstall
+          test ! -e "$starlings"
+          ! grep -q 'starlings installer' "$HOME/.bashrc" "$HOME/.profile"
+      - name: Install from the local release (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:STARLINGS_INSTALL_API_URL = ([Uri] (Resolve-Path api).Path).AbsoluteUri
+          $site = ([Uri] (Resolve-Path site).Path).AbsoluteUri
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -BaseUrl $site -Version $env:TAG -Signature skip -Provenance skip
+          if ($LASTEXITCODE -ne 0) { throw 'install failed' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "INSTALL_SECONDS=$([Math]::Round($watch.Elapsed.TotalSeconds, 2))`n")
+          $bin = Join-Path $env:LOCALAPPDATA 'Programs\Starlings\bin'
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($userPath -split ';') -notcontains $bin) { throw "user PATH lacks $bin" }
+          $starlings = Join-Path $bin 'starlings.exe'
+          $reported = & $starlings --version
+          if ($reported -ne "starlings $($env:TAG.TrimStart('v'))") { throw "reported $reported" }
+          $check = & $starlings update --check | Out-String
+          if ($LASTEXITCODE -ne 0 -or $check -notmatch 'is newer than v0.0.1, the newest stable release; nothing to do') { throw "update --check: $check" }
+          & $starlings uninstall
+          if ($LASTEXITCODE -ne 0) { throw 'uninstall failed' }
+          if (Test-Path $starlings) { throw 'starlings.exe is still installed' }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($userPath -split ';') -contains $bin) { throw "user PATH still has $bin" }
+      - name: Record download size and install time
+        run: |
+          {
+            echo "### Installer on ${{ matrix.os }}"
+            echo "- archive: ${ARCHIVE_BYTES} bytes (debug build of starlings under every name; release archives differ)"
+            echo "- install from a local file:// release: ${INSTALL_SECONDS} s"
+          } >> "$GITHUB_STEP_SUMMARY"

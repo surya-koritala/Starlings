@@ -44,6 +44,17 @@ class ReleaseAssetTests(unittest.TestCase):
         self.assertIn("starlings-v1.2.3-desktop-linux-aarch64.AppImage.asc", names)
         self.assertIn("starlings-v1.2.3-desktop-macos-x86_64.app.tar.gz.sig", names)
 
+    def test_releases_carry_both_installers_and_previews_carry_no_desktop_installers(self):
+        self.assertEqual(self.required["installer"], {"install.sh", "install.ps1"})
+        missing = signed(self.base - {"install.ps1"})
+        self.assertIn("required installer asset install.ps1 is missing", check(missing, WORKFLOW, VERSION, True)[0])
+        self.assertEqual(check(signed(self.base), WORKFLOW, VERSION, False, preview=True)[0], [])
+        names = self.base | self.optional["desktop"] | self.optional["linux-signatures"]
+        self.assertIn(
+            "a preview build must not carry desktop installers",
+            check(signed(names), WORKFLOW, VERSION, False, preview=True)[0],
+        )
+
     def test_empty_partial_unsigned_and_unexpected_assets_fail(self):
         self.assertEqual(check(set(), WORKFLOW, VERSION, stable=True)[0], ["the release has no assets"])
         partial = self.base | {"latest.json"}

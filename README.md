@@ -17,22 +17,26 @@ OpenAI, Anthropic and others. It does not run models itself.
 ## Get started
 
 ```bash
-git clone https://github.com/surya-koritala/Starlings.git && cd Starlings
-cargo install --locked --path crates/cli           # Rust 1.97+
+curl -fsSL https://raw.githubusercontent.com/surya-koritala/Starlings/main/scripts/install.sh | sh
 starlings models                                   # check the model endpoint
 starlings                                          # chat in this directory
 starlings -c "summarize this project"              # one task
 starlings --orchestrate                            # research, plan, then wait for your approval
 ```
 
+On Windows: `irm https://raw.githubusercontent.com/surya-koritala/Starlings/main/scripts/install.ps1 | iex`.
+[docs/INSTALL.md](docs/INSTALL.md) covers the preview channel, `starlings update`, `starlings uninstall`, the
+container image, Nix and building from source (`cargo install --locked --path crates/cli`, Rust 1.97+).
 [docs/QUICKSTART.md](docs/QUICKSTART.md) shows how to point it at each model endpoint.
 [docs/PROVIDERS.md](docs/PROVIDERS.md) and [docs/SUPPORTED_PLATFORMS.md](docs/SUPPORTED_PLATFORMS.md) list what is
 supported and tested; [docs/capabilities.toml](docs/capabilities.toml) records how mature each feature is
 ([status table](docs/CAPABILITY_STATUS.md)).
 
-Stable releases tagged after v0.3.0 attach prebuilt CLI archives for Linux, macOS and Windows, checksums, signatures
-and SBOMs, and publish a container image; [docs/SUPPORTED_PLATFORMS.md](docs/SUPPORTED_PLATFORMS.md#verify-a-published-release)
-shows how to verify them. Releases v0.1.0 to v0.3.0 have no binaries. Desktop installers are not published yet.
+Stable releases and preview builds tagged after v0.3.0 attach prebuilt CLI archives for Linux, macOS and Windows,
+checksums, signatures and SBOMs, and publish a container image;
+[docs/SUPPORTED_PLATFORMS.md](docs/SUPPORTED_PLATFORMS.md#verify-a-published-release) shows how to verify them. Releases
+v0.1.0 to v0.3.0 have no binaries; until a stable release with binaries exists, install the newest preview build
+with `| sh -s -- --channel preview`, or build from source. Desktop installers are not published yet.
 
 ## Development
 

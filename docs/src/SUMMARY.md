@@ -6,6 +6,7 @@
 
 - [Getting Started](./getting-started.md)
 - [Quickstart: Three Commands on Linux](./quickstart.md)
+- [Install, Update and Uninstall](./install.md)
 - [Restricted Linux CLI Release Candidate](./linux-cli-rc.md)
 - [Supported Platforms and Installation Evidence](./supported-platforms.md)
 - [Concepts](./concepts.md)

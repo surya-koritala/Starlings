@@ -22,6 +22,8 @@ pub mod credentials;
 pub mod doctor;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
+/// `starlings update` and `starlings uninstall` through the built-in installer.
+pub mod installation;
 /// `/model` in the interactive session.
 pub mod model_switch;
 /// Model and capability listing for the configured provider.

@@ -18,7 +18,9 @@ import tomllib
 from pathlib import Path
 
 
-TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$")
+TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-(preview|rc)\.(\d+))?$")
+# Semantic-version order of pre-release stages: preview < rc < the release itself.
+STAGES = {"preview": 0, "rc": 1, None: 2}
 REPORT_KINDS = {
     "slo": "Release SLO report",
     "soak": "24-hour resource soak report",
@@ -39,9 +41,9 @@ class EvidenceError(ValueError):
 def tag_key(tag: str) -> tuple[int, ...]:
     match = TAG.fullmatch(tag)
     if match is None:
-        raise EvidenceError(f"{tag} is not vX.Y.Z or vX.Y.Z-rc.N")
-    major, minor, patch, rc = match.groups()
-    return (int(major), int(minor), int(patch), 0 if rc else 1, int(rc or 0))
+        raise EvidenceError(f"{tag} is not vX.Y.Z, vX.Y.Z-preview.N or vX.Y.Z-rc.N")
+    major, minor, patch, stage, number = match.groups()
+    return (int(major), int(minor), int(patch), STAGES[stage], int(number or 0))
 
 
 class Tree:
