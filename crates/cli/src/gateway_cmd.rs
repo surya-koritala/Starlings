@@ -329,6 +329,13 @@ async fn setup_platform(
             email.address = prompter.ask("The agent's email address", &email.address)?;
             email.imap_host = prompter.ask("IMAP server (port 993, TLS)", &email.imap_host)?;
             email.smtp_host = prompter.ask("SMTP server (port 465, TLS)", &email.smtp_host)?;
+            email.authserv_id = prompter.ask(
+                "Your mail server's name in Authentication-Results headers (see a received mail's source; e.g. mx.google.com)",
+                &email.authserv_id,
+            )?;
+            if email.authserv_id.trim().is_empty() {
+                return Err("the server name is needed: without it no mail can be trusted".into());
+            }
             let password =
                 prompter.secret("Password (an app password where the provider has them)")?;
             gateway::email::Email::new(email.clone(), password.clone())

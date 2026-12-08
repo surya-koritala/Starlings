@@ -521,6 +521,7 @@ impl EmailMock {
         config.imap_security = "plain".into();
         config.smtp_security = "plain".into();
         config.poll_seconds = 1;
+        config.authserv_id = "mx.test".into();
         config.allowed_users = allowed.iter().map(|user| user.to_string()).collect();
         let boxed = Arc::clone(&inbox);
         tokio::spawn(async move {
@@ -545,13 +546,10 @@ impl EmailMock {
     pub fn deliver(&self, from: &str, text: &str, authenticated: bool) {
         let mut inbox = lock(&self.inbox);
         let uid = inbox.len() as u32 + 1;
-        let results = if authenticated {
-            "spf=pass"
-        } else {
-            "spf=fail"
-        };
+        let domain = from.rsplit_once('@').map_or("", |(_, domain)| domain);
+        let results = if authenticated { "pass" } else { "fail" };
         let raw = format!(
-            "Authentication-Results: mx.test; {results} smtp.mailfrom={from}\r\nFrom: <{from}>\r\nTo: <bot@test>\r\nSubject: chat\r\nMessage-ID: <{uid}@test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n"
+            "Authentication-Results: mx.test; dmarc={results} header.from={domain}\r\nFrom: <{from}>\r\nTo: <bot@test>\r\nSubject: chat\r\nMessage-ID: <{uid}@test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n"
         );
         inbox.push((uid, raw, false));
     }

@@ -23,7 +23,7 @@ code. Tokens are never written to `gateway.toml`.
 | Telegram | a bot token from @BotFather | Bot API long polling |
 | Discord | a bot token; the Message Content intent on; the bot invited to your server | the bot gateway (WebSocket) |
 | Slack | an app with Socket Mode, a bot token (`xoxb-`: `chat:write`, `channels:history`, `im:history`, `files:read`) and an app-level token (`xapp-`: `connections:write`) | Socket Mode (WebSocket) |
-| Email | an address, IMAP (993, TLS) and SMTP (465 TLS or 587 STARTTLS) servers and a password | the inbox is polled every 30 s |
+| Email | an address, IMAP (993, TLS) and SMTP (465 TLS or 587 STARTTLS) servers, a password, and the name your mail server writes in `Authentication-Results` | the inbox is polled every 30 s |
 
 Then run it:
 
@@ -92,9 +92,13 @@ Mail has no buttons, and a sender address can be forged, so by email:
 - an approval request carries a one-time token, and the reply must be
   `approve <token>` or `deny <token>`; the token only reached the owner's
   mailbox;
-- mail is accepted only if the receiving server's `Authentication-Results`
-  reports an SPF, DKIM or DMARC pass (`require_authenticated = true`, the
-  default).
+- mail is accepted only when your receiving mail server vouches for its
+  sender: the topmost `Authentication-Results` header written by that server
+  (`authserv_id` in `[email]`, asked by setup; every other such header is
+  ignored, since a sender can add its own) must report `dmarc=pass` for the
+  From address's domain, or `dkim=pass` with a signing domain aligned with
+  it. SPF alone is never enough, and a missing or malformed header means the
+  mail is ignored (`require_authenticated = true`, the default).
 
 A request nobody answers is denied after 10 minutes (questions proceed
 unanswered after 30).

@@ -84,8 +84,13 @@ pub struct EmailPlatform {
     /// Senders that may talk to the agent besides the paired owner.
     #[serde(default)]
     pub allowed_users: Vec<String>,
-    /// Accept only mail the receiving server authenticated (SPF, DKIM or
-    /// DMARC pass in its `Authentication-Results`).
+    /// The authserv-id your receiving mail server writes in
+    /// `Authentication-Results` (for example `mx.google.com`). Only that
+    /// server's result counts; with none, no mail is accepted.
+    #[serde(default)]
+    pub authserv_id: String,
+    /// Accept only mail that server authenticated for its From domain
+    /// (DMARC pass, or DKIM pass aligned with it).
     #[serde(default = "enabled")]
     pub require_authenticated: bool,
 }

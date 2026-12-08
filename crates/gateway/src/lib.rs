@@ -5,7 +5,7 @@
 //! conversation hub in process and drives threads through it, so every
 //! tool call of a chat goes through the syscall gate, and approvals and
 //! questions are server requests answered only by the paired owner (see
-//! [`gateway`]). Platforms implement [`platform::Platform`].
+//! [`Gateway`]). Platforms implement [`platform::Platform`].
 
 pub mod config;
 pub mod discord;

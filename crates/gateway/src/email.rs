@@ -2,9 +2,10 @@
 //! sender is a chat. Mail cannot be edited and has no buttons, so a reply
 //! is sent when the answer is complete and approvals are typed replies
 //! that must repeat a one-time token only the owner's mailbox received.
-//! Mail the receiving server did not authenticate (SPF, DKIM or DMARC) is
-//! ignored unless `require_authenticated` is off, so a forged sender
-//! address is not enough to talk to the agent.
+//! Mail is accepted only when the configured receiving server
+//! (`authserv_id`) reports in its `Authentication-Results` a DMARC pass for
+//! the From domain, or an aligned DKIM pass; a forged sender address is not
+//! enough to talk to the agent, and an approval also needs the token.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -241,10 +242,151 @@ pub struct Mail {
     pub attachments: Vec<Attachment>,
 }
 
-/// Read a raw message. Mail from `own` address, automatic mail and (with
-/// `require_authenticated`) mail the receiving server did not
-/// authenticate is ignored.
-pub fn parse(raw: &str, own: &str, require_authenticated: bool) -> Option<Mail> {
+/// `text` without RFC 5322 comments (parenthesised, possibly nested,
+/// with backslash escapes). `None` when a comment is not closed.
+fn strip_comments(text: &str) -> Option<String> {
+    let (mut out, mut depth, mut escaped) = (String::new(), 0usize, false);
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+            if depth == 0 {
+                out.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' => return None,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(out)
+}
+
+/// One method's result: method, result and properties such as
+/// (`header.from`, `example.com`).
+pub type MethodResult = (String, String, Vec<(String, String)>);
+
+/// One `Authentication-Results` header (RFC 8601): the authserv-id and,
+/// per method, its result and properties (`header.from`, `header.d`, …).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthResults {
+    pub authserv_id: String,
+    pub results: Vec<MethodResult>,
+}
+
+/// Parse an `Authentication-Results` value; `None` when it is not
+/// well-formed.
+pub fn auth_results(value: &str) -> Option<AuthResults> {
+    let text = strip_comments(value)?;
+    let mut segments = text.split(';');
+    let mut head = segments.next()?.split_whitespace();
+    let authserv_id = head.next()?.trim_matches('"').to_ascii_lowercase();
+    // An optional version number, nothing else.
+    if head
+        .next()
+        .is_some_and(|version| !version.bytes().all(|b| b.is_ascii_digit()))
+        || head.next().is_some()
+    {
+        return None;
+    }
+    let mut results = Vec::new();
+    for segment in segments {
+        let mut tokens = segment.split_whitespace();
+        let Some(first) = tokens.next() else { continue };
+        if first.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let (method, result) = first.split_once('=')?;
+        let method = method.split('/').next()?.to_ascii_lowercase();
+        let mut properties = Vec::new();
+        for token in tokens {
+            let (name, value) = token.split_once('=')?;
+            if name.eq_ignore_ascii_case("reason") {
+                // `reason="…"` may hold spaces; nothing after it is a property.
+                break;
+            }
+            if !name.contains('.') {
+                return None;
+            }
+            properties.push((
+                name.to_ascii_lowercase(),
+                value.trim_matches('"').to_ascii_lowercase(),
+            ));
+        }
+        results.push((method, result.to_ascii_lowercase(), properties));
+    }
+    Some(AuthResults {
+        authserv_id,
+        results,
+    })
+}
+
+/// Whether the receiving server `trusted` authenticated mail from `from`:
+/// the topmost `Authentication-Results` header with that authserv-id (any
+/// other is ignored) reports `dmarc=pass` for the From domain, or
+/// `dkim=pass` with a signing domain aligned with it. SPF alone never
+/// counts. A missing or malformed header fails closed.
+fn authenticated(headers: &[(String, String)], from: &str, trusted: &str) -> bool {
+    let trusted = trusted.trim().to_ascii_lowercase();
+    let Some(domain) = from.rsplit_once('@').map(|(_, domain)| domain.to_string()) else {
+        return false;
+    };
+    if trusted.is_empty() {
+        return false;
+    }
+    let Some(results) = headers
+        .iter()
+        .filter(|(name, _)| name == "authentication-results")
+        .find_map(|(_, value)| {
+            let parsed = auth_results(value);
+            match &parsed {
+                Some(parsed) if parsed.authserv_id == trusted => Some(parsed.clone()),
+                // A header naming the trusted server that cannot be read
+                // stops the search: fail closed.
+                None if value
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|id| id.trim_end_matches(';').eq_ignore_ascii_case(&trusted)) =>
+                {
+                    Some(AuthResults {
+                        authserv_id: String::new(),
+                        results: Vec::new(),
+                    })
+                }
+                _ => None,
+            }
+        })
+    else {
+        return false;
+    };
+    let property = |properties: &[(String, String)], name: &str| {
+        properties
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    results.results.iter().any(|(method, result, properties)| {
+        result == "pass"
+            && match method.as_str() {
+                "dmarc" => property(properties, "header.from").is_some_and(|d| d == domain),
+                "dkim" => property(properties, "header.d").is_some_and(|d| {
+                    !d.is_empty() && (d == domain || domain.ends_with(&format!(".{d}")))
+                }),
+                _ => false,
+            }
+    })
+}
+
+/// Read a raw message. Mail from the `own` address and automatic mail are
+/// ignored, and so, when `trusted` names the receiving server's
+/// authserv-id, is mail it did not authenticate for the From domain: a
+/// DMARC pass for it or an aligned DKIM pass, never SPF alone. `trusted` is `None` only when authentication is
+/// turned off.
+pub fn parse(raw: &str, own: &str, trusted: Option<&str>) -> Option<Mail> {
     let (top, _) = headers(raw);
     let from = address(header(&top, "from")?);
     if from == own.to_ascii_lowercase()
@@ -252,13 +394,8 @@ pub fn parse(raw: &str, own: &str, require_authenticated: bool) -> Option<Mail> 
     {
         return None;
     }
-    if require_authenticated {
-        // The receiving server adds its result on top.
-        let results = header(&top, "authentication-results")?.to_ascii_lowercase();
-        if !["dmarc=pass", "dkim=pass", "spf=pass"]
-            .iter()
-            .any(|pass| results.contains(pass))
-        {
+    if let Some(trusted) = trusted {
+        if !authenticated(&top, &from, trusted) {
             return None;
         }
     }
@@ -371,7 +508,15 @@ impl Email {
             if let Some(mail) = fetched
                 .iter()
                 .find(|part| !part.starts_with('*') && part.contains(':'))
-                .and_then(|raw| parse(raw, &self.config.address, self.config.require_authenticated))
+                .and_then(|raw| {
+                    parse(
+                        raw,
+                        &self.config.address,
+                        self.config
+                            .require_authenticated
+                            .then_some(self.config.authserv_id.as_str()),
+                    )
+                })
             {
                 mails.push(mail);
             }
@@ -489,15 +634,25 @@ impl Platform for Email {
 mod tests {
     use super::*;
 
-    #[test]
-    fn mail_is_parsed_into_new_text_and_attachments() {
-        let raw = "Authentication-Results: mx.example; spf=pass smtp.mailfrom=owner@example.com\r\n\
-From: Owner <Owner@Example.com>\r\nSubject: hello\r\nMessage-ID: <m1@example.com>\r\n\
+    const MX: Option<&str> = Some("mx.example");
+    const BODY: &str = "From: Owner <Owner@Example.com>\r\nSubject: hello\r\nMessage-ID: <m1@example.com>\r\n\
 Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\
 Content-Transfer-Encoding: quoted-printable\r\n\r\nWhat is in the file=3F\r\n\r\nOn Mon, someone wrote:\r\n> old\r\n\
 --b1\r\nContent-Type: text/csv; name=\"data.csv\"\r\nContent-Disposition: attachment; filename=\"data.csv\"\r\n\
 Content-Transfer-Encoding: base64\r\n\r\nYSxiCjEsMgo=\r\n--b1--\r\n";
-        let mail = parse(raw, "bot@example.com", true).unwrap();
+
+    fn with(results: &[&str]) -> String {
+        let mut raw = String::new();
+        for value in results {
+            raw.push_str(&format!("Authentication-Results: {value}\r\n"));
+        }
+        raw + BODY
+    }
+
+    #[test]
+    fn mail_is_parsed_into_new_text_and_attachments() {
+        let raw = with(&["mx.example; dmarc=pass (p=reject) header.from=example.com"]);
+        let mail = parse(&raw, "bot@example.com", MX).unwrap();
         assert_eq!(mail.from, "owner@example.com");
         assert_eq!(mail.text, "What is in the file?");
         assert_eq!(
@@ -507,16 +662,64 @@ Content-Transfer-Encoding: base64\r\n\r\nYSxiCjEsMgo=\r\n--b1--\r\n";
                 bytes: b"a,b\n1,2\n".to_vec()
             }]
         );
-        // Unauthenticated, automatic or own mail is ignored.
-        let forged = raw.replace("spf=pass", "spf=fail");
-        assert!(parse(&forged, "bot@example.com", true).is_none());
-        assert!(parse(&forged, "bot@example.com", false).is_some());
+        // Automatic or own mail is ignored.
+        assert!(parse(&format!("Auto-Submitted: auto-replied\r\n{raw}"), "x@y", MX).is_none());
+        assert!(parse(&raw, "owner@example.com", MX).is_none());
+        // With authentication off, anything goes through to the allow-list.
+        assert!(parse(BODY, "bot@example.com", None).is_some());
+    }
+
+    #[test]
+    fn only_the_trusted_servers_aligned_dmarc_or_dkim_pass_authenticates_a_sender() {
+        let accepted = |results: &[&str]| parse(&with(results), "bot@example.com", MX).is_some();
+        // Accepted: DMARC for the From domain, or DKIM aligned with it.
+        assert!(accepted(&[
+            "mx.example 1; dmarc=pass header.from=example.com"
+        ]));
+        assert!(accepted(&["mx.example; spf=pass smtp.mailfrom=example.com; dkim=pass header.d=example.com header.s=s1"]));
+        assert!(accepted(&[
+            "MX.Example; dkim=pass (good) header.d=example.com"
+        ]));
+        // Refused, each:
+        // a missing header, or one without an authserv-id;
+        assert!(!accepted(&[]));
+        assert!(!accepted(&["; dmarc=pass header.from=example.com"]));
+        // another server's result (the sender can write any header), and a
+        // forged one below the trusted server's own;
+        assert!(!accepted(&[
+            "mx.attacker; dmarc=pass header.from=example.com"
+        ]));
+        assert!(!accepted(&[
+            "mx.example; dmarc=fail header.from=example.com",
+            "mx.example; dmarc=pass header.from=example.com",
+        ]));
+        // SPF alone, and passes for another domain;
+        assert!(!accepted(&[
+            "mx.example; spf=pass smtp.mailfrom=example.com"
+        ]));
+        assert!(!accepted(&[
+            "mx.example; dmarc=pass header.from=attacker.com"
+        ]));
+        assert!(!accepted(&["mx.example; dkim=pass header.d=attacker.com"]));
+        assert!(!accepted(&[
+            "mx.example; dkim=pass header.d=notexample.com"
+        ]));
+        // a pass inside a comment, or in another token;
+        assert!(!accepted(&[
+            "mx.example; dmarc=fail (dmarc=pass header.from=example.com) header.from=example.com"
+        ]));
+        assert!(!accepted(&[
+            "mx.example; x-note=dmarc=pass header.from=example.com"
+        ]));
+        // and a malformed header from the trusted server.
+        assert!(!accepted(&[
+            "mx.example; dmarc=pass (unclosed header.from=example.com"
+        ]));
         assert!(parse(
-            &format!("Auto-Submitted: auto-replied\r\n{raw}"),
-            "x@y",
-            true
+            &with(&["mx.example; dmarc=pass header.from=example.com"]),
+            "bot@example.com",
+            Some("")
         )
         .is_none());
-        assert!(parse(raw, "owner@example.com", true).is_none());
     }
 }

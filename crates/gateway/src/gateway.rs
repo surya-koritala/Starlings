@@ -78,7 +78,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn token() -> String {
-    uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_uppercase()
 }
 
 /// `approve`, `yes`, `deny`, `no` … with an optional token after it.
