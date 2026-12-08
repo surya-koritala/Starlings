@@ -173,3 +173,6 @@ mod approval_rules;
 
 #[cfg(test)]
 mod thread_authz;
+
+#[cfg(test)]
+mod memory_skills_loop;

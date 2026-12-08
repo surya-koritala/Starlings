@@ -15,8 +15,8 @@ is checked against a trusted key before it loads, and an unsigned one taints
 the kernel and is marked as such. The turn restriction below is the analogue
 of `PR_SET_NO_NEW_PRIVS` with a seccomp filter: it can only narrow.
 
-Nothing on this page has been run against a live model. The tests use a
-scripted in-process provider.
+The tests use a scripted in-process provider. The starter library and the
+skill index were also run against Claude Haiku 5.5.
 
 ## Format
 
@@ -110,6 +110,9 @@ pass MAC, and get the approval the tool requires.
 | Archive signed by a key the store does not know | `unsigned` (the claimed signer is recorded as unverified) | `untrusted` | no |
 | Directory | `unsigned` | `untrusted` | no |
 | Proposed by an agent | `unsigned` | `untrusted`, disabled | no |
+| Written by a background review | `unsigned` | `untrusted`, enabled on probation | no |
+| Starter library (shipped in the binary) | `unsigned` | `trusted` | no |
+| Imported from another agent | `unsigned` | `untrusted`, disabled | no |
 
 An archive whose bytes, digest or signature do not match, or whose key is
 revoked or has different metadata from the trusted record, is refused and
@@ -127,8 +130,11 @@ name, version, scope, source, signer, trust and digest.
 
 Can:
 
-- Put its name and description in the prompt (bounded: 512 tokens and 24
-  skills by default, descriptions cut at 200 characters).
+- Put its name and description in the prompt (bounded: 1024 tokens and 32
+  skills by default, descriptions cut at 200 characters). The index is added
+  once, at the first turn of a conversation where the agent has a skill, and
+  never rewritten, so the prompt prefix stays stable for prompt caching;
+  skills added later are listed from the next conversation.
 - Return its body through the `skill` tool and its files through `skill_read`.
 - With `runs_scripts = true`, have its files written read-only under
   `<workspace>/.starlings/skills/<name>/` when it is loaded.
@@ -157,7 +163,8 @@ of the skills loaded in that turn. The denial is
 `GateDenial::OutsideSkillDeclaration { tool, skills }`.
 
 - It applies by default to untrusted skills. `[skills] restrict_to_declared =
-  true` applies it to every skill; `false` switches it off.
+  true` applies it to every skill; `false` switches it off, except for skills
+  on probation, which always restrict.
 - It sits after the declaration, namespace and run-mode stages and before the
   capability check. It only denies: a tool it admits still has to pass
   capability, MAC, approval and cgroup admission.
@@ -199,6 +206,86 @@ A memory entry of kind `Procedure` (see `docs/MEMORY.md`) can be turned into a
 proposal with `SkillStore::propose_from_memory`; the result is the same
 disabled, untrusted proposal.
 
+## Skills a review writes
+
+After tool-heavy turns (`[skills] review_tool_calls` tool calls since the
+last skill review, default 10; 0 turns it off) the background review of
+[MEMORY.md](MEMORY.md#memory-that-fills-itself) may also write one skill, or
+patch one it wrote. A skill written this way is:
+
+- `AgentAuthored`, `unsigned`, `untrusted`, in the tenant's **global** scope
+  and **enabled on probation**: every agent of the same user lists and can
+  load it, and loading it always restricts the turn to read-only tools and
+  the tools it declares;
+- declared with only the state-changing tools the reviewed turns actually
+  ran (the model's list can narrow that set, never widen it);
+- never exportable: sharing it means packing and signing its directory.
+
+The user ends the probation by standing behind it (`starlings skill trust
+NAME`), or removes it.
+
+### Writing rules
+
+The kernel refuses a self-written skill that breaks these rules
+(`skills::lint_self_written`), and the review's instruction states them:
+
+- It describes the **class of task**, never a specific project: it may not
+  contain the workspace path, its directory name, the home directory or any
+  other absolute path on the machine. Project facts belong in project memory.
+- It keeps **rules, not stories**: no narrative ("in this session", "we
+  tried", "it turned out"), no dates, no ticket or pull-request numbers.
+  Steps, then pitfalls, each pitfall a rule with its reason.
+- It **points to the repository's convention files** (`AGENTS.md`,
+  `CLAUDE.md`, `CONTRIBUTING.md`) instead of copying them: a line of 60 or
+  more characters taken from the loaded project instructions is refused.
+- One line of description (at most 160 characters) and a body of at most
+  8 KiB.
+
+A name already used in the tenant is never taken over: a review cannot
+replace an installed, imported or starter skill.
+
+### Patching from the failing run
+
+A review whose turns loaded a skill it wrote, and in which a step failed or
+the user corrected the procedure, patches that skill in place instead of
+writing a new one: the reply names the exact text to replace (it must occur
+once) and its replacement, based only on what the run showed (the review
+makes one request and runs no tools). The result is the next patch version,
+on probation again, with the previous version and digest recorded in its
+provenance. Only an untrusted skill a review wrote can be patched this way.
+
+### Curation
+
+Each load of a skill is counted (`use_count`, `last_used_at`). At start-up
+(`AgentKernelImpl::maintain_skills`) skills a review wrote are curated by
+disuse, counting from the last use, or from when they were written if never
+used:
+
+| Unused for | State |
+|---|---|
+| `skills.stale_after_days` (14) | `stale`: still listed and loadable |
+| `skills.archive_after_days` (30) | `archived`: disabled, kept; `skill enable` brings it back |
+
+Using a stale skill makes it active again. Skills a user installed, trusted
+or imported, the starter library, and a flock's skills are never touched; a
+flock's skills keep their verified-pass rules below.
+
+## The starter library
+
+Starlings ships 20 skills of its own, installed at start-up into the global
+scope of the local tenant (`[skills] starter = true`, the default): writing
+tests, fixing a failing test, debugging, refactoring, code review,
+changelog entries, release notes, documentation, commit hygiene, branch
+workflow, shell safety, dependency updates, performance investigation,
+research with citations, exploring a codebase, implementing a feature, CI
+failures, security review, pull-request descriptions and small scripts.
+They are trusted (the binary vouches for them, like in-tree kernel modules),
+declare the tools they use, follow the writing rules above, and point to
+each repository's own convention files. A newer release upgrades them; a
+starter skill the user disabled stays disabled (remove brings it back at the
+next start, so disable instead). The text is in
+`crates/kernel/starter-skills/`.
+
 ## Skills a flock writes
 
 A flock (`docs/FLOCK.md`) stores each version of a family's skill with
@@ -216,17 +303,32 @@ All of these work on the local data directory. They open the store directly,
 so they cannot run while a server holds that directory.
 
 ```bash
+starlings skill install https://github.com/OWNER/REPO[#SUBDIR]   # or a path
+starlings skill list|show|enable|disable|trust|untrust|remove NAME
 starlingsctl skill keygen PUBLISHER KEY_ID PRIVATE_KEY_FILE PUBLIC_KEY_FILE
 starlingsctl skill pack SKILL_DIR --key PRIVATE_KEY_FILE --publisher PUBLISHER --key-id KEY_ID [--out FILE]
 starlingsctl skill verify ARCHIVE --public-key PUBLIC_KEY_FILE
 starlingsctl skill verify ARCHIVE                 # against the store's trusted keys
 starlingsctl skill trust-key PUBLISHER KEY_ID PUBLIC_KEY_FILE
-starlingsctl skill install ARCHIVE_OR_DIR [--scope SCOPE]
+starlingsctl skill install ARCHIVE|DIR|GIT_URL[#SUBDIR] [--scope SCOPE]
 starlingsctl skill list
 starlingsctl skill show NAME [--scope SCOPE]
 starlingsctl skill enable|disable|trust|untrust|remove NAME [--scope SCOPE]
 starlingsctl skill export NAME OUTPUT_FILE [--scope SCOPE]
 ```
+
+`starlings skill` takes the same commands as `starlingsctl skill`.
+`install` accepts a skill directory, a signed archive, or a git URL
+(`https://`, `http://`, `ssh://`, `git@`, `file://`; `#SUBDIR` picks a
+directory of the repository). The repository is cloned shallowly into a
+temporary directory with no prompts and only plain transports. A directory
+or repository holding several skills (`*/SKILL.md` or `skills/*/SKILL.md`)
+installs each of them, and one that fails to load does not stop the others.
+Skills in the Agent Skills format install unchanged; without a Starlings
+declaration they are instructions-only.
+
+`starlings import claude-code|codex|openclaw|cursor` brings another agent's
+skills over, disabled; see [IMPORT.md](IMPORT.md).
 
 `SCOPE` is `global` (the default), `project:KEY` or `agent:AGENT_ID`. Store
 commands accept `--data-dir DIR` and `--skill-tenant TENANT_ID`. `pack` always
@@ -239,9 +341,13 @@ signs; there is no unsigned archive. A worked example is in
 [skills]
 enabled = true                # list skills and offer the skill tools
 # restrict_to_declared = true # unset: untrusted skills only
-prompt_token_budget = 512
-prompt_max_skills = 24
+prompt_token_budget = 1024
+prompt_max_skills = 32
 offer_propose = false
+review_tool_calls = 10        # 0 turns self-written skills off
+stale_after_days = 14
+archive_after_days = 30
+starter = true
 ```
 
 ## Storage

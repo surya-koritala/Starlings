@@ -112,6 +112,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `run_command` | Run `command` with `args` in the sandbox, without a shell | exec | CAP_EXEC | user | no | yes |
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | yes |
+| `session_search` | Search your earlier conversations with this user by words; pass `conversation` (an id from the results) to read one | read | none | none | yes | no |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
 | `skill_propose` | Draft a skill from a procedure that worked | write | CAP_FILE_WRITE | none | no | no |
 | `skill_read` | Read one bundled reference file of a skill | read | none | none | yes | no |
@@ -307,6 +308,13 @@ stores a disabled, untrusted proposal and is offered only with
 `[skills] offer_propose = true`. Loading a skill grants nothing and, for an
 untrusted skill, narrows the rest of the turn to read-only tools plus the
 tools the skill declared. See `docs/SKILLS.md`.
+
+## Earlier conversations
+
+`session_search { query?, conversation?, offset? }` searches the full text of
+the user's earlier conversations (the agent's tenant, never another's) and
+reads one of them by id. It is read-only, offered once such a conversation
+exists, and its results are labelled untrusted. See `docs/MEMORY.md`.
 
 ## Loading more tools
 
