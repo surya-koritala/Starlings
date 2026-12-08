@@ -31,7 +31,7 @@ UBUNTU = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/eb
 DLAMI = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id"
 RUST = "1.97.1"
 # On-demand USD/hour, us-east-1, for the status line only (not a bill).
-PRICE = {"t3.medium": 0.042, "c7i.xlarge": 0.179, "c7i.8xlarge": 1.428, "c7i.2xlarge": 0.357, "c7i.xlarge": 0.179, "t3.large": 0.083, "g6.xlarge": 0.805, "g6e.xlarge": 1.861}
+PRICE = {"t3.medium": 0.042, "c7i.xlarge": 0.179, "c7i.8xlarge": 1.428, "c7i.16xlarge": 2.856, "c7i.2xlarge": 0.357, "c7i.xlarge": 0.179, "t3.large": 0.083, "g6.xlarge": 0.805, "g6e.xlarge": 1.861}
 
 # Pinned provider models (recorded in docs/PROVIDER_MATRIX.md once the host has served them).
 OLLAMA_MODEL = "qwen2.5:7b"
@@ -53,7 +53,7 @@ HOSTS = {
                        "ami": "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id"},
     "providers": {"type": "g6e.xlarge", "disk": 150, "gpu": True, "public_web": True},
     # Remote build/test box for branches (not a runner): SSH from the operator's address only.
-    "build": {"type": "c7i.8xlarge", "disk": 400, "ssh": True},
+    "build": {"type": "c7i.16xlarge", "disk": 800, "ssh": True},
 }
 
 
