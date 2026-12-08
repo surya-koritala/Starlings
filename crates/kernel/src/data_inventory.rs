@@ -699,6 +699,15 @@ pub const SQLITE_DATA_INVENTORY: &[StaticDataInventoryEntry] = &[
         "erase with agent or tenant"
     ),
     sqlite_entry!(
+        "scheduled_jobs",
+        "tenant",
+        "tenant_id",
+        "scheduled jobs: schedule, prompt text, delivery target, last run status and a bounded copy of the last answer",
+        "until removed by the operator or tenant erasure",
+        "not encrypted; owner-only database file permissions",
+        "erase with tenant"
+    ),
+    sqlite_entry!(
         "deletion_receipts",
         "system",
         "none; receipts intentionally omit subject identifiers",

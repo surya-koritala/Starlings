@@ -113,6 +113,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `read_file` | Read a text file | read | none | none | yes | yes |
 | `read_file_bytes` | Read a bounded binary file chunk inside your workspace | read | none | none | yes | no |
 | `run_command` | Run `command` with `args` in the sandbox, without a shell | exec | CAP_EXEC | user | no | yes |
+| `schedule_job` | Schedule a prompt to run later or repeatedly (a cron expression, `every 30m`, `every monday at 9am`, `in 2h`), its answer optionally delivered to a chat (`telegram:<chat id>`) | write | CAP_FILE_WRITE | user | no | no |
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | yes |
 | `session_search` | Search your earlier conversations with this user by words; pass `conversation` (an id from the results) to read one | read | none | none | yes | no |
