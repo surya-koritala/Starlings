@@ -203,6 +203,32 @@ fn tail(text: &str, max_chars: usize) -> String {
     format!("…{}", kept.trim())
 }
 
+/// Whether `content` holds what `quote` takes from it. Whitespace is
+/// compared as single spaces, so a quote that joins lines still matches; a
+/// quote that joins several passages ("A; B", "A / B", "A. - B") matches
+/// when each passage is in the file.
+fn quoted(content: &str, quote: &str) -> bool {
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let content = words(content);
+    let quote = words(quote);
+    if content.contains(&quote) {
+        return true;
+    }
+    let mut passages = vec![quote.as_str()];
+    for separator in ["; ", " / ", " | ", " - "] {
+        passages = passages
+            .into_iter()
+            .flat_map(|passage| passage.split(separator))
+            .collect();
+    }
+    passages.len() > 1
+        && passages
+            .iter()
+            .map(|passage| passage.trim())
+            .filter(|passage| !passage.is_empty())
+            .all(|passage| content.contains(passage))
+}
+
 fn not_found(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     error.contains("not found")
@@ -457,7 +483,7 @@ impl IndependentVerifier {
                 Err(reason) => return result(check, CheckStatus::NotVerified, reason),
             };
             refs.push(file_ref(crate::digest(content.as_bytes())));
-            if !content.contains(quote.trim()) {
+            if !quoted(&content, quote) {
                 let mut outcome = result(
                     check,
                     CheckStatus::Failed,
@@ -988,6 +1014,25 @@ impl Verifier for IndependentVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quote_that_joins_passages_matches_each_one() {
+        let policy = "# Limits\n\n- Request bodies may be at most 8 MB.\n- API keys must be rotated every 90 days.\n- Each API key may make 60 requests per minute.\n";
+        for quote in [
+            "API keys must be rotated every 90 days.",
+            "API keys must be rotated every 90 days. - Each API key may make 60 requests per minute.",
+            "API keys must be rotated every 90 days.; Request bodies may be at most 8 MB.",
+            "Each API key may make 60 requests per minute. / Request bodies may be at most 8 MB.",
+        ] {
+            assert!(quoted(policy, quote), "{quote}");
+        }
+        for quote in [
+            "API keys must be rotated every 30 days.",
+            "API keys must be rotated every 90 days.; Request bodies may be at most 9 MB.",
+        ] {
+            assert!(!quoted(policy, quote), "{quote}");
+        }
+    }
 
     fn observed() -> Result<Vec<Observed>, String> {
         Ok(vec![

@@ -70,10 +70,13 @@ task ──▶ route ──┬── family has a usable skill ──▶ followe
 6. **Score.** Per skill version, over its last `window` runs (default 10),
    once it has `min_runs` (default 3): pass rate, mean tokens, deviation rate
    and denials.
+   - **Keep** a version whose scored runs all passed, however many of them
+     reported deviations: a model that reports every adaptation as a
+     deviation leaves nothing to refine.
    - **Refine** when the pass rate is below `refine_below_percent` (60), or
      when runs that deviated passed more often than runs that followed the
-     skill. The lead re-researches with those runs and writes version n+1,
-     which starts on probation again.
+     skill (compared only when both kinds ran). The lead re-researches with
+     those runs and writes version n+1, which starts on probation again.
    - **Retire** when a refinement would be needed after `max_refinements` (2).
      The family goes back to the lead, which writes the next version from
      scratch.
@@ -107,6 +110,21 @@ scope**: agents working in the family's project can see and load it. It
 stays unsigned and untrusted, so it cannot be exported, and sharing it any
 further needs a person: signing and installing it, or enabling it in a wider
 scope, as for any skill.
+
+The lead keeps a skill short, because every follower carries it into
+every turn: at most 15 steps and 10 pitfalls, each at most 600 characters,
+and at most 8,000 characters in all with the done-checks and sources. A
+longer skill is sent back to the lead with the reason, as a refused
+done-check is. Steps are numbered by the flock; a number the lead wrote
+before a step is removed. While a skill is pinned, the memory entries it
+cites (its provenance lists them) are not added to the follower's turns
+again: the kernel leaves them out of the "Relevant memories" block, and
+entries the skill does not cite are still given.
+
+The lead is told whether the workspace is a git repository. Where it is
+not, the kernel offers no git tool to any agent working there (a command
+sees only its workspace, so git cannot work), and the lead's list of
+state-changing tools leaves them out.
 
 A skill is loaded into a follower's turns by pinning
 (`AgentKernelImpl::pin_flock_skill`, refused unless the agent works in the
@@ -144,7 +162,9 @@ or in `skill.toml` as `[done_checks.<id>]` tables. Kinds: `file_exists`,
 its answer and the workspace paths it rests on (`sources`, each a path or
 `{path, quote}`); the check passes when the answer is not empty, it cites at
 least one path, every cited path exists, and every quoted value is in the
-file it is quoted from.
+file it is quoted from. Whitespace is compared as single spaces, and a quote
+that joins several passages (`A; B`, `A / B`, list items joined as
+`A. - B.`) passes when each passage is in the file.
 
 A done-check must hold for every task of the family. When the lead writes a
 skill, a file check (`file_exists`, `file_absent`, `file_contains`) with an
@@ -165,13 +185,25 @@ isolation refuses every command): each follower's run is then recorded as a plan
 grant the verifier exactly those commands. Otherwise they are reported as not
 verified, and such a run is not a verified pass.
 
-With both settings on, the lead's command checks are also run once before its
-skill is accepted, on the task's workspace as it is, exactly as after a
-follower: a follower that takes no turn is started on a private copy of the
-workspace, its run is approved by configuration for those checks alone, and
-its verifier runs them contained, on a copy, without network. The lead stays
-read-only throughout. A check whose program is not
-installed where it runs is refused, and so is a check that fails there (it
+Before a skill is accepted its done-checks are tried on the task's
+workspace as it is, before any work: the file checks always, the command
+checks with both settings on (below). What each check did there is kept.
+While the version is on probation and its checks have been tried on fewer
+than two different task workspaces (told apart by their file lists), they
+are tried again on each new workspace before any follower runs there, and
+must behave as on the first: a check that held on one task's files and
+fails on another's (a file of one project, such as
+`bmk/commands/__init__.py`) names something of one task, not of the
+family. Such a version is not accepted: the lead writes the next version
+with the reasons, before the followers run (a `refined` event; it counts as
+a refinement).
+
+The checks are tried exactly as after a follower: a follower that takes no
+turn is started on a private copy of the workspace, its run is approved by
+configuration for those checks alone, and its verifier runs them (commands
+contained, on a copy, without network). The lead stays read-only
+throughout. A command check whose program is not installed where it runs
+is refused, and so is a check that fails there (it
 names something only one task adds), unless the lead marks it
 `"fails_before": true` because every task of the family starts with it
 failing (a family that fixes failing tests). The reasons go back to the lead,

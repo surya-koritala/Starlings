@@ -198,6 +198,10 @@ struct ReportReply {
     proposal: String,
     #[serde(default)]
     open_risks: Vec<String>,
+    /// What the project's own written conventions, as research found them,
+    /// require of the work that the plan does not do (or excludes).
+    #[serde(default)]
+    plan_gaps: Vec<String>,
 }
 
 /// Longest text a single field of a phase reply may hold. A longer one is
@@ -466,9 +470,10 @@ impl PhaseReply for ReportReply {
   "properties": {
     "found": {"type": "string"},
     "proposal": {"type": "string"},
-    "open_risks": {"type": "array", "items": {"type": "string"}}
+    "open_risks": {"type": "array", "items": {"type": "string"}},
+    "plan_gaps": {"type": "array", "items": {"type": "string"}}
   },
-  "required": ["found", "proposal", "open_risks"],
+  "required": ["found", "proposal", "open_risks", "plan_gaps"],
   "additionalProperties": false
 }"#;
 
@@ -590,6 +595,12 @@ impl Orchestrator {
             verifier: Arc::new(IndependentVerifier),
             state,
         };
+        orchestrator.shared.set_main_works(
+            orchestrator
+                .state
+                .mode
+                .is_some_and(|mode| mode != Mode::Full),
+        );
         orchestrator.restore()?;
         Ok(orchestrator)
     }
@@ -890,9 +901,11 @@ impl Orchestrator {
 
     // ─── Triage ──────────────────────────────────────────────────────────────
 
-    /// Ask for the triage reply: of the auxiliary model when one is
-    /// configured (a fresh tool-less agent, retired afterwards), otherwise,
-    /// or when it cannot be started, of the main agent.
+    /// Ask for the triage reply of a fresh tool-less agent, retired
+    /// afterwards: on the auxiliary model when one is configured, otherwise
+    /// on the main agent's. The main agent's conversation starts with the
+    /// work, so its tool list does not change after triage. When no such
+    /// agent can be started, the main agent triages.
     async fn ask_triage(
         &self,
         prompt: &str,
@@ -925,7 +938,31 @@ impl Orchestrator {
                 ),
             }
         }
-        self.shared.ask_main_plain::<TriageReply>(prompt).await
+        match self.shared.spawn_helper("triage", Vec::new()).await {
+            Ok(helper) => {
+                // The helper triages for the orchestrator, so it is told so
+                // as the main agent is.
+                let reply = match self
+                    .shared
+                    .port
+                    .set_system_prompt(helper, prompts::SYSTEM)
+                    .await
+                {
+                    Ok(()) => {
+                        self.shared
+                            .ask_plain_on::<TriageReply>(helper, prompt)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                self.shared.port.retire(helper).await;
+                reply
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no helper could be started; the main agent triages");
+                self.shared.ask_main_plain::<TriageReply>(prompt).await
+            }
+        }
     }
 
     async fn triage(&mut self) -> Result<(), OrchestratorError> {
@@ -962,6 +999,7 @@ impl Orchestrator {
         };
         self.state.mode = Some(mode);
         self.state.mode_reason = reason.clone();
+        self.shared.set_main_works(mode != Mode::Full);
         self.shared.emit(OrchestratorEvent::ModeChosen {
             mode,
             reason: reason.clone(),
@@ -1063,8 +1101,20 @@ impl Orchestrator {
                 .iter()
                 .map(|question| format!("- {}: {}\n", question.id, question.question))
                 .collect();
-            let prompt = prompts::fill(prompts::RESOLVE, &[("questions", &listing)]);
-            if let Ok(resolved) = self.shared.ask_main::<ResolveReply>(&prompt).await? {
+            let prompt = prompts::fill(
+                prompts::RESOLVE,
+                &[("request", &self.state.request), ("questions", &listing)],
+            );
+            // Looking things up needs tools: in a full session the main
+            // agent is offered none, so a read-only helper does it.
+            let resolved = if self.shared.main_works() {
+                self.shared.ask_main::<ResolveReply>(&prompt).await?
+            } else {
+                self.shared
+                    .ask_reader::<ResolveReply>("resolve", &prompt)
+                    .await?
+            };
+            if let Ok(resolved) = resolved {
                 for resolution in resolved.resolutions {
                     let answer = resolution.answer.unwrap_or_default();
                     if !resolution.resolved || answer.trim().is_empty() {
@@ -1241,7 +1291,7 @@ impl Orchestrator {
             self.shared.workspace.read::<DoneContract>()?,
         ) {
             (Some(feedback), Some(previous)) => format!(
-                "\nThe user asked for these changes to the plan. Revise the checks so that they describe the result the user now wants; keep the checks the changes do not affect, with their ids:\n{feedback}\n\nThe checks so far:\n{}\n",
+                "\nThese changes to the plan were asked for (by the user, or by what research found). Revise the checks so that they describe the result now wanted; keep the checks the changes do not affect, with their ids:\n{feedback}\n\nThe checks so far:\n{}\n",
                 previous.body()
             ),
             _ => String::new(),
@@ -1373,12 +1423,22 @@ impl Orchestrator {
                 }
             })
             .collect();
+        let conventions = self.convention_documents().await;
+        let conventions_text = if conventions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nThe project's contributor and convention documents: {}. Research reads them before any change. The work must do what they require of it (a flag, a test, a README or CHANGELOG entry), in steps allowed to change the files they name, and `will_not_do` may not exclude it.\n",
+                conventions.join(", ")
+            )
+        };
         let prompt = prompts::fill(
             prompts::PLAN,
             &[
                 ("tools", &tools),
                 ("brief", &brief),
                 ("done", &done),
+                ("conventions", &conventions_text),
                 ("feedback", &feedback),
             ],
         );
@@ -1451,6 +1511,43 @@ impl Orchestrator {
                 error: "the plan has no steps".into(),
             });
         }
+        // Research always reads the project's own rules before anything is
+        // changed; what it finds is given to every step.
+        let read = workspace.read::<Findings>()?.is_some_and(|findings| {
+            findings
+                .items
+                .iter()
+                .any(|finding| finding.step_id == crate::docs::CONVENTIONS_STEP)
+        });
+        if !conventions.is_empty()
+            && !read
+            && steps.iter().any(|step| step.kind == StepKind::Changing)
+            && steps
+                .iter()
+                .all(|step| step.id != crate::docs::CONVENTIONS_STEP)
+        {
+            steps.insert(
+                0,
+                PlanStep {
+                    id: crate::docs::CONVENTIONS_STEP.into(),
+                    title: "Read the project's conventions".into(),
+                    detail: format!(
+                        "Read the project's contributor and convention documents in full: {}. Report as findings, each with its file as evidence, every rule in them that applies to this task: what the work must include (a flag, a test, a README or CHANGELOG entry, a file to update) and how it must be done.",
+                        conventions.join(", ")
+                    ),
+                    kind: StepKind::ReadOnly,
+                    role: "researcher".into(),
+                    tools: ["read_file"]
+                        .into_iter()
+                        .filter(|tool| plannable.iter().any(|offered| offered == tool))
+                        .map(str::to_string)
+                        .collect(),
+                    depends_on: Vec::new(),
+                    status: StepStatus::Pending,
+                    approved_calls: Vec::new(),
+                },
+            );
+        }
         self.state.plan_version += 1;
         let plan = Plan {
             plan_version: self.state.plan_version,
@@ -1480,6 +1577,60 @@ impl Orchestrator {
             &plan.approval_digest(),
         )?;
         self.go(Phase::Research).await
+    }
+
+    /// The project's contributor and convention documents (`CONTRIBUTING*`,
+    /// `HACKING*`, `docs/conventions*`, `AGENTS.md` and similar) in the
+    /// workspace root, `docs/`, `doc/` and `.github/`, listed through the
+    /// gate as the main agent.
+    async fn convention_documents(&self) -> Vec<String> {
+        const NAMES: [&str; 11] = [
+            "contributing",
+            "hacking",
+            "conventions",
+            "convention",
+            "agents",
+            "claude",
+            "development",
+            "developing",
+            "style",
+            "styleguide",
+            "coding_standards",
+        ];
+        let mut found = Vec::new();
+        for directory in [".", "docs", "doc", ".github"] {
+            let Ok(crate::port::ToolOutcome::Success(listing)) = self
+                .shared
+                .port
+                .call_tool(
+                    self.shared.agent,
+                    "list_directory",
+                    serde_json::json!({"path": directory}),
+                )
+                .await
+            else {
+                continue;
+            };
+            for entry in listing
+                .get("details")
+                .and_then(|details| details.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let (Some(name), Some("file")) = (entry["name"].as_str(), entry["kind"].as_str())
+                else {
+                    continue;
+                };
+                let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+                if NAMES.contains(&stem.replace('-', "_").as_str()) {
+                    found.push(match directory {
+                        "." => name.to_string(),
+                        _ => format!("{directory}/{name}"),
+                    });
+                }
+            }
+        }
+        found
     }
 
     // ─── Research and Execute ────────────────────────────────────────────────
@@ -1564,6 +1715,8 @@ impl Orchestrator {
                 self.request_approval(&plan).await?;
                 return self.go(Phase::AwaitApproval).await;
             }
+            self.shared
+                .set_changed_files(executing.then(|| self.files_changed().0));
             // Read-only steps run side by side; changing steps one at a time.
             let batch: Vec<PlanStep> = if executing || inline {
                 ready.into_iter().take(1).collect()
@@ -1785,6 +1938,16 @@ impl Orchestrator {
             .ask_main_plain::<ReportReply>(&prompt)
             .await?
             .unwrap_or_default();
+        let gaps = clean(reply.plan_gaps.clone());
+        let pending_changes = plan
+            .steps
+            .iter()
+            .any(|step| step.status == StepStatus::Pending && step.kind == StepKind::Changing);
+        if !gaps.is_empty() && pending_changes && !self.state.revised_from_research {
+            // What the project's own rules require is part of the work: the
+            // plan is revised before anyone is asked to approve it.
+            return self.revise_from_research(&plan, &findings, &gaps).await;
+        }
         let found = if reply.found.trim().is_empty() {
             if findings.items.is_empty() {
                 "Research produced no findings.".to_string()
@@ -1805,7 +1968,10 @@ impl Orchestrator {
             reply.proposal.trim().to_string()
         };
         let mut open_risks = plan.risks.clone();
-        for risk in clean(reply.open_risks) {
+        let gaps = gaps.into_iter().map(|gap| {
+            format!("the plan may not do what the project's conventions require: {gap}")
+        });
+        for risk in clean(reply.open_risks).into_iter().chain(gaps) {
             if !open_risks.contains(&risk) {
                 open_risks.push(risk);
             }
@@ -1844,6 +2010,40 @@ impl Orchestrator {
             return self.go(Phase::Execute).await;
         }
         self.go(Phase::AwaitApproval).await
+    }
+
+    /// Send plan `plan` back through the contract and the plan, once per
+    /// request, with what research found the project's own written
+    /// conventions require that the plan does not do. No person is asked:
+    /// the revised plan is the one put up for approval.
+    async fn revise_from_research(
+        &mut self,
+        plan: &Plan,
+        findings: &Findings,
+        gaps: &[String],
+    ) -> Result<(), OrchestratorError> {
+        self.state.revised_from_research = true;
+        let listed: String = gaps.iter().map(|gap| format!("- {gap}\n")).collect();
+        self.shared
+            .workspace
+            .decide(
+                DecisionKind::ChangeRequest,
+                &format!("plan version {}", plan.plan_version),
+                &format!(
+                    "revised before approval: research found what the project's conventions require\n{listed}"
+                ),
+            )
+            .await?;
+        self.state.feedback = Some(format!(
+            "Research found that the project's own written conventions require more than plan version {} does:\n{listed}\nThe work must include it: plan steps that make these changes, allowed to change the files the conventions name, and do not list any of it under `will_not_do`. Checks must not forbid it.\n\nWhat research found:\n{}",
+            plan.plan_version,
+            findings.body()
+        ));
+        self.state.approval_request = None;
+        self.state.approved = None;
+        self.shared.set_plan_calls(None);
+        self.shared.port.revoke_approval(self.shared.agent);
+        self.go(Phase::DefineDone).await
     }
 
     async fn request_approval(&mut self, plan: &Plan) -> Result<(), OrchestratorError> {
@@ -2481,10 +2681,16 @@ impl Orchestrator {
             verdict,
             checks: checked.clone(),
         });
+        // A read-only step that only looked at the finished work does not
+        // undo a verification that checked all of it: it stays a problem in
+        // the report, not a failure of the run.
         let failed_steps = plan.as_ref().is_some_and(|plan| {
-            plan.steps
-                .iter()
-                .any(|step| matches!(step.status, StepStatus::Failed | StepStatus::Skipped))
+            plan.steps.iter().any(|step| {
+                matches!(step.status, StepStatus::Failed | StepStatus::Skipped)
+                    && !(verdict == Verdict::Verified
+                        && step.kind == StepKind::ReadOnly
+                        && !plan.runs_before_approval(&step.id))
+            })
         });
         let result = if verdict == Verdict::Failed {
             RunResult::Failed
@@ -2711,7 +2917,7 @@ mod tests {
             (
                 ReportReply::NAME,
                 ReportReply::SCHEMA,
-                &["found", "proposal", "open_risks"],
+                &["found", "proposal", "open_risks", "plan_gaps"],
             ),
         ];
         for (name, text, order) in cases {

@@ -4,9 +4,13 @@ Write the skill for the task family "{{family}}": a procedure that a smaller mod
 
 The task below is one example; the next tasks will name other commands, files and values. The skill describes the family: its name names the kind of task (never this task's names or values), and its steps say how to find what a task needs (which files to read to learn the project's conventions, where similar work lives, which existing example to copy), how to do it, and how to check it (the project's test or build command). Do not write this task's answer, file names or values into the steps. When you refine from runs, change the skill so that it works for every task of the family, not only for the last run that failed; keep what the passing runs did.
 
+Keep it short: a follower carries the whole skill into every turn. At most 15 steps and 10 pitfalls, each at most 600 characters, and at most 8,000 characters in all with the done-checks and sources. Cite only the knowledge base entries the steps rest on. A longer skill is sent back.
+
 ## A task of this family
 
 {{task}}
+
+{{git}}
 
 ## Knowledge base entries for this family
 
@@ -39,7 +43,7 @@ Reply with only this JSON object:
 {
   "skill": "lowercase-words-with-hyphens naming the kind of task",
   "description": "what the skill does and when to use it",
-  "steps": ["one instruction per step"],
+  "steps": ["one instruction per step, without a number"],
   "pitfalls": ["what goes wrong and how to avoid it"],
   "tools": ["state-changing tools the steps use"],
   "done_checks": [{"id": "tests", "kind": "tests_pass", "command": "program", "args": ["argument"]}, {"id": "c2", "kind": "file_contains", "path": "relative/path", "pattern": "text", "why": "why every task of the family has this path"}],

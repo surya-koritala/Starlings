@@ -760,3 +760,164 @@ async fn triage_runs_on_the_auxiliary_model_when_one_is_configured() {
     assert_eq!(orchestrator.state().mode, Some(Mode::Full));
     assert_eq!(rig.recorder.count("triage"), 1);
 }
+
+#[tokio::test]
+async fn what_the_projects_conventions_require_revises_the_plan_before_approval() {
+    let rig = Rig::new(|call: &Call| match call.phase.as_str() {
+        // The first plan leaves the changelog out; the revised one has it.
+        "plan" if call.prompt.contains("Research found") => crate::common::plan(
+            "write the note and its changelog line",
+            json!([
+                {"id": "s1", "title": "look at the workspace", "detail": "list it",
+                 "role": "explorer", "tools": ["list_directory"], "changing": false},
+                {"id": "s2", "title": "write the note", "detail": "write notes.txt",
+                 "role": "writer", "tools": ["write_file"], "depends_on": ["s1"], "changing": true},
+                {"id": "s3", "title": "update the changelog", "detail": "add a line",
+                 "role": "writer", "tools": ["edit_file"], "depends_on": ["s2"], "changing": true},
+            ]),
+        ),
+        "plan" => json_reply(json!({
+            "summary": "write the note", "steps": two_steps(), "will_change": ["notes.txt"],
+            "will_not_do": ["CHANGELOG.md, which the request did not ask for"], "risks": [],
+        })),
+        "report" if !call.prompt.contains("update the changelog") => json_reply(json!({
+            "found": "HACKING.md asks for a changelog line", "proposal": "write the note",
+            "open_risks": [],
+            "plan_gaps": ["HACKING.md: every change adds a CHANGELOG.md line; the plan has none"],
+        })),
+        "step read-conventions" => json_reply(json!({
+            "status": "done", "summary": "read HACKING.md",
+            "findings": [{"summary": "Every change adds a CHANGELOG.md line", "evidence": ["HACKING.md"]}],
+            "files_touched": [], "open_questions": [],
+        })),
+        _ => note_script("full")(call),
+    })
+    .await;
+    std::fs::write(
+        rig.workspace.join("HACKING.md"),
+        "Every change adds a CHANGELOG.md line.\n",
+    )
+    .unwrap();
+    std::fs::create_dir(rig.workspace.join("docs")).unwrap();
+    std::fs::write(
+        rig.workspace.join("docs/conventions.md"),
+        "Use short notes.\n",
+    )
+    .unwrap();
+    std::fs::write(rig.workspace.join("README.md"), "A project.\n").unwrap();
+    let (mut orchestrator, _events) = rig.orchestrator(HarnessConfig::default()).await;
+    let (report, request) = approval(orchestrator.handle_request("add a note").await.unwrap());
+
+    // The planner is told where the project's rules are, and research reads
+    // them once, before anything is approved.
+    let first_plan = rig.recorder.prompt_for("plan").unwrap();
+    assert!(
+        first_plan.contains("HACKING.md, docs/conventions.md"),
+        "{first_plan}"
+    );
+    assert!(!first_plan.contains("README.md"), "{first_plan}");
+    let reading = rig.recorder.prompt_for("step read-conventions").unwrap();
+    assert!(
+        reading.contains("HACKING.md, docs/conventions.md"),
+        "{reading}"
+    );
+    assert_eq!(rig.recorder.count("step read-conventions"), 1);
+
+    // What research found revised the contract and the plan, with no one
+    // asked; the revised plan is the one put up for approval.
+    assert_eq!(rig.recorder.count("define-done"), 2);
+    assert_eq!(rig.recorder.count("plan"), 2);
+    assert_eq!(request.plan_version, 2);
+    assert!(report.steps.iter().any(|step| step.id == "s3"));
+    assert!(report
+        .findings
+        .iter()
+        .any(|finding| finding.summary.contains("CHANGELOG")));
+    let revised = rig.recorder.transcripts_for("plan").pop().unwrap();
+    assert!(
+        revised.contains("do not list any of it under `will_not_do`"),
+        "{revised}"
+    );
+    let decisions = orchestrator
+        .workspace()
+        .read::<Decisions>()
+        .unwrap()
+        .unwrap();
+    assert!(decisions
+        .items
+        .iter()
+        .any(|decision| decision.kind == DecisionKind::ChangeRequest
+            && decision.text.contains("revised before approval")));
+    // Every step is given what the conventions step found.
+    orchestrator
+        .handle(OrchestratorCommand::Approve)
+        .await
+        .unwrap();
+    let writing = rig.recorder.prompt_for("step s2").unwrap();
+    assert!(
+        writing.contains("Every change adds a CHANGELOG.md line"),
+        "{writing}"
+    );
+}
+
+#[tokio::test]
+async fn a_checking_step_that_cannot_compare_does_not_fail_a_verified_run() {
+    let rig = Rig::new(|call: &Call| match (call.phase.as_str(), call.round()) {
+        ("define-done", _) => crate::common::done(json!([
+            {"id": "c1", "description": "the note exists", "kind": "file_exists",
+             "verify": "stat notes.txt", "path": "notes.txt"},
+            {"id": "c2", "description": "the readme is left alone", "kind": "file_unchanged",
+             "verify": "compare README.md", "path": "README.md"},
+        ])),
+        ("plan", _) => crate::common::plan(
+            "write the note and check it",
+            json!([
+                {"id": "s1", "title": "write the note", "detail": "write notes.txt",
+                 "role": "writer", "tools": ["write_file"], "changing": true},
+                {"id": "s2", "title": "check the work", "detail": "check every done-check",
+                 "role": "verifier", "tools": ["read_file"], "depends_on": ["s1"], "changing": false},
+            ]),
+        ),
+        ("step s1", 0) => Reply::Tool("write_file", json!({"path": "notes.txt", "content": "hello"})),
+        ("step s1", _) => json_reply(json!({
+            "status": "done", "summary": "wrote the note",
+            "findings": [], "files_touched": ["notes.txt"], "open_questions": [],
+        })),
+        // Even told which files changed, it says it cannot be sure.
+        ("step s2", _) => json_reply(json!({
+            "status": "blocked", "summary": "no baseline of README.md to compare with",
+            "findings": [], "files_touched": [], "open_questions": [],
+        })),
+        _ => main_phase(call, "full", two_steps()).unwrap_or_else(|| step_done("ok")),
+    })
+    .await;
+    std::fs::write(rig.workspace.join("README.md"), "A project.\n").unwrap();
+    let config = HarnessConfig {
+        auto_approve: AutoApprove::Always,
+        ..HarnessConfig::default()
+    };
+    let (mut orchestrator, _events) = rig.orchestrator(config).await;
+    let report = finished(orchestrator.handle_request("add a note").await.unwrap());
+    // The step is told what changed and that the verifier holds the
+    // baselines.
+    let checking = rig.recorder.prompt_for("step s2").unwrap();
+    assert!(
+        checking.contains("Files changed in this run so far") && checking.contains("notes.txt"),
+        "{checking}"
+    );
+    assert!(
+        checking.contains("against what each file was before the run began"),
+        "{checking}"
+    );
+    // The verifier checked every check; the step's trouble is reported, and
+    // the run is complete.
+    assert_eq!(report.verified.len(), 2, "{report:?}");
+    assert_eq!(report.result, RunResult::Completed, "{report:?}");
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("step s2")),
+        "{report:?}"
+    );
+}

@@ -6947,6 +6947,14 @@ impl AgentKernelImpl {
         u32::try_from(cap.map_or(window, |cap| window.min(cap))).unwrap_or(u32::MAX)
     }
 
+    /// Whether `agent_id`'s workspace is a git repository, so that the git
+    /// tools work in it (they are not offered where it is not).
+    pub fn agent_workspace_is_git_repository(&self, agent_id: AgentId) -> bool {
+        self.sandbox_manager
+            .get_sandbox_for_agent(agent_id)
+            .is_some_and(|sandbox| self.sandbox_manager.holds_git_repository(sandbox))
+    }
+
     /// Names of the tools `agent_id`'s model would be offered in a turn
     /// attended as `attendance` (see
     /// [`agent_offered_tool_names`](Self::agent_offered_tool_names)).

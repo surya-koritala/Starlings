@@ -1427,34 +1427,58 @@ impl ToolRegistry {
         Ok(prepared)
     }
 
-    /// `arguments` with an empty filesystem target replaced by `.`: an empty
-    /// path names the workspace, as an empty `cwd` does for a command.
+    /// `arguments` as the tool reads them. An empty filesystem target is `.`:
+    /// an empty path names the workspace, as an empty `cwd` does for a
+    /// command. An argument the tool's schema declares as an array or an
+    /// object, sent as JSON text of that type (as some models write nested
+    /// values), is that array or object.
     fn with_workspace_default<'a>(
         &self,
         name: &str,
         arguments: &'a serde_json::Value,
     ) -> std::borrow::Cow<'a, serde_json::Value> {
-        let argument = self.tools.get(name).and_then(|binding| {
-            match (&binding.resource_type, &binding.security.resource_extractor) {
-                (ResourceType::Filesystem, ResourceExtractor::Argument(argument)) => {
-                    Some(argument.clone())
-                }
-                _ => None,
-            }
-        });
-        match argument {
-            Some(argument)
-                if arguments
-                    .get(&argument)
-                    .and_then(|path| path.as_str())
-                    .is_some_and(|path| path.trim().is_empty()) =>
+        let Some(binding) = self.tools.get(name) else {
+            return std::borrow::Cow::Borrowed(arguments);
+        };
+        let mut normalized = std::borrow::Cow::Borrowed(arguments);
+        if let (ResourceType::Filesystem, ResourceExtractor::Argument(argument)) =
+            (&binding.resource_type, &binding.security.resource_extractor)
+        {
+            if arguments
+                .get(argument)
+                .and_then(|path| path.as_str())
+                .is_some_and(|path| path.trim().is_empty())
             {
-                let mut arguments = arguments.clone();
-                arguments[argument.as_str()] = ".".into();
-                std::borrow::Cow::Owned(arguments)
+                normalized.to_mut()[argument.as_str()] = ".".into();
             }
-            _ => std::borrow::Cow::Borrowed(arguments),
         }
+        let properties = binding
+            .parameters_schema
+            .get("properties")
+            .and_then(|properties| properties.as_object());
+        for (key, schema) in properties.into_iter().flatten() {
+            let Some(text) = arguments.get(key).and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let declared = |kind: &str| match schema.get("type") {
+                Some(serde_json::Value::String(name)) => name == kind,
+                Some(serde_json::Value::Array(names)) => {
+                    names.iter().any(|name| name == kind)
+                        && !names.iter().any(|name| name == "string")
+                }
+                _ => false,
+            };
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(value)
+                    if (value.is_array() && declared("array"))
+                        || (value.is_object() && declared("object")) =>
+                {
+                    normalized.to_mut()[key.as_str()] = value;
+                }
+                _ => {}
+            }
+        }
+        normalized
     }
 
     fn prepare_call_locked(
@@ -3765,6 +3789,43 @@ mod tests {
             Err(ToolAuthorizationError::InvalidDeclaration(error))
                 if error.contains("parent traversal")
         ));
+    }
+
+    #[test]
+    fn an_array_sent_as_json_text_is_read_as_the_array() {
+        let registry = ToolRegistry::with_default_toolset();
+        let operations = r#"[{"op": "create", "path": "notes/a.md", "content": "a"}]"#;
+        let prepared = registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "apply_patch",
+                &serde_json::json!({"path": ".", "operations": operations}),
+            )
+            .unwrap();
+        assert_eq!(
+            prepared.request.parameters["operations"][0]["path"],
+            "notes/a.md"
+        );
+        let prepared = registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "run_command",
+                &serde_json::json!({"command": "python3", "args": "[\"-m\", \"pytest\"]"}),
+            )
+            .unwrap();
+        assert_eq!(
+            prepared.request.parameters["args"],
+            serde_json::json!(["-m", "pytest"])
+        );
+        // Text that is not the declared type stays text.
+        let prepared = registry
+            .prepare_execution(
+                uuid::Uuid::new_v4(),
+                "write_file",
+                &serde_json::json!({"path": "a.json", "content": "[1, 2]"}),
+            )
+            .unwrap();
+        assert_eq!(prepared.request.parameters["content"], "[1, 2]");
     }
 
     #[test]

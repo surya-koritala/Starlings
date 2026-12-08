@@ -226,8 +226,12 @@ impl ScoreRules {
     /// been refined since it was last written from scratch. Promotion is not
     /// decided here: the kernel enables a skill on probation when it has
     /// counted enough verified passes and no policy denial.
+    /// A version whose recent runs all passed is kept, and deviating runs are
+    /// compared with following ones only when both kinds ran: a model that
+    /// reports every adaptation as a deviation leaves no following run to
+    /// compare with.
     pub fn decide(&self, score: &Score, refinements: u32) -> Decision {
-        if score.runs < self.min_runs.max(1) {
+        if score.runs < self.min_runs.max(1) || score.passes == score.runs {
             return Decision::Keep;
         }
         let reason = if score.pass_percent < self.refine_below_percent {
@@ -235,15 +239,13 @@ impl ScoreRules {
                 "{} of the last {} runs passed ({}%, below {}%)",
                 score.passes, score.runs, score.pass_percent, self.refine_below_percent
             )
-        } else if let Some(deviating) = score
+        } else if let Some((deviating, following)) = score
             .deviating_percent()
-            .filter(|deviating| *deviating > score.following_percent().unwrap_or(0))
+            .zip(score.following_percent())
+            .filter(|(deviating, following)| deviating > following)
         {
             format!(
-                "runs that deviated from the skill passed more often ({deviating}%) than runs that followed it ({}%)",
-                score
-                    .following_percent()
-                    .map_or("none followed it".to_string(), |rate| format!("{rate}%"))
+                "runs that deviated from the skill passed more often ({deviating}%) than runs that followed it ({following}%)"
             )
         } else {
             return Decision::Keep;
@@ -331,6 +333,20 @@ mod tests {
         }
         let steady = [run(true, false), run(true, true), run(true, false)];
         assert_eq!(rules.decide(&Score::of(&steady, 10), 0), Decision::Keep);
+    }
+
+    #[test]
+    fn runs_that_all_deviate_are_not_compared_with_none() {
+        let rules = ScoreRules::default();
+        // Every run reports an adaptation and every run passed: kept.
+        let passing = [run(true, true), run(true, true), run(true, true)];
+        assert_eq!(rules.decide(&Score::of(&passing, 10), 0), Decision::Keep);
+        // Every run deviated and most passed: no run followed the skill, so
+        // there is nothing to compare with, and the pass rate is above the bar.
+        let mostly = [run(true, true), run(true, true), run(false, true)];
+        let score = Score::of(&mostly, 10);
+        assert_eq!(score.following_percent(), None);
+        assert_eq!(rules.decide(&score, 0), Decision::Keep);
     }
 
     #[test]

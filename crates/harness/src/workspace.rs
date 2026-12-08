@@ -240,7 +240,11 @@ impl SessionWorkspace {
             .unwrap_or_default()
             .items
             .into_iter()
-            .filter(|finding| step.depends_on.contains(&finding.step_id))
+            .filter(|finding| {
+                step.depends_on.contains(&finding.step_id)
+                    || (finding.step_id == crate::docs::CONVENTIONS_STEP
+                        && step.id != crate::docs::CONVENTIONS_STEP)
+            })
             .collect();
         Ok(Some(StepPacket {
             brief: self

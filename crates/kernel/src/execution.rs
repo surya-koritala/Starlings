@@ -2230,11 +2230,23 @@ impl AgentExecutor {
         {
             let mut query = crate::context::MemoryQuery::new(user_message);
             query.limit = settings.prompt_max_entries;
-            if let Ok(hits) = self
+            // A pinned skill carries the entries it was written from: they
+            // are not given a second time.
+            let cited = match crate::skills::SkillStore::from_store(self.context_manager.clone())
+                .pinned(self.agent_id)
+            {
+                Some(Ok((record, _))) => record
+                    .provenance
+                    .map(|provenance| provenance.kb_entries)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if let Ok(mut hits) = self
                 .context_manager
                 .recall_memory(self.agent_id, &query)
                 .await
             {
+                hits.retain(|hit| !cited.contains(&hit.fact.id));
                 if let Some(block) =
                     crate::context::render_memory_block(&hits, settings.prompt_token_budget)
                 {

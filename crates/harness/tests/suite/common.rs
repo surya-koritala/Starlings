@@ -76,6 +76,8 @@ pub struct Recorder {
     pub schemas: Mutex<Vec<Option<String>>>,
     /// The `data:` URL of every image sent, in order.
     pub images: Mutex<Vec<String>>,
+    /// The messages of every request as `(role, content)`, in order.
+    pub messages: Mutex<Vec<Vec<(String, String)>>>,
     in_flight: AtomicUsize,
     /// The largest number of requests in flight at once.
     pub peak: AtomicUsize,
@@ -127,6 +129,54 @@ impl Recorder {
             .into_iter()
             .map(|index| schemas[index].clone())
             .collect()
+    }
+
+    /// Requests that did not extend the conversation they belong to (the
+    /// one that starts with the same user message) as the request before
+    /// sent it: the system messages it starts with changed, its tool list
+    /// changed, or an earlier message did. Each such request loses the
+    /// provider's prompt cache and the reasoning bound to that prefix.
+    pub fn prefix_changes(&self) -> Vec<String> {
+        let messages = self.messages.lock().unwrap();
+        let tools = self.tools.lock().unwrap();
+        let mut last: std::collections::HashMap<String, usize> = Default::default();
+        let mut changes = Vec::new();
+        for (index, sent) in messages.iter().enumerate() {
+            let Some((_, first)) = sent.iter().find(|(role, _)| role == "user") else {
+                continue;
+            };
+            let head = |sent: &[(String, String)]| {
+                sent.iter()
+                    .take_while(|(role, _)| role == "system")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            if let Some(&before) = last.get(first) {
+                let earlier = &messages[before];
+                let what = if tools[before] != tools[index] {
+                    Some("tools")
+                } else if head(earlier) != head(sent) {
+                    Some("system prompt")
+                } else if !sent.starts_with(earlier) {
+                    Some("history")
+                } else {
+                    None
+                };
+                if let Some(what) = what {
+                    let phase = phase_of(
+                        &sent
+                            .iter()
+                            .rev()
+                            .find(|(role, _)| role == "user")
+                            .unwrap()
+                            .1,
+                    );
+                    changes.push(format!("request {index} ({phase}): {what}"));
+                }
+            }
+            last.insert(first.clone(), index);
+        }
+        changes
     }
 
     pub fn prompt_for(&self, phase: &str) -> Option<String> {
@@ -191,6 +241,12 @@ impl ScriptedSession {
             .lock()
             .unwrap()
             .push(schema.map(|schema| schema.name.clone()));
+        self.recorder.messages.lock().unwrap().push(
+            messages
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone()))
+                .collect(),
+        );
         self.recorder.images.lock().unwrap().extend(
             messages
                 .iter()

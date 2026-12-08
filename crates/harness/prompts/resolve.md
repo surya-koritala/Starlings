@@ -2,6 +2,9 @@
 
 Try to answer each open question below yourself, from the files and from memory, using read-only tools. Do not ask anyone. Do not guess: a question is resolved only when you found the answer and can say where.
 
+Request:
+{{request}}
+
 Open questions:
 {{questions}}
 

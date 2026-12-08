@@ -51,6 +51,11 @@ pub(crate) struct Shared {
     /// Set while the main agent's turn is paused on a `spawn_agent` call; the
     /// main agent cannot take another turn until that call is answered.
     main_paused: AtomicBool,
+    /// The main agent works its own steps (a light session), so every turn
+    /// of its conversation is offered its tools; otherwise none is. A
+    /// conversation whose tool list changes loses its prompt cache and the
+    /// reasoning the provider bound to it.
+    main_works: AtomicBool,
     /// The tools the kernel offers the main agent, as of the last plan.
     /// Empty until a plan has been written.
     offered: std::sync::RwLock<Vec<String>>,
@@ -58,6 +63,9 @@ pub(crate) struct Shared {
     approver: std::sync::RwLock<Option<Arc<dyn ToolApprover>>>,
     /// Calls the approved plan listed; `None` when there are none in force.
     plan_calls: std::sync::Mutex<Option<PlanCalls>>,
+    /// Files the run has changed so far, while approved steps run; `None`
+    /// before any change was approved.
+    changed: std::sync::RwLock<Option<Vec<String>>>,
 }
 
 /// The calls an approved plan listed, with the uses left, for the agents
@@ -194,6 +202,19 @@ struct ChildAnswer {
     answer: String,
 }
 
+impl PhaseReply for ChildAnswer {
+    const NAME: &'static str = "answer_child";
+    const SCHEMA: &'static str = r#"{
+  "type": "object",
+  "properties": {
+    "can_answer": {"type": "boolean"},
+    "answer": {"type": "string"}
+  },
+  "required": ["can_answer", "answer"],
+  "additionalProperties": false
+}"#;
+}
+
 fn truncate(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
@@ -234,10 +255,29 @@ impl Shared {
             waiter,
             main_turn: tokio::sync::Mutex::new(()),
             main_paused: AtomicBool::new(false),
+            main_works: AtomicBool::new(false),
             offered: std::sync::RwLock::new(Vec::new()),
             approver: std::sync::RwLock::new(None),
             plan_calls: std::sync::Mutex::new(None),
+            changed: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Record the files the run has changed so far (`None`: no change was
+    /// approved yet), for the steps that run next.
+    pub(crate) fn set_changed_files(&self, files: Option<Vec<String>>) {
+        if let Ok(mut slot) = self.changed.write() {
+            *slot = files;
+        }
+    }
+
+    /// Whether the main agent works its own steps (see `main_works`).
+    pub(crate) fn set_main_works(&self, works: bool) {
+        self.main_works.store(works, Ordering::SeqCst);
+    }
+
+    pub(crate) fn main_works(&self) -> bool {
+        self.main_works.load(Ordering::SeqCst)
     }
 
     /// Install (or drop) the calls a person approved with the plan.
@@ -594,8 +634,8 @@ impl Shared {
         self.ask_plain_on(self.agent, prompt).await
     }
 
-    /// One tool-free turn of `agent`, driven to completion: the main agent's
-    /// under its turn lock, any other (the auxiliary agent) directly.
+    /// One turn of `agent`, driven to completion: the main agent's under its
+    /// turn lock, any other (a helper) directly.
     async fn turn_shaped_on(
         &self,
         agent: AgentId,
@@ -619,15 +659,72 @@ impl Shared {
         match self.drive(agent, outcome, &mut context).await {
             Ok(Driven::Finished(outcome)) => Ok((outcome, context)),
             Ok(Driven::Waiting(_)) => Err(PortError::new(
-                "the auxiliary agent's turn is waiting on a request that cannot be answered",
+                "a helper agent's turn is waiting on a request that cannot be answered",
             )),
-            Err(ChildFail::Timeout) => Err(PortError::new("the auxiliary agent's turn timed out")),
+            Err(ChildFail::Timeout) => Err(PortError::new("a helper agent's turn timed out")),
             Err(ChildFail::Port(error)) => Err(error),
         }
     }
 
+    /// A fresh read-only sub-agent of the main agent, offered `tools` only:
+    /// a helper for one exchange that must not change the main agent's
+    /// conversation (its tool list stays what it was).
+    pub(crate) async fn spawn_helper(
+        &self,
+        task: &str,
+        tools: Vec<String>,
+    ) -> Result<AgentId, PortError> {
+        let budget = self.config.child_budget;
+        self.port
+            .spawn_child(
+                self.agent,
+                ChildSpec {
+                    name: format!("{task}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    task: task.to_string(),
+                    read_only: true,
+                    max_steps: budget.max_steps,
+                    max_tool_calls: budget.max_tool_calls,
+                    turn_deadline: budget.wall_time,
+                    tools: Some(tools),
+                    ..ChildSpec::default()
+                },
+            )
+            .await
+    }
+
+    /// Ask a read-only helper (read-only tools, its own conversation) for a
+    /// reply in fenced JSON, with one repair, and retire it: work that needs
+    /// tools, kept out of a main conversation that is offered none.
+    pub(crate) async fn ask_reader<T: DeserializeOwned>(
+        &self,
+        task: &str,
+        prompt: &str,
+    ) -> Result<Result<T, StructuredError>, PortError> {
+        let tools = self
+            .plannable_tools()
+            .into_iter()
+            .filter(|name| self.port.tool_is_read_only(name) == Some(true))
+            .collect();
+        let helper = self.spawn_helper(task, tools).await?;
+        let reply = async {
+            let (outcome, _) = self.turn_shaped_on(helper, prompt, task, None).await?;
+            match parse_reply::<T>(&outcome.content) {
+                Ok(value) => Ok(Ok(value)),
+                Err(error) => {
+                    let repair = prompts::repair(&error.to_string(), true);
+                    let (outcome, _) = self.turn_shaped_on(helper, &repair, task, None).await?;
+                    Ok(parse_reply::<T>(&outcome.content))
+                }
+            }
+        }
+        .await;
+        self.port.retire(helper).await;
+        reply
+    }
+
     /// [`ask_main_plain`](Self::ask_main_plain) asked of `agent`, which is
-    /// the main agent or the auxiliary agent on the smaller model.
+    /// the main agent or a helper (the auxiliary agent on the smaller model,
+    /// or a tool-less sub-agent).
     pub(crate) async fn ask_plain_on<T: PhaseReply>(
         &self,
         agent: AgentId,
@@ -649,7 +746,9 @@ impl Shared {
             }
         }
 
-        let no_tools = Some(TurnShape::no_tools());
+        // The main agent of a light session keeps its tools on every turn.
+        let keeps_tools = agent == self.agent && self.main_works();
+        let no_tools = (!keeps_tools).then(TurnShape::no_tools);
         // The last unusable reply's error, when the prompt has been answered.
         let mut answered: Option<StructuredError> = None;
         // The latest reply that failed its check but could be used degraded.
@@ -670,7 +769,7 @@ impl Shared {
             Ok(reply) => Ok(reply),
             Err(error) => degraded.ok_or(error),
         };
-        if self.port.supports_structured(agent).await {
+        if !keeps_tools && self.port.supports_structured(agent).await {
             let shape = Some(TurnShape {
                 tools: Some(Vec::new()),
                 schema: Some(ReplySchema {
@@ -743,7 +842,11 @@ impl Shared {
             prompts::ANSWER_CHILD,
             &[("step_id", step_id), ("question", &question)],
         );
-        let reply = self.ask_main::<ChildAnswer>(&prompt).await.ok()?.ok()?;
+        let reply = self
+            .ask_main_plain::<ChildAnswer>(&prompt)
+            .await
+            .ok()?
+            .ok()?;
         if !reply.can_answer || reply.answer.trim().is_empty() {
             return None;
         }
@@ -1252,6 +1355,24 @@ impl Shared {
                 },
             ),
             None => (String::new(), String::new(), "_none_".to_string()),
+        };
+        // A step that checks the work cannot compare a file with what it was
+        // before: the verifier can, and the kernel's receipts say what
+        // changed.
+        let done = if done.trim().is_empty() {
+            done
+        } else {
+            let changed = match self.changed.read().ok().and_then(|slot| slot.clone()) {
+                Some(files) if files.is_empty() => {
+                    "\nNo file has been changed in this run yet.\n".to_string()
+                }
+                Some(files) => format!(
+                    "\nFiles changed in this run so far, from the kernel's receipts (every other file is as it was before the run): {}\n",
+                    files.join(", ")
+                ),
+                None => String::new(),
+            };
+            format!("{done}\nAn independent verifier checks every one of these after the work, against what each file was before the run began. A check you cannot settle with your tools is left to it: say so in your summary; that alone is no reason to report `blocked` or `failed`.\n{changed}")
         };
         let narrowing = narrowing
             .map(|first| {

@@ -42,6 +42,11 @@ it. This page lists the built-in set.
   They stay registered; the gate still decides every call.
 - An empty `path` names the workspace root in every file tool (`glob`,
   `grep`, `list_directory`, ...), as an empty `cwd` does for `run_command`.
+- An argument the tool's schema declares as an array or an object, sent as
+  JSON text of that type (as some models send nested values:
+  `"operations": "[{...}]"` for `apply_patch`, `"args": "[\"-q\"]"` for
+  `run_command`), is read as that array or object, by the gate and the tool
+  alike. Text that is not that type stays text.
 - A command tool's template is filled from the call's arguments, and for
   one left out, from the `default` its schema declares (`git_status`
   without `directory` inspects the workspace). A required argument that is
