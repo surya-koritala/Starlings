@@ -22,6 +22,14 @@ fn config(name: &str) -> AgentConfig {
     }
 }
 
+/// A kernel whose default agents need an approval for every command, so
+/// the rules are what admits them.
+fn rule_kernel() -> AgentKernelImpl {
+    let kernel = AgentKernelImpl::new().unwrap();
+    crate::core_tools::pin_filesystem_sandbox(&kernel);
+    kernel
+}
+
 fn command(argv: &[&str]) -> Value {
     json!({"command": argv[0], "args": &argv[1..]})
 }
@@ -63,7 +71,7 @@ fn needs_approval(result: &Result<Option<String>, GateDenial>) -> bool {
 
 #[tokio::test]
 async fn a_git_status_rule_covers_only_git_status() {
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     let agent = kernel.create_agent_full(config("a")).await.unwrap().id;
     assert!(needs_approval(
         &verdict(&kernel, agent, "run_command", &command(&["git", "status"])).await
@@ -122,7 +130,7 @@ async fn a_git_status_rule_covers_only_git_status() {
 
 #[tokio::test]
 async fn a_rule_never_crosses_threads_or_tenants() {
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     let thread_a = kernel
         .create_agent_for_tenant("tenant-a", config("a"))
         .await
@@ -169,7 +177,7 @@ async fn a_rule_never_crosses_threads_or_tenants() {
 
 #[tokio::test]
 async fn mac_deny_and_research_mode_still_win_over_a_rule() {
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     let agent = kernel.create_agent_full(config("a")).await.unwrap().id;
     let call = command(&["make"]);
     kernel
@@ -218,7 +226,7 @@ async fn mac_deny_and_research_mode_still_win_over_a_rule() {
 
 #[tokio::test]
 async fn tools_that_always_need_a_person_cannot_get_a_rule() {
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     let agent = kernel.create_agent_full(config("a")).await.unwrap().id;
     for (tool, arguments) in [
         ("delete_file", json!({"path": "a.txt"})),
@@ -258,7 +266,7 @@ async fn tools_that_always_need_a_person_cannot_get_a_rule() {
 
 #[tokio::test]
 async fn an_exact_rule_covers_only_the_same_arguments() {
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     let agent = kernel.create_agent_full(config("a")).await.unwrap().id;
     let message = json!({"message": "wip"});
     let rule = kernel
@@ -289,7 +297,7 @@ async fn a_path_rule_covers_whole_components_below_its_prefix() {
     use kernel::resources::ResourceType;
     use kernel::tools::{ApprovalPolicy, SecurityAction, ToolBinding, ToolSecurity};
 
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     kernel
         .tool_registry
         .register(ToolBinding {
@@ -357,7 +365,7 @@ async fn a_path_rule_covers_whole_components_below_its_prefix() {
 
 #[tokio::test]
 async fn revocation_and_thread_end_take_effect_at_once() {
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     let agent = kernel.create_agent_full(config("a")).await.unwrap().id;
     let call = command(&["ls"]);
     let rule = kernel
@@ -385,7 +393,7 @@ async fn revocation_and_thread_end_take_effect_at_once() {
 
 #[tokio::test]
 async fn a_rule_with_a_short_ttl_lapses() {
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     let agent = kernel.create_agent_full(config("a")).await.unwrap().id;
     let call = command(&["ls"]);
     let mut request = prefix(&["ls"]);
@@ -449,7 +457,7 @@ async fn erasure_removes_rules_and_a_restart_revokes_them() {
 
 #[tokio::test]
 async fn tenant_erasure_removes_rules() {
-    let kernel = AgentKernelImpl::new().unwrap();
+    let kernel = rule_kernel();
     let agent = kernel
         .create_agent_for_tenant("tenant-z", config("a"))
         .await
@@ -512,10 +520,13 @@ async fn a_contained_command_needs_no_person_and_nothing_else_does() {
     for task in [&task_a, &task_b] {
         std::fs::create_dir_all(task).unwrap();
     }
+    // Process isolation is selected explicitly, so the verdicts do not
+    // depend on whether this host's sandbox backend passes its self-test.
     let configure = |approve: bool, hosts: &[&str]| {
         kernel
             .sandbox_manager
             .configure_process_sandbox(ProcessSandboxSettings {
+                isolation: kernel::process_sandbox::DefaultIsolation::Process,
                 contained_commands: ContainedCommands {
                     approve,
                     workspaces: vec![named.clone()],
@@ -588,18 +599,13 @@ async fn a_contained_command_needs_no_person_and_nothing_else_does() {
             "{arguments} must still need an approval"
         );
     }
-    // Off (the default): every command asks again.
+    // Off: every command asks again.
     configure(false, &[]);
     assert!(needs_approval(
         &verdict(&kernel, private, "run_command", &test).await
     ));
-    assert_eq!(
-        kernel
-            .sandbox_manager
-            .default_agent_config()
-            .isolation_level,
-        IsolationLevel::Filesystem
-    );
+    // On is the default.
+    assert!(ContainedCommands::default().approve);
     // The policy approves; it never lifts an earlier stage.
     configure(true, &[]);
     kernel.enter_research_mode(private, "conversation").unwrap();

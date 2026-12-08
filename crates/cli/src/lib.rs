@@ -12,10 +12,16 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 pub mod acp;
 /// `starlingsctl cluster ...`: kernel-backed cluster administration.
 pub mod cluster;
+/// Where provider keys entered in setup are kept.
+pub mod credentials;
+/// `starlings doctor`: checks with a fix for each problem.
+pub mod doctor;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// `/model` in the interactive session.
+pub mod model_switch;
 /// Model and capability listing for the configured provider.
 pub mod models;
 /// Terminal front end for the orchestrator (`--orchestrate`).
@@ -35,6 +41,8 @@ pub mod rewind;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;
+/// `starlings setup` and `starlings model`.
+pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
 

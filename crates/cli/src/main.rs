@@ -38,12 +38,16 @@ mod flock_cmd;
 mod logging;
 mod models_cmd;
 mod policy_cmd;
+mod setup_cmd;
 /// Canonical `starlings` usage text, mirroring the module documentation above.
 const USAGE: &str = "\
 Starlings — headless terminal agent.
 
 USAGE:
-  starlings                          Interactive session
+  starlings                          Interactive session (the first start runs setup)
+  starlings setup                    Choose a provider, key and model; test; save
+  starlings model [MODEL]            Change the model (or, with --provider, the provider)
+  starlings doctor [--call]          Check everything a run needs, with a fix for each problem
   starlings \"prompt\"                 One-shot prompt (also reads piped stdin)
   starlings -c \"do something\"        One-shot command
   starlings --conversation ID        Resume a conversation (the ID printed by /id)
@@ -77,9 +81,10 @@ OPTIONS:
   -h, --help                     Print this help and exit
   -V, --version                  Print the exact build version and exit
 
-Provider, data directory, and permission profile come from the environment and
-configuration file; see .env.example and docs/PROVIDERS.md. `starlingsctl` is the
-canonical operator client for an already-running kernel.";
+Provider, model, data directory and permission profile come from the configuration
+file `starlings setup` writes (with no file, a provider key in the environment is
+used); see docs/QUICKSTART.md and docs/PROVIDERS.md. `starlingsctl` is the canonical
+operator client for an already-running kernel.";
 
 /// Options `starlings` understands. Anything else beginning with `-` is a usage
 /// error: without this the argument fell through and was treated as a prompt,
@@ -237,6 +242,8 @@ async fn handle_slash(
             println!("  /id          Show the conversation ID (resume with --conversation)");
             println!("  /history     List saved conversations");
             println!("  /usage       Show token usage and cost");
+            println!("  /model [PROVIDER:]MODEL [--save]");
+            println!("               Show the provider's models, or switch for this conversation");
             println!("  /receipt [ID]");
             println!(
                 "               Show the signed receipt of the latest turn (or ID), with its sub-agents'"
@@ -375,6 +382,12 @@ async fn run(argv: Vec<String>) {
     if argv.get(1).map(String::as_str) == Some("models") {
         std::process::exit(models_cmd::run(&argv).await);
     }
+    // `setup`, `model` and `doctor` read and write the configuration only.
+    match argv.get(1).map(String::as_str) {
+        Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
+        Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
+        _ => {}
+    }
     // `flock` takes its own options and boots its own kernel.
     if argv.get(1).map(String::as_str) == Some("flock") {
         logging::init_logging_to_stderr();
@@ -423,16 +436,46 @@ async fn run(argv: Vec<String>) {
             path.display()
         ));
     }
-    let config = Config::try_load()
+    let mut config = Config::try_load()
         .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
-    // A first run with nothing configured gets instructions, before the data
+    // An interactive session (a terminal, no prompt given) can ask questions.
+    let session_in_terminal = !acp
+        && atty_is_terminal()
+        && starlings_cli::session::headless_prompt(&argv, None).is_none();
+    let config_path = kernel::config::config_file_path();
+    if config.llm_provider.is_empty() && session_in_terminal {
+        // The first start: set up a provider before anything else.
+        eprintln!("No configuration yet, so `starlings setup` runs first.\n");
+        if let Err(error) = setup_cmd::first_run_setup().await {
+            fail(format!("setup: {error}"));
+        }
+        config = Config::try_load()
+            .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
+    }
+    // No file, but a provider key in the environment: use it. A key setup
+    // stored is added (in memory only).
+    if let Some(note) = starlings_cli::providers::complete_for_run(&mut config) {
+        eprintln!("\x1b[90m{note}\x1b[0m");
+    }
+    // A start with no usable provider gets instructions, before the data
     // directory, database and agent row exist.
-    if let Some(guidance) = starlings_cli::first_run::missing_provider_guidance(
-        &config,
-        &kernel::config::config_file_path(),
-    ) {
-        eprintln!("starlings: {guidance}");
-        std::process::exit(1);
+    if let Some(guidance) =
+        starlings_cli::first_run::missing_provider_guidance(&config, &config_path)
+    {
+        if !session_in_terminal {
+            eprintln!("starlings: {guidance}");
+            std::process::exit(1);
+        }
+        eprintln!(
+            "starlings: provider '{}' cannot be used: its key or address is missing.",
+            config.llm_provider
+        );
+        if let Err(error) = setup_cmd::first_run_setup().await {
+            fail(format!("setup: {error}"));
+        }
+        config = Config::try_load()
+            .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
+        starlings_cli::credentials::hydrate(&mut config);
     }
     // Startup failures (unwritable data dir, corrupt DB, unreachable provider)
     // degrade to a clear message + non-zero exit rather than a panic backtrace.
@@ -565,6 +608,15 @@ async fn run(argv: Vec<String>) {
                 .await
                 .unwrap_or_else(|e| fail(format!("failed to resume conversation {id}: {e}")));
             eprintln!("\x1b[90mResumed: {}\x1b[0m", info.thread_id);
+            // The configured provider serves a resumed conversation, so a
+            // model chosen since (`starlings model`) applies to it.
+            if kernel.agent_manager.get_agent_provider(agent).as_deref()
+                != Some(config.llm_provider.as_str())
+            {
+                if let Err(error) = kernel.set_agent_provider(agent, &config.llm_provider) {
+                    eprintln!("\x1b[33mThe conversation keeps its provider: {error}\x1b[0m");
+                }
+            }
             agent
         }
         None => {
@@ -690,8 +742,9 @@ async fn run(argv: Vec<String>) {
     }
     // Interactive mode
     eprintln!(
-        "\x1b[36m⚡ Starlings\x1b[0m \x1b[90m({}{})\x1b[0m",
+        "\x1b[36m⚡ Starlings\x1b[0m \x1b[90m({}, {}{})\x1b[0m",
         config.llm_provider,
+        config.default_model,
         if orchestrated { ", orchestrated" } else { "" }
     );
     // An interactive user can approve desktop actions, so the current
@@ -743,6 +796,22 @@ async fn run(argv: Vec<String>) {
                 }
                 if orchestrated && line == "/resume" {
                     String::new()
+                } else if let Some(command) = starlings_cli::model_switch::parse(&line) {
+                    let text = match command {
+                        Ok(command) => {
+                            starlings_cli::model_switch::run(
+                                &kernel,
+                                thread,
+                                &mut config,
+                                command,
+                                &config_path,
+                            )
+                            .await
+                        }
+                        Err(usage) => usage,
+                    };
+                    eprintln!("\x1b[90m{text}\x1b[0m");
+                    continue;
                 } else if handle_rewind(&line, thread, &kernel).await
                     || handle_slash(&line, thread, &hub, &kernel).await
                 {
@@ -888,7 +957,7 @@ mod tests {
             .map(|command| command.trim().trim_matches('"'))
             .collect();
         // Handled before handle_slash: orchestrated resume and rewind.
-        accepted.extend(["/resume", "/checkpoints", "/rewind", "/undo"]);
+        accepted.extend(["/resume", "/checkpoints", "/rewind", "/undo", "/model"]);
         assert!(accepted.len() >= 12, "parsed arms: {accepted:?}");
         for command in &accepted {
             assert!(

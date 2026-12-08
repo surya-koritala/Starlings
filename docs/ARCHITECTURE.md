@@ -361,7 +361,7 @@ bypass the combined declaration/slot gate from a new execution path.
 `connector.rs` defines `LlmProviderAdapter`; adapters live in `crates/adapters/src/`:
 
 ```
-anthropic   azure_openai (default)   openai   gemini   groq
+anthropic   azure_openai             openai   gemini   groq
 deepseek    huggingface              vllm     local (Ollama)
 on_device (feature-gated CPU GGUF)
 ```

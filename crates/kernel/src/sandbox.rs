@@ -174,6 +174,18 @@ pub trait SandboxManager: Send + Sync {
     fn command_contained(&self, _sandbox_id: SandboxId) -> bool {
         false
     }
+    /// Whether the sandbox's workspace is a git repository (has a `.git`
+    /// entry): a command sees only the workspace, so git works there only
+    /// then.
+    fn holds_git_repository(&self, _sandbox_id: SandboxId) -> bool {
+        true
+    }
+    /// Whether the backend that runs the sandbox's commands works on this
+    /// host: for process isolation, the native process sandbox passes its
+    /// self-test.
+    fn commands_can_run(&self, _sandbox_id: SandboxId) -> bool {
+        true
+    }
 }
 
 /// An action that may be intercepted by the sandbox.
@@ -469,11 +481,17 @@ impl SandboxManagerImpl {
         (entered, release, cancellation_observed)
     }
 
-    /// Replace the operator settings of the native process sandbox.
+    /// Replace the operator settings of the native process sandbox. With
+    /// `isolation = "auto"` the backend's self-test starts in the background
+    /// now, so the first agent does not wait for all of it.
     pub fn configure_process_sandbox(
         &self,
         settings: crate::process_sandbox::ProcessSandboxSettings,
     ) {
+        if settings.isolation == crate::process_sandbox::DefaultIsolation::Auto {
+            let probe = settings.clone();
+            std::thread::spawn(move || crate::process_sandbox::backend_available(&probe));
+        }
         if let Ok(mut current) = self.process_settings.write() {
             *current = settings;
         }
@@ -611,14 +629,20 @@ impl SandboxManagerImpl {
     /// Sandbox for an agent created without an explicit one:
     /// [`Self::default_config`], with the operator-selected isolation level
     /// and network allow list applied. Process isolation is selected only
-    /// where a native backend exists (Linux, macOS, Windows).
+    /// where a native backend exists (Linux, macOS, Windows); with
+    /// `isolation = "auto"`, only where it also passes its self-test.
     pub fn default_agent_config(&self) -> SandboxConfig {
+        use crate::process_sandbox::DefaultIsolation;
         let settings = self.process_settings();
         let mut config = self.default_config();
-        if cfg!(any(target_os = "linux", target_os = "macos", windows))
-            && (settings.isolation == crate::process_sandbox::DefaultIsolation::Process
-                || settings.contained_commands.approve)
-        {
+        let process = match settings.isolation {
+            DefaultIsolation::Process => {
+                cfg!(any(target_os = "linux", target_os = "macos", windows))
+            }
+            DefaultIsolation::Auto => crate::process_sandbox::backend_available(&settings),
+            DefaultIsolation::Filesystem => false,
+        };
+        if process {
             config.isolation_level = IsolationLevel::Process;
         }
         if !settings.allowed_network_hosts.is_empty() {
@@ -3602,6 +3626,19 @@ impl SandboxManager for SandboxManagerImpl {
             state.isolation_level == IsolationLevel::Trusted
                 || !state.allowed_network_hosts.is_empty()
         })
+    }
+
+    fn commands_can_run(&self, sandbox_id: SandboxId) -> bool {
+        self.sandboxes.get(&sandbox_id).is_none_or(|state| {
+            state.isolation_level != IsolationLevel::Process
+                || crate::process_sandbox::backend_available(&self.process_settings())
+        })
+    }
+
+    fn holds_git_repository(&self, sandbox_id: SandboxId) -> bool {
+        self.sandboxes
+            .get(&sandbox_id)
+            .is_some_and(|state| state.workspace_dir.join(".git").exists())
     }
 
     fn command_contained(&self, sandbox_id: SandboxId) -> bool {
