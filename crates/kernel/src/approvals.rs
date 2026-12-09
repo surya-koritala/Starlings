@@ -98,9 +98,22 @@ pub struct CallFacts<'a> {
     pub workspace: Option<&'a str>,
 }
 
-/// `path` by its components without `.`; `None` when it climbs (`..`) or
-/// names nothing.
+/// `path` by its components without `.`; `None` when it climbs (`..`),
+/// names nothing, or is not relative to the workspace (a leading `/` or
+/// `\`, a drive such as `C:`, a UNC share).
 fn clean_path(path: &str) -> Option<String> {
+    let rooted = path.starts_with(['/', '\\'])
+        || path.as_bytes().get(1) == Some(&b':')
+        || std::path::Path::new(path).is_absolute()
+        || std::path::Path::new(path).components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        });
+    if rooted {
+        return None;
+    }
     let mut parts = Vec::new();
     for part in path.split(['/', '\\']) {
         match part {
@@ -480,6 +493,25 @@ mod tests {
             "write_file",
             &json!({"path": "docs-secrets/a"})
         ));
+        let etc = AllowRule {
+            tool: "write_file".into(),
+            path: Some("etc/*".into()),
+            ..Default::default()
+        };
+        assert!(covers(&etc, "write_file", &json!({"path": "etc/x"})));
+        for outside in [
+            "/etc/x", r"\\srv\x", r"\etc\x", r"C:\x", "C:etc/x", "//etc/x",
+        ] {
+            assert!(
+                !covers(&etc, "write_file", &json!({"path": outside})),
+                "{outside}"
+            );
+        }
+        let rooted = AllowRule {
+            path: Some("/etc/*".into()),
+            ..etc
+        };
+        assert!(!covers(&rooted, "write_file", &json!({"path": "etc/x"})));
         let readme = AllowRule {
             tool: "write_file".into(),
             path: Some("README.md".into()),
