@@ -420,6 +420,13 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `fallback[].model` | string, optional | unset |
 | `fallback[].provider` | string | unset |
 
+## `[files]`
+
+| Key | Type | Default |
+|---|---|---|
+| `files.protected` | list of string, optional | unset |
+| `files.write_approval` | one of off, protected, all, optional | unset |
+
 ## Top level
 
 | Key | Type | Default |
@@ -722,6 +729,16 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `platform_hints` | table of string | unset |
 | `policy_file` | string, optional | unset |
 
+## `[privacy]`
+
+| Key | Type | Default |
+|---|---|---|
+| `privacy.logs` | boolean | unset |
+| `privacy.outbound` | boolean | unset |
+| `privacy.receipts` | boolean | unset |
+| `privacy.redact_emails` | boolean | unset |
+| `privacy.redact_phone_numbers` | boolean | unset |
+
 ## `[project_instructions]`
 
 | Key | Type | Default |
@@ -890,6 +907,8 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
+| `security.advisories_url` | string, optional | unset |
+| `security.injection_scan` | one of off, warn, block | unset |
 | `security.mode` | one of open, guarded, optional | unset |
 
 ## Top level
@@ -952,6 +971,12 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `updates.backup` | boolean | `true` |
 | `updates.check` | boolean | `true` |
 | `updates.interval_hours` | integer | `24` |
+
+## `[vault]`
+
+| Key | Type | Default |
+|---|---|---|
+| `vault.passphrase_env` | string, optional | unset |
 
 ## `[web_search]`
 
