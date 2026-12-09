@@ -784,9 +784,14 @@ impl Gateway {
                 .say(platform, chat, "That request is no longer waiting.")
                 .await;
         };
+        // An approver answers an approval as the owner the gateway paired:
+        // the gateway has checked who pressed the button.
+        let owner = self.state().owners.get(platform.name()).cloned();
+        let approvers = self.config.approvers(platform.name());
+        let as_user = answering_as(owner.as_deref(), user, &approvers, &answer);
         let result = ConversationHost::request(
             &self.hub,
-            &caller(platform.name(), user),
+            &caller(platform.name(), as_user),
             ConversationRequest::Answer {
                 thread,
                 request_id: waiting,
@@ -796,7 +801,11 @@ impl Gateway {
         .await;
         if let Err(error) = result {
             let text = if error.message.contains("only the user who started the turn") {
-                "Only the paired owner can answer this.".to_string()
+                if approvers.is_empty() {
+                    "Only the paired owner can answer this.".to_string()
+                } else {
+                    "Only the paired owner or an approver can answer this.".to_string()
+                }
             } else {
                 format!("Not answered: {}", error.message)
             };
@@ -917,9 +926,47 @@ impl Reply {
     }
 }
 
+/// Whom an answer from `user` is given as: an approval from one of
+/// `approvers` is given as the paired `owner`; anything else as `user`, so
+/// the hub's rule (only the owner answers) decides it.
+pub fn answering_as<'a>(
+    owner: Option<&'a str>,
+    user: &'a str,
+    approvers: &[String],
+    answer: &ServerRequestAnswer,
+) -> &'a str {
+    let approval = matches!(
+        answer,
+        ServerRequestAnswer::Approve
+            | ServerRequestAnswer::Deny { .. }
+            | ServerRequestAnswer::ApproveSession { .. }
+    );
+    match owner {
+        Some(owner) if approval && approvers.iter().any(|approver| approver == user) => owner,
+        _ => user,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approvers_answer_approvals_as_the_owner_and_nothing_else() {
+        let approvers = vec!["7".to_string()];
+        let approve = ServerRequestAnswer::Approve;
+        assert_eq!(answering_as(Some("1"), "7", &approvers, &approve), "1");
+        assert_eq!(answering_as(Some("1"), "8", &approvers, &approve), "8");
+        assert_eq!(answering_as(None, "7", &approvers, &approve), "7");
+        let answer = ServerRequestAnswer::Answer { text: "yes".into() };
+        assert_eq!(answering_as(Some("1"), "7", &approvers, &answer), "7");
+        let config: crate::config::GatewayConfig =
+            toml::from_str("[telegram]\nallowed_users = [\"7\"]\napprovers = [\"7\", \"9\"]\n")
+                .unwrap();
+        // An approver who may not talk to the bot is not one.
+        assert_eq!(config.approvers("telegram"), ["7"]);
+        assert!(config.approvers("slack").is_empty());
+    }
 
     #[test]
     fn typed_approvals_are_read_strictly() {

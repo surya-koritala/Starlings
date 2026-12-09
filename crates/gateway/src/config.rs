@@ -47,9 +47,14 @@ pub struct ChatPlatform {
     #[serde(default = "enabled")]
     pub enabled: bool,
     /// User ids that may talk to the agent besides the paired owner. Only
-    /// the owner answers approvals and questions.
+    /// the owner answers approvals and questions, unless `approvers` names
+    /// more.
     #[serde(default)]
     pub allowed_users: Vec<String>,
+    /// User ids that may answer approval requests besides the owner (not
+    /// questions). Each must also be the owner or in `allowed_users`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
     /// Another API address (a proxy, or a test server).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_base: Option<String>,
@@ -84,6 +89,9 @@ pub struct EmailPlatform {
     /// Senders that may talk to the agent besides the paired owner.
     #[serde(default)]
     pub allowed_users: Vec<String>,
+    /// Senders that may answer approval requests besides the owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
     /// The authserv-id your receiving mail server writes in
     /// `Authentication-Results` (for example `mx.google.com`). Only that
     /// server's result counts; with none, no mail is accepted.
@@ -162,6 +170,25 @@ impl GatewayConfig {
             _ => None,
         }
         .unwrap_or(&[])
+    }
+
+    /// The users besides the owner that `platform` lets answer approvals:
+    /// its `approvers` that may also talk to it.
+    pub fn approvers(&self, platform: &str) -> Vec<String> {
+        let approvers = match platform {
+            "telegram" => self.telegram.as_ref().map(|p| p.approvers.as_slice()),
+            "discord" => self.discord.as_ref().map(|p| p.approvers.as_slice()),
+            "slack" => self.slack.as_ref().map(|p| p.approvers.as_slice()),
+            "email" => self.email.as_ref().map(|p| p.approvers.as_slice()),
+            _ => None,
+        }
+        .unwrap_or(&[]);
+        let allowed = self.allowed_users(platform);
+        approvers
+            .iter()
+            .filter(|user| allowed.contains(user))
+            .cloned()
+            .collect()
     }
 
     /// The platforms configured and enabled.
