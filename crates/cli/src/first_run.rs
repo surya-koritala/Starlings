@@ -19,7 +19,10 @@ use crate::providers::provider_from_config;
 pub fn missing_provider_guidance(config: &Config, config_path: &Path) -> Option<String> {
     // Building the on-device adapter loads the model; the normal start-up
     // path does that once and reports its own errors.
-    if config.llm_provider == "on-device" || provider_from_config(config).is_some() {
+    if config.llm_provider == "on-device"
+        || config.llm_provider.starts_with(plugins::PLUGIN_PREFIX)
+        || provider_from_config(config).is_some()
+    {
         return None;
     }
     let file_state = if config_path.exists() {

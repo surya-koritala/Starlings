@@ -44,6 +44,20 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "skills for this conversation; /skill enable|disable NAME",
     ),
     (
+        "/skills search|browse|install|audit|update ...",
+        "the skills hub (also /NAME runs an enabled skill)",
+    ),
+    (
+        "/learn [WHAT]",
+        "write a skill from this chat, a directory or a URL",
+    ),
+    ("/plugins", "installed plugins and their commands"),
+    (
+        "/personality [NAME|off]",
+        "how the agent speaks (SOUL.md and named personalities)",
+    ),
+    ("/journey [graph]", "what Starlings has learned over time"),
+    (
         crate::memory_cmd::MEMORY_USAGE,
         "what Starlings remembers about you and this project",
     ),
@@ -347,14 +361,28 @@ impl Chat {
                 lines: Vec::new(),
                 effect: Effect::Exit,
             },
-            "/help" | "/?" => Outcome::lines(
-                COMMANDS
+            "/help" | "/?" => {
+                let skills: Vec<String> = self
+                    .hub
+                    .thread_skills(self.thread)
+                    .await
+                    .map(|skills| {
+                        skills
+                            .into_iter()
+                            .filter(|skill| skill.enabled)
+                            .map(|skill| skill.name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut lines: Vec<String> = COMMANDS
                     .iter()
                     .map(|(usage, description)| {
                         format!("{}{description}", starlings_tui::chat::column(usage, 30))
                     })
-                    .collect(),
-            ),
+                    .collect();
+                lines.extend(crate::extensions::help_lines(&skills));
+                Outcome::lines(lines)
+            }
             "/id" => Outcome::text(self.thread.to_string()),
             "/status" => self.status(),
             "/cost" | "/usage" => self.cost(),
@@ -373,6 +401,16 @@ impl Chat {
             },
             "/continue" => {
                 Outcome::text("Only an orchestrated run (--orchestrate) can be continued.")
+            }
+            "/skills" if !rest.is_empty() => {
+                let data_dir = self.config.data_dir.clone();
+                match crate::skill_hub::chat_command(&self.kernel, &data_dir, &rest).await {
+                    Some(text) => Outcome::text(text),
+                    None => Outcome::text(crate::skill_hub::HUB_USAGE),
+                }
+            }
+            "/plugins" | "/personality" | "/journey" | "/learn" => {
+                crate::extensions::slash(self, name, argument).await
             }
             "/skills" => match self.hub.thread_skills(self.thread).await {
                 Ok(skills) if skills.is_empty() => {
@@ -444,7 +482,10 @@ impl Chat {
             "/peripheral" => Outcome::text(
                 crate::peripheral::run(&self.kernel, line, on_terminal()).unwrap_or_default(),
             ),
-            _ => Outcome::text(format!("Unknown command {name}. /help lists them.")),
+            _ => match crate::extensions::dynamic(self, name, argument).await {
+                Some(outcome) => outcome,
+                None => Outcome::text(format!("Unknown command {name}. /help lists them.")),
+            },
         })
     }
 

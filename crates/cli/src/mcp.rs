@@ -163,6 +163,20 @@ impl ConfigFile {
         &self.path
     }
 
+    /// Set `[table] key` to an array of strings, creating the table.
+    pub fn set_string_array(&mut self, table: &str, key: &str, values: &[String]) {
+        let item = self.document.entry(table).or_insert_with(toml_edit::table);
+        if !item.is_table() {
+            *item = toml_edit::table();
+        }
+        item[key] = toml_edit::value(
+            values
+                .iter()
+                .map(String::as_str)
+                .collect::<toml_edit::Array>(),
+        );
+    }
+
     /// `[mcp]` as it stands now, validated.
     pub fn mcp(&self) -> Result<McpConfig, String> {
         let parsed: McpOnly = toml::from_str(&self.document.to_string())

@@ -82,6 +82,11 @@ async fn boot(
     ),
     String,
 > {
+    let mut config = config.clone();
+    for problem in crate::extensions::prepare(&mut config) {
+        eprintln!("starlings: {problem}");
+    }
+    let config = &config;
     let kernel = Arc::new(AgentKernelImpl::from_config(config).map_err(|error| error.to_string())?);
     let runtime = kernel.start_runtime();
     kernel
@@ -97,6 +102,9 @@ async fn boot(
     }
     crate::providers::register_providers(&kernel, config);
     crate::providers::register_auxiliary_model(&kernel, config);
+    for note in crate::extensions::install(&kernel, config, None) {
+        eprintln!("starlings: {note}");
+    }
     if let Err(error) = kernel.maintain_skills() {
         eprintln!("starlings: skills were not maintained: {error}");
     }
@@ -122,7 +130,8 @@ async fn gateway_for(
     hub: ConversationHub,
 ) -> Result<(Arc<Gateway>, Vec<String>), String> {
     let settings = GatewayConfig::load(&gateway_config::path())?;
-    let (platforms, problems) = gateway::platforms(&settings, &secrets(&settings));
+    let (mut platforms, problems) = gateway::platforms(&settings, &secrets(&settings));
+    platforms.extend(crate::extensions::platforms(&kernel));
     let gateway = Gateway::new(
         kernel,
         hub,

@@ -22,6 +22,8 @@ pub mod commands;
 pub mod credentials;
 /// `starlings doctor`: checks with a fix for each problem.
 pub mod doctor;
+/// Plugins, external memory, the persona and skill directories a run loads.
+pub mod extensions;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
 /// `starlings gateway` (chat platforms) and `starlings jobs` (scheduled jobs).
@@ -30,6 +32,8 @@ pub mod gateway_cmd;
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// `starlings journey` and `/journey`: what Starlings has learned over time.
+pub mod journey;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
@@ -43,6 +47,10 @@ pub mod models;
 pub mod orchestrate;
 /// `/peripheral`: the trusted local operator surface for peripheral grants.
 pub mod peripheral;
+/// `SOUL.md` and named personalities (`/personality`).
+pub mod persona;
+/// `starlings plugin ...`: install, list, enable, update, search and remove plugins.
+pub mod plugin_cmd;
 /// Policy authoring reports for `starlings policy` and `starlingsctl policy-*`.
 pub mod policy;
 /// List prices of well-known models, for cost estimates.
@@ -65,6 +73,8 @@ pub mod session;
 pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
+/// The skills hub: search, browse, install by name, update and audit.
+pub mod skill_hub;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///
