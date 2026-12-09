@@ -28,7 +28,7 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   `gateway` or an operator `plugin` driver. Every backend syncs the workspace
   both ways so file tools and commands see the same files, and runs
   background commands with exit notifications, `pty` commands with
-  `process_input`, and `sudo` through an askpass helper (`docs/SANDBOX.md`).
+  `process_input`, and `sudo` with its password on standard input only (`docs/SANDBOX.md`).
 - `[approvals]`: `mode = "manual" | "smart" | "off"` (`--approvals`,
   `/approvals`); `smart` has a second model screen each request, approving
   clear calls, denying dangerous ones and putting the rest to you; permanent

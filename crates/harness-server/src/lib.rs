@@ -27,7 +27,7 @@ mod journal;
 mod local;
 mod turn;
 
-pub use hub::{ConversationHub, HubConfig};
+pub use hub::{approval_workspace_key, ConversationHub, HubConfig};
 pub use local::{LocalEvent, LocalOutcome, LocalTurn};
 
 /// KV key of a thread's metadata in its agent's durable data.

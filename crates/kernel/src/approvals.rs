@@ -78,16 +78,71 @@ pub struct AllowRule {
     /// Command options the rule also covers: `escalation`, `cwd`,
     /// `background`, `pty`.
     pub options: Vec<String>,
+    /// Exactly the call whose arguments have this digest (the `a` key at an
+    /// approval prompt); `argv` and `path` are then not used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// The canonical workspace the rule applies in; everywhere when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// What an allow rule is matched against.
+#[derive(Debug, Clone, Copy)]
+pub struct CallFacts<'a> {
+    pub tool: &'a str,
+    pub arguments: &'a serde_json::Value,
+    /// The digest of the arguments (`conversation::arguments_digest`).
+    pub digest: &'a str,
+    /// The canonical workspace of the agent that asks, if known.
+    pub workspace: Option<&'a str>,
+}
+
+/// `path` by its components without `.`; `None` when it climbs (`..`) or
+/// names nothing.
+fn clean_path(path: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Command options that change what a call does beyond its words.
 const COMMAND_OPTIONS: &[&str] = &["escalation", "cwd", "background", "pty"];
 
 impl AllowRule {
-    /// Whether the call `tool(arguments)` is covered.
-    pub fn covers(&self, tool: &str, arguments: &serde_json::Value) -> bool {
+    /// The rule in a few words, for listings and logs.
+    pub fn describe(&self) -> String {
+        let what = match (&self.digest, &self.path) {
+            (Some(digest), _) => format!("exactly the call {digest}"),
+            (None, Some(path)) => format!("path {path}"),
+            (None, None) if self.argv.is_empty() => "every call".into(),
+            (None, None) => self.argv.join(" "),
+        };
+        match &self.workspace {
+            Some(workspace) => format!("{} {what} (in {workspace})", self.tool),
+            None => format!("{} {what}", self.tool),
+        }
+    }
+
+    /// Whether the call is covered.
+    pub fn covers(&self, call: &CallFacts<'_>) -> bool {
+        let (tool, arguments) = (call.tool, call.arguments);
         if self.tool != tool {
             return false;
+        }
+        if let Some(workspace) = &self.workspace {
+            if workspace.is_empty() || call.workspace != Some(workspace.as_str()) {
+                return false;
+            }
+        }
+        if let Some(digest) = &self.digest {
+            return !digest.is_empty() && digest == call.digest;
         }
         let asks = |key: &str| {
             arguments
@@ -101,15 +156,19 @@ impl AllowRule {
             return false;
         }
         if let Some(pattern) = &self.path {
-            let Some(path) = arguments.get("path").and_then(|v| v.as_str()) else {
+            let Some(path) = arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .and_then(clean_path)
+            else {
                 return false;
             };
-            if path.split(['/', '\\']).any(|part| part == "..") {
-                return false;
-            }
             return match pattern.strip_suffix("/*") {
-                Some(directory) => path.starts_with(&format!("{directory}/")),
-                None => path == pattern,
+                // The directory and everything under it, by component.
+                Some(directory) => clean_path(directory).is_some_and(|directory| {
+                    path == directory || path.starts_with(&format!("{directory}/"))
+                }),
+                None => clean_path(pattern).is_some_and(|pattern| path == pattern),
             };
         }
         if self.argv.is_empty() {
@@ -178,10 +237,8 @@ impl ApprovalSettings {
     }
 
     /// The permanent rule that covers the call, if any.
-    pub fn allowed(&self, tool: &str, arguments: &serde_json::Value) -> Option<&AllowRule> {
-        self.always_allow
-            .iter()
-            .find(|rule| rule.covers(tool, arguments))
+    pub fn allowed(&self, call: &CallFacts<'_>) -> Option<&AllowRule> {
+        self.always_allow.iter().find(|rule| rule.covers(call))
     }
 }
 
@@ -285,6 +342,45 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn covers(rule: &AllowRule, tool: &str, arguments: &serde_json::Value) -> bool {
+        rule.covers(&CallFacts {
+            tool,
+            arguments,
+            digest: "sha256:0",
+            workspace: Some("/work"),
+        })
+    }
+
+    #[test]
+    fn an_exact_rule_covers_one_call_in_its_own_workspace() {
+        let rule = AllowRule {
+            tool: "run_command".into(),
+            digest: Some("sha256:1".into()),
+            workspace: Some("/work".into()),
+            ..Default::default()
+        };
+        let call = |digest, workspace| CallFacts {
+            tool: "run_command",
+            arguments: &serde_json::Value::Null,
+            digest,
+            workspace,
+        };
+        assert!(rule.covers(&call("sha256:1", Some("/work"))));
+        assert!(!rule.covers(&call("sha256:2", Some("/work"))));
+        assert!(!rule.covers(&call("sha256:1", Some("/elsewhere"))));
+        assert!(!rule.covers(&call("sha256:1", None)));
+        let empty = AllowRule {
+            digest: Some(String::new()),
+            ..rule.clone()
+        };
+        assert!(!empty.covers(&call("", Some("/work"))));
+        let nowhere = AllowRule {
+            workspace: Some(String::new()),
+            ..rule
+        };
+        assert!(!nowhere.covers(&call("sha256:1", Some(""))));
+    }
+
     #[test]
     fn modes_parse_from_flags_and_config() {
         assert_eq!(
@@ -312,15 +408,27 @@ mod tests {
         };
         let status = rule(&["git", "status"]);
         let call = |args: serde_json::Value| json!({"command": "git", "args": args});
-        assert!(status.covers("run_command", &call(json!(["status"]))));
-        assert!(!status.covers("run_command", &call(json!(["status", "-s"]))));
-        assert!(!status.covers("run_command", &call(json!(["status;", "rm"]))));
-        assert!(!status.covers("run_command", &json!({"command": "git"})));
-        assert!(!status.covers("write_file", &call(json!(["status"]))));
+        assert!(covers(&status, "run_command", &call(json!(["status"]))));
+        assert!(!covers(
+            &status,
+            "run_command",
+            &call(json!(["status", "-s"]))
+        ));
+        assert!(!covers(
+            &status,
+            "run_command",
+            &call(json!(["status;", "rm"]))
+        ));
+        assert!(!covers(&status, "run_command", &json!({"command": "git"})));
+        assert!(!covers(&status, "write_file", &call(json!(["status"]))));
         let log = rule(&["git", "log", "*"]);
-        assert!(log.covers("run_command", &call(json!(["log"]))));
-        assert!(log.covers("run_command", &call(json!(["log", "--oneline", "-5"]))));
-        assert!(!log.covers("run_command", &call(json!(["lo"]))));
+        assert!(covers(&log, "run_command", &call(json!(["log"]))));
+        assert!(covers(
+            &log,
+            "run_command",
+            &call(json!(["log", "--oneline", "-5"]))
+        ));
+        assert!(!covers(&log, "run_command", &call(json!(["lo"]))));
     }
 
     #[test]
@@ -338,13 +446,13 @@ mod tests {
         ] {
             let mut call = json!({"command": "git", "args": ["status"]});
             call[key] = value;
-            assert!(!status.covers("run_command", &call), "{key}");
+            assert!(!covers(&status, "run_command", &call), "{key}");
             status.options = vec![key.to_string()];
-            assert!(status.covers("run_command", &call), "{key} named");
+            assert!(covers(&status, "run_command", &call), "{key} named");
             status.options.clear();
         }
         let falsy = json!({"command": "git", "args": ["status"], "background": false, "cwd": null});
-        assert!(status.covers("run_command", &falsy));
+        assert!(covers(&status, "run_command", &falsy));
     }
 
     #[test]
@@ -354,16 +462,35 @@ mod tests {
             path: Some("docs/*".into()),
             ..Default::default()
         };
-        assert!(docs.covers("write_file", &json!({"path": "docs/a.md"})));
-        assert!(!docs.covers("write_file", &json!({"path": "docs/../src/a.rs"})));
-        assert!(!docs.covers("write_file", &json!({"path": "docsx/a.md"})));
+        assert!(covers(&docs, "write_file", &json!({"path": "docs/a.md"})));
+        assert!(!covers(
+            &docs,
+            "write_file",
+            &json!({"path": "docs/../src/a.rs"})
+        ));
+        assert!(!covers(&docs, "write_file", &json!({"path": "docsx/a.md"})));
+        assert!(covers(&docs, "write_file", &json!({"path": "./docs"})));
+        assert!(covers(
+            &docs,
+            "write_file",
+            &json!({"path": "docs//guide/a.md"})
+        ));
+        assert!(!covers(
+            &docs,
+            "write_file",
+            &json!({"path": "docs-secrets/a"})
+        ));
         let readme = AllowRule {
             tool: "write_file".into(),
             path: Some("README.md".into()),
             ..Default::default()
         };
-        assert!(readme.covers("write_file", &json!({"path": "README.md"})));
-        assert!(!readme.covers("write_file", &json!({"path": "README.md.bak"})));
+        assert!(covers(&readme, "write_file", &json!({"path": "README.md"})));
+        assert!(!covers(
+            &readme,
+            "write_file",
+            &json!({"path": "README.md.bak"})
+        ));
     }
 
     #[test]

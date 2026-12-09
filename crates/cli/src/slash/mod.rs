@@ -37,8 +37,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("!COMMAND", "run a shell command"),
     ("/agents", "agents and background work (also /tasks)"),
     (
-        "/approvals [manual|smart|off] [--save]",
-        "how tool approvals are answered",
+        "/approvals [manual|smart|off|forget|allow …] [--save]",
+        "who answers approvals: you, a screening model, or nobody; kept rules",
     ),
     (
         "/autoprune [DAYS|off] [--save]",
@@ -558,7 +558,7 @@ pub async fn prepare(chat: &Chat, input: &str) -> (String, Vec<Attachment>, Vec<
     (text, images, notes)
 }
 
-pub use control::{auto_answer, remember_always};
+pub use control::remember_always;
 
 /// What the line REPL does with a [`ClientEffect`]: lines to print, and a
 /// prompt to run next.

@@ -334,11 +334,20 @@ pub fn approval_outcome(
     tool: &str,
     arguments: &serde_json::Value,
 ) -> String {
-    if let Some(rule) = settings.allowed(tool, arguments) {
+    let workspace = std::env::current_dir()
+        .ok()
+        .map(|dir| harness_server::approval_workspace_key(&dir));
+    let digest = kernel::conversation::arguments_digest(&arguments.to_string());
+    let facts = kernel::approvals::CallFacts {
+        tool,
+        arguments,
+        digest: &digest,
+        workspace: workspace.as_deref(),
+    };
+    if let Some(rule) = settings.allowed(&facts) {
         return format!(
-            "approved without asking by the always_allow rule for {} {}",
-            rule.tool,
-            rule.path.clone().unwrap_or_else(|| rule.argv.join(" "))
+            "approved without asking by the always rule {}",
+            rule.describe()
         );
     }
     match settings.mode {

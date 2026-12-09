@@ -559,7 +559,7 @@ pub fn whoami(chat: &mut Chat) -> Outcome {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "the local user".into());
-    let approvals = chat.session.settings().approvals;
+    let approvals = chat.hub.approvals().mode;
     lines(vec![
         format!("You are {user}, the local operator of this session."),
         "  commands     every slash command (this is your own machine)".into(),

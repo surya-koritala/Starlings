@@ -211,6 +211,18 @@ impl ConversationHub {
             .clone()
     }
 
+    /// Change the approval settings in force (mode, allow rules).
+    pub fn update_approvals(&self, change: impl FnOnce(&mut kernel::approvals::ApprovalSettings)) {
+        change(
+            &mut self
+                .inner
+                .config
+                .approvals
+                .write()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+    }
+
     /// Change who answers approval requests from the next request on.
     pub fn set_approval_mode(&self, mode: kernel::approvals::ApprovalMode) {
         self.inner
@@ -2062,6 +2074,15 @@ impl ToolApprover for TurnApprover {
     }
 }
 
+/// How an allow rule names a workspace: its canonical path where there is
+/// one.
+pub fn approval_workspace_key(workspace: &std::path::Path) -> String {
+    std::fs::canonicalize(workspace)
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .display()
+        .to_string()
+}
+
 fn approval_settings(config: &HubConfig) -> kernel::approvals::ApprovalSettings {
     config
         .approvals
@@ -2084,13 +2105,19 @@ async fn screen_request(
     let ServerRequestBody::ToolApproval {
         tool,
         arguments_summary,
+        arguments_digest,
         action,
+        origin,
         ..
     } = body
     else {
         return None;
     };
     let settings = approval_settings(config);
+    let workspace = kernel
+        .sandbox_manager
+        .workspace_dir_for_agent(agent)
+        .map(|dir| approval_workspace_key(&dir));
     let screened = crate::approval_screen::screen(
         kernel,
         &settings,
@@ -2102,6 +2129,9 @@ async fn screen_request(
             summary: arguments_summary,
             action: action.as_deref(),
             policy,
+            digest: arguments_digest,
+            workspace: workspace.as_deref(),
+            delegated: origin.is_some(),
         },
     )
     .await;
