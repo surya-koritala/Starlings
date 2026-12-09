@@ -5,6 +5,7 @@ use std::io::{self, BufRead};
 use std::path::PathBuf;
 
 use starlings_cli::setup::{Prompter, SetupOptions};
+use starlings_i18n::t;
 
 const SETUP_USAGE: &str = "\
 Usage:
@@ -83,9 +84,12 @@ fn stdin_is_terminal() -> bool {
 fn relative_config_path(command: &str) -> bool {
     if let Some(Err(path)) = kernel::config::explicit_config_path() {
         eprintln!(
-            "starlings {command}: {} must be an absolute path, not {}",
-            kernel::config::CONFIG_PATH_ENV,
-            path.display()
+            "starlings {command}: {}",
+            t!(
+                "{variable} must be an absolute path, not {path}",
+                variable = kernel::config::CONFIG_PATH_ENV,
+                path = path.display()
+            )
         );
         return true;
     }
@@ -119,7 +123,11 @@ pub async fn run_setup(args: &[String]) -> i32 {
             }
             "--provider" | "--model" | "--base-url" | "--config" => {
                 let Some(given) = value(args, &mut index) else {
-                    return usage_error(command, &format!("{flag} needs a value"), SETUP_USAGE);
+                    return usage_error(
+                        command,
+                        &t!("{flag} needs a value", flag = flag),
+                        SETUP_USAGE,
+                    );
                 };
                 match flag {
                     "--provider" => options.provider = Some(given),
@@ -142,7 +150,14 @@ pub async fn run_setup(args: &[String]) -> i32 {
                     &mut std::io::stderr(),
                 ) {
                     Ok(changed) => {
-                        eprintln!("{changed} setting(s) changed in {}", path.display());
+                        eprintln!(
+                            "{}",
+                            t!(
+                                "{count} setting(s) changed in {path}",
+                                count = changed,
+                                path = path.display()
+                            )
+                        );
                         0
                     }
                     Err(error) => usage_error(command, &error, SETUP_USAGE),
@@ -155,7 +170,7 @@ pub async fn run_setup(args: &[String]) -> i32 {
             _ => {
                 return usage_error(
                     command,
-                    &format!("unrecognized argument '{flag}'"),
+                    &t!("unrecognized argument '{argument}'", argument = flag),
                     SETUP_USAGE,
                 )
             }
@@ -198,20 +213,25 @@ pub async fn run_doctor(args: &[String]) -> i32 {
                 return 0;
             }
             "--call" | "--live" => call = true,
-            "--json" => json = true,
+            "--json" => {
+                json = true;
+                starlings_i18n::use_english();
+            }
             "--fix" => fix = true,
             "--ack" => match value(args, &mut index) {
                 Some(name) => acknowledge.push(name),
-                None => return usage_error("doctor", "--ack needs a check's name", DOCTOR_USAGE),
+                None => {
+                    return usage_error("doctor", t!("--ack needs a check's name"), DOCTOR_USAGE)
+                }
             },
             "--config" => match value(args, &mut index) {
                 Some(given) => path = PathBuf::from(given),
-                None => return usage_error("doctor", "--config needs a file", DOCTOR_USAGE),
+                None => return usage_error("doctor", t!("--config needs a file"), DOCTOR_USAGE),
             },
             other => {
                 return usage_error(
                     "doctor",
-                    &format!("unrecognized argument '{other}'"),
+                    &t!("unrecognized argument '{argument}'", argument = other),
                     DOCTOR_USAGE,
                 )
             }
@@ -221,10 +241,10 @@ pub async fn run_doctor(args: &[String]) -> i32 {
     if fix {
         let done = starlings_cli::doctor_fix::apply(&path);
         for line in &done {
-            eprintln!("fixed: {line}");
+            eprintln!("{}", t!("fixed: {change}", change = line));
         }
         if done.is_empty() {
-            eprintln!("Nothing could be fixed automatically.");
+            eprintln!("{}", t!("Nothing could be fixed automatically."));
         }
     }
     let mut checks = starlings_cli::doctor::run(&path, call).await;

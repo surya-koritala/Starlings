@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use kernel::config::Config;
 use kernel::process_sandbox::{backend_check, DefaultIsolation, BACKEND_NAME};
 use serde::Serialize;
+use starlings_i18n::t;
 
 use crate::credentials;
 use crate::providers::{known_provider, provider_from_config, provider_from_environment};
@@ -63,28 +64,33 @@ pub fn redact(text: &str, secret: Option<&str>) -> String {
 fn provider_fix(error: &str, provider: &str) -> String {
     let lower = error.to_lowercase();
     if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
-        format!("the key was refused: run `starlings setup --provider {provider}` with a valid key")
+        t!(
+            "the key was refused: run `starlings setup --provider {provider}` with a valid key",
+            provider = provider
+        )
     } else if known_provider(provider).is_some_and(|known| known.key_optional) {
-        "start the model server, or set its address with `starlings setup`".into()
+        t!("start the model server, or set its address with `starlings setup`").into()
     } else {
-        "check the network connection (a proxy or firewall?) and the provider's status page".into()
+        t!("check the network connection (a proxy or firewall?) and the provider's status page")
+            .into()
     }
 }
 
 fn configuration(path: &Path) -> (Check, Option<Config>) {
     match Config::try_load_from(path) {
         Err(error) => (
-            check("configuration", Status::Fail, error.to_string()).fix(
-                "correct the setting named above, or move the file aside and run `starlings setup`",
-            ),
+            check("configuration", Status::Fail, error.to_string()).fix(t!(
+                "correct the setting named above, or move the file aside and run `starlings setup`"
+            )),
             None,
         ),
         Ok(config) if !path.exists() => match provider_from_environment() {
             Some((known, variable)) => {
-                let detail = format!(
-                    "no file at {}; {} is used from {variable}",
-                    path.display(),
-                    known.name
+                let detail = t!(
+                    "no file at {path}; {provider} is used from {variable}",
+                    path = path.display(),
+                    provider = known.name,
+                    variable = variable
                 );
                 let config = Config {
                     llm_provider: known.id.to_string(),
@@ -94,7 +100,7 @@ fn configuration(path: &Path) -> (Check, Option<Config>) {
                 };
                 (
                     check("configuration", Status::Warn, detail)
-                        .fix("run `starlings setup` to save the choice"),
+                        .fix(t!("run `starlings setup` to save the choice")),
                     Some(config),
                 )
             }
@@ -102,9 +108,9 @@ fn configuration(path: &Path) -> (Check, Option<Config>) {
                 check(
                     "configuration",
                     Status::Fail,
-                    format!("no file at {}", path.display()),
+                    t!("no file at {path}", path = path.display()),
                 )
-                .fix("run `starlings setup`"),
+                .fix(t!("run `starlings setup`")),
                 Some(config),
             ),
         },
@@ -120,51 +126,57 @@ fn sandbox(config: &Config) -> Check {
         return check(
             "sandbox",
             Status::Info,
-            "not used: open security mode runs commands on this machine (--guarded uses it)",
+            t!("not used: open security mode runs commands on this machine (--guarded uses it)"),
         );
     }
     let settings = config.sandbox.resolved(&config.data_dir);
     let backend = format!("{BACKEND_NAME} ({})", std::env::consts::OS);
     let fix = if cfg!(target_os = "linux") {
-        "install bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`) and allow unprivileged user namespaces for it; see docs/SANDBOX.md"
+        t!("install bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`) and allow unprivileged user namespaces for it; see docs/SANDBOX.md")
     } else if cfg!(target_os = "macos") {
-        "install starlings-sandbox-supervisor next to the starlings executable, or set [sandbox] supervisor_path; see docs/SANDBOX.md"
+        t!("install starlings-sandbox-supervisor next to the starlings executable, or set [sandbox] supervisor_path; see docs/SANDBOX.md")
     } else {
-        "see docs/SANDBOX.md"
+        t!("see docs/SANDBOX.md")
     };
     if kernel::run_backend::is_run_backend(settings.isolation) {
         return match kernel::run_backend::check(&settings) {
             Ok(place) => check(
                 "sandbox",
                 Status::Ok,
-                format!("{place}; the workspace is synced with it around each command"),
+                t!(
+                    "{place}; the workspace is synced with it around each command",
+                    place = place
+                ),
             ),
             Err(error) => check(
                 "sandbox",
                 Status::Fail,
-                format!("{error}: commands are refused"),
+                t!("{error}: commands are refused", error = error),
             )
-            .fix("correct the backend's [sandbox] table; see docs/SANDBOX.md"),
+            .fix(t!(
+                "correct the backend's [sandbox] table; see docs/SANDBOX.md"
+            )),
         };
     }
     match (settings.isolation, backend_check(&settings)) {
         (DefaultIsolation::Filesystem, _) => check(
             "sandbox",
             Status::Info,
-            "[sandbox] isolation = \"filesystem\": commands are refused and command tools are not offered",
+            t!("[sandbox] isolation = \"filesystem\": commands are refused and command tools are not offered"),
         )
-        .fix("remove `isolation` from [sandbox] to run commands in the process sandbox"),
+        .fix(t!("remove `isolation` from [sandbox] to run commands in the process sandbox")),
         (_, Ok(())) => check(
             "sandbox",
             Status::Ok,
-            format!(
-                "{backend}: commands run in the process sandbox; outside a private workspace each needs your approval"
+            t!(
+                "{backend}: commands run in the process sandbox; outside a private workspace each needs your approval",
+                backend = backend
             ),
         ),
         (DefaultIsolation::Auto, Err(reason)) => check(
             "sandbox",
             Status::Warn,
-            format!("{backend}: {reason}; commands are refused and command tools are not offered"),
+            t!("{backend}: {reason}; commands are refused and command tools are not offered", backend = backend, reason = reason),
         )
         .fix(fix),
         (_, Err(reason)) => check("sandbox", Status::Fail, format!("{backend}: {reason}")).fix(fix),
@@ -184,9 +196,9 @@ fn data_directory(config: &Config) -> Check {
         return check(
             "data directory",
             Status::Fail,
-            format!("{}: no parent directory exists", path.display()),
+            t!("{path}: no parent directory exists", path = path.display()),
         )
-        .fix("set data_dir to a directory you can write");
+        .fix(t!("set data_dir to a directory you can write"));
     };
     let probe = existing.join(format!(".starlings-doctor-{}", std::process::id()));
     let writable = std::fs::write(&probe, b"").is_ok();
@@ -195,14 +207,16 @@ fn data_directory(config: &Config) -> Check {
         (false, _) => check(
             "data directory",
             Status::Fail,
-            format!("{} is not writable", existing.display()),
+            t!("{path} is not writable", path = existing.display()),
         )
-        .fix("make it writable by your user, or set data_dir to another directory"),
+        .fix(t!(
+            "make it writable by your user, or set data_dir to another directory"
+        )),
         (true, true) => check("data directory", Status::Ok, path.display().to_string()),
         (true, false) => check(
             "data directory",
             Status::Ok,
-            format!("{} (created on the first run)", path.display()),
+            t!("{path} (created on the first run)", path = path.display()),
         ),
     }
 }
@@ -231,16 +245,20 @@ fn disk(config: &Config) -> Check {
         return check(
             "disk",
             Status::Info,
-            "free space not checked on this platform",
+            t!("free space not checked on this platform"),
         );
     };
     let gib = free as f64 / (1u64 << 30) as f64;
-    let detail = format!("{gib:.1} GiB free for the data directory");
+    let detail = t!(
+        "{gib} GiB free for the data directory",
+        gib = format!("{gib:.1}")
+    );
     if free < 100 << 20 {
-        check("disk", Status::Fail, detail).fix("free some space or set data_dir on another disk")
+        check("disk", Status::Fail, detail)
+            .fix(t!("free some space or set data_dir on another disk"))
     } else if free < 1 << 30 {
         check("disk", Status::Warn, detail)
-            .fix("free some space: conversations and workspaces grow")
+            .fix(t!("free some space: conversations and workspaces grow"))
     } else {
         check("disk", Status::Ok, detail)
     }
@@ -275,11 +293,11 @@ fn mcp(config: &Config) -> Vec<Check> {
     use kernel::mcp::McpTransport;
     if let Err(error) = config.mcp.validate() {
         return vec![
-            check("mcp", Status::Fail, error).fix("correct [[mcp.servers]]; see docs/MCP.md")
+            check("mcp", Status::Fail, error).fix(t!("correct [[mcp.servers]]; see docs/MCP.md"))
         ];
     }
     if config.mcp.servers.is_empty() {
-        return vec![check("mcp", Status::Ok, "no servers configured")];
+        return vec![check("mcp", Status::Ok, t!("no servers configured"))];
     }
     config
         .mcp
@@ -298,22 +316,22 @@ fn mcp(config: &Config) -> Vec<Check> {
                         check(
                             "mcp",
                             Status::Warn,
-                            format!("'{name}': stdio servers start only in the Linux process sandbox; its tools are absent here"),
+                            t!("'{name}': stdio servers start only in the Linux process sandbox; its tools are absent here", name = name),
                         )
-                        .fix("use an http server, or run Starlings on Linux; see docs/MCP.md")
+                        .fix(t!("use an http server, or run Starlings on Linux; see docs/MCP.md"))
                     } else if let Err(reason) = backend_check(&config.sandbox.resolved(&config.data_dir)) {
-                        check("mcp", Status::Warn, format!("'{name}' will not start: {reason}"))
-                            .fix("make the process sandbox work (see the sandbox line)")
+                        check("mcp", Status::Warn, t!("'{name}' will not start: {reason}", name = name, reason = reason))
+                            .fix(t!("make the process sandbox work (see the sandbox line)"))
                     } else if find_program(command, sandbox).is_none() {
                         let fix = match find_program(command, user_path.iter().map(PathBuf::as_path)) {
-                            Some(found) => format!(
-                                "the sandbox searches only {}: set `command = \"{}\"`",
-                                SANDBOX_PATH.join(":"),
-                                found.display()
+                            Some(found) => t!(
+                                "the sandbox searches only {path}: set `command = \"{found}\"`",
+                                path = SANDBOX_PATH.join(":"),
+                                found = found.display()
                             ),
-                            None => "install it, or give its absolute path in `command`".into(),
+                            None => t!("install it, or give its absolute path in `command`").into(),
                         };
-                        check("mcp", Status::Fail, format!("'{name}': `{command}` was not found"))
+                        check("mcp", Status::Fail, t!("'{name}': `{command}` was not found", name = name, command = command))
                             .fix(fix)
                     } else {
                         check("mcp", Status::Ok, format!("'{name}': stdio, `{command}`"))
@@ -330,16 +348,16 @@ fn mcp(config: &Config) -> Vec<Check> {
                         check(
                             "mcp",
                             Status::Fail,
-                            format!("'{name}': {host} is not in allowed_hosts, so {url} cannot be reached"),
+                            t!("'{name}': {host} is not in allowed_hosts, so {url} cannot be reached", name = name, host = host, url = url),
                         )
-                        .fix(format!("add \"{host}\" to allowed_hosts of '{name}'"))
+                        .fix(t!("add \"{host}\" to allowed_hosts of '{name}'", host = host, name = name))
                     } else if let Some(variable) = server
                         .bearer_token_env
                         .as_deref()
                         .filter(|variable| std::env::var(variable).is_err())
                     {
-                        check("mcp", Status::Fail, format!("'{name}': {variable} is not set"))
-                            .fix(format!("export {variable} with the server's token"))
+                        check("mcp", Status::Fail, t!("'{name}': {variable} is not set", name = name, variable = variable))
+                            .fix(t!("export {variable} with the server's token", variable = variable))
                     } else {
                         check("mcp", Status::Ok, format!("'{name}': http, {url}"))
                     }
@@ -359,9 +377,9 @@ fn git() -> Check {
         _ => check(
             "git",
             Status::Warn,
-            "git was not found: the git tools are not offered",
+            t!("git was not found: the git tools are not offered"),
         )
-        .fix("install git"),
+        .fix(t!("install git")),
     }
 }
 
@@ -397,58 +415,62 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
     let known = known_provider(&provider);
     match known {
         _ if provider.is_empty() => checks.push(
-            check("provider", Status::Fail, "no provider is configured")
-                .fix("run `starlings setup`"),
+            check("provider", Status::Fail, t!("no provider is configured"))
+                .fix(t!("run `starlings setup`")),
         ),
         None if provider != "on-device" && !config.providers.contains_key(&provider) => checks
             .push(
                 check(
                     "provider",
                     Status::Fail,
-                    format!("unknown provider '{provider}'"),
+                    t!("unknown provider '{provider}'", provider = provider),
                 )
-                .fix("run `starlings model` to choose one"),
+                .fix(t!("run `starlings model` to choose one")),
             ),
         _ if config.default_model.is_empty() => checks.push(
             check(
                 "provider",
                 Status::Fail,
-                format!("{provider}: no default_model"),
+                t!("{provider}: no default_model", provider = provider),
             )
-            .fix("run `starlings model` to choose one"),
+            .fix(t!("run `starlings model` to choose one")),
         ),
         _ => checks.push(check(
             "provider",
             Status::Ok,
-            format!(
-                "{} ({provider}), model {}",
-                known.map_or(provider.as_str(), |known| known.name),
-                config.default_model
+            t!(
+                "{name} ({provider}), model {model}",
+                name = known.map_or(provider.as_str(), |known| known.name),
+                provider = provider,
+                model = config.default_model
             ),
         )),
     }
     if let Some(known) = known {
         if known.key_env.is_empty() {
-            checks.push(check("api key", Status::Ok, "not needed"));
+            checks.push(check("api key", Status::Ok, t!("not needed")));
         } else {
             match key_source {
                 Some(source) => checks.push(check(
                     "api key",
                     Status::Ok,
-                    format!("from {source} (not shown)"),
+                    t!("from {source} (not shown)", source = source),
                 )),
-                None if known.key_optional => {
-                    checks.push(check("api key", Status::Ok, "none (the server needs none)"))
-                }
+                None if known.key_optional => checks.push(check(
+                    "api key",
+                    Status::Ok,
+                    t!("none (the server needs none)"),
+                )),
                 None => checks.push(
                     check(
                         "api key",
                         Status::Fail,
-                        format!("no key for {}", known.name),
+                        t!("no key for {provider}", provider = known.name),
                     )
-                    .fix(format!(
-                        "run `starlings setup --provider {}`, or export {}",
-                        known.id, known.key_env[0]
+                    .fix(t!(
+                        "run `starlings setup --provider {provider}`, or export {variable}",
+                        provider = known.id,
+                        variable = known.key_env[0]
                     )),
                 ),
             }
@@ -458,11 +480,11 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
             checks.push(check(
                 "key pool",
                 if pool > 0 { Status::Ok } else { Status::Warn },
-                format!(
-                    "{} keys ({} of {} api_key_envs set); a rate-limited key cools down and the next one serves",
-                    pool + 1,
-                    pool,
-                    config.provider.api_key_envs.len()
+                t!(
+                    "{keys} keys ({set} of {total} api_key_envs set); a rate-limited key cools down and the next one serves",
+                    keys = pool + 1,
+                    set = pool,
+                    total = config.provider.api_key_envs.len()
                 ),
             ));
         }
@@ -490,11 +512,15 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                 None => check(
                     "fallback",
                     Status::Warn,
-                    format!("{}: {name} cannot be set up and is skipped", index + 1),
+                    t!(
+                        "{number}: {name} cannot be set up and is skipped",
+                        number = index + 1,
+                        name = name
+                    ),
                 )
-                .fix(format!(
-                    "run `starlings setup --provider {}` or export its key",
-                    entry.provider
+                .fix(t!(
+                    "run `starlings setup --provider {provider}` or export its key",
+                    provider = entry.provider
                 )),
             });
         }
@@ -503,11 +529,12 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                 check(
                     "provider setup",
                     Status::Fail,
-                    format!(
-                        "{provider} cannot be set up: a key, address, region or project is missing"
+                    t!(
+                        "{provider} cannot be set up: a key, address, region or project is missing",
+                        provider = provider
                     ),
                 )
-                .fix("see docs/PROVIDERS.md for what it needs"),
+                .fix(t!("see docs/PROVIDERS.md for what it needs")),
             );
         }
         if let Some(adapter) = provider_from_config(&config) {
@@ -519,7 +546,11 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                     checks.push(check(
                         "reachable",
                         Status::Ok,
-                        format!("answered in {elapsed} ms, {} models listed", models.len()),
+                        t!(
+                            "answered in {elapsed} ms, {count} models listed",
+                            elapsed = elapsed,
+                            count = models.len()
+                        ),
                     ));
                     match models.iter().find(|model| model.id == config.default_model) {
                         Some(model) => checks.push(check(
@@ -527,18 +558,25 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                             Status::Ok,
                             match model.context_window {
                                 Some(window) => {
-                                    format!("{} is listed, {window}-token context", model.id)
+                                    t!(
+                                        "{model} is listed, {window}-token context",
+                                        model = model.id,
+                                        window = window
+                                    )
                                 }
-                                None => format!("{} is listed", model.id),
+                                None => t!("{model} is listed", model = model.id),
                             },
                         )),
                         None if !models.is_empty() => checks.push(
                             check(
                                 "model",
                                 Status::Warn,
-                                format!("{} is not in the provider's list", config.default_model),
+                                t!(
+                                    "{model} is not in the provider's list",
+                                    model = config.default_model
+                                ),
                             )
-                            .fix("run `starlings model` to pick a listed one"),
+                            .fix(t!("run `starlings model` to pick a listed one")),
                         ),
                         None => {}
                     }
@@ -546,7 +584,7 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                 Ok(Err(kernel::ConnectorError::Unsupported(_))) => checks.push(check(
                     "reachable",
                     Status::Info,
-                    "the provider has no model listing; `--call` makes a test call",
+                    t!("the provider has no model listing; `--call` makes a test call"),
                 )),
                 Ok(Err(error)) => {
                     let error = redact(&error.to_string(), secret.as_deref());
@@ -557,7 +595,10 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                     check(
                         "reachable",
                         Status::Fail,
-                        format!("no answer within {} s", LISTING_TIMEOUT.as_secs()),
+                        t!(
+                            "no answer within {seconds} s",
+                            seconds = LISTING_TIMEOUT.as_secs()
+                        ),
                     )
                     .fix(provider_fix("", &provider)),
                 ),
@@ -567,10 +608,10 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                     Ok((elapsed, _)) => checks.push(check(
                         "test call",
                         Status::Ok,
-                        format!(
-                            "{} answered in {:.1} s",
-                            config.default_model,
-                            elapsed.as_secs_f64()
+                        t!(
+                            "{model} answered in {seconds} s",
+                            model = config.default_model,
+                            seconds = format!("{:.1}", elapsed.as_secs_f64())
                         ),
                     )),
                     Err(error) => {
@@ -597,7 +638,7 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
 
 /// The report as aligned text.
 pub fn render(checks: &[Check]) -> String {
-    let mut out = String::from("Starlings doctor\n\n");
+    let mut out = format!("{}\n\n", t!("Starlings doctor"));
     for item in checks {
         let label = match item.status {
             Status::Ok => "ok  ",
@@ -607,7 +648,11 @@ pub fn render(checks: &[Check]) -> String {
         };
         out.push_str(&format!("  {label}  {:<15} {}\n", item.name, item.detail));
         if let Some(fix) = &item.fix {
-            out.push_str(&format!("        {:<15} fix: {fix}\n", ""));
+            out.push_str(&format!(
+                "        {:<15} {}\n",
+                "",
+                t!("fix: {fix}", fix = fix)
+            ));
         }
     }
     let failing = checks
@@ -619,11 +664,21 @@ pub fn render(checks: &[Check]) -> String {
         .filter(|item| item.status == Status::Warn)
         .count();
     out.push_str(&match (failing, warnings) {
-        (0, 0) => "\nEverything needed for a run is in place.\n".to_string(),
-        (0, warnings) => format!("\nReady to run; {warnings} warning(s) above.\n"),
-        (failing, _) => {
-            format!("\n{failing} problem(s) to fix before a run; each has its fix above.\n")
-        }
+        (0, 0) => format!("\n{}\n", t!("Everything needed for a run is in place.")),
+        (0, warnings) => format!(
+            "\n{}\n",
+            t!(
+                "Ready to run; {warnings} warning(s) above.",
+                warnings = warnings
+            )
+        ),
+        (failing, _) => format!(
+            "\n{}\n",
+            t!(
+                "{failing} problem(s) to fix before a run; each has its fix above.",
+                failing = failing
+            )
+        ),
     });
     out
 }
