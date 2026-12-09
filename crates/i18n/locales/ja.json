@@ -394,5 +394,10 @@
   "No MCP server is enabled.": "有効な MCP サーバーはありません。",
   "Restarted: {names}.": "再起動しました: {names}。",
   "the configured hooks (see `starlings hooks`)": "設定済みのフック (`starlings hooks` を参照)",
-  "MCP servers and their tools; enable, disable, restart, reload": "MCP サーバーとそのツール。有効化、無効化、再起動、再読み込み"
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP サーバーとそのツール。有効化、無効化、再起動、再読み込み",
+  "Skills hub (Enter installs; ✓ installed, Enter audits)": "Skills hub (Enter installs; ✓ installed, Enter audits)",
+  "push to talk: record a spoken message (chat.push_to_talk)": "push to talk: record a spoken message (chat.push_to_talk)",
+  "the skills hub; browse picks from it (also /NAME runs an enabled skill)": "the skills hub; browse picks from it (also /NAME runs an enabled skill)",
+  "installed plugins and their commands, to pick from": "installed plugins and their commands, to pick from",
+  "the agents tree and its controls (also /tasks)": "the agents tree and its controls (also /tasks)"
 }

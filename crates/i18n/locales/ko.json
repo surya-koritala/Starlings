@@ -394,5 +394,10 @@
   "No MCP server is enabled.": "활성화된 MCP 서버가 없습니다.",
   "Restarted: {names}.": "다시 시작함: {names}.",
   "the configured hooks (see `starlings hooks`)": "구성된 훅 (`starlings hooks` 참고)",
-  "MCP servers and their tools; enable, disable, restart, reload": "MCP 서버와 도구. 활성화, 비활성화, 다시 시작, 다시 불러오기"
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP 서버와 도구. 활성화, 비활성화, 다시 시작, 다시 불러오기",
+  "Skills hub (Enter installs; ✓ installed, Enter audits)": "Skills hub (Enter installs; ✓ installed, Enter audits)",
+  "push to talk: record a spoken message (chat.push_to_talk)": "push to talk: record a spoken message (chat.push_to_talk)",
+  "the skills hub; browse picks from it (also /NAME runs an enabled skill)": "the skills hub; browse picks from it (also /NAME runs an enabled skill)",
+  "installed plugins and their commands, to pick from": "installed plugins and their commands, to pick from",
+  "the agents tree and its controls (also /tasks)": "the agents tree and its controls (also /tasks)"
 }

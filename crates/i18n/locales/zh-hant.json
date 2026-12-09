@@ -394,5 +394,10 @@
   "No MCP server is enabled.": "沒有已啟用的 MCP 伺服器。",
   "Restarted: {names}.": "已重新啟動：{names}。",
   "the configured hooks (see `starlings hooks`)": "已設定的鉤子（參見 `starlings hooks`）",
-  "MCP servers and their tools; enable, disable, restart, reload": "MCP 伺服器及其工具；啟用、停用、重新啟動、重新載入"
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP 伺服器及其工具；啟用、停用、重新啟動、重新載入",
+  "Skills hub (Enter installs; ✓ installed, Enter audits)": "Skills hub (Enter installs; ✓ installed, Enter audits)",
+  "push to talk: record a spoken message (chat.push_to_talk)": "push to talk: record a spoken message (chat.push_to_talk)",
+  "the skills hub; browse picks from it (also /NAME runs an enabled skill)": "the skills hub; browse picks from it (also /NAME runs an enabled skill)",
+  "installed plugins and their commands, to pick from": "installed plugins and their commands, to pick from",
+  "the agents tree and its controls (also /tasks)": "the agents tree and its controls (also /tasks)"
 }
