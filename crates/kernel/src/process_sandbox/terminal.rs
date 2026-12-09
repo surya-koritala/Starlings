@@ -4,10 +4,11 @@
 //!
 //! A configured sudo password reaches only the system's own `sudo`, and
 //! only for a plain `sudo <command> [args...]` call (argv form, never a
-//! shell line) on a backend that runs that binary directly on the host: the
-//! launcher writes it to sudo's standard input, an anonymous pipe whose write
-//! end only the kernel holds and closes at once, and the command runs behind
-//! `/bin/sh -c 'exec "$@" </dev/null'`, so it never reads that pipe. There is
+//! shell line) on a backend that runs that binary directly on the host. It
+//! goes in two steps: `sudo -S -v` reads it from an anonymous
+//! pipe whose write end only the kernel holds and closes at once, then
+//! `sudo -n` runs the command with `/dev/null` as its input, so the command
+//! never reads that pipe, cached credentials or not. There is
 //! no file, path, argument or environment variable holding the password, and
 //! it is redacted from the command's output. With open security the agent
 //! runs with the user's own permissions; a supplied password gives it root
@@ -166,12 +167,27 @@ const SYSTEM_SUDO: &[&str] = &[
 ];
 /// Runs the command with standard input from /dev/null, so it never reads
 /// the pipe sudo took its password from.
-const CLOSED_STDIN: [&str; 3] = ["/bin/sh", "-c", "exec \"$@\" </dev/null"];
+/// The shell that runs the two steps of a call given the password.
+const SYSTEM_SHELL: &str = "/bin/sh";
+/// The two steps of a call that is given the password, run by `/bin/sh`
+/// with the password pipe as its standard input and the system sudo as
+/// `$0`: `sudo -S -v` takes the password from the pipe (and leaves it unread
+/// when credentials are cached), then `sudo -n` runs the command with
+/// `/dev/null` as its input, so the command can never read the pipe.
+const TWO_STEP: &str = "\"$0\" -S -v -p '' || exit 1; exec \"$0\" -n -- \"$@\" </dev/null";
+/// Sudo options that choose where the password comes from, or drop or
+/// skip the credential check; refused in a call's own sudo options.
+const CREDENTIAL_OPTIONS: [&str; 4] = [
+    "--stdin",
+    "--askpass",
+    "--reset-timestamp",
+    "--remove-timestamp",
+];
 /// The system's own sudo: a root-owned setuid file at a system path.
 #[cfg(unix)]
 fn system_sudo() -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    if !std::path::Path::new(CLOSED_STDIN[0]).is_file() {
+    if !std::path::Path::new(SYSTEM_SHELL).is_file() {
         return None;
     }
     SYSTEM_SUDO.iter().find_map(|path| {
@@ -205,6 +221,30 @@ fn names_sudo(program: &str, system: Option<&str>) -> bool {
 fn sudo_rest(line: &str) -> Option<&str> {
     let rest = line.trim_start().strip_prefix("sudo")?;
     rest.starts_with(char::is_whitespace).then_some(rest)
+}
+
+/// The first sudo option before the command that would change where the
+/// password comes from or skip the credential check, if any.
+fn credential_option(args: &[serde_json::Value]) -> Option<String> {
+    for arg in args.iter().map_while(serde_json::Value::as_str) {
+        if arg == "--" || !arg.starts_with('-') {
+            return None;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or_default();
+            if CREDENTIAL_OPTIONS.contains(&format!("--{name}").as_str())
+                || name == "non-interactive"
+            {
+                return Some(arg.to_string());
+            }
+        } else if arg[1..]
+            .chars()
+            .any(|flag| matches!(flag, 'S' | 'A' | 'k' | 'K' | 'n'))
+        {
+            return Some(arg.to_string());
+        }
+    }
+    None
 }
 
 /// Replace every occurrence of `secret` in the strings of `value`.
@@ -337,19 +377,22 @@ fn resolve_with(
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if let Some(option) = credential_option(&given) {
+            return Err(format!(
+                "sudo option `{option}` is not accepted: Starlings decides how sudo gets its password (-S, -A, -k, -K, -n, --stdin and --askpass are refused)"
+            ));
+        }
         let withheld = password
             .as_ref()
             .and_then(|_| withhold(false, &request, background, &given, system, host));
         let args = match (password, system) {
-            // `<system sudo> -S -p '' -- /bin/sh -c 'exec "$@" </dev/null' sh <command...>`
+            // `/bin/sh -c TWO_STEP <system sudo> <command...>`
             (Some(password), Some(system)) if withheld.is_none() => {
-                object.insert("command".into(), system.into());
+                object.insert("command".into(), SYSTEM_SHELL.into());
                 request.input = Some(format!("{password}\n").into_bytes());
                 request.secret = Some(password);
-                ["-S", "-p", "", "--"]
+                ["-c", TWO_STEP, system]
                     .into_iter()
-                    .chain(CLOSED_STDIN)
-                    .chain(["sh"])
                     .map(serde_json::Value::from)
                     .chain(given)
                     .collect()
@@ -587,21 +630,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(parameters["command"], "/usr/bin/sudo");
+        assert_eq!(parameters["command"], "/bin/sh");
         assert_eq!(
             parameters["args"],
-            json!([
-                "-S",
-                "-p",
-                "",
-                "--",
-                "/bin/sh",
-                "-c",
-                "exec \"$@\" </dev/null",
-                "sh",
-                "apt",
-                "update"
-            ])
+            json!(["-c", TWO_STEP, "/usr/bin/sudo", "apt", "update"])
         );
         // The password exists only as the bytes for sudo's own stdin pipe:
         // not in arguments or the request's debug form; no file is made.
@@ -611,15 +643,36 @@ mod tests {
         std::env::remove_var("STARLINGS_TEST_SUDO_PW_A2");
     }
 
-    /// The fixed wrapper gives the command /dev/null as standard input, so
-    /// a command run by sudo cannot read what is left of sudo's pipe.
+    /// Runs the two steps with a stand-in sudo; returns what the command
+    /// printed from its standard input and what `sudo -v` read.
     #[cfg(unix)]
-    #[test]
-    fn the_command_behind_sudo_cannot_read_the_password_pipe() {
+    fn run_two_step(cached: bool) -> (Vec<u8>, String) {
         use std::io::Write;
-        let mut child = std::process::Command::new(CLOSED_STDIN[0])
-            .args(&CLOSED_STDIN[1..])
-            .args(["sh", "cat"])
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            std::env::temp_dir().join(format!("starlings-sudo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let seen = directory.join("seen");
+        // `-v`: with cached credentials sudo does not read its input.
+        let validate = if cached {
+            ": > \"$SEEN\"".to_string()
+        } else {
+            "IFS= read -r pw; printf %s \"$pw\" > \"$SEEN\"".to_string()
+        };
+        let fake = directory.join("sudo");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  -S) {validate} ;;\n  -n) shift 2; exec \"$@\" ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", TWO_STEP])
+            .arg(&fake)
+            .arg("cat")
+            .env("SEEN", &seen)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -629,7 +682,55 @@ mod tests {
         drop(pipe);
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        assert!(output.stdout.is_empty());
+        let read = std::fs::read_to_string(&seen).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&directory);
+        (output.stdout, read)
+    }
+
+    /// With credentials cached, `sudo -v` leaves the password in the pipe;
+    /// the command still gets /dev/null and never reads it.
+    #[cfg(unix)]
+    #[test]
+    fn the_command_behind_sudo_cannot_read_the_password_pipe() {
+        let (printed, read) = run_two_step(true);
+        assert!(printed.is_empty() && read.is_empty());
+        let (printed, read) = run_two_step(false);
+        assert!(printed.is_empty());
+        assert_eq!(read, "hunter2");
+    }
+
+    #[test]
+    fn sudo_options_that_choose_the_password_source_are_refused() {
+        let settings = TerminalSettings::default();
+        for args in [
+            json!(["-S", "id"]),
+            json!(["-A", "id"]),
+            json!(["-k", "id"]),
+            json!(["-K"]),
+            json!(["-n", "id"]),
+            json!(["-uSroot", "id"]),
+            json!(["-Ek", "id"]),
+            json!(["--stdin", "id"]),
+            json!(["--askpass", "id"]),
+            json!(["--non-interactive", "id"]),
+        ] {
+            let error = resolve_with(
+                &json!({"command": "sudo", "args": args}),
+                &settings,
+                Some("/usr/bin/sudo"),
+                true,
+            )
+            .unwrap_err();
+            assert!(error.contains("not accepted"), "{args}: {error}");
+        }
+        // Options of the command itself are its own business.
+        assert!(resolve_with(
+            &json!({"command": "sudo", "args": ["ls", "-S"]}),
+            &settings,
+            Some("/usr/bin/sudo"),
+            true,
+        )
+        .is_ok());
     }
 
     #[test]

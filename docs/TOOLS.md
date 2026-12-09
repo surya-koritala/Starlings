@@ -619,9 +619,13 @@ password goes only to the system's own sudo (root-owned, setuid, at a system
 path; a workspace `./sudo` is an ordinary program), only for a plain
 `sudo <command> [args...]` call (never a shell line, never with sudo options,
 pty, stdin or background), and only on a backend that runs that binary
-directly on the host: it is written to sudo's standard input, an anonymous
-pipe the kernel closes at once, and the command runs with `/dev/null` as its
-input. The password is redacted from the output and appears in no argument,
+directly on the host. It goes in two steps: `sudo -S -v` reads it from an
+anonymous pipe the kernel writes once and closes, then `sudo -n` runs the
+command with `/dev/null` as its input, so the command cannot read the pipe
+even when sudo's credentials were cached and the password was left unread.
+Sudo options that choose the password source or skip the check (`-S`, `-A`,
+`-k`, `-K`, `-n`, `--stdin`, `--askpass`, also inside clusters such as
+`-Ek`) are refused. The password is redacted from the output and appears in no argument,
 file or environment variable. The process sandbox sets no-new-privileges and
 a remote host's sudo cannot be verified, so neither gets the password; the
 result's `hint` says why. With `[security] mode = "open"` the agent runs with
