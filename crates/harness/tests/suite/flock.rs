@@ -1277,8 +1277,10 @@ async fn a_patch_whose_operations_come_as_json_text_is_applied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lead_is_told_whether_the_workspace_is_a_git_repository() {
-    // Git runs only inside the native process sandbox (Linux); elsewhere no
-    // command tool is offered at all.
+    // The lead runs no commands off Linux. Followers work in private copies,
+    // whose commands run in this host's process sandbox wherever its backend
+    // passes its self-test, so whether they are offered git depends on that,
+    // not on the OS name.
     let linux = cfg!(target_os = "linux");
     let isolation = if linux {
         kernel::IsolationLevel::Process
@@ -1337,5 +1339,7 @@ async fn the_lead_is_told_whether_the_workspace_is_a_git_repository() {
             .contains("The workspace is a git repository"),
         "{research:?}"
     );
-    assert_eq!(offers_git("flock-follow"), linux);
+    // Git is offered to followers exactly where their private copies run
+    // commands.
+    assert_eq!(offers_git("flock-follow"), verifier_commands_run());
 }
