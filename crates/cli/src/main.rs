@@ -70,6 +70,12 @@ USAGE:
   starlings skill install <GIT_URL|PATH>  Install Agent Skills (a skill directory or a
                                      repository of them); also list, show, enable, ...
                                      (starlings skill --help, docs/SKILLS.md)
+  starlings skill search|browse|install|update|audit ...
+                                     The skills hub: shipped skills, indexes and git sources
+  starlings plugin list|install|remove|enable|disable|update|search
+                                     Plugins: tools, commands, hooks, providers, platforms,
+                                     memory providers (starlings plugin --help, docs/PLUGINS.md)
+  starlings journey [--graph mermaid|dot]  What Starlings has learned over time
   starlings import <claude-code|codex|openclaw|cursor> [--dry-run]
                                      Bring over another agent's skills, memory, instruction
                                      files and MCP servers, untrusted until you enable them
@@ -260,7 +266,16 @@ async fn run(argv: Vec<String>) {
     // `skill` and `import` open the local store themselves; `setup`, `model`
     // and `doctor` read and write the configuration only.
     match argv.get(1).map(String::as_str) {
-        Some("skill") => std::process::exit(starlings_cli::skill_commands::run_cli(&argv[2..])),
+        Some("skill") => {
+            if let Some(code) = starlings_cli::skill_hub::run_cli(&argv[2..]).await {
+                std::process::exit(code);
+            }
+            std::process::exit(starlings_cli::skill_commands::run_cli(&argv[2..]))
+        }
+        Some("plugin" | "plugins") => {
+            std::process::exit(starlings_cli::plugin_cmd::run(&argv[2..]).await)
+        }
+        Some("journey") => std::process::exit(starlings_cli::journey::run(&argv[2..])),
         Some("import") => std::process::exit(starlings_cli::import_cmd::run(&argv[2..]).await),
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
@@ -398,6 +413,9 @@ async fn run(argv: Vec<String>) {
     }
     // Startup failures (unwritable data dir, corrupt DB, unreachable provider)
     // degrade to a clear message + non-zero exit rather than a panic backtrace.
+    for problem in starlings_cli::extensions::prepare(&mut config) {
+        eprintln!("starlings: {}", inert(&problem));
+    }
     let kernel = match AgentKernelImpl::from_config(&config) {
         Ok(k) => Arc::new(k),
         Err(e) => fail(format!(
@@ -430,6 +448,13 @@ async fn run(argv: Vec<String>) {
     kernel.install_browser_driver(Arc::new(resources::cdp::ChromiumDriver::new()));
     register_providers(&kernel, &config);
     starlings_cli::providers::register_task_models(&kernel, &config);
+    for note in starlings_cli::extensions::install(
+        &kernel,
+        &config,
+        std::env::current_dir().ok().as_deref(),
+    ) {
+        eprintln!("\x1b[90m{}\x1b[0m", inert(&note));
+    }
     // Reasoning effort for this run: the flag, else `[provider]
     // reasoning_effort` (already the kernel default).
     if let Some(effort) = reasoning_effort_flag(&argv) {

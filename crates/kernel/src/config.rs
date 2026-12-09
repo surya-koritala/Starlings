@@ -1758,6 +1758,10 @@ pub struct ProjectInstructionSettings {
     /// Scan the files for prompt injection: `warn` (default; report and
     /// use them), `block` (report and leave them out) or `off`.
     pub injection_scan: crate::injection_scan::ScanAction,
+    /// Also list the instruction files found in directories below the
+    /// working directory, so the agent reads one before working there
+    /// (on by default).
+    pub subdirectory_hints: bool,
 }
 
 impl Default for ProjectInstructionSettings {
@@ -1766,6 +1770,7 @@ impl Default for ProjectInstructionSettings {
             enabled: true,
             max_bytes: DEFAULT_PROJECT_INSTRUCTIONS_MAX_BYTES,
             injection_scan: crate::injection_scan::ScanAction::Warn,
+            subdirectory_hints: true,
         }
     }
 }

@@ -1,0 +1,14 @@
+name = "standup"
+version = "1.0.0"
+description = "Commands: /standup and /retro, prompt templates with no program"
+license = "Apache-2.0"
+
+[[commands]]
+name = "standup"
+description = "Draft a stand-up note from today's work"
+prompt = "Draft a short stand-up note: what was done since yesterday, what is next, and what blocks it. Use the git log and the files changed today in this workspace. Extra context: {args}"
+
+[[commands]]
+name = "retro"
+description = "Run a short retrospective on this conversation"
+prompt = "Look back over this conversation and list what went well, what went badly and one change to try next time. Focus: {args}"

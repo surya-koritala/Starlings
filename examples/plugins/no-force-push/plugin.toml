@@ -1,0 +1,15 @@
+name = "no-force-push"
+version = "1.0.0"
+description = "Hooks: refuse force pushes and note every file write"
+license = "Apache-2.0"
+
+[[hooks]]
+event = "pre_tool_use"
+tool = "run_command"
+command = ["python3", "{plugin_dir}/hook.py"]
+timeout_ms = 2000
+
+[[hooks]]
+event = "post_tool_use"
+tool = "write_file"
+command = ["python3", "{plugin_dir}/hook.py"]
