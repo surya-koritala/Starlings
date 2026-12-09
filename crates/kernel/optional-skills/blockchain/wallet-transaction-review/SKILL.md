@@ -1,6 +1,6 @@
 ---
 name: wallet-transaction-review
-description: Review a blockchain transaction before signing: recipient, amount, approvals, calls and risks.
+description: "Review a blockchain transaction before signing: recipient, amount, approvals, calls and risks."
 license: Apache-2.0
 metadata:
   version: "1.0.0"

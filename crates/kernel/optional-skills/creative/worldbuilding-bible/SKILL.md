@@ -1,6 +1,6 @@
 ---
 name: worldbuilding-bible
-description: Build a consistent reference document for a fictional world: places, history, rules and cultures.
+description: "Build a consistent reference document for a fictional world: places, history, rules and cultures."
 license: Apache-2.0
 metadata:
   version: "1.0.0"

@@ -1,6 +1,6 @@
 ---
 name: agent-guardrails
-description: Add guardrails to an AI agent: permissions, approvals, limits, input checks and audit logging.
+description: "Add guardrails to an AI agent: permissions, approvals, limits, input checks and audit logging."
 license: Apache-2.0
 metadata:
   version: "1.0.0"

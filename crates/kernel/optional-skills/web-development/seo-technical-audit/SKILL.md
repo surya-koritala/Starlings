@@ -1,6 +1,6 @@
 ---
 name: seo-technical-audit
-description: Audit a website's technical search-engine readiness: crawling, indexing, metadata and structure.
+description: "Audit a website's technical search-engine readiness: crawling, indexing, metadata and structure."
 license: Apache-2.0
 metadata:
   version: "1.0.0"
