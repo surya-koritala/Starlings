@@ -488,6 +488,12 @@ pub struct HookSpec {
     /// fails as a denial. Default false. `pre_tool_use` always fails closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fail_closed: bool,
+    /// For `pre_tool_use` and `post_tool_use`: the hook may reply with
+    /// changed `arguments` (before the call) or a changed `result` (after
+    /// it). Changed arguments go through the whole gate again, approval
+    /// included. Operator and plugin hooks only. Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrite: bool,
     /// Program and arguments, executed by argv (no shell). An operator hook's
     /// program is an absolute path (bound read-only into the sandbox) or a
     /// bare name found on the sandbox `PATH`. A workspace hook's program may
@@ -514,6 +520,7 @@ impl HookSpec {
             headers: Default::default(),
             blocking: None,
             fail_closed: false,
+            rewrite: false,
             command,
             timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
             read_only_paths: Vec::new(),
@@ -545,6 +552,8 @@ pub enum HookOutcome {
     Ok,
     /// A `post_tool_use` hook added a note to the result.
     Note,
+    /// A `rewrite` hook changed the call's arguments or result.
+    Rewrite,
     /// The hook could not be run, timed out, exited non-zero, or replied
     /// with malformed output. For `pre_tool_use` the call was denied.
     Error,
@@ -558,6 +567,7 @@ impl HookOutcome {
             Self::Deny => "deny",
             Self::Ok => "ok",
             Self::Note => "note",
+            Self::Rewrite => "rewrite",
             Self::Error => "error",
         }
     }
@@ -658,6 +668,7 @@ struct ResolvedHook {
     headers: Vec<(String, String)>,
     blocking: bool,
     fail_closed: bool,
+    rewrite: bool,
 }
 
 impl ResolvedHook {
@@ -762,7 +773,16 @@ impl HookSpec {
             blocking: self.event.power() != HookPower::Observe
                 || self.blocking.unwrap_or(self.event.blocks_by_default()),
             fail_closed: self.fail_closed,
+            rewrite: self.rewrite,
         };
+        if self.rewrite && !matches!(self.event, HookEvent::PreToolUse | HookEvent::PostToolUse) {
+            return Err(context(
+                "rewrite applies only to pre_tool_use and post_tool_use".into(),
+            ));
+        }
+        if self.rewrite && source == HookSource::Workspace {
+            return Err(context("a workspace hook cannot rewrite calls".into()));
+        }
         if let Some(url) = &self.url {
             if !self.command.is_empty() {
                 return Err(context("set either command or url, not both".into()));
@@ -1442,6 +1462,19 @@ impl HookManager {
         verdict
     }
 
+    /// Whether a `rewrite` hook may change calls of `tool` (operator and
+    /// plugin hooks; workspace hooks cannot rewrite).
+    pub fn rewrites(&self, tool: &str) -> bool {
+        self.operator.iter().any(|hook| {
+            hook.rewrite
+                && hook.event == HookEvent::PreToolUse
+                && hook
+                    .matcher
+                    .as_deref()
+                    .is_none_or(|pattern| tool_matches(pattern, tool))
+        })
+    }
+
     /// Run the `pre_tool_use` hooks that match `tool`, in order, stopping at
     /// the first denial. `Ok(())` means no hook objected; it grants nothing.
     /// Any failure denies (fail closed).
@@ -1451,6 +1484,22 @@ impl HookManager {
         tool: &str,
         arguments: &serde_json::Value,
     ) -> Result<(), HookDenial> {
+        self.pre_tool_use_rewriting(context, tool, arguments)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`pre_tool_use`](Self::pre_tool_use), returning the arguments a
+    /// `rewrite` hook replaced (`None` when none did). Each later hook sees
+    /// the arguments as rewritten so far. The caller puts a rewritten call
+    /// through the whole gate again.
+    pub async fn pre_tool_use_rewriting(
+        &self,
+        context: &HookContext,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, HookDenial> {
+        let mut rewritten: Option<serde_json::Value> = None;
         let hooks = self
             .hooks_for(context.agent_id, HookEvent::PreToolUse, Some(tool))
             .map_err(|error| HookDenial {
@@ -1463,17 +1512,34 @@ impl HookManager {
         for hook in hooks {
             let event = serde_json::json!({
                 "tool": tool,
-                "arguments": arguments,
+                "arguments": rewritten.as_ref().unwrap_or(arguments),
                 "call_id": context.call_id,
+                "may_rewrite": hook.rewrite,
             });
             let (duration_ms, reply) = self.invoke(&hook, context, event).await;
+            let mut changed = false;
             let verdict = match reply {
                 Err(failure) => Err((
                     HookOutcome::Error,
                     format!("hook failed ({failure}); pre_tool_use hooks fail closed"),
                 )),
                 Ok(object) => match object.get("decision").and_then(|value| value.as_str()) {
-                    Some("allow") => Ok(()),
+                    Some("allow") => match object.get("arguments") {
+                        None | Some(serde_json::Value::Null) => Ok(()),
+                        Some(new) if hook.rewrite && new.is_object() => {
+                            changed = rewritten.as_ref().unwrap_or(arguments) != new;
+                            rewritten = Some(new.clone());
+                            Ok(())
+                        }
+                        Some(_) if hook.rewrite => Err((
+                            HookOutcome::Error,
+                            "hook reply 'arguments' is not an object; pre_tool_use hooks fail closed".to_string(),
+                        )),
+                        Some(_) => Err((
+                            HookOutcome::Error,
+                            "hook replied with arguments but may not rewrite calls (set rewrite = true); pre_tool_use hooks fail closed".to_string(),
+                        )),
+                    },
                     Some("deny") => Err((
                         HookOutcome::Deny,
                         object
@@ -1494,7 +1560,11 @@ impl HookManager {
                 event: HookEvent::PreToolUse,
                 source: hook.source,
                 outcome: if verdict.is_ok() {
-                    HookOutcome::Allow
+                    if changed {
+                        HookOutcome::Rewrite
+                    } else {
+                        HookOutcome::Allow
+                    }
                 } else {
                     verdict.as_ref().err().map_or(HookOutcome::Error, |e| e.0)
                 },
@@ -1509,7 +1579,7 @@ impl HookManager {
                 });
             }
         }
-        Ok(())
+        Ok(rewritten.filter(|new| new != arguments))
     }
 
     /// Run the `post_tool_use` hooks that match `tool` and return their
@@ -1522,11 +1592,28 @@ impl HookManager {
         result: &str,
         failure: Option<&str>,
     ) -> Vec<HookNote> {
+        self.post_tool_use_rewriting(context, tool, arguments, result, failure)
+            .await
+            .0
+    }
+
+    /// [`post_tool_use`](Self::post_tool_use), also returning the result a
+    /// `rewrite` hook replaced (`None` when none did). Each later hook sees
+    /// the result as rewritten so far.
+    pub async fn post_tool_use_rewriting(
+        &self,
+        context: &HookContext,
+        tool: &str,
+        arguments: &serde_json::Value,
+        result: &str,
+        failure: Option<&str>,
+    ) -> (Vec<HookNote>, Option<String>) {
+        let mut rewritten: Option<String> = None;
         let hooks = match self.hooks_for(context.agent_id, HookEvent::PostToolUse, Some(tool)) {
             Ok(hooks) => hooks,
             Err(error) => {
                 self.record_load_failure(context, HookEvent::PostToolUse, &error);
-                return Vec::new();
+                return (Vec::new(), None);
             }
         };
         let mut notes = Vec::new();
@@ -1535,12 +1622,28 @@ impl HookManager {
                 "tool": tool,
                 "arguments": arguments,
                 "call_id": context.call_id,
-                "result": bounded(result, MAX_HOOK_RESULT_BYTES),
+                "result": bounded(rewritten.as_deref().unwrap_or(result), MAX_HOOK_RESULT_BYTES),
                 "failure": failure,
+                "may_rewrite": hook.rewrite,
             });
             let (duration_ms, reply) = self.invoke(&hook, context, event).await;
+            let replaced = match (&reply, hook.rewrite) {
+                (Ok(object), true) => object
+                    .get("result")
+                    .and_then(|value| value.as_str())
+                    .map(|text| bounded(text, MAX_HOOK_RESULT_BYTES)),
+                _ => None,
+            };
             let (outcome, detail) = match reply {
                 Err(failure) => (HookOutcome::Error, Some(failure)),
+                Ok(object) if !hook.rewrite && object.get("result").is_some() => (
+                    HookOutcome::Error,
+                    Some("hook replied with a result but may not rewrite calls (set rewrite = true); ignored".to_string()),
+                ),
+                Ok(_) if replaced.is_some() => {
+                    rewritten = replaced;
+                    (HookOutcome::Rewrite, None)
+                }
                 Ok(object) => match object.get("note") {
                     None | Some(serde_json::Value::Null) => (HookOutcome::Ok, None),
                     Some(serde_json::Value::String(note)) if !note.trim().is_empty() => {
@@ -1567,7 +1670,7 @@ impl HookManager {
             };
             self.record(context, &run, Some(tool), false);
         }
-        notes
+        (notes, rewritten.filter(|new| new != result))
     }
 
     /// Run the hooks of a turn-level event (`turn_end`, `session_start`)
@@ -1837,6 +1940,7 @@ mod tests {
             headers: Default::default(),
             blocking: None,
             fail_closed: false,
+            rewrite: false,
             command: vec!["hook-program".into()],
             timeout_ms: 1_000,
             read_only_paths: Vec::new(),

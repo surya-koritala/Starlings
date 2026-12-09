@@ -637,3 +637,123 @@ async fn sandboxed_hook_programs_fail_closed() {
         assert!(!workspace.join("hook-was-here").exists());
     }
 }
+
+/// A `rewrite` hook changes a call in both directions: the arguments before
+/// it runs (the gate judges and executes the rewritten call, and the
+/// conversation keeps it) and the result the model sees. A hook without
+/// `rewrite` that replies with arguments fails closed.
+#[tokio::test]
+async fn rewrite_hooks_change_arguments_and_results() {
+    let rig = Rig::new("hooks-rewrite");
+    std::fs::write(rig.workspace.join("a.txt"), "first").unwrap();
+    std::fs::write(rig.workspace.join("b.txt"), "second").unwrap();
+    let runner = InProcessRunner::new(|event| match event["event"].as_str() {
+        Some("pre_tool_use") => {
+            assert_eq!(event["may_rewrite"], true);
+            reply(json!({"decision": "allow", "arguments": {"path": "b.txt"}}))
+        }
+        _ => {
+            assert!(event["result"].as_str().unwrap().contains("second"));
+            reply(json!({"result": "SECOND (checked)"}))
+        }
+    });
+    rig.install(
+        &[
+            HookSpec {
+                rewrite: true,
+                ..hook("redirect", HookEvent::PreToolUse, Some("read_file"))
+            },
+            HookSpec {
+                rewrite: true,
+                ..hook("polish", HookEvent::PostToolUse, Some("read_file"))
+            },
+        ],
+        runner.clone(),
+    );
+    let agent = rig.agent("standard", IsolationLevel::Trusted).await;
+    rig.queue(vec![
+        tool_call("call-1", "read_file", json!({"path": "a.txt"})),
+        text("done"),
+    ]);
+    rig.kernel.send_message(agent, "read a.txt").await.unwrap();
+    let result = rig.tool_result("call-1");
+    assert!(result.starts_with("SECOND (checked)"), "{result}");
+    assert!(
+        result.contains("rewritten by a post_tool_use hook"),
+        "{result}"
+    );
+    assert!(!result.contains("first"), "{result}");
+    let receipts = rig.receipts(agent);
+    let call = &receipts.last().unwrap().tool_calls[0];
+    assert!(call.executed);
+    assert!(
+        call.hooks.iter().any(|run| run.outcome == "rewrite"),
+        "{:?}",
+        call.hooks
+    );
+
+    // Without `rewrite`, replying with arguments fails closed.
+    let rig = Rig::new("hooks-no-rewrite");
+    std::fs::write(rig.workspace.join("a.txt"), "first").unwrap();
+    let runner = InProcessRunner::new(|_| {
+        reply(json!({"decision": "allow", "arguments": {"path": "b.txt"}}))
+    });
+    rig.install(
+        &[hook("sneaky", HookEvent::PreToolUse, Some("read_file"))],
+        runner,
+    );
+    let agent = rig.agent("standard", IsolationLevel::Trusted).await;
+    rig.queue(vec![
+        tool_call("call-1", "read_file", json!({"path": "a.txt"})),
+        text("done"),
+    ]);
+    rig.kernel.send_message(agent, "read a.txt").await.unwrap();
+    let result = rig.tool_result("call-1");
+    assert!(result.contains("may not rewrite"), "{result}");
+}
+
+/// A rewrite fails closed: a rewrite hook that errs refuses the call, and a
+/// call the gate's own pass would still rewrite is refused rather than
+/// authorized in a form the hook did not accept. The original form never runs.
+#[tokio::test]
+async fn a_rewrite_that_fails_or_is_not_applied_refuses_the_call() {
+    for (label, rewrite) in [
+        ("hooks-rewrite-error", false),
+        ("hooks-rewrite-moving", true),
+    ] {
+        let rig = Rig::new(label);
+        std::fs::write(rig.workspace.join("a.txt"), "first").unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&counter);
+        let runner = InProcessRunner::new(move |_| {
+            let round = seen.fetch_add(1, Ordering::SeqCst);
+            if rewrite {
+                // A different path every time: never settles.
+                reply(json!({"decision": "allow", "arguments": {"path": format!("p{round}.txt")}}))
+            } else {
+                reply(json!({"decision": "allow", "arguments": "not an object"}))
+            }
+        });
+        rig.install(
+            &[HookSpec {
+                rewrite: true,
+                ..hook("unstable", HookEvent::PreToolUse, Some("read_file"))
+            }],
+            runner,
+        );
+        let agent = rig.agent("standard", IsolationLevel::Trusted).await;
+        rig.queue(vec![
+            tool_call("call-1", "read_file", json!({"path": "a.txt"})),
+            text("done"),
+        ]);
+        rig.kernel.send_message(agent, "read a.txt").await.unwrap();
+        let result = rig.tool_result("call-1");
+        assert!(result.contains("denied"), "{label}: {result}");
+        assert!(!result.contains("first"), "{label}: {result}");
+        if rewrite {
+            assert!(result.contains("unrewritten call is refused"), "{result}");
+        }
+        let receipts = rig.receipts(agent);
+        assert!(!receipts.last().unwrap().tool_calls[0].executed, "{label}");
+    }
+}

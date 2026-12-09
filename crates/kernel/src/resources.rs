@@ -147,6 +147,7 @@ pub(crate) fn provider_target_spec(
             Some(ProviderTargetSpec::Argument("credential"))
         }
         (ResourceType::Ipc, "send" | "delegate") => Some(ProviderTargetSpec::Argument("to")),
+        (ResourceType::Ipc, "peer_send") => Some(ProviderTargetSpec::Argument("peer")),
         (ResourceType::Ipc, "delegation_status" | "complete_delegation") => {
             Some(ProviderTargetSpec::Argument("task_id"))
         }

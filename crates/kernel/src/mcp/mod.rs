@@ -35,6 +35,7 @@
 //! Starlings is also an MCP *server* (`crate::mcp_server`); that is separate.
 
 mod channel;
+pub mod connectors;
 pub mod elicitation;
 pub mod events;
 mod launch;
@@ -93,7 +94,16 @@ pub const MCP_OPERATIONS: &[&str] = &[
     "remote_resource_read",
     "remote_prompts_list",
     "remote_prompt_get",
+    CONNECTIONS_READ,
+    CONNECTIONS_CHANGE,
 ];
+/// `list_connections`: the connector catalog and its accounts (Read).
+pub const CONNECTIONS_READ: &str = "connections";
+/// `manage_connections`: connect, rename or disconnect an account
+/// (Network: a sign-in reaches the service).
+pub const CONNECTIONS_CHANGE: &str = "connections_change";
+/// The bound target of the two connection tools.
+pub const CONNECTIONS_TARGET: &str = "mcp:connections";
 /// Resource and prompt reads of a stdio server whose read-only claims the
 /// operator trusts (`trust_read_only_hints`).
 pub const LOCAL_PROTOCOL_OPERATIONS: &[&str] = &[
@@ -144,8 +154,10 @@ const PROTOCOL_TOOLS: &[(&str, &str, &str)] = &[
 /// read-only hint the operator trusts, and the resource and prompt reads of
 /// a server the operator trusts the same way.
 pub fn is_read_only_operation(operation: &str) -> bool {
-    matches!(operation, "call_read_only" | "remote_read_only")
-        || LOCAL_PROTOCOL_OPERATIONS.contains(&operation.trim_start_matches("remote_"))
+    matches!(
+        operation,
+        "call_read_only" | "remote_read_only" | CONNECTIONS_READ
+    ) || LOCAL_PROTOCOL_OPERATIONS.contains(&operation.trim_start_matches("remote_"))
 }
 
 /// `text` with every control character except newline and tab made visible
@@ -290,6 +302,10 @@ pub struct McpServerConfig {
     /// updates (`resources/subscribe`), which `[mcp.events]` can deliver.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscribe: Vec<String>,
+    /// The hosted connector (`starlings connectors`) this entry is an
+    /// account of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
 }
 
 impl Default for McpServerConfig {
@@ -319,6 +335,7 @@ impl Default for McpServerConfig {
             elicitation: true,
             event_stream: true,
             subscribe: Vec::new(),
+            connector: None,
         }
     }
 }
@@ -1009,6 +1026,10 @@ pub struct McpManager {
     sampling: std::sync::RwLock<Option<Arc<dyn sampling::SamplingHandler>>>,
     elicitation: std::sync::RwLock<Option<Arc<dyn elicitation::ElicitationHandler>>>,
     default_sampling_provider: std::sync::RwLock<Option<String>>,
+    /// The process sandbox servers and sign-ins are confined by.
+    sandbox: Arc<crate::sandbox::SandboxManagerImpl>,
+    /// Where connector accounts are written (the configuration file).
+    connection_store: std::sync::RwLock<Option<Arc<dyn connectors::ConnectionStore>>>,
 }
 
 /// What [`McpManager::reload`] changed, by server name.
@@ -1048,9 +1069,11 @@ impl McpManager {
             registry,
             gate,
             opener: std::sync::RwLock::new(Arc::new(SandboxedOpener {
-                sandbox,
+                sandbox: Arc::clone(&sandbox),
                 state_root: state_root.clone(),
             })),
+            sandbox,
+            connection_store: std::sync::RwLock::new(None),
             secrets: std::sync::RwLock::new(Arc::new(FileSecretStore::new(
                 state_root.join(SECRETS_DIR),
             ))),
@@ -1126,6 +1149,39 @@ impl McpManager {
                 .namespace_membership(agent)
                 .is_some_and(|(_, namespaces, _)| namespaces.contains(&namespace)),
         }
+    }
+
+    /// Write connector accounts through `store` (the CLI installs one over
+    /// the configuration file). Without one, `manage_connections` can only
+    /// list.
+    pub fn set_connection_store(&self, store: Arc<dyn connectors::ConnectionStore>) {
+        if let Ok(mut current) = self.connection_store.write() {
+            *current = Some(store);
+        }
+    }
+
+    pub(crate) fn connection_store(&self) -> Option<Arc<dyn connectors::ConnectionStore>> {
+        self.connection_store
+            .read()
+            .ok()
+            .and_then(|store| store.clone())
+    }
+
+    pub(crate) fn sandbox_settings(&self) -> crate::process_sandbox::ProcessSandboxSettings {
+        self.sandbox.process_settings()
+    }
+
+    /// Apply `config` keeping each grouped server's namespace as it is.
+    pub(crate) async fn reload_keeping_namespaces(
+        self: &Arc<Self>,
+        config: McpConfig,
+    ) -> Result<McpReloadReport, String> {
+        let known: std::collections::HashMap<String, NamespaceId> = self
+            .slots()
+            .iter()
+            .filter_map(|slot| Some((slot.config.group.clone()?, slot.namespace?)))
+            .collect();
+        self.reload(config, |group| known.get(group).copied()).await
     }
 
     /// Put the servers' questions to users through `handler`. Without one,
@@ -2044,6 +2100,15 @@ impl ResourceProvider for McpResourceProvider {
             .and_then(Value::as_str)
             .ok_or_else(|| ResourceError::OperationFailed("missing MCP target".into()))?;
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+        match operation {
+            CONNECTIONS_READ => return Ok(connectors::list(&self.manager, &arguments)),
+            CONNECTIONS_CHANGE => {
+                return connectors::manage(&self.manager, &arguments)
+                    .await
+                    .map_err(ResourceError::OperationFailed)
+            }
+            _ => {}
+        }
         self.manager
             .call(operation, target, arguments)
             .await

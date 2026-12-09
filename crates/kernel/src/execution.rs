@@ -1039,6 +1039,9 @@ pub struct AgentExecutor {
     /// Decisions supplied for tool calls that paused for approval, keyed by
     /// tool call id. A call listed here is never asked about again.
     approval_decisions: std::collections::HashMap<String, ToolApprovalDecision>,
+    /// Calls a `rewrite` hook pass refused, with the reason: they are
+    /// answered as denied and never made in their original form.
+    rewrite_refusals: std::collections::HashMap<String, String>,
     /// Where the approval of a paused call came from, by call id, when it
     /// was not asked of a person (see `ToolCallReceipt::approval_source`).
     approval_sources: std::collections::HashMap<String, String>,
@@ -1189,6 +1192,7 @@ impl AgentExecutor {
             user_answers: std::collections::HashMap::new(),
             approval_interactive: false,
             approval_decisions: std::collections::HashMap::new(),
+            rewrite_refusals: std::collections::HashMap::new(),
             approval_sources: std::collections::HashMap::new(),
             pending_user_question: None,
             messages: vec![StandardMessage::system(&system_prompt)],
@@ -3333,6 +3337,39 @@ impl AgentExecutor {
                 continue;
             }
 
+            // `rewrite` hooks may change the call's arguments before it is
+            // made. The conversation keeps the call as it will be made, so
+            // an approval, a resume and the receipt all see the new
+            // arguments; the gate then judges the rewritten call in full.
+            let rewritten;
+            let tool_call = match self
+                .tool_registry
+                .rewrite_call(
+                    &self.syscall_gate,
+                    self.agent_id,
+                    &tool_call.name,
+                    &tool_call.arguments,
+                )
+                .await
+            {
+                Ok(Some(arguments)) => {
+                    self.set_call_arguments(&tool_call.id, &arguments);
+                    rewritten = crate::connector::ToolCall {
+                        arguments,
+                        ..tool_call.clone()
+                    };
+                    &rewritten
+                }
+                Ok(None) => tool_call,
+                // Fail closed: a call whose rewrite failed is refused, never
+                // made as the model wrote it.
+                Err(error) => {
+                    self.rewrite_refusals
+                        .insert(tool_call.id.clone(), error.to_string());
+                    tool_call
+                }
+            };
+
             // `ask_user` with a user attached: surface the question and pause
             // the turn at this tool boundary. The call stays pending in the
             // checkpoint and is executed, with the answer, on resume.
@@ -3684,6 +3721,20 @@ impl AgentExecutor {
 
     /// Return tool calls from the most recent assistant tool-call turn that do
     /// not yet have a matching tool-result message in the checkpoint.
+    /// Replace the arguments of the open call `call_id` in the conversation.
+    fn set_call_arguments(&mut self, call_id: &str, arguments: &serde_json::Value) {
+        if let Some(call) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .filter_map(|message| message.tool_calls.as_mut())
+            .flatten()
+            .find(|call| call.id == call_id)
+        {
+            call.arguments = arguments.clone();
+        }
+    }
+
     fn pending_tool_calls(&self) -> Vec<crate::connector::ToolCall> {
         let Some((index, calls)) = self
             .messages
@@ -4298,6 +4349,12 @@ impl AgentExecutor {
         tool_call: &crate::connector::ToolCall,
         step_index: usize,
     ) -> ToolExecution {
+        if let Some(reason) = self.rewrite_refusals.get(&tool_call.id) {
+            return ToolExecution::Done(Box::new(ToolOutcome::denied(
+                format!("Tool '{}' denied by kernel: {reason}", tool_call.name),
+                reason.clone(),
+            )));
+        }
         if let Some(ToolApprovalDecision::Denied { reason }) =
             self.approval_decisions.get(&tool_call.id)
         {
@@ -4357,8 +4414,8 @@ impl AgentExecutor {
             self.agent_id,
             self.syscall_gate.pid_of(self.agent_id).unwrap_or(0),
         );
-        let notes = hooks
-            .post_tool_use(
+        let (notes, rewritten) = hooks
+            .post_tool_use_rewriting(
                 &context,
                 &tool_call.name,
                 &shown,
@@ -4366,6 +4423,11 @@ impl AgentExecutor {
                 outcome.failure.as_deref(),
             )
             .await;
+        // A `rewrite` hook's result replaces what the model sees, marked so
+        // the change is never mistaken for the tool's own output.
+        if let Some(rewritten) = rewritten {
+            outcome.result = format!("{rewritten}\n[result rewritten by a post_tool_use hook]");
+        }
         for note in notes {
             outcome.result.push_str(&note.render());
         }

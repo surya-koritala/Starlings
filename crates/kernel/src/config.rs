@@ -1578,6 +1578,10 @@ pub struct Config {
     /// content.
     #[serde(default)]
     pub allow_workspace_hooks: bool,
+    /// Apply `[[hooks]]` changes in the configuration file to a running
+    /// process (a revoked hook stops within seconds). Default true.
+    #[serde(default = "default_true")]
+    pub hooks_auto_reload: bool,
     /// Settings for the user-space orchestrator (the `harness` crate). The
     /// kernel only carries them; it enforces the approval boundary whatever
     /// they say. See `docs/HARNESS.md`.
@@ -2386,6 +2390,7 @@ impl Default for Config {
             secrets: SecretsSettings::default(),
             hooks: Vec::new(),
             allow_workspace_hooks: false,
+            hooks_auto_reload: true,
             orchestrator: OrchestratorSettings::default(),
             models: ModelsSettings::default(),
             fallback: Vec::new(),
