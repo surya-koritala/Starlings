@@ -80,6 +80,7 @@ pub mod syscall_gate;
 pub mod syscall_server;
 pub mod sysctl;
 pub mod telemetry;
+pub mod timers;
 pub mod tool_registry_share;
 pub mod tools;
 pub mod tracepoints;

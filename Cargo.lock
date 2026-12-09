@@ -3506,6 +3506,7 @@ dependencies = [
  "serde_json",
  "starlings-adapters",
  "starlings-cli",
+ "starlings-gateway",
  "starlings-kernel",
  "starlings-resources",
  "starlings-sdk",
@@ -6655,6 +6656,7 @@ dependencies = [
  "serde",
  "serde_json",
  "starlings-adapters",
+ "starlings-gateway",
  "starlings-harness",
  "starlings-harness-server",
  "starlings-kernel",
@@ -6672,6 +6674,35 @@ dependencies = [
  "uuid",
  "wiremock",
  "zeroize",
+]
+
+[[package]]
+name = "starlings-gateway"
+version = "0.4.0-rc.1"
+dependencies = [
+ "async-trait",
+ "async-tungstenite",
+ "base64 0.23.1",
+ "chrono",
+ "futures-util",
+ "reqwest 0.12.28",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "starlings-harness",
+ "starlings-harness-server",
+ "starlings-kernel",
+ "starlings-sdk",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

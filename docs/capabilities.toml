@@ -287,11 +287,11 @@ owner = "kernel"
 maturity = "production-qualified"
 release = "v0.6"
 tracking_issue = 118
-kernel_modules = ["init_system", "runtime"]
-source_paths = ["crates/kernel/src/lib.rs", "crates/kernel/src/init_system.rs", "crates/kernel/src/context.rs", "crates/kernel/src/runtime.rs", "docs/SERVICES.md"]
+kernel_modules = ["init_system", "runtime", "timers"]
+source_paths = ["crates/kernel/src/lib.rs", "crates/kernel/src/init_system.rs", "crates/kernel/src/context.rs", "crates/kernel/src/runtime.rs", "docs/SERVICES.md", "crates/kernel/src/timers.rs", "crates/kernel/src/context/scheduled_jobs.rs", "crates/gateway/src/jobs.rs", "docs/GATEWAY.md"]
 public_entry_points = ["crates/kernel/src/syscall_server.rs::Syscall::StartService", "crates/kernel/src/syscall_server.rs::Syscall::ReloadServices", "crates/sdk/src/lib.rs::KernelClient::start_service", "crates/sdk/src/lib.rs::KernelClient::reload_services", "crates/cli/src/bin/starlingsctl.rs", "crates/tui/src/app.rs"]
 runtime_call_paths = ["crates/cli/src/bin/starlings-server.rs", "crates/kernel/src/runtime.rs::KernelRuntime::spawn_service_supervisor", "crates/kernel/src/lib.rs::AgentKernelImpl::service_supervisor_sweep", "crates/kernel/src/lib.rs::AgentKernelImpl::reload_service_directory"]
-test_evidence = ["crates/kernel/src/init_system.rs", "tests/src/service_supervisor.rs", "crates/sdk/src/lib.rs", "crates/tui/src/app.rs"]
+test_evidence = ["crates/kernel/src/init_system.rs", "tests/src/service_supervisor.rs", "crates/sdk/src/lib.rs", "crates/tui/src/app.rs", "crates/kernel/src/timers.rs", "crates/gateway/tests/jobs.rs"]
 platforms = ["linux", "macos", "windows"]
 limitations = ["Health is the kernel-owned agent lifecycle state plus a bounded readiness delay, not an arbitrary HTTP/command probe. Supervision is single-kernel rather than a distributed lease protocol. Only Simple services are accepted; unsupported Oneshot/Notify, per-service model overrides, and per-service tool allow-lists fail validation instead of being silently ignored."]
 

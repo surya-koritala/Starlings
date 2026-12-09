@@ -10,6 +10,24 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- `starlings gateway`: talk to the agent from Telegram (long polling),
+  Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
+  chat is a thread on the conversation hub; `starlings gateway setup
+  <platform>` keeps the token in the credential store and prints a one-time
+  pairing code (`/pair <code>`); only the owner and `allowed_users` can talk;
+  answers stream as message edits; approvals and questions arrive as buttons
+  (or tokened typed replies by email) and only the paired owner's answer is
+  accepted; attachments are saved in the thread's workspace
+  (`docs/GATEWAY.md`).
+- Scheduled jobs: `starlings jobs add|list|remove|pause|resume|run-now` with
+  cron expressions, intervals, day-and-time phrases or one-off times, kept in
+  the kernel database (schema 19) and run by the gateway as headless turns
+  whose answers are delivered to a chat; a run is claimed before it starts and
+  never starts twice. The `schedule_job` tool lets an agent ask for a job,
+  always with the user's approval.
+- Profiles: `--profile NAME`, `STARLINGS_PROFILE` and `starlings profile
+  list|create|use|delete` select a separate configuration, data directory and
+  stored keys.
 - One-line installers and a preview channel: `curl -fsSL .../scripts/install.sh | sh`
   (Linux, macOS; POSIX `sh`) and `irm .../scripts/install.ps1 | iex` (Windows)
   pick the archive for the platform from the newest release on the `stable` or

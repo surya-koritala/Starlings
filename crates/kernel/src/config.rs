@@ -2463,9 +2463,95 @@ fn set_owner_only_directory(_path: &Path) -> Result<(), std::io::Error> {
     ))
 }
 
-/// Get the platform-appropriate config directory.
+/// Get the platform-appropriate config directory of the active profile
+/// (see [`active_profile`]).
 pub fn config_dir() -> PathBuf {
+    profile_config_dir(&active_profile())
+}
+
+/// Environment variable selecting a profile: a separate configuration,
+/// data directory and stored credentials (`starlings --profile NAME`).
+pub const PROFILE_ENV: &str = "STARLINGS_PROFILE";
+/// The profile whose directories are the plain application directories.
+pub const DEFAULT_PROFILE: &str = "default";
+
+fn base_config_dir() -> PathBuf {
     renamed_app_dir(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")))
+}
+
+fn base_data_dir() -> PathBuf {
+    renamed_app_dir(dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")))
+}
+
+/// Whether `name` can be a profile: 1-64 lowercase letters, digits, `-`
+/// or `_`, starting with a letter or digit.
+pub fn validate_profile_name(name: &str) -> Result<(), String> {
+    let valid = (1..=64).contains(&name.len())
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+        && name.as_bytes()[0].is_ascii_alphanumeric();
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "'{name}' is not a profile name: use 1-64 lowercase letters, digits, '-' or '_', starting with a letter or digit"
+        ))
+    }
+}
+
+/// The file in which `starlings profile use` records the profile used when
+/// neither `--profile` nor [`PROFILE_ENV`] names one.
+pub fn active_profile_file() -> PathBuf {
+    base_config_dir().join("active_profile")
+}
+
+/// The profile in use: [`PROFILE_ENV`], else the one `starlings profile
+/// use` recorded, else [`DEFAULT_PROFILE`]. A name that is not a valid
+/// profile name selects the default profile; entry points refuse it first.
+pub fn active_profile() -> String {
+    std::env::var(PROFILE_ENV)
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string(active_profile_file())
+                .ok()
+                .map(|text| text.trim().to_string())
+        })
+        .filter(|name| validate_profile_name(name).is_ok())
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_string())
+}
+
+fn under_profile(base: PathBuf, profile: &str) -> PathBuf {
+    if profile == DEFAULT_PROFILE {
+        base
+    } else {
+        base.join("profiles").join(profile)
+    }
+}
+
+/// The configuration directory of `profile`.
+pub fn profile_config_dir(profile: &str) -> PathBuf {
+    under_profile(base_config_dir(), profile)
+}
+
+/// The default data directory of `profile`.
+pub fn profile_data_dir(profile: &str) -> PathBuf {
+    under_profile(base_data_dir(), profile)
+}
+
+/// Names of the profiles that exist besides the default one.
+pub fn profile_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(base_config_dir().join("profiles"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| validate_profile_name(name).is_ok() && name != DEFAULT_PROFILE)
+        .collect();
+    names.sort();
+    names
 }
 
 /// Directory name used under the platform config/data roots.
@@ -2534,9 +2620,9 @@ pub fn local_operator_identity() -> std::io::Result<String> {
     }
 }
 
-/// Get the default data directory.
+/// Get the default data directory of the active profile.
 fn default_data_dir() -> PathBuf {
-    renamed_app_dir(dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")))
+    profile_data_dir(&active_profile())
 }
 
 #[cfg(test)]

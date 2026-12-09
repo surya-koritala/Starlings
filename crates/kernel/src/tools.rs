@@ -138,7 +138,7 @@ impl SecurityAction {
             (
                 ResourceType::Memory,
                 "store" | "update" | "retract" | "confirm" | "kv_put" | "todo_write"
-                | "skill_propose",
+                | "skill_propose" | "job_schedule",
             ) => Some(Self::Write),
             (
                 ResourceType::Network,
@@ -1893,7 +1893,8 @@ impl ToolRegistry {
                 request.resource_type,
                 ResourceType::Browser | ResourceType::Desktop
             )
-            || (request.resource_type == ResourceType::Memory && request.operation == "confirm");
+            || (request.resource_type == ResourceType::Memory
+                && matches!(request.operation.as_str(), "confirm" | "job_schedule"));
         let extracted = |argument: &str| {
             security.resource_extractor == ResourceExtractor::Argument(argument.to_string())
         };
@@ -4813,6 +4814,8 @@ pub const SKILL_TOOL_NAMES: [&str; 2] = ["skill", "skill_read"];
 pub const SESSION_SEARCH_TOOL: &str = "session_search";
 /// Tool with which an agent drafts a skill for the user to review.
 pub const SKILL_PROPOSE_TOOL: &str = "skill_propose";
+/// Tool with which an agent asks to create a scheduled job.
+pub const SCHEDULE_JOB_TOOL: &str = "schedule_job";
 
 impl ToolRegistry {
     /// Register the skill tools (see [`crate::skills`]). `skill` and
@@ -5016,6 +5019,18 @@ impl ToolRegistry {
             parameters_schema: serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
         })
         .expect("built-in memory_confirm declaration must be valid");
+        // A job runs later without anyone watching, so creating one always
+        // asks the user; no session rule covers it.
+        self.register(ToolBinding {
+            name: SCHEDULE_JOB_TOOL.into(),
+            description: "Schedule a prompt to run later or repeatedly (a cron expression, `every 30m`, `every monday at 9am`, `in 2h`), its answer optionally delivered to a chat (`telegram:<chat id>`). Requires the user's approval. Jobs run while `starlings gateway` runs.".into(),
+            resource_type: ResourceType::Memory,
+            operation: "job_schedule".into(),
+            security: ToolSecurity::constant(SecurityAction::Write, "jobs:tenant")
+                .with_approval(ApprovalPolicy::User),
+            parameters_schema: serde_json::json!({"type":"object","properties":{"schedule":{"type":"string"},"prompt":{"type":"string"},"deliver":{"type":"string"}},"required":["schedule","prompt"],"additionalProperties":false}),
+        })
+        .expect("built-in schedule_job declaration must be valid");
     }
 }
 

@@ -267,6 +267,14 @@ The line REPL (`starlings --plain`, or when the input or output is not a
 terminal) has the same commands and streams the answer, one line of input at
 a time. While the chat runs, log lines go to `starlings.log` in `data_dir`.
 
+### From a chat app, on a schedule, in profiles
+
+`starlings gateway setup telegram` (or `discord`, `slack`, `email`) connects
+a chat app; `starlings gateway` then answers there, with approvals as
+buttons only you can press. `starlings jobs add "every day at 9am" "..."`
+runs prompts on a schedule, and `--profile NAME` keeps a separate
+configuration, data and keys. See [GATEWAY.md](GATEWAY.md).
+
 ## Troubleshooting
 
 | You see | Meaning |

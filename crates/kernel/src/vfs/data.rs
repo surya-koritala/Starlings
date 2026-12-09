@@ -328,6 +328,7 @@ impl ResourceProvider for MemoryResourceProvider {
             "skill_file",
             "skill_propose",
             "conversation_search",
+            "job_schedule",
         ]
         .into_iter()
         .map(str::to_string)
@@ -377,6 +378,7 @@ impl ResourceProvider for MemoryResourceProvider {
                 "skill_file" => &["agent", "name", "path", "offset"],
                 "skill_propose" => &["agent", "name", "description", "body"],
                 "conversation_search" => &["agent", "query", "conversation", "offset"],
+                "job_schedule" => &["agent", "schedule", "prompt", "deliver"],
                 "tool_search" => return Err(failed(
                     "tool_search loads tools into an agent turn; it is answered by the agent loop",
                 )),
@@ -657,6 +659,35 @@ impl ResourceProvider for MemoryResourceProvider {
                     .map_err(|error| failed(&error.to_string()))
             }
             "conversation_search" => self.conversation_search(agent, parameters),
+            "job_schedule" => {
+                let deliver = match parameters.get("deliver") {
+                    None => None,
+                    Some(_) => Some(text(parameters, "deliver", 256)?.to_string()),
+                };
+                let tenant = self
+                    .context
+                    .agent_tenant(agent)
+                    .map_err(|error| failed(&error.to_string()))?
+                    .unwrap_or_else(|| crate::context::DEFAULT_TENANT.to_string());
+                let job = crate::timers::new_job(
+                    &tenant,
+                    text(parameters, "schedule", 256)?,
+                    text(parameters, "prompt", 16 * 1024)?,
+                    deliver,
+                    &format!("agent:{agent}"),
+                    chrono::Utc::now(),
+                )
+                .map_err(|error| failed(&error))?;
+                self.context
+                    .insert_scheduled_job(&job)
+                    .map_err(|error| failed(&error.to_string()))?;
+                Ok(json!({
+                    "id": job.id,
+                    "schedule": job.schedule,
+                    "next_run_at": job.next_run_at,
+                    "deliver": job.deliver,
+                }))
+            }
             "skill_propose" => {
                 let name = text(parameters, "name", 64)?;
                 let description = text(parameters, "description", 1024)?;

@@ -46,6 +46,7 @@ base64 = { workspace = true }
 reqwest = { workspace = true }
 tokio-util = { workspace = true }
 starlings-cli = { path = "../crates/cli", version = "=0.4.0-rc.1" }
+gateway = { package = "starlings-gateway", path = "../crates/gateway", version = "=0.4.0-rc.1" }
 starlings-tui = { path = "../crates/tui", version = "=0.4.0-rc.1" }
 tauri-app = { path = "../crates/tauri-app", version = "=0.4.0-rc.1", default-features = false }
 coding-agent = { path = "../crates/coding-agent", version = "=0.4.0-rc.1" }

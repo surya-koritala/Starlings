@@ -22,6 +22,8 @@ pub mod credentials;
 pub mod doctor;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
+/// `starlings gateway` (chat platforms) and `starlings jobs` (scheduled jobs).
+pub mod gateway_cmd;
 /// `starlings import`: skills, memory, instructions and MCP servers from other agents.
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
@@ -43,6 +45,8 @@ pub mod peripheral;
 pub mod policy;
 /// List prices of well-known models, for cost estimates.
 pub mod pricing;
+/// `starlings profile` and `--profile`: separate configurations and data.
+pub mod profile_cmd;
 /// Provider registration shared by every first-party host surface.
 ///
 /// Keeping this in the library prevents the server, interactive CLI, and
