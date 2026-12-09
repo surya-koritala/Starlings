@@ -15,7 +15,7 @@ impl OpenAiAdapter {
     pub fn new(api_key: String) -> Self {
         Self {
             id: "openai".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
             api_key,
             base_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4".to_string(),
