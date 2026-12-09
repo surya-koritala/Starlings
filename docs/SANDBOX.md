@@ -196,6 +196,30 @@ side whatever the security mode: a fetched path must be relative, without
 any component; links in the local workspace are never followed; and fetched
 files keep their local mode unless `sync_modes` is on.
 
+### Credentials without the key: the egress proxy
+
+```toml
+[sandbox.egress]
+listen = "127.0.0.1:0"           # "0.0.0.0:0" with advertise_host for a container
+# advertise_host = "host.docker.internal"
+
+[sandbox.egress.routes.github]
+upstream = "https://api.github.com"
+header = "Authorization"
+value_env = "GITHUB_TOKEN"       # read here; never sent to the backend
+prefix = "Bearer "
+```
+
+With routes, each run-backend session starts a small proxy on this machine
+and every command gets `STARLINGS_EGRESS_GITHUB=http://HOST:PORT/KEY/github`.
+A request to that address plus a path goes to the upstream over HTTPS with
+the header added; a credential header the command sent is dropped. The key in
+the address is random per session, so other programs cannot use the route.
+A Docker container on another network reaches the proxy with
+`run_args = ["--add-host", "host.docker.internal:host-gateway"]` and
+`advertise_host = "host.docker.internal"`; a remote host needs the proxy's
+address reachable (an SSH tunnel, a private network).
+
 ### Docker
 
 ```toml
@@ -244,7 +268,8 @@ used, else `singularity`.
 ### Modal, Daytona, Vercel
 
 ```toml
-[sandbox.modal]                  # isolation = "modal"; needs Python with `modal`
+[sandbox.modal]                  # isolation = "modal"; needs Python with `modal`,
+                                 # or managed = true (below)
 image = "debian:stable-slim"
 app = "starlings"
 # cpus = 2
@@ -255,6 +280,11 @@ python = "python3"
 token_id_env = "MODAL_TOKEN_ID"  # else your `modal token new` login
 token_secret_env = "MODAL_TOKEN_SECRET"
 workspace = "/workspace"
+managed = false                  # true: a managed sandbox gateway holds the Modal
+                                 # account; no Python or Modal token here
+# gateway_url = "https://..."     # the managed service (https)
+gateway_token_env = "STARLINGS_MODAL_GATEWAY_TOKEN"
+persistent = false               # managed: keep the sandbox's files at the end
 
 [sandbox.daytona]                # isolation = "daytona"
 api_url = "https://app.daytona.io/api"
