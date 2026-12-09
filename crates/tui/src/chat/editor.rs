@@ -331,10 +331,10 @@ impl Editor {
 }
 
 fn placeholder(index: usize, text: &str) -> String {
-    format!(
-        "[pasted text #{} · {} lines]",
-        index + 1,
-        text.lines().count().max(1)
+    starlings_i18n::t!(
+        "[pasted text #{number} · {lines} lines]",
+        number = index + 1,
+        lines = text.lines().count().max(1)
     )
 }
 

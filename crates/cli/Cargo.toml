@@ -37,6 +37,7 @@ desktop = ["dep:resources", "resources/desktop"]
 kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }
 starlings-sdk = { path = "../sdk", version = "=0.4.0-rc.1" }
 starlings-tui = { path = "../tui", version = "=0.4.0-rc.1" }
+starlings-i18n = { path = "../i18n", version = "=0.4.0-rc.1" }
 harness = { package = "starlings-harness", path = "../harness", version = "=0.4.0-rc.1" }
 harness-server = { package = "starlings-harness-server", path = "../harness-server", version = "=0.4.0-rc.1" }
 gateway = { package = "starlings-gateway", path = "../gateway", version = "=0.4.0-rc.1" }

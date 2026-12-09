@@ -177,6 +177,7 @@ fn main() {
         eprintln!("starlings: {error}");
         std::process::exit(2);
     }
+    starlings_cli::language::select(&mut argv);
     if argv.len() == 2 && matches!(argv[1].as_str(), "--version" | "-V") {
         println!("starlings {}", env!("CARGO_PKG_VERSION"));
         return;

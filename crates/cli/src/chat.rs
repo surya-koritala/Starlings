@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use harness_server::{ConversationHub, LocalEvent};
 use kernel::conversation::{ClientCapabilities, TurnMode};
 use kernel::AgentId;
+use starlings_i18n::t;
 use starlings_sdk::TurnEvent;
 use starlings_tui::chat::{
     banner, transcript, ChatAction, ChatUpdate, ChatView, Input, Painter, SessionEntry, StatusInfo,
@@ -89,7 +90,7 @@ fn start_turn(
         let error = turn
             .outcome()
             .is_none()
-            .then(|| "the turn ended without a result".to_string());
+            .then(|| t!("the turn ended without a result").to_string());
         let _ = updates.send(ChatUpdate::TurnEnded { error, cost: None });
     });
 }
@@ -230,7 +231,7 @@ impl<W: Write> Loop<'_, W> {
                     vec![
                         StyledLine::new(),
                         StyledLine::toned(
-                            format!("── new conversation {} ──", &thread[..8]),
+                            t!("── new conversation {id} ──", id = &thread[..8]),
                             Tone::Dim,
                         ),
                     ]
@@ -301,8 +302,9 @@ impl<W: Write> Loop<'_, W> {
             ChatAction::Command(line) => {
                 let name = line.split_whitespace().next().unwrap_or("").to_string();
                 if self.view.in_turn() && commands::needs_idle(&name) {
-                    self.view.notice(format!(
-                        "{name} waits until the turn ends (Esc interrupts it)"
+                    self.view.notice(t!(
+                        "{name} waits until the turn ends (Esc interrupts it)",
+                        name = name
                     ));
                     return Ok(false);
                 }
@@ -361,7 +363,7 @@ pub async fn run<W: Write>(
     size: (u16, u16),
 ) -> io::Result<Chat> {
     let (updates, mut updates_rx) = mpsc::unbounded_channel();
-    let mut view = ChatView::new(chat.thread.to_string(), commands::COMMANDS);
+    let mut view = ChatView::new(chat.thread.to_string(), crate::language::commands());
     let mut remembered = 0;
     if let Some(path) = &options.history {
         for entry in load_history(path) {
@@ -379,7 +381,7 @@ pub async fn run<W: Write>(
                 _ => path.display().to_string(),
             }
         })
-        .unwrap_or_else(|| "managed".into());
+        .unwrap_or_else(|| t!("managed").into());
     for line in banner(
         options.version,
         &chat.model,

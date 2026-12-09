@@ -30,6 +30,8 @@ pub mod gateway_cmd;
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// The language of the terminal clients.
+pub mod language;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;

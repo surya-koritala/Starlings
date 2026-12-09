@@ -6745,6 +6745,7 @@ dependencies = [
  "starlings-gateway",
  "starlings-harness",
  "starlings-harness-server",
+ "starlings-i18n",
  "starlings-kernel",
  "starlings-resources",
  "starlings-sdk",
@@ -6833,6 +6834,13 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "starlings-i18n"
+version = "0.4.0-rc.1"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -6927,6 +6935,7 @@ dependencies = [
  "async-trait",
  "ratatui",
  "serde_json",
+ "starlings-i18n",
  "starlings-kernel",
  "starlings-sdk",
  "tokio",

@@ -1,0 +1,10 @@
+[package]
+name = "starlings-i18n"
+version = "0.4.0-rc.1"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+description = "Translations of the Starlings terminal clients"
+
+[dependencies]
+serde_json = { workspace = true }

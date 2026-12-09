@@ -3,6 +3,7 @@
 //! loop, and the [`KernelClient`] calls; this module owns *what the UI shows and
 //! how keys mutate it*.
 
+use starlings_i18n::t;
 use starlings_sdk::{
     AgentSummary, ClusterCertificateRolloutAudit, ClusterMembershipAudit, GateStats,
     GenerationCheckpointSummary, InstalledPackage, KernelClient, LifecycleResult,
@@ -55,8 +56,8 @@ enum ServiceControlKind {
 impl ServiceControlKind {
     fn label(self) -> &'static str {
         match self {
-            Self::Stop => "stop",
-            Self::Restart => "restart",
+            Self::Stop => t!("stop"),
+            Self::Restart => t!("restart"),
         }
     }
 }
@@ -86,8 +87,8 @@ enum PackageMutationKind {
 impl PackageMutationKind {
     fn label(self) -> &'static str {
         match self {
-            Self::Rollback => "rollback",
-            Self::Remove => "remove",
+            Self::Rollback => t!("rollback"),
+            Self::Remove => t!("remove"),
         }
     }
 }
@@ -197,31 +198,31 @@ impl UiAction {
     /// operation that may take long enough to be noticeable.
     pub fn operation_label(&self) -> &'static str {
         match self {
-            Self::Quit => "quit",
-            Self::Refresh => "refreshing operator data",
-            Self::Conversation(_) => "conversation",
-            Self::CreateAgent { .. } => "creating agent",
-            Self::SendMessage { .. } => "waiting for agent turn",
-            Self::CancelMessageStream { .. } => "cancelling agent turn",
-            Self::PauseAgent { .. } => "pausing agent",
-            Self::ResumeAgent { .. } => "resuming agent",
-            Self::StopAgent { .. } => "stopping agent",
-            Self::KillAgent { .. } => "force-stopping agent",
-            Self::LoadGenerationCheckpoints { .. } => "loading durable checkpoints",
-            Self::ResumeGenerationCheckpoint { .. } => "resuming durable checkpoint",
-            Self::DeleteGenerationCheckpoint { .. } => "deleting durable checkpoint",
-            Self::StartService { .. } => "starting service",
-            Self::StopService { .. } => "stopping service",
-            Self::RestartService { .. } => "restarting service",
-            Self::ReloadServices => "reloading services",
-            Self::SetOperatorTunable { .. } => "updating operator tunable",
-            Self::LoadOperatorTunableAudit { .. } => "loading tunable audit",
-            Self::LoadSystemAudit => "loading system audit",
-            Self::RollbackOperatorTunable { .. } => "rolling back operator tunable",
-            Self::InstallPackage { .. } => "installing signed package",
-            Self::RunInstalledPackage { .. } => "starting installed package",
-            Self::RollbackInstalledPackage { .. } => "rolling back installed package",
-            Self::RemoveInstalledPackage { .. } => "removing installed package",
+            Self::Quit => t!("quit"),
+            Self::Refresh => t!("refreshing operator data"),
+            Self::Conversation(_) => t!("conversation"),
+            Self::CreateAgent { .. } => t!("creating agent"),
+            Self::SendMessage { .. } => t!("waiting for agent turn"),
+            Self::CancelMessageStream { .. } => t!("cancelling agent turn"),
+            Self::PauseAgent { .. } => t!("pausing agent"),
+            Self::ResumeAgent { .. } => t!("resuming agent"),
+            Self::StopAgent { .. } => t!("stopping agent"),
+            Self::KillAgent { .. } => t!("force-stopping agent"),
+            Self::LoadGenerationCheckpoints { .. } => t!("loading durable checkpoints"),
+            Self::ResumeGenerationCheckpoint { .. } => t!("resuming durable checkpoint"),
+            Self::DeleteGenerationCheckpoint { .. } => t!("deleting durable checkpoint"),
+            Self::StartService { .. } => t!("starting service"),
+            Self::StopService { .. } => t!("stopping service"),
+            Self::RestartService { .. } => t!("restarting service"),
+            Self::ReloadServices => t!("reloading services"),
+            Self::SetOperatorTunable { .. } => t!("updating operator tunable"),
+            Self::LoadOperatorTunableAudit { .. } => t!("loading tunable audit"),
+            Self::LoadSystemAudit => t!("loading system audit"),
+            Self::RollbackOperatorTunable { .. } => t!("rolling back operator tunable"),
+            Self::InstallPackage { .. } => t!("installing signed package"),
+            Self::RunInstalledPackage { .. } => t!("starting installed package"),
+            Self::RollbackInstalledPackage { .. } => t!("rolling back installed package"),
+            Self::RemoveInstalledPackage { .. } => t!("removing installed package"),
         }
     }
 }
@@ -321,21 +322,27 @@ impl Default for OperatorUiState {
 impl OperatorUiState {
     pub fn label(&self) -> String {
         if let Some(operation) = &self.operation {
-            return format!("WORKING: {operation}");
+            return t!("WORKING: {operation}", operation = operation);
         }
         match self.freshness {
-            DataFreshness::Loading => "LOADING".into(),
+            DataFreshness::Loading => t!("LOADING").into(),
             DataFreshness::Fresh if self.reconnected => {
-                format!("RECONNECTED #{}", self.reconnect_generation)
+                t!(
+                    "RECONNECTED #{generation}",
+                    generation = self.reconnect_generation
+                )
             }
-            DataFreshness::Fresh => "FRESH".into(),
-            DataFreshness::Partial if self.reconnected => format!(
-                "RECONNECTED #{} · PARTIAL: {}",
-                self.reconnect_generation,
-                self.missing_sections.join(", ")
+            DataFreshness::Fresh => t!("FRESH").into(),
+            DataFreshness::Partial if self.reconnected => t!(
+                "RECONNECTED #{generation} · PARTIAL: {missing}",
+                generation = self.reconnect_generation,
+                missing = self.missing_sections.join(", ")
             ),
-            DataFreshness::Partial => format!("PARTIAL: {}", self.missing_sections.join(", ")),
-            DataFreshness::Stale => "STALE — showing last known data".into(),
+            DataFreshness::Partial => t!(
+                "PARTIAL: {missing}",
+                missing = self.missing_sections.join(", ")
+            ),
+            DataFreshness::Stale => t!("STALE — showing last known data").into(),
         }
     }
 }
@@ -430,7 +437,7 @@ impl App {
             selected_checkpoint: 0,
             mode: Mode::Normal,
             input: String::new(),
-            status: "r refresh · A system audit · t talk · c/m/p/s/X agents · C cancel turn · g checkpoints · (/) select · e resume · K delete · [/ ] service · u/d/R/L control · ,/. tunable · v/a/B · {/} package · i/P/b/D · q quit".into(),
+            status: t!("r refresh · A system audit · t talk · c/m/p/s/X agents · C cancel turn · g checkpoints · (/) select · e resume · K delete · [/ ] service · u/d/R/L control · ,/. tunable · v/a/B · {/} package · i/P/b/D · q quit").into(),
             pending_kill: None,
             pending_service_control: None,
             pending_tunable_control: None,
@@ -454,19 +461,19 @@ impl App {
                 let captured_at = snapshot.captured_at.clone();
                 let mut missing_sections = Vec::new();
                 if snapshot.system_metrics.is_none() {
-                    missing_sections.push("global metrics".to_string());
+                    missing_sections.push(t!("global metrics").to_string());
                 }
                 if snapshot.services.is_none() {
-                    missing_sections.push("services".to_string());
+                    missing_sections.push(t!("services").to_string());
                 }
                 if snapshot.tunables.is_none() {
-                    missing_sections.push("operator tunables".to_string());
+                    missing_sections.push(t!("operator tunables").to_string());
                 }
                 if snapshot.agents_truncated {
-                    missing_sections.push(format!(
-                        "agent list truncated ({}/{})",
-                        snapshot.agents.len(),
-                        snapshot.total_visible_agents
+                    missing_sections.push(t!(
+                        "agent list truncated ({shown}/{total})",
+                        shown = snapshot.agents.len(),
+                        total = snapshot.total_visible_agents
                     ));
                 }
                 self.apply_operator_snapshot(snapshot);
@@ -477,7 +484,7 @@ impl App {
                             self.selected_package = self.installed_packages.len().saturating_sub(1);
                         }
                     }
-                    Err(_) => missing_sections.push("installed packages".to_string()),
+                    Err(_) => missing_sections.push(t!("installed packages").to_string()),
                 }
                 let reconnect_generation = client.reconnect_generation();
                 self.operator_state = OperatorUiState {
@@ -512,9 +519,9 @@ impl App {
     pub fn finish_operation(&mut self) {
         self.operator_state.operation = self.active_message_stream.as_ref().map(|stream| {
             if stream.cancellation_requested {
-                "cancelling agent turn".to_string()
+                t!("cancelling agent turn").to_string()
             } else {
-                "streaming agent turn".to_string()
+                t!("streaming agent turn").to_string()
             }
         });
     }
@@ -527,12 +534,12 @@ impl App {
         agent_id: String,
     ) -> Result<(), &'static str> {
         if self.active_message_stream.is_some() {
-            self.status = "one agent turn is already active; press C to cancel it".into();
-            return Err("one agent turn is already active");
+            self.status = t!("one agent turn is already active; press C to cancel it").into();
+            return Err(t!("one agent turn is already active"));
         }
         if request_id.is_empty() || agent_id.is_empty() {
-            self.status = "stream request and agent identifiers must be non-empty".into();
-            return Err("stream identifiers must be non-empty");
+            self.status = t!("stream request and agent identifiers must be non-empty").into();
+            return Err(t!("stream identifiers must be non-empty"));
         }
         self.last_output_agent_id = Some(agent_id.clone());
         self.active_message_stream = Some(ActiveMessageStream {
@@ -550,8 +557,8 @@ impl App {
         });
         self.last_output = None;
         self.last_output_truncated = false;
-        self.operator_state.operation = Some("streaming agent turn".into());
-        self.status = "connecting message stream · C queues exact cancellation".into();
+        self.operator_state.operation = Some(t!("streaming agent turn").into());
+        self.status = t!("connecting message stream · C queues exact cancellation").into();
         Ok(())
     }
 
@@ -571,28 +578,28 @@ impl App {
 
     fn request_message_stream_cancellation(&mut self) -> Option<UiAction> {
         let Some(stream) = self.active_message_stream.as_mut() else {
-            self.status = "no active agent turn to cancel".into();
+            self.status = t!("no active agent turn to cancel").into();
             return None;
         };
         if stream.cancellation_requested {
             self.status = if stream.started {
-                "exact stream cancellation already requested".into()
+                t!("exact stream cancellation already requested").into()
             } else {
-                "exact stream cancellation is queued until the stream starts".into()
+                t!("exact stream cancellation is queued until the stream starts").into()
             };
             return None;
         }
         stream.cancellation_requested = true;
-        self.operator_state.operation = Some("cancelling agent turn".into());
+        self.operator_state.operation = Some(t!("cancelling agent turn").into());
         if !stream.started {
-            self.status = "cancellation queued until the exact stream starts".into();
+            self.status = t!("cancellation queued until the exact stream starts").into();
             return None;
         }
         let action = UiAction::CancelMessageStream {
             request_id: stream.request_id.clone(),
             agent_id: stream.agent_id.clone(),
         };
-        self.status = "submitting exact stream cancellation".into();
+        self.status = t!("submitting exact stream cancellation").into();
         Some(action)
     }
 
@@ -641,10 +648,12 @@ impl App {
                             request_id: stream.request_id.clone(),
                             agent_id: stream.agent_id.clone(),
                         };
-                        self.status = "stream started; submitting queued exact cancellation".into();
+                        self.status =
+                            t!("stream started; submitting queued exact cancellation").into();
                         Some(action)
                     } else {
-                        self.status = "streaming agent turn · C cancels this exact request".into();
+                        self.status =
+                            t!("streaming agent turn · C cancels this exact request").into();
                         None
                     }
                 }
@@ -664,9 +673,9 @@ impl App {
                     self.last_output = Some(stream.output_preview.clone());
                     self.last_output_truncated = stream.preview_truncated;
                     self.status = if stream.preview_truncated {
-                        "streaming agent turn · preview truncated · C cancels".into()
+                        t!("streaming agent turn · preview truncated · C cancels").into()
                     } else {
-                        "streaming agent turn · C cancels this exact request".into()
+                        t!("streaming agent turn · C cancels this exact request").into()
                     };
                     None
                 }
@@ -677,9 +686,9 @@ impl App {
                         .expect("matching stream exists");
                     stream.events_seen = stream.events_seen.saturating_add(1);
                     stream.tool_calls_started = stream.tool_calls_started.saturating_add(1);
-                    self.status = format!(
-                        "streaming agent turn · {} tool call(s) started · C cancels",
-                        stream.tool_calls_started
+                    self.status = t!(
+                        "streaming agent turn · {count} tool call(s) started · C cancels",
+                        count = stream.tool_calls_started
                     );
                     None
                 }
@@ -690,9 +699,9 @@ impl App {
                         .expect("matching stream exists");
                     stream.events_seen = stream.events_seen.saturating_add(1);
                     stream.tool_calls_completed = stream.tool_calls_completed.saturating_add(1);
-                    self.status = format!(
-                        "streaming agent turn · {} tool call(s) completed · C cancels",
-                        stream.tool_calls_completed
+                    self.status = t!(
+                        "streaming agent turn · {count} tool call(s) completed · C cancels",
+                        count = stream.tool_calls_completed
                     );
                     None
                 }
@@ -713,8 +722,10 @@ impl App {
                         evicted_messages,
                         has_spill: !spill_key.is_empty(),
                     });
-                    self.status = format!(
-                        "streaming agent turn · context {active_tokens}/{budget_tokens} tokens · C cancels"
+                    self.status = t!(
+                        "streaming agent turn · context {active_tokens}/{budget_tokens} tokens · C cancels",
+                        active_tokens = active_tokens,
+                        budget_tokens = budget_tokens
                     );
                     None
                 }
@@ -725,9 +736,9 @@ impl App {
                     .as_mut()
                     .expect("matching stream exists");
                 stream.omitted_events = stream.omitted_events.saturating_add(count);
-                self.status = format!(
-                    "streaming agent turn · {} live event(s) omitted from bounded UI queue",
-                    stream.omitted_events
+                self.status = t!(
+                    "streaming agent turn · {count} live event(s) omitted from bounded UI queue",
+                    count = stream.omitted_events
                 );
                 None
             }
@@ -744,20 +755,19 @@ impl App {
                 let (content, truncated) = bounded_utf8(&content, MAX_MESSAGE_PREVIEW_BYTES);
                 self.last_output = Some(content);
                 self.last_output_truncated = truncated;
-                self.status = format!(
-                    "turn complete ({} tool calls, {} tokens, {} live events{}{})",
-                    tool_calls,
-                    tokens,
-                    stream.events_seen,
-                    if stream.omitted_events > 0 { ", " } else { "" },
-                    if stream.omitted_events > 0 {
-                        format!("{} omitted", stream.omitted_events)
+                self.status = t!(
+                    "turn complete ({tool_calls} tool calls, {tokens} tokens, {events} live events{omitted})",
+                    tool_calls = tool_calls,
+                    tokens = tokens,
+                    events = stream.events_seen,
+                    omitted = if stream.omitted_events > 0 {
+                        t!(", {count} omitted", count = stream.omitted_events)
                     } else {
                         String::new()
                     }
                 );
                 if truncated {
-                    self.status.push_str("; output truncated in TUI");
+                    self.status.push_str(t!("; output truncated in TUI"));
                 }
                 self.finish_operation();
                 None
@@ -765,9 +775,10 @@ impl App {
             MessageStreamUpdate::Failed { error, .. } => {
                 self.active_message_stream.take();
                 let (error, truncated) = bounded_utf8(&error, 512);
-                self.status = format!(
-                    "agent turn failed: {error}{}",
-                    if truncated { "…" } else { "" }
+                self.status = t!(
+                    "agent turn failed: {error}{more}",
+                    error = error,
+                    more = if truncated { "…" } else { "" }
                 );
                 self.finish_operation();
                 None
@@ -778,7 +789,7 @@ impl App {
     pub fn message_stream_cancellation_accepted(&mut self, request_id: &str, agent_id: &str) {
         if self.active_stream_matches(request_id, agent_id) {
             self.status =
-                "exact stream cancellation accepted; waiting for terminal confirmation".into();
+                t!("exact stream cancellation accepted; waiting for terminal confirmation").into();
         }
     }
 
@@ -790,7 +801,7 @@ impl App {
         {
             stream.cancellation_requested = false;
             self.status =
-                "stream was not active at cancellation time; waiting for result or press C to retry"
+                t!("stream was not active at cancellation time; waiting for result or press C to retry")
                     .into();
             self.finish_operation();
         }
@@ -809,9 +820,10 @@ impl App {
         {
             stream.cancellation_requested = false;
             let (error, truncated) = bounded_utf8(error, 512);
-            self.status = format!(
-                "stream cancellation failed: {error}{}; press C to retry",
-                if truncated { "…" } else { "" }
+            self.status = t!(
+                "stream cancellation failed: {error}{more}; press C to retry",
+                error = error,
+                more = if truncated { "…" } else { "" }
             );
             self.finish_operation();
         }
@@ -942,7 +954,8 @@ impl App {
         checkpoints: Vec<GenerationCheckpointSummary>,
     ) {
         if self.selected_agent().map(|agent| agent.id.as_str()) != Some(agent_id.as_str()) {
-            self.status = "discarded checkpoint response because the selected agent changed".into();
+            self.status =
+                t!("discarded checkpoint response because the selected agent changed").into();
             return;
         }
         let received = checkpoints.len();
@@ -956,13 +969,24 @@ impl App {
             .selected_checkpoint
             .min(self.checkpoints.len().saturating_sub(1));
         self.status = if rejected > 0 {
-            format!(
-                "loaded {} durable checkpoint(s); rejected {rejected} cross-agent entr{}",
-                self.checkpoints.len(),
-                if rejected == 1 { "y" } else { "ies" }
-            )
+            if rejected == 1 {
+                t!(
+                    "loaded {count} durable checkpoint(s); rejected {rejected} cross-agent entry",
+                    count = self.checkpoints.len(),
+                    rejected = rejected
+                )
+            } else {
+                t!(
+                    "loaded {count} durable checkpoint(s); rejected {rejected} cross-agent entries",
+                    count = self.checkpoints.len(),
+                    rejected = rejected
+                )
+            }
         } else {
-            format!("loaded {} durable checkpoint(s)", self.checkpoints.len())
+            t!(
+                "loaded {count} durable checkpoint(s)",
+                count = self.checkpoints.len()
+            )
         };
     }
 
@@ -997,24 +1021,29 @@ impl App {
         let next_checkpoint = result
             .checkpoint_id
             .as_deref()
-            .map(|next| format!(" · paused again at {} · press g to reload", short_id(next)))
+            .map(|next| {
+                t!(
+                    " · paused again at {checkpoint} · press g to reload",
+                    checkpoint = short_id(next)
+                )
+            })
             .unwrap_or_default();
-        self.status = format!(
-            "checkpoint {} resumed · state={} · tools={} · tokens={}{}",
-            short_id(checkpoint_id),
-            result.state,
-            result
+        self.status = t!(
+            "checkpoint {checkpoint} resumed · state={state} · tools={tools} · tokens={tokens}{next}",
+            checkpoint = short_id(checkpoint_id),
+            state = result.state,
+            tools = result
                 .resumed_tool_calls
                 .map(|count| count.to_string())
                 .unwrap_or_else(|| "-".into()),
-            result
+            tokens = result
                 .resumed_tokens
                 .map(|tokens| tokens.to_string())
                 .unwrap_or_else(|| "-".into()),
-            next_checkpoint
+            next = next_checkpoint
         );
         if output_truncated {
-            self.status.push_str(" · output truncated in TUI");
+            self.status.push_str(t!(" · output truncated in TUI"));
         }
     }
 
@@ -1027,11 +1056,14 @@ impl App {
                 .min(self.checkpoints.len().saturating_sub(1));
         }
         self.status = if existed {
-            format!("deleted durable checkpoint {}", short_id(checkpoint_id))
+            t!(
+                "deleted durable checkpoint {checkpoint}",
+                checkpoint = short_id(checkpoint_id)
+            )
         } else {
-            format!(
-                "durable checkpoint {} was already absent",
-                short_id(checkpoint_id)
+            t!(
+                "durable checkpoint {checkpoint} was already absent",
+                checkpoint = short_id(checkpoint_id)
             )
         };
     }
@@ -1072,7 +1104,7 @@ impl App {
             }
             Err(error) => self
                 .system_audit_errors
-                .push(format!("node-control audit unavailable: {error}")),
+                .push(t!("node-control audit unavailable: {error}", error = error)),
         }
         match cluster_membership {
             Ok(entries) => {
@@ -1080,9 +1112,10 @@ impl App {
                 self.cluster_membership_audit_loaded = true;
                 loaded += 1;
             }
-            Err(error) => self
-                .system_audit_errors
-                .push(format!("cluster-membership audit unavailable: {error}")),
+            Err(error) => self.system_audit_errors.push(t!(
+                "cluster-membership audit unavailable: {error}",
+                error = error
+            )),
         }
         match cluster_certificate_rollout {
             Ok(entries) => {
@@ -1090,22 +1123,24 @@ impl App {
                 self.cluster_certificate_rollout_audit_loaded = true;
                 loaded += 1;
             }
-            Err(error) => self
-                .system_audit_errors
-                .push(format!("certificate-rollout audit unavailable: {error}")),
+            Err(error) => self.system_audit_errors.push(t!(
+                "certificate-rollout audit unavailable: {error}",
+                error = error
+            )),
         }
         self.system_audit_loaded |= loaded > 0;
         self.status = if self.system_audit_errors.is_empty() {
-            format!(
-                "loaded bounded system audit · node={} · membership={} · certificate-rollout={} · sequential, not atomic",
-                self.node_control_audit.len(),
-                self.cluster_membership_audit.len(),
-                self.cluster_certificate_rollout_audit.len()
+            t!(
+                "loaded bounded system audit · node={node} · membership={membership} · certificate-rollout={rollout} · sequential, not atomic",
+                node = self.node_control_audit.len(),
+                membership = self.cluster_membership_audit.len(),
+                rollout = self.cluster_certificate_rollout_audit.len()
             )
         } else {
-            format!(
-                "system audit partial · refreshed {loaded}/3 ledgers · retained prior data for {} unavailable ledger(s)",
-                self.system_audit_errors.len()
+            t!(
+                "system audit partial · refreshed {loaded}/3 ledgers · retained prior data for {count} unavailable ledger(s)",
+                loaded = loaded,
+                count = self.system_audit_errors.len()
             )
         };
     }
@@ -1132,7 +1167,7 @@ impl App {
 
     fn move_checkpoint_selection(&mut self, delta: isize) {
         if self.checkpoints.is_empty() {
-            self.status = "no loaded checkpoints; press g for the selected agent".into();
+            self.status = t!("no loaded checkpoints; press g for the selected agent").into();
             return;
         }
         let len = self.checkpoints.len() as isize;
@@ -1190,15 +1225,15 @@ impl App {
     /// on that agent is kept, with its transcript and running turn.
     fn open_conversation(&mut self) {
         let Some(agent) = self.selected_agent() else {
-            self.status = "no agent selected".into();
+            self.status = t!("no agent selected").into();
             return;
         };
         let (id, name) = (agent.id.clone(), agent.name.clone());
         if let Some(current) = self.conversation.as_ref() {
             if current.thread_id != id && current.in_turn() {
-                self.status = format!(
-                    "a turn is in progress with {}; finish or interrupt it first",
-                    current.title
+                self.status = t!(
+                    "a turn is in progress with {title}; finish or interrupt it first",
+                    title = current.title
                 );
                 return;
             }
@@ -1221,7 +1256,7 @@ impl App {
         match view.on_key(key)? {
             crate::conversation::ConversationAction::Close => {
                 self.mode = Mode::Normal;
-                self.status = "left the conversation · t returns to it".into();
+                self.status = t!("left the conversation · t returns to it").into();
                 None
             }
             action => Some(UiAction::Conversation(action)),
@@ -1258,20 +1293,21 @@ impl App {
             Key::Char('c') => {
                 self.mode = Mode::CreateAgent;
                 self.input.clear();
-                self.status = "create — type `name|task`, Enter to submit, Esc to cancel".into();
+                self.status =
+                    t!("create — type `name|task`, Enter to submit, Esc to cancel").into();
                 None
             }
             Key::Char('m') => {
                 if self.active_message_stream.is_some() {
                     self.status =
-                        "one agent turn is already active; press C to cancel it before sending another"
+                        t!("one agent turn is already active; press C to cancel it before sending another")
                             .into();
                 } else if self.selected_agent().is_some() {
                     self.mode = Mode::SendMessage;
                     self.input.clear();
-                    self.status = "message — type text, Enter to send, Esc to cancel".into();
+                    self.status = t!("message — type text, Enter to send, Esc to cancel").into();
                 } else {
-                    self.status = "no agent selected".into();
+                    self.status = t!("no agent selected").into();
                 }
                 None
             }
@@ -1294,12 +1330,13 @@ impl App {
                 if let Some(agent) = self.selected_agent().cloned() {
                     self.mode = Mode::ConfirmKill;
                     self.pending_kill = Some((agent.id.clone(), agent.name.clone()));
-                    self.status = format!(
-                        "confirm kill — {} ({}) will be force-stopped; press X again or Esc",
-                        agent.name, agent.id
+                    self.status = t!(
+                        "confirm kill — {name} ({id}) will be force-stopped; press X again or Esc",
+                        name = agent.name,
+                        id = agent.id
                     );
                 } else {
-                    self.status = "no agent selected".into();
+                    self.status = t!("no agent selected").into();
                 }
                 None
             }
@@ -1309,7 +1346,7 @@ impl App {
                         agent_id: agent.id.clone(),
                     })
                 } else {
-                    self.status = "no agent selected".into();
+                    self.status = t!("no agent selected").into();
                     None
                 }
             }
@@ -1328,9 +1365,10 @@ impl App {
                         checkpoint_id: checkpoint.id.clone(),
                     })
                 } else {
-                    self.status =
+                    self.status = t!(
                         "no checkpoint selected; press g to load the selected agent's checkpoints"
-                            .into();
+                    )
+                    .into();
                     None
                 }
             }
@@ -1378,7 +1416,7 @@ impl App {
                         name: tunable.name.clone(),
                     })
                 } else {
-                    self.status = "no operator tunable selected".into();
+                    self.status = t!("no operator tunable selected").into();
                     None
                 }
             }
@@ -1398,7 +1436,7 @@ impl App {
                 self.mode = Mode::InstallPackage;
                 self.input.clear();
                 self.status =
-                    "install package — type `name|semver-requirement`, Enter to submit, Esc to cancel"
+                    t!("install package — type `name|semver-requirement`, Enter to submit, Esc to cancel")
                         .into();
                 None
             }
@@ -1408,7 +1446,7 @@ impl App {
                         name: package.name.clone(),
                     })
                 } else {
-                    self.status = "no installed package selected".into();
+                    self.status = t!("no installed package selected").into();
                     None
                 }
             }
@@ -1429,7 +1467,7 @@ impl App {
             Key::Esc => {
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = "cancelled".into();
+                self.status = t!("cancelled").into();
                 None
             }
             Key::Char(c) => {
@@ -1450,17 +1488,18 @@ impl App {
             Key::Char('X') => {
                 let target = self.pending_kill.take().map(|(agent_id, _)| agent_id);
                 self.mode = Mode::Normal;
-                self.status = "kill submitted".into();
+                self.status = t!("kill submitted").into();
                 target.map(|agent_id| UiAction::KillAgent { agent_id })
             }
             Key::Esc => {
                 self.pending_kill = None;
                 self.mode = Mode::Normal;
-                self.status = "kill cancelled".into();
+                self.status = t!("kill cancelled").into();
                 None
             }
             _ => {
-                self.status = "kill not submitted — press X to confirm exact target or Esc".into();
+                self.status =
+                    t!("kill not submitted — press X to confirm exact target or Esc").into();
                 None
             }
         }
@@ -1474,7 +1513,7 @@ impl App {
 
     fn begin_service_control(&mut self, kind: ServiceControlKind) {
         let Some(service) = self.selected_service().cloned() else {
-            self.status = "no service selected".into();
+            self.status = t!("no service selected").into();
             return;
         };
         self.pending_service_control = Some(PendingServiceControl {
@@ -1486,18 +1525,18 @@ impl App {
         self.input.clear();
         let impact = match kind {
             ServiceControlKind::Stop => {
-                "stopping ends its supervised agent and may block dependent services"
+                t!("stopping ends its supervised agent and may block dependent services")
             }
             ServiceControlKind::Restart => {
-                "restarting replaces its supervised agent and can interrupt in-flight work"
+                t!("restarting replaces its supervised agent and can interrupt in-flight work")
             }
         };
-        self.status = format!(
-            "confirm service {} — {} (owner {}) · {}; type the exact service name, Enter to submit, Esc to cancel",
-            kind.label(),
-            service.name,
-            service.agent_id.as_deref().unwrap_or("none"),
-            impact
+        self.status = t!(
+            "confirm service {action} — {name} (owner {owner}) · {impact}; type the exact service name, Enter to submit, Esc to cancel",
+            action = kind.label(),
+            name = service.name,
+            owner = service.agent_id.as_deref().unwrap_or(t!("none")),
+            impact = impact
         );
     }
 
@@ -1507,7 +1546,7 @@ impl App {
                 self.pending_service_control = None;
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = "service control cancelled".into();
+                self.status = t!("service control cancelled").into();
                 None
             }
             Key::Backspace => {
@@ -1522,14 +1561,14 @@ impl App {
                 let Some(target) = self.pending_service_control.as_ref() else {
                     self.mode = Mode::Normal;
                     self.input.clear();
-                    self.status = "service control cancelled — target unavailable".into();
+                    self.status = t!("service control cancelled — target unavailable").into();
                     return None;
                 };
                 if self.input != target.name {
-                    self.status = format!(
-                        "service {} not submitted — confirmation must exactly match {}",
-                        target.kind.label(),
-                        target.name
+                    self.status = t!(
+                        "service {action} not submitted — confirmation must exactly match {name}",
+                        action = target.kind.label(),
+                        name = target.name
                     );
                     return None;
                 }
@@ -1539,7 +1578,7 @@ impl App {
                     .expect("validated pending service target");
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = format!("service {} submitted", target.kind.label());
+                self.status = t!("service {action} submitted", action = target.kind.label());
                 Some(match target.kind {
                     ServiceControlKind::Stop => UiAction::StopService { name: target.name },
                     ServiceControlKind::Restart => UiAction::RestartService { name: target.name },
@@ -1561,7 +1600,7 @@ impl App {
 
     fn begin_tunable_control(&mut self, mode: Mode) {
         let Some(tunable) = self.selected_tunable().cloned() else {
-            self.status = "no operator tunable selected".into();
+            self.status = t!("no operator tunable selected").into();
             return;
         };
         self.pending_tunable_control = Some(PendingTunableControl {
@@ -1574,17 +1613,19 @@ impl App {
         self.mode = mode;
         self.input.clear();
         self.status = match mode {
-            Mode::SetTunable => format!(
-                "set tunable — {}={}@r{} · allowed {}..={} · type a value, Enter to submit, Esc to cancel",
-                tunable.name,
-                tunable.value,
-                tunable.revision,
-                tunable.minimum,
-                tunable.maximum
+            Mode::SetTunable => t!(
+                "set tunable — {name}={value}@r{revision} · allowed {minimum}..={maximum} · type a value, Enter to submit, Esc to cancel",
+                name = tunable.name,
+                value = tunable.value,
+                revision = tunable.revision,
+                minimum = tunable.minimum,
+                maximum = tunable.maximum
             ),
-            Mode::ConfirmTunableRollback => format!(
-                "rollback tunable — {}={}@r{} · type target-revision|{} exactly, Enter to submit, Esc to cancel",
-                tunable.name, tunable.value, tunable.revision, tunable.name
+            Mode::ConfirmTunableRollback => t!(
+                "rollback tunable — {name}={value}@r{revision} · type target-revision|{name} exactly, Enter to submit, Esc to cancel",
+                name = tunable.name,
+                value = tunable.value,
+                revision = tunable.revision
             ),
             _ => unreachable!("tunable control uses a tunable input mode"),
         };
@@ -1593,7 +1634,7 @@ impl App {
     fn on_key_set_tunable(&mut self, key: Key) -> Option<UiAction> {
         match key {
             Key::Esc => {
-                self.cancel_tunable_control("tunable update cancelled");
+                self.cancel_tunable_control(t!("tunable update cancelled"));
                 None
             }
             Key::Backspace => {
@@ -1606,17 +1647,20 @@ impl App {
             }
             Key::Enter => {
                 let Some(target) = self.pending_tunable_control.as_ref() else {
-                    self.cancel_tunable_control("tunable update cancelled — target unavailable");
+                    self.cancel_tunable_control(t!(
+                        "tunable update cancelled — target unavailable"
+                    ));
                     return None;
                 };
                 let Ok(value) = self.input.parse::<u64>() else {
-                    self.status = "tunable update not submitted — enter a whole number".into();
+                    self.status = t!("tunable update not submitted — enter a whole number").into();
                     return None;
                 };
                 if !(target.minimum..=target.maximum).contains(&value) {
-                    self.status = format!(
-                        "tunable update not submitted — value must be within {}..={}",
-                        target.minimum, target.maximum
+                    self.status = t!(
+                        "tunable update not submitted — value must be within {minimum}..={maximum}",
+                        minimum = target.minimum,
+                        maximum = target.maximum
                     );
                     return None;
                 }
@@ -1626,9 +1670,12 @@ impl App {
                     .expect("validated pending tunable target");
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = format!(
-                    "tunable update submitted — {} from {}@r{} to {}",
-                    target.name, target.value, target.revision, value
+                self.status = t!(
+                    "tunable update submitted — {name} from {old}@r{revision} to {new}",
+                    name = target.name,
+                    old = target.value,
+                    revision = target.revision,
+                    new = value
                 );
                 Some(UiAction::SetOperatorTunable {
                     name: target.name,
@@ -1638,7 +1685,7 @@ impl App {
             }
             _ => {
                 self.status =
-                    "tunable update not submitted — value must contain digits only".into();
+                    t!("tunable update not submitted — value must contain digits only").into();
                 None
             }
         }
@@ -1647,7 +1694,7 @@ impl App {
     fn on_key_confirm_tunable_rollback(&mut self, key: Key) -> Option<UiAction> {
         match key {
             Key::Esc => {
-                self.cancel_tunable_control("tunable rollback cancelled");
+                self.cancel_tunable_control(t!("tunable rollback cancelled"));
                 None
             }
             Key::Backspace => {
@@ -1660,33 +1707,36 @@ impl App {
             }
             Key::Enter => {
                 let Some(target) = self.pending_tunable_control.as_ref() else {
-                    self.cancel_tunable_control("tunable rollback cancelled — target unavailable");
+                    self.cancel_tunable_control(t!(
+                        "tunable rollback cancelled — target unavailable"
+                    ));
                     return None;
                 };
                 let Some((revision, confirmed_name)) = self.input.split_once('|') else {
-                    self.status = format!(
-                        "tunable rollback not submitted — type target-revision|{} exactly",
-                        target.name
+                    self.status = t!(
+                        "tunable rollback not submitted — type target-revision|{name} exactly",
+                        name = target.name
                     );
                     return None;
                 };
                 let Ok(target_revision) = revision.parse::<u64>() else {
-                    self.status =
+                    self.status = t!(
                         "tunable rollback not submitted — target revision must be a whole number"
-                            .into();
+                    )
+                    .into();
                     return None;
                 };
                 if confirmed_name != target.name {
-                    self.status = format!(
-                        "tunable rollback not submitted — confirmation must exactly match {}",
-                        target.name
+                    self.status = t!(
+                        "tunable rollback not submitted — confirmation must exactly match {name}",
+                        name = target.name
                     );
                     return None;
                 }
                 if target_revision == 0 || target_revision >= target.revision {
-                    self.status = format!(
-                        "tunable rollback not submitted — target revision must be within 1..{}",
-                        target.revision
+                    self.status = t!(
+                        "tunable rollback not submitted — target revision must be within 1..{revision}",
+                        revision = target.revision
                     );
                     return None;
                 }
@@ -1696,9 +1746,11 @@ impl App {
                     .expect("validated pending tunable rollback target");
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = format!(
-                    "tunable rollback submitted — {} from r{} to r{}",
-                    target.name, target.revision, target_revision
+                self.status = t!(
+                    "tunable rollback submitted — {name} from r{old} to r{new}",
+                    name = target.name,
+                    old = target.revision,
+                    new = target_revision
                 );
                 Some(UiAction::RollbackOperatorTunable {
                     name: target.name,
@@ -1731,7 +1783,7 @@ impl App {
 
     fn begin_package_mutation(&mut self, kind: PackageMutationKind) {
         let Some(package) = self.selected_package().cloned() else {
-            self.status = "no installed package selected".into();
+            self.status = t!("no installed package selected").into();
             return;
         };
         let version = package.version.to_string();
@@ -1745,21 +1797,19 @@ impl App {
         self.input.clear();
         let impact = match kind {
             PackageMutationKind::Rollback => {
-                "replaces the current package and lock state with its previous committed version"
+                t!("replaces the current package and lock state with its previous committed version")
             }
             PackageMutationKind::Remove => {
-                "removes the installed package and prevents new package runs"
+                t!("removes the installed package and prevents new package runs")
             }
         };
-        self.status = format!(
-            "confirm package {} — {}@{} ({}) · {}; type {}|{} exactly, Enter to submit, Esc to cancel",
-            kind.label(),
-            package.name,
-            version,
-            short_digest(&package.digest),
-            impact,
-            version,
-            package.name
+        self.status = t!(
+            "confirm package {action} — {name}@{version} ({digest}) · {impact}; type {version}|{name} exactly, Enter to submit, Esc to cancel",
+            action = kind.label(),
+            name = package.name,
+            version = version,
+            digest = short_digest(&package.digest),
+            impact = impact
         );
     }
 
@@ -1769,7 +1819,7 @@ impl App {
                 self.pending_package_mutation = None;
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = "package mutation cancelled".into();
+                self.status = t!("package mutation cancelled").into();
                 None
             }
             Key::Backspace => {
@@ -1784,14 +1834,15 @@ impl App {
                 let Some(target) = self.pending_package_mutation.as_ref() else {
                     self.mode = Mode::Normal;
                     self.input.clear();
-                    self.status = "package mutation cancelled — target unavailable".into();
+                    self.status = t!("package mutation cancelled — target unavailable").into();
                     return None;
                 };
                 let expected = format!("{}|{}", target.version, target.name);
                 if self.input != expected {
-                    self.status = format!(
-                        "package {} not submitted — confirmation must exactly match {expected}",
-                        target.kind.label()
+                    self.status = t!(
+                        "package {action} not submitted — confirmation must exactly match {expected}",
+                        action = target.kind.label(),
+                        expected = expected
                     );
                     return None;
                 }
@@ -1801,12 +1852,12 @@ impl App {
                     .expect("validated pending package mutation");
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = format!(
-                    "package {} submitted — {}@{} ({})",
-                    target.kind.label(),
-                    target.name,
-                    target.version,
-                    short_digest(&target.digest)
+                self.status = t!(
+                    "package {action} submitted — {name}@{version} ({digest})",
+                    action = target.kind.label(),
+                    name = target.name,
+                    version = target.version,
+                    digest = short_digest(&target.digest)
                 );
                 Some(match target.kind {
                     PackageMutationKind::Rollback => UiAction::RollbackInstalledPackage {
@@ -1839,7 +1890,8 @@ impl App {
     fn begin_checkpoint_delete(&mut self) {
         let Some(checkpoint) = self.selected_checkpoint().cloned() else {
             self.status =
-                "no checkpoint selected; press g to load the selected agent's checkpoints".into();
+                t!("no checkpoint selected; press g to load the selected agent's checkpoints")
+                    .into();
             return;
         };
         self.pending_checkpoint_delete = Some(PendingCheckpointDelete {
@@ -1848,9 +1900,10 @@ impl App {
         });
         self.mode = Mode::ConfirmCheckpointDelete;
         self.input.clear();
-        self.status = format!(
-            "confirm permanent checkpoint deletion — agent {} checkpoint {}; type the full checkpoint ID exactly, Enter to submit, Esc to cancel",
-            checkpoint.agent_id, checkpoint.id
+        self.status = t!(
+            "confirm permanent checkpoint deletion — agent {agent} checkpoint {checkpoint}; type the full checkpoint ID exactly, Enter to submit, Esc to cancel",
+            agent = checkpoint.agent_id,
+            checkpoint = checkpoint.id
         );
     }
 
@@ -1860,7 +1913,7 @@ impl App {
                 self.pending_checkpoint_delete = None;
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = "checkpoint deletion cancelled".into();
+                self.status = t!("checkpoint deletion cancelled").into();
                 None
             }
             Key::Backspace => {
@@ -1875,13 +1928,13 @@ impl App {
                 let Some(target) = self.pending_checkpoint_delete.as_ref() else {
                     self.mode = Mode::Normal;
                     self.input.clear();
-                    self.status = "checkpoint deletion cancelled — target unavailable".into();
+                    self.status = t!("checkpoint deletion cancelled — target unavailable").into();
                     return None;
                 };
                 if self.input != target.checkpoint_id {
-                    self.status = format!(
-                        "checkpoint deletion not submitted — confirmation must exactly match {}",
-                        target.checkpoint_id
+                    self.status = t!(
+                        "checkpoint deletion not submitted — confirmation must exactly match {checkpoint}",
+                        checkpoint = target.checkpoint_id
                     );
                     return None;
                 }
@@ -1891,9 +1944,10 @@ impl App {
                     .expect("validated pending checkpoint deletion");
                 self.mode = Mode::Normal;
                 self.input.clear();
-                self.status = format!(
-                    "checkpoint deletion submitted — agent {} checkpoint {}",
-                    target.agent_id, target.checkpoint_id
+                self.status = t!(
+                    "checkpoint deletion submitted — agent {agent} checkpoint {checkpoint}",
+                    agent = target.agent_id,
+                    checkpoint = target.checkpoint_id
                 );
                 Some(UiAction::DeleteGenerationCheckpoint {
                     agent_id: target.agent_id,
@@ -1918,7 +1972,7 @@ impl App {
                     None => (self.input.trim().to_string(), "interactive".to_string()),
                 };
                 if name.is_empty() {
-                    self.status = "name required (`name|task`)".into();
+                    self.status = t!("name required (`name|task`)").into();
                     return None;
                 }
                 UiAction::CreateAgent { name, task }
@@ -1928,13 +1982,13 @@ impl App {
                 let agent_id = match self.selected_agent() {
                     Some(a) => a.id.clone(),
                     None => {
-                        self.status = "no agent selected".into();
+                        self.status = t!("no agent selected").into();
                         self.mode = Mode::Normal;
                         return None;
                     }
                 };
                 if message.is_empty() {
-                    self.status = "message empty".into();
+                    self.status = t!("message empty").into();
                     return None;
                 }
                 UiAction::SendMessage { agent_id, message }
@@ -1942,14 +1996,14 @@ impl App {
             Mode::InstallPackage => {
                 let Some((name, requirement)) = self.input.split_once('|') else {
                     self.status =
-                        "package install requires `name|semver-requirement` (for example reviewer|^1)"
+                        t!("package install requires `name|semver-requirement` (for example reviewer|^1)")
                             .into();
                     return None;
                 };
                 let name = name.trim().to_string();
                 let requirement = requirement.trim().to_string();
                 if name.is_empty() || requirement.is_empty() {
-                    self.status = "package name and semver requirement are required".into();
+                    self.status = t!("package name and semver requirement are required").into();
                     return None;
                 }
                 UiAction::InstallPackage { name, requirement }
