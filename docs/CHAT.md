@@ -98,3 +98,5 @@ background job or a terminal.
 
 Everything the model, a tool or a shell command prints is shown with its
 control characters made inert.
+
+The agents overlay, the skills hub and plugin pickers, `/ps` and `/voice` were live-tested on 2026-12-09 with claude-haiku-5-5 (line REPL).
