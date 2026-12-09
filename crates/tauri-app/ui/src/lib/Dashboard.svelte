@@ -1,5 +1,6 @@
 <script>
   import { createEventDispatcher } from 'svelte';
+  import { t } from './i18n.js';
 
   export let agents = [];
   export let metrics = null;
@@ -10,27 +11,27 @@
 <div class="dashboard">
   <header>
     <h1>Starlings</h1>
-    <p class="subtitle">Your autonomous AI workforce</p>
+    <p class="subtitle">{$t('Your autonomous AI workforce')}</p>
   </header>
 
   <section aria-labelledby="summary-heading">
-    <h2 class="visually-hidden" id="summary-heading">Operator summary</h2>
+    <h2 class="visually-hidden" id="summary-heading">{$t('Operator summary')}</h2>
     <dl class="stats">
       <div class="stat-card">
         <dd class="stat-value">{agents.length}</dd>
-        <dt class="stat-label">Agents</dt>
+        <dt class="stat-label">{$t('Agents')}</dt>
       </div>
       <div class="stat-card">
         <dd class="stat-value">{agents.filter(a => a.state === 'Running').length}</dd>
-        <dt class="stat-label">Active</dt>
+        <dt class="stat-label">{$t('Active')}</dt>
       </div>
       <div class="stat-card">
-        <dd class="stat-value">{metrics ? metrics.tokens_consumed.toLocaleString() : 'Unavailable'}</dd>
-        <dt class="stat-label">Tokens used</dt>
+        <dd class="stat-value">{metrics ? metrics.tokens_consumed.toLocaleString() : $t('Unavailable')}</dd>
+        <dt class="stat-label">{$t('Tokens used')}</dt>
       </div>
       <div class="stat-card">
-        <dd class="stat-value">{metrics ? metrics.api_calls_made : 'Unavailable'}</dd>
-        <dt class="stat-label">API calls</dt>
+        <dd class="stat-value">{metrics ? metrics.api_calls_made : $t('Unavailable')}</dd>
+        <dt class="stat-label">{$t('API calls')}</dt>
       </div>
     </dl>
   </section>
@@ -38,22 +39,22 @@
   {#if agents.length === 0}
     <div class="empty-state">
       <div class="empty-icon" aria-hidden="true">🤖</div>
-      <h2>No agents yet</h2>
-      <p>Create your first agent using the sidebar to get started.</p>
+      <h2>{$t('No agents yet')}</h2>
+      <p>{$t('Create your first agent using the sidebar to get started.')}</p>
     </div>
   {:else}
-    <h2 class="section-title">Agents</h2>
+    <h2 class="section-title">{$t('Agents')}</h2>
     <div class="agent-grid">
       {#each agents as agent}
         <button class="agent-card" on:click={() => dispatch('select', agent.id)}>
-          <span class="visually-hidden">Open </span>
+          <span class="visually-hidden">{$t('Open')} </span>
           <div class="agent-header">
             <span class="agent-name">{agent.name}</span>
             <span class="agent-state" class:running={agent.state === 'Running'} class:paused={agent.state === 'Paused'} class:stopped={agent.state === 'Stopped'}>
               {agent.state}
             </span>
           </div>
-          <div class="agent-meta">Priority: {agent.priority}</div>
+          <div class="agent-meta">{$t('Priority: {priority}', { priority: agent.priority })}</div>
         </button>
       {/each}
     </div>

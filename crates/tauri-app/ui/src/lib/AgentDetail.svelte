@@ -1,6 +1,7 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
   import { createEventDispatcher } from 'svelte';
+  import { t } from './i18n.js';
 
   export let agentId = null;
   export let agents = [];
@@ -59,14 +60,14 @@
     const targetAgentId = agentId;
     checkpointsLoading = true;
     checkpointError = null;
-    checkpointStatus = `Resuming checkpoint ${checkpointId}…`;
+    checkpointStatus = $t('Resuming checkpoint {id}…', { id: checkpointId });
     dispatch('operation', { label: 'resuming checkpoint', active: true });
     try {
       const result = await invoke('resume_checkpoint', {
         agentId: targetAgentId,
         checkpointId,
       });
-      checkpointStatus = `Checkpoint resumed; agent state is ${result.state}.`;
+      checkpointStatus = $t('Checkpoint resumed; agent state is {state}.', { state: result.state });
       dispatch('refresh');
       checkpointsLoading = false;
       await loadCheckpoints(targetAgentId);
@@ -102,7 +103,7 @@
     const checkpointId = pendingCheckpointDelete.checkpointId;
     checkpointsLoading = true;
     checkpointError = null;
-    checkpointStatus = `Deleting checkpoint ${checkpointId}…`;
+    checkpointStatus = $t('Deleting checkpoint {id}…', { id: checkpointId });
     dispatch('operation', { label: 'deleting checkpoint', active: true });
     try {
       const existed = await invoke('delete_checkpoint', {
@@ -111,8 +112,8 @@
         confirmCheckpointId: checkpointDeleteConfirmation,
       });
       checkpointStatus = existed
-        ? `Checkpoint ${checkpointId} was deleted.`
-        : `Checkpoint ${checkpointId} no longer existed.`;
+        ? $t('Checkpoint {id} was deleted.', { id: checkpointId })
+        : $t('Checkpoint {id} no longer existed.', { id: checkpointId });
       cancelCheckpointDelete();
       dispatch('refresh');
       checkpointsLoading = false;
@@ -138,62 +139,62 @@
 
   <div class="actions">
     {#if agent.state === 'Running'}
-      <button class="btn-warn" on:click={() => runLifecycle('pause_agent', 'pausing agent')} disabled={busy}><span aria-hidden="true">⏸</span> Pause</button>
-      <button class="btn-danger" on:click={() => runLifecycle('stop_agent', 'stopping agent')} disabled={busy}><span aria-hidden="true">⏹</span> Stop</button>
+      <button class="btn-warn" on:click={() => runLifecycle('pause_agent', 'pausing agent')} disabled={busy}><span aria-hidden="true">⏸</span> {$t('Pause')}</button>
+      <button class="btn-danger" on:click={() => runLifecycle('stop_agent', 'stopping agent')} disabled={busy}><span aria-hidden="true">⏹</span> {$t('Stop')}</button>
     {:else if agent.state === 'Paused'}
-      <button class="btn-primary" on:click={() => runLifecycle('resume_agent', 'resuming agent')} disabled={busy}><span aria-hidden="true">▶</span> Resume</button>
-      <button class="btn-danger" on:click={() => runLifecycle('stop_agent', 'stopping agent')} disabled={busy}><span aria-hidden="true">⏹</span> Stop</button>
+      <button class="btn-primary" on:click={() => runLifecycle('resume_agent', 'resuming agent')} disabled={busy}><span aria-hidden="true">▶</span> {$t('Resume')}</button>
+      <button class="btn-danger" on:click={() => runLifecycle('stop_agent', 'stopping agent')} disabled={busy}><span aria-hidden="true">⏹</span> {$t('Stop')}</button>
     {/if}
   </div>
-  {#if busy}<p class="operation-status" role="status">Operation in progress…</p>{/if}
+  {#if busy}<p class="operation-status" role="status">{$t('Operation in progress…')}</p>{/if}
   {#if actionError}<p class="action-error" role="alert">{actionError}</p>{/if}
 
   <dl class="info-grid">
     <div class="info-card">
-      <dt class="label">Priority</dt>
+      <dt class="label">{$t('Priority')}</dt>
       <dd class="value">{agent.priority}</dd>
     </div>
     <div class="info-card">
-      <dt class="label">Tokens used</dt>
-      <dd class="value">{metrics ? metrics.tokens_consumed.toLocaleString() : 'Unavailable'}</dd>
+      <dt class="label">{$t('Tokens used')}</dt>
+      <dd class="value">{metrics ? metrics.tokens_consumed.toLocaleString() : $t('Unavailable')}</dd>
     </div>
     <div class="info-card">
-      <dt class="label">API calls</dt>
-      <dd class="value">{metrics ? metrics.api_calls_made : 'Unavailable'}</dd>
+      <dt class="label">{$t('API calls')}</dt>
+      <dd class="value">{metrics ? metrics.api_calls_made : $t('Unavailable')}</dd>
     </div>
   </dl>
 
   <section class="checkpoint-section" aria-labelledby="checkpoint-heading">
     <div class="section-heading">
-      <h3 id="checkpoint-heading">Generation checkpoints</h3>
+      <h3 id="checkpoint-heading">{$t('Generation checkpoints')}</h3>
       <button
         class="btn-secondary"
         on:click={() => loadCheckpoints()}
         disabled={checkpointsLoading}
-      >Refresh</button>
+      >{$t('Refresh')}</button>
     </div>
     {#if checkpointsLoading}
-      <p class="operation-status" role="status">Loading checkpoint state…</p>
+      <p class="operation-status" role="status">{$t('Loading checkpoint state…')}</p>
     {:else if checkpoints.length === 0}
-      <p class="empty-state">No retained checkpoints for this agent.</p>
+      <p class="empty-state">{$t('No retained checkpoints for this agent.')}</p>
     {:else}
       <ul class="checkpoint-list">
         {#each checkpoints as checkpoint}
           <li>
             <code>{checkpoint.id}</code>
             <span>v{checkpoint.version} · {checkpoint.provider_id}/{checkpoint.model_id}</span>
-            <span>Expires {checkpoint.expires_at}</span>
+            <span>{$t('Expires {date}', { date: checkpoint.expires_at })}</span>
             <div class="checkpoint-actions">
               <button
                 class="btn-primary"
                 on:click={() => resumeCheckpoint(checkpoint.id)}
                 disabled={checkpointsLoading}
-              >Resume</button>
+              >{$t('Resume')}</button>
               <button
                 class="btn-danger"
                 on:click={() => requestCheckpointDelete(checkpoint.id)}
                 disabled={checkpointsLoading}
-              >Delete</button>
+              >{$t('Delete')}</button>
             </div>
           </li>
         {/each}
@@ -202,13 +203,12 @@
 
     {#if pendingCheckpointDelete}
       <div class="delete-confirmation" role="group" aria-labelledby="delete-checkpoint-heading">
-        <h4 id="delete-checkpoint-heading">Confirm permanent checkpoint deletion</h4>
+        <h4 id="delete-checkpoint-heading">{$t('Confirm permanent checkpoint deletion')}</h4>
         <p>
-          This removes checkpoint <code>{pendingCheckpointDelete.checkpointId}</code> from
-          agent <code>{pendingCheckpointDelete.agentId}</code>. Type the exact checkpoint
-          ID to continue.
+          {$t('This removes checkpoint')} <code>{pendingCheckpointDelete.checkpointId}</code> {$t('from agent')}
+          <code>{pendingCheckpointDelete.agentId}</code>. {$t('Type the exact checkpoint ID to continue.')}
         </p>
-        <label for="checkpoint-delete-confirmation">Exact checkpoint ID</label>
+        <label for="checkpoint-delete-confirmation">{$t('Exact checkpoint ID')}</label>
         <input
           id="checkpoint-delete-confirmation"
           bind:value={checkpointDeleteConfirmation}
@@ -220,8 +220,8 @@
             class="btn-danger"
             on:click={deleteCheckpoint}
             disabled={checkpointDeleteConfirmation !== pendingCheckpointDelete.checkpointId || checkpointsLoading}
-          >Permanently delete</button>
-          <button class="btn-secondary" on:click={cancelCheckpointDelete}>Cancel</button>
+          >{$t('Permanently delete')}</button>
+          <button class="btn-secondary" on:click={cancelCheckpointDelete}>{$t('Cancel')}</button>
         </div>
       </div>
     {/if}

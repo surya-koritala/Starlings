@@ -1,6 +1,7 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
   import { createEventDispatcher } from 'svelte';
+  import { t } from './i18n.js';
 
   export let state;
 
@@ -33,10 +34,10 @@
   let systemAuditError = '';
   let systemAuditStatus = '';
 
-  const availability = provider => {
-    if (provider.probe_timed_out) return 'Probe timed out';
-    if (provider.circuit_open) return 'Circuit open';
-    return provider.available ? 'Available' : 'Unavailable';
+  $: availability = provider => {
+    if (provider.probe_timed_out) return $t('Probe timed out');
+    if (provider.circuit_open) return $t('Circuit open');
+    return provider.available ? $t('Available') : $t('Unavailable');
   };
 
   const shortFingerprint = fingerprint =>
@@ -47,26 +48,27 @@
     systemAuditLoading = true;
     systemAuditError = '';
     systemAuditStatus = systemAudit === null
-      ? 'Loading bounded system audit…'
-      : 'Refreshing bounded system audit…';
+      ? $t('Loading bounded system audit…')
+      : $t('Refreshing bounded system audit…');
     try {
       const response = await invoke('get_system_audit', { limit: 50 });
       systemAudit = response;
       const membershipCount = response.cluster_membership === null
-        ? 'unavailable'
+        ? $t('unavailable')
         : response.cluster_membership.length;
       const certificateCount = response.cluster_certificate_rollout === null
-        ? 'unavailable'
+        ? $t('unavailable')
         : response.cluster_certificate_rollout.length;
-      systemAuditStatus =
-        `Node-control entries: ${response.node_control.length}; ` +
-        `membership entries: ${membershipCount}; ` +
-        `certificate-rollout entries: ${certificateCount}.`;
+      systemAuditStatus = $t('Node-control entries: {nodes}; membership entries: {membership}; certificate-rollout entries: {certificates}.', {
+        nodes: response.node_control.length,
+        membership: membershipCount,
+        certificates: certificateCount,
+      });
     } catch (error) {
       systemAuditError = String(error);
       systemAuditStatus = systemAudit === null
         ? ''
-        : 'Refresh failed; showing the last successfully loaded audit.';
+        : $t('Refresh failed; showing the last successfully loaded audit.');
     } finally {
       systemAuditLoading = false;
     }
@@ -112,7 +114,11 @@
     const frozenTarget = { ...target };
     serviceBusy = frozenTarget.name;
     serviceError = '';
-    serviceStatus = `${frozenTarget.action === 'start' ? 'Starting' : frozenTarget.action === 'stop' ? 'Stopping' : 'Restarting'} service ${frozenTarget.name}…`;
+    serviceStatus = frozenTarget.action === 'start'
+      ? $t('Starting service {name}…', { name: frozenTarget.name })
+      : frozenTarget.action === 'stop'
+        ? $t('Stopping service {name}…', { name: frozenTarget.name })
+        : $t('Restarting service {name}…', { name: frozenTarget.name });
     dispatch('operation', {
       label: serviceOperationLabel(frozenTarget),
       active: true,
@@ -123,7 +129,7 @@
         args.confirmServiceName = serviceConfirmation;
       }
       const updated = await invoke(`${frozenTarget.action}_service`, args);
-      serviceStatus = `Service ${updated.name} is ${updated.state}.`;
+      serviceStatus = $t('Service {name} is {state}.', { name: updated.name, state: updated.state });
       cancelServiceControl();
       dispatch('refresh');
       if (historyTarget === frozenTarget.name) {
@@ -226,7 +232,9 @@
       : null;
     tunableBusy = frozenTarget.name;
     tunableError = '';
-    tunableStatus = `${frozenTarget.action === 'set' ? 'Updating' : 'Rolling back'} ${frozenTarget.name}…`;
+    tunableStatus = frozenTarget.action === 'set'
+      ? $t('Updating {name}…', { name: frozenTarget.name })
+      : $t('Rolling back {name}…', { name: frozenTarget.name });
     dispatch('operation', {
       label: `${frozenTarget.action === 'set' ? 'updating' : 'rolling back'} tunable ${frozenTarget.name}`,
       active: true,
@@ -244,7 +252,7 @@
             expectedRevision: frozenTarget.revision,
             confirmTunableName: frozenTarget.name,
           });
-      tunableStatus = `${updated.name} is ${updated.value} at revision ${updated.revision}.`;
+      tunableStatus = $t('{name} is {value} at revision {revision}.', { name: updated.name, value: updated.value, revision: updated.revision });
       cancelTunableControl();
       dispatch('refresh');
       if (tunableAuditTarget === frozenTarget.name) {
@@ -310,7 +318,7 @@
     };
     packageBusy = frozenTarget.name;
     packageError = '';
-    packageStatus = `Installing ${frozenTarget.name} ${frozenTarget.requirement}…`;
+    packageStatus = $t('Installing {name} {requirement}…', { name: frozenTarget.name, requirement: frozenTarget.requirement });
     dispatch('operation', {
       label: packageOperationLabel(frozenTarget),
       active: true,
@@ -320,7 +328,7 @@
         packageName: frozenTarget.name,
         requirement: frozenTarget.requirement,
       });
-      packageStatus = `Installed ${installed.name} ${installed.version}.`;
+      packageStatus = $t('Installed {name} {version}.', { name: installed.name, version: installed.version });
       installPackageName = '';
       installRequirement = '';
       dispatch('refresh');
@@ -346,7 +354,7 @@
     };
     packageBusy = frozenTarget.name;
     packageError = '';
-    packageStatus = `Running ${frozenTarget.name} ${frozenTarget.version}…`;
+    packageStatus = $t('Running {name} {version}…', { name: frozenTarget.name, version: frozenTarget.version });
     dispatch('operation', {
       label: packageOperationLabel(frozenTarget),
       active: true,
@@ -355,7 +363,7 @@
       const agentId = await invoke('run_installed_package', {
         packageName: frozenTarget.name,
       });
-      packageStatus = `Started ${frozenTarget.name} as agent ${agentId}.`;
+      packageStatus = $t('Started {name} as agent {agent}.', { name: frozenTarget.name, agent: agentId });
       dispatch('refresh');
     } catch (error) {
       packageError = String(error);
@@ -396,7 +404,9 @@
     const frozenTarget = { ...pendingPackageControl };
     packageBusy = frozenTarget.name;
     packageError = '';
-    packageStatus = `${frozenTarget.action === 'remove' ? 'Removing' : 'Rolling back'} ${frozenTarget.name} ${frozenTarget.version}…`;
+    packageStatus = frozenTarget.action === 'remove'
+      ? $t('Removing {name} {version}…', { name: frozenTarget.name, version: frozenTarget.version })
+      : $t('Rolling back {name} {version}…', { name: frozenTarget.name, version: frozenTarget.version });
     dispatch('operation', {
       label: packageOperationLabel(frozenTarget),
       active: true,
@@ -410,10 +420,10 @@
       };
       if (frozenTarget.action === 'remove') {
         await invoke('remove_installed_package', args);
-        packageStatus = `Removed ${frozenTarget.name} ${frozenTarget.version}.`;
+        packageStatus = $t('Removed {name} {version}.', { name: frozenTarget.name, version: frozenTarget.version });
       } else {
         const restored = await invoke('rollback_installed_package', args);
-        packageStatus = `Rolled back ${restored.name} to ${restored.version}.`;
+        packageStatus = $t('Rolled back {name} to {version}.', { name: restored.name, version: restored.version });
       }
       cancelPackageControl();
       dispatch('refresh');
@@ -432,41 +442,40 @@
 
 <section class="operations" aria-labelledby="operations-heading">
   <header>
-    <h1 id="operations-heading">Operations</h1>
+    <h1 id="operations-heading">{$t('Operations')}</h1>
     <p>
-      Atomic {state.scope}-scope snapshot from {state.kernelVersion}
-      (protocol {state.protocolVersion}, {state.consistency} consistency).
-      This view is not an event history.
+      {$t('Atomic {scope}-scope snapshot from {kernel} (protocol {protocol}, {consistency} consistency).', { scope: state.scope, kernel: state.kernelVersion, protocol: state.protocolVersion, consistency: state.consistency })}
+      {$t('This view is not an event history.')}
     </p>
   </header>
 
   <dl class="summary">
     <div>
-      <dt>Agents</dt>
+      <dt>{$t('Agents')}</dt>
       <dd>{state.agents.length} / {state.totalVisibleAgents}</dd>
     </div>
     <div>
-      <dt>Providers available</dt>
+      <dt>{$t('Providers available')}</dt>
       <dd>{state.providers.filter(provider => provider.available && !provider.circuit_open).length} / {state.providers.length}</dd>
     </div>
     <div>
-      <dt>Gate decisions</dt>
-      <dd>{state.scopedGate.allowed} allowed · {state.scopedGate.denied} denied</dd>
+      <dt>{$t('Gate decisions')}</dt>
+      <dd>{$t('{allowed} allowed · {denied} denied', { allowed: state.scopedGate.allowed, denied: state.scopedGate.denied })}</dd>
     </div>
     <div>
-      <dt>Loaded packages</dt>
+      <dt>{$t('Loaded packages')}</dt>
       <dd>{state.packages.length}</dd>
     </div>
     <div>
-      <dt>Installed signed packages</dt>
-      <dd>{state.installedPackages === null ? 'Unavailable' : state.installedPackages.length}</dd>
+      <dt>{$t('Installed signed packages')}</dt>
+      <dd>{state.installedPackages === null ? $t('Unavailable') : state.installedPackages.length}</dd>
     </div>
   </dl>
 
   <section aria-labelledby="agent-enforcement-heading">
-    <h2 id="agent-enforcement-heading">Agent enforcement</h2>
+    <h2 id="agent-enforcement-heading">{$t('Agent enforcement')}</h2>
     {#if state.agents.length === 0}
-      <p class="empty">No agents are present in this caller scope.</p>
+      <p class="empty">{$t('No agents are present in this caller scope.')}</p>
     {:else}
       <ul class="agent-grid">
         {#each state.agents as agent}
@@ -477,25 +486,31 @@
               <span class="pill">{agent.state}</span>
             </div>
             <dl class="details">
-              <div><dt>Scheduler</dt><dd>{agent.scheduler_state}</dd></div>
-              <div><dt>Sandbox</dt><dd>{agent.sandbox_active ? 'Active' : 'Inactive'}</dd></div>
-              <div><dt>Priority</dt><dd>{agent.priority}</dd></div>
-              <div><dt>Checkpoints</dt><dd>{agent.checkpoint_count}</dd></div>
-              <div><dt>Context</dt><dd>{agent.context_active_tokens} / {agent.context_budget_tokens} tokens</dd></div>
-              <div><dt>Spill storage</dt><dd>{agent.stored_spill_bytes.toLocaleString()} bytes</dd></div>
-              <div><dt>Namespaces</dt><dd>{agent.namespace_count}</dd></div>
-              <div><dt>Gate</dt><dd>{agent.gate.allowed} allowed · {agent.gate.denied} denied · {agent.gate.audited} audited</dd></div>
+              <div><dt>{$t('Scheduler')}</dt><dd>{agent.scheduler_state}</dd></div>
+              <div><dt>{$t('Sandbox')}</dt><dd>{agent.sandbox_active ? $t('Active') : $t('Inactive')}</dd></div>
+              <div><dt>{$t('Priority')}</dt><dd>{agent.priority}</dd></div>
+              <div><dt>{$t('Checkpoints')}</dt><dd>{agent.checkpoint_count}</dd></div>
+              <div><dt>{$t('Context')}</dt><dd>{$t('{active} / {budget} tokens', { active: agent.context_active_tokens, budget: agent.context_budget_tokens })}</dd></div>
+              <div><dt>{$t('Spill storage')}</dt><dd>{$t('{count} bytes', { count: agent.stored_spill_bytes.toLocaleString() })}</dd></div>
+              <div><dt>{$t('Namespaces')}</dt><dd>{agent.namespace_count}</dd></div>
+              <div><dt>{$t('Gate')}</dt><dd>{$t('{allowed} allowed · {denied} denied · {audited} audited', { allowed: agent.gate.allowed, denied: agent.gate.denied, audited: agent.gate.audited })}</dd></div>
             </dl>
             <p class="capabilities">
-              <span>Capabilities:</span>
-              {agent.capabilities.length ? agent.capabilities.join(', ') : 'none'}
+              <span>{$t('Capabilities:')}</span>
+              {agent.capabilities.length ? agent.capabilities.join(', ') : $t('none')}
             </p>
             {#if agent.cgroup}
               <p class="cgroup">
-                Cgroup {agent.cgroup.id} ({agent.cgroup.scope}):
-                {agent.cgroup.active_tool_calls}/{agent.cgroup.concurrent_tool_limit} tools,
-                {agent.cgroup.context_tokens}/{agent.cgroup.context_token_limit} context tokens,
-                {agent.cgroup.agent_count}/{agent.cgroup.agent_limit} agents.
+                {$t('Cgroup {id} ({scope}): {tools}/{toolLimit} tools, {tokens}/{tokenLimit} context tokens, {agents}/{agentLimit} agents.', {
+                  id: agent.cgroup.id,
+                  scope: agent.cgroup.scope,
+                  tools: agent.cgroup.active_tool_calls,
+                  toolLimit: agent.cgroup.concurrent_tool_limit,
+                  tokens: agent.cgroup.context_tokens,
+                  tokenLimit: agent.cgroup.context_token_limit,
+                  agents: agent.cgroup.agent_count,
+                  agentLimit: agent.cgroup.agent_limit,
+                })}
               </p>
             {/if}
           </li>
@@ -505,13 +520,13 @@
   </section>
 
   <section aria-labelledby="providers-heading">
-    <h2 id="providers-heading">Provider health</h2>
+    <h2 id="providers-heading">{$t('Provider health')}</h2>
     {#if state.providers.length === 0}
-      <p class="empty">No providers are registered in this caller scope.</p>
+      <p class="empty">{$t('No providers are registered in this caller scope.')}</p>
     {:else}
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Provider</th><th>Status</th><th>API family</th><th>Failures</th><th>Probe</th></tr></thead>
+          <thead><tr><th>{$t('Provider')}</th><th>{$t('Status')}</th><th>{$t('API family')}</th><th>{$t('Failures')}</th><th>{$t('Probe')}</th></tr></thead>
           <tbody>
             {#each state.providers as provider}
               <tr>
@@ -519,7 +534,7 @@
                 <td>{availability(provider)}</td>
                 <td>{provider.api_family}</td>
                 <td>{provider.consecutive_failures}</td>
-                <td>{provider.probe_duration_ms == null ? 'Not sampled' : `${provider.probe_duration_ms} ms`}</td>
+                <td>{provider.probe_duration_ms == null ? $t('Not sampled') : $t('{count} ms', { count: provider.probe_duration_ms })}</td>
               </tr>
             {/each}
           </tbody>
@@ -530,17 +545,16 @@
 
   <section aria-labelledby="system-audit-heading">
     <div class="history-heading">
-      <h2 id="system-audit-heading">System audit</h2>
+      <h2 id="system-audit-heading">{$t('System audit')}</h2>
       <button
         class="audit-load"
         on:click={loadSystemAudit}
         disabled={systemAuditLoading}
-      >{systemAudit === null ? 'Load system audit' : 'Refresh system audit'}</button>
+      >{systemAudit === null ? $t('Load system audit') : $t('Refresh system audit')}</button>
     </div>
     <p class="audit-scope">
-      Global node-control, cluster-membership, and certificate-rollout history.
-      These are bounded sequential public-API reads, not an atomic cross-ledger
-      snapshot.
+      {$t('Global node-control, cluster-membership, and certificate-rollout history.')}
+      {$t('These are bounded sequential public-API reads, not an atomic cross-ledger snapshot.')}
     </p>
     {#if systemAuditStatus}
       <p class="operation-status" role="status">{systemAuditStatus}</p>
@@ -553,13 +567,13 @@
         <p class="unavailable" role="status">{warning}</p>
       {/each}
       <section class="system-audit-ledger" aria-labelledby="node-control-audit-heading">
-        <h3 id="node-control-audit-heading">Node-control history</h3>
+        <h3 id="node-control-audit-heading">{$t('Node-control history')}</h3>
         {#if systemAudit.node_control.length === 0}
-          <p class="empty">No retained node-control changes.</p>
+          <p class="empty">{$t('No retained node-control changes.')}</p>
         {:else}
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Time</th><th>Generation</th><th>Transition</th><th>Actor</th><th>Reason</th></tr></thead>
+              <thead><tr><th>{$t('Time')}</th><th>{$t('Generation')}</th><th>{$t('Transition')}</th><th>{$t('Actor')}</th><th>{$t('Reason')}</th></tr></thead>
               <tbody>
                 {#each systemAudit.node_control as entry}
                   <tr>
@@ -577,25 +591,25 @@
       </section>
 
       <section class="system-audit-ledger" aria-labelledby="cluster-membership-audit-heading">
-        <h3 id="cluster-membership-audit-heading">Cluster-membership history</h3>
+        <h3 id="cluster-membership-audit-heading">{$t('Cluster-membership history')}</h3>
         {#if systemAudit.cluster_membership === null}
           <p class="unavailable">
-            Cluster-membership history is unavailable for this runtime. No
-            empty history has been assumed.
+            {$t('Cluster-membership history is unavailable for this runtime.')}
+            {$t('No empty history has been assumed.')}
           </p>
         {:else if systemAudit.cluster_membership.length === 0}
-          <p class="empty">No retained cluster-membership changes.</p>
+          <p class="empty">{$t('No retained cluster-membership changes.')}</p>
         {:else}
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Time</th><th>Generation</th><th>Node</th><th>Transition</th><th>Actor</th><th>Reason</th></tr></thead>
+              <thead><tr><th>{$t('Time')}</th><th>{$t('Generation')}</th><th>{$t('Node')}</th><th>{$t('Transition')}</th><th>{$t('Actor')}</th><th>{$t('Reason')}</th></tr></thead>
               <tbody>
                 {#each systemAudit.cluster_membership as entry}
                   <tr>
                     <th scope="row">{entry.changed_at}</th>
-                    <td>{entry.membership_generation} / member {entry.member_generation}</td>
+                    <td>{$t('{generation} / member {member}', { generation: entry.membership_generation, member: entry.member_generation })}</td>
                     <td><code>{entry.node_id}</code></td>
-                    <td>{entry.previous ?? 'none'} → {entry.current}</td>
+                    <td>{entry.previous ?? $t('none')} → {entry.current}</td>
                     <td>{entry.actor}</td>
                     <td>{entry.reason}</td>
                   </tr>
@@ -607,25 +621,25 @@
       </section>
 
       <section class="system-audit-ledger" aria-labelledby="certificate-rollout-audit-heading">
-        <h3 id="certificate-rollout-audit-heading">Certificate-rollout history</h3>
+        <h3 id="certificate-rollout-audit-heading">{$t('Certificate-rollout history')}</h3>
         {#if systemAudit.cluster_certificate_rollout === null}
           <p class="unavailable">
-            Certificate-rollout history requires replicated cluster authority.
-            No empty history has been assumed.
+            {$t('Certificate-rollout history requires replicated cluster authority.')}
+            {$t('No empty history has been assumed.')}
           </p>
         {:else if systemAudit.cluster_certificate_rollout.length === 0}
-          <p class="empty">No retained certificate-rollout changes.</p>
+          <p class="empty">{$t('No retained certificate-rollout changes.')}</p>
         {:else}
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Time</th><th>Generation</th><th>Node</th><th>Transition</th><th>Fingerprints</th><th>Actor</th><th>Reason</th></tr></thead>
+              <thead><tr><th>{$t('Time')}</th><th>{$t('Generation')}</th><th>{$t('Node')}</th><th>{$t('Transition')}</th><th>{$t('Fingerprints')}</th><th>{$t('Actor')}</th><th>{$t('Reason')}</th></tr></thead>
               <tbody>
                 {#each systemAudit.cluster_certificate_rollout as entry}
                   <tr>
                     <th scope="row">{entry.changed_at}</th>
-                    <td>{entry.trust_generation} / member {entry.member_generation}</td>
+                    <td>{$t('{generation} / member {member}', { generation: entry.trust_generation, member: entry.member_generation })}</td>
                     <td><code>{entry.node_id}</code></td>
-                    <td>{entry.previous_phase ?? 'none'} → {entry.current_phase ?? 'complete'}</td>
+                    <td>{entry.previous_phase ?? $t('none')} → {entry.current_phase ?? $t('complete')}</td>
                     <td>
                       <code title={entry.previous_tls_server_certificate_fingerprint}>
                         {shortFingerprint(entry.previous_tls_server_certificate_fingerprint)}
@@ -648,49 +662,49 @@
   </section>
 
   <section aria-labelledby="services-heading">
-    <h2 id="services-heading">Services</h2>
+    <h2 id="services-heading">{$t('Services')}</h2>
     {#if state.services === null}
-      <p class="unavailable">Service supervision is unavailable for this caller scope.</p>
+      <p class="unavailable">{$t('Service supervision is unavailable for this caller scope.')}</p>
     {:else if state.services.length === 0}
-      <p class="empty">No supervised services are configured.</p>
+      <p class="empty">{$t('No supervised services are configured.')}</p>
     {:else}
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Service</th><th>State</th><th>Ready</th><th>Healthy</th><th>Restarts</th><th>Last failure</th><th>Controls</th></tr></thead>
+          <thead><tr><th>{$t('Service')}</th><th>{$t('State')}</th><th>{$t('Ready')}</th><th>{$t('Healthy')}</th><th>{$t('Restarts')}</th><th>{$t('Last failure')}</th><th>{$t('Controls')}</th></tr></thead>
           <tbody>
             {#each state.services as service}
               <tr>
                 <th scope="row">{service.name}</th>
                 <td>{service.state}</td>
-                <td>{service.ready ? 'Yes' : 'No'}</td>
-                <td>{service.healthy ? 'Yes' : 'No'}</td>
+                <td>{service.ready ? $t('Yes') : $t('No')}</td>
+                <td>{service.healthy ? $t('Yes') : $t('No')}</td>
                 <td>{service.restart_count}</td>
-                <td>{service.last_failure || 'None'}</td>
+                <td>{service.last_failure || $t('None')}</td>
                 <td>
                   <div class="service-actions">
                     {#if service.state === 'Inactive' || service.state === 'Failed'}
                       <button
                         on:click={() => requestServiceControl('start', service)}
                         disabled={Boolean(serviceBusy)}
-                      >Start</button>
+                      >{$t('Start')}</button>
                     {:else if service.state === 'Running'}
                       <button
                         on:click={() => requestServiceControl('restart', service)}
                         disabled={Boolean(serviceBusy)}
-                      >Restart</button>
+                      >{$t('Restart')}</button>
                       <button
                         class="danger"
                         on:click={() => requestServiceControl('stop', service)}
                         disabled={Boolean(serviceBusy)}
-                      >Stop</button>
+                      >{$t('Stop')}</button>
                     {:else}
                       <span>{service.state}…</span>
                     {/if}
                     <button
                       on:click={() => loadServiceHistory(service.name)}
                       disabled={historyLoading}
-                      aria-label={`View history for ${service.name}`}
-                    >History</button>
+                      aria-label={$t('View history for {name}', { name: service.name })}
+                    >{$t('History')}</button>
                   </div>
                 </td>
               </tr>
@@ -702,20 +716,19 @@
       {#if pendingServiceControl}
         <div class="service-confirmation" role="group" aria-labelledby="service-confirmation-heading">
           <h3 id="service-confirmation-heading">
-            Confirm service {pendingServiceControl.action}
+            {pendingServiceControl.action === 'stop' ? $t('Confirm service stop') : $t('Confirm service restart')}
           </h3>
           <p>
-            Target service: <code>{pendingServiceControl.name}</code>
-            (current state {pendingServiceControl.state},
-            owner {pendingServiceControl.agentId || 'none'}).
+            {$t('Target service:')} <code>{pendingServiceControl.name}</code>
+            {$t('(current state {state}, owner {owner}).', { state: pendingServiceControl.state, owner: pendingServiceControl.agentId || $t('none') })}
             {#if pendingServiceControl.action === 'stop'}
-              Stopping ends its supervised agent and may block dependent services.
+              {$t('Stopping ends its supervised agent and may block dependent services.')}
             {:else}
-              Restarting replaces its supervised agent and can interrupt in-flight work.
+              {$t('Restarting replaces its supervised agent and can interrupt in-flight work.')}
             {/if}
-            Type the exact service name to continue.
+            {$t('Type the exact service name to continue.')}
           </p>
-          <label for="service-control-confirmation">Exact service name</label>
+          <label for="service-control-confirmation">{$t('Exact service name')}</label>
           <input
             id="service-control-confirmation"
             bind:value={serviceConfirmation}
@@ -727,8 +740,8 @@
               class="danger"
               on:click={() => executeServiceControl()}
               disabled={serviceConfirmation !== pendingServiceControl.name || Boolean(serviceBusy)}
-            >Confirm {pendingServiceControl.action}</button>
-            <button on:click={cancelServiceControl}>Cancel</button>
+            >{pendingServiceControl.action === 'stop' ? $t('Confirm stop') : $t('Confirm restart')}</button>
+            <button on:click={cancelServiceControl}>{$t('Cancel')}</button>
           </div>
         </div>
       {/if}
@@ -739,28 +752,28 @@
       {#if historyTarget}
         <section class="service-history" aria-labelledby="service-history-heading">
           <div class="history-heading">
-            <h3 id="service-history-heading">Service history: {historyTarget}</h3>
+            <h3 id="service-history-heading">{$t('Service history: {name}', { name: historyTarget })}</h3>
             <button
               on:click={() => loadServiceHistory(historyTarget)}
               disabled={historyLoading}
-            >Refresh history</button>
+            >{$t('Refresh history')}</button>
           </div>
           {#if historyLoading}
-            <p class="operation-status" role="status">Loading service history…</p>
+            <p class="operation-status" role="status">{$t('Loading service history…')}</p>
           {:else if serviceHistory.length === 0}
-            <p class="empty">No retained transitions for this service.</p>
+            <p class="empty">{$t('No retained transitions for this service.')}</p>
           {:else}
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Time</th><th>Event</th><th>State</th><th>Owner</th><th>Reason</th></tr></thead>
+                <thead><tr><th>{$t('Time')}</th><th>{$t('Event')}</th><th>{$t('State')}</th><th>{$t('Owner')}</th><th>{$t('Reason')}</th></tr></thead>
                 <tbody>
                   {#each serviceHistory as entry}
                     <tr>
                       <th scope="row">{entry.created_at}</th>
                       <td>{entry.event}</td>
                       <td>{entry.state}</td>
-                      <td>{entry.agent_id || 'None'}</td>
-                      <td>{entry.reason || 'None'}</td>
+                      <td>{entry.agent_id || $t('None')}</td>
+                      <td>{entry.reason || $t('None')}</td>
                     </tr>
                   {/each}
                 </tbody>
@@ -773,10 +786,10 @@
   </section>
 
   <section aria-labelledby="installed-packages-heading">
-    <h2 id="installed-packages-heading">Installed signed packages</h2>
+    <h2 id="installed-packages-heading">{$t('Installed signed packages')}</h2>
     <form class="package-install" on:submit|preventDefault={installPackage}>
       <div>
-        <label for="install-package-name">Package name</label>
+        <label for="install-package-name">{$t('Package name')}</label>
         <input
           id="install-package-name"
           bind:value={installPackageName}
@@ -787,40 +800,40 @@
         />
       </div>
       <div>
-        <label for="install-package-requirement">Version requirement</label>
+        <label for="install-package-requirement">{$t('Version requirement')}</label>
         <input
           id="install-package-requirement"
           bind:value={installRequirement}
           maxlength="128"
           autocomplete="off"
           spellcheck="false"
-          placeholder="^1.2 or =1.2.3"
+          placeholder={$t('^1.2 or =1.2.3')}
         />
       </div>
       <button
         type="submit"
         disabled={Boolean(packageBusy) || !validInstallTarget(installPackageName, installRequirement)}
-      >Install or upgrade</button>
+      >{$t('Install or upgrade')}</button>
     </form>
 
     {#if state.installedPackages === null}
       <p class="unavailable">
-        Installed package state is unavailable for this refresh. No empty package
-        list has been assumed.
+        {$t('Installed package state is unavailable for this refresh.')}
+        {$t('No empty package list has been assumed.')}
       </p>
     {:else if state.installedPackages.length === 0}
-      <p class="empty">No signed packages are installed in this caller scope.</p>
+      <p class="empty">{$t('No signed packages are installed in this caller scope.')}</p>
     {:else}
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Package</th>
-              <th>Version</th>
-              <th>Publisher</th>
-              <th>Digest</th>
-              <th>Lock</th>
-              <th>Controls</th>
+              <th>{$t('Package')}</th>
+              <th>{$t('Version')}</th>
+              <th>{$t('Publisher')}</th>
+              <th>{$t('Digest')}</th>
+              <th>{$t('Lock')}</th>
+              <th>{$t('Controls')}</th>
             </tr>
           </thead>
           <tbody>
@@ -828,30 +841,30 @@
               <tr>
                 <th scope="row">
                   {installedPackage.name}
-                  <small>{installedPackage.description || 'No description'}</small>
+                  <small>{installedPackage.description || $t('No description')}</small>
                 </th>
                 <td>{installedPackage.version}</td>
                 <td>{installedPackage.publisher}</td>
                 <td><code>{installedPackage.digest.slice(0, 12)}…</code></td>
-                <td>{installedPackage.lock_package_count} packages</td>
+                <td>{$t('{count} packages', { count: installedPackage.lock_package_count })}</td>
                 <td>
                   <div class="package-actions">
                     <button
                       on:click={() => runPackage(installedPackage)}
                       disabled={Boolean(packageBusy)}
-                      aria-label={`Run ${installedPackage.name} ${installedPackage.version}`}
-                    >Run</button>
+                      aria-label={$t('Run {name} {version}', { name: installedPackage.name, version: installedPackage.version })}
+                    >{$t('Run')}</button>
                     <button
                       on:click={() => requestPackageControl('rollback', installedPackage)}
                       disabled={Boolean(packageBusy)}
-                      aria-label={`Rollback ${installedPackage.name} ${installedPackage.version}`}
-                    >Rollback</button>
+                      aria-label={$t('Rollback {name} {version}', { name: installedPackage.name, version: installedPackage.version })}
+                    >{$t('Rollback')}</button>
                     <button
                       class="danger"
                       on:click={() => requestPackageControl('remove', installedPackage)}
                       disabled={Boolean(packageBusy)}
-                      aria-label={`Remove ${installedPackage.name} ${installedPackage.version}`}
-                    >Remove</button>
+                      aria-label={$t('Remove {name} {version}', { name: installedPackage.name, version: installedPackage.version })}
+                    >{$t('Remove')}</button>
                   </div>
                 </td>
               </tr>
@@ -868,26 +881,25 @@
         aria-labelledby="package-confirmation-heading"
       >
         <h3 id="package-confirmation-heading">
-          {pendingPackageControl.action === 'remove' ? 'Remove' : 'Rollback'}
-          {pendingPackageControl.name} {pendingPackageControl.version}
+          {pendingPackageControl.action === 'remove'
+            ? $t('Remove {name} {version}', { name: pendingPackageControl.name, version: pendingPackageControl.version })
+            : $t('Rollback {name} {version}', { name: pendingPackageControl.name, version: pendingPackageControl.version })}
         </h3>
         <p>
-          Frozen target: <code>{pendingPackageControl.name}</code>
-          version <code>{pendingPackageControl.version}</code>, digest
-          <code>{pendingPackageControl.digest}</code>, published by
-          {pendingPackageControl.publisher}. The server compares both version and
-          digest inside the package transaction and rejects a concurrent change.
+          {$t('Frozen target:')} <code>{pendingPackageControl.name}</code>
+          {$t('version')} <code>{pendingPackageControl.version}</code>, {$t('digest')}
+          <code>{pendingPackageControl.digest}</code>, {$t('published by {publisher}.', { publisher: pendingPackageControl.publisher })}
+          {$t('The server compares both version and digest inside the package transaction and rejects a concurrent change.')}
           {#if pendingPackageControl.action === 'remove'}
-            Removal prevents new runs from this package; already-created agents
-            keep their own lifecycle.
+            {$t('Removal prevents new runs from this package; already-created agents keep their own lifecycle.')}
           {:else}
-            Rollback replaces this artifact with its retained prior version.
+            {$t('Rollback replaces this artifact with its retained prior version.')}
           {/if}
         </p>
         <p>
-          Type the frozen version, a vertical bar, and the exact package name.
+          {$t('Type the frozen version, a vertical bar, and the exact package name.')}
         </p>
-        <label for="package-control-confirmation">Version|exact package name</label>
+        <label for="package-control-confirmation">{$t('Version|exact package name')}</label>
         <input
           id="package-control-confirmation"
           bind:value={packageConfirmation}
@@ -899,8 +911,8 @@
             class="danger"
             on:click={executePackageControl}
             disabled={Boolean(packageBusy) || packageConfirmation !== `${pendingPackageControl.version}|${pendingPackageControl.name}`}
-          >Confirm {pendingPackageControl.action}</button>
-          <button on:click={cancelPackageControl}>Cancel package change</button>
+          >{pendingPackageControl.action === 'remove' ? $t('Confirm remove') : $t('Confirm rollback')}</button>
+          <button on:click={cancelPackageControl}>{$t('Cancel package change')}</button>
         </div>
       </div>
     {/if}
@@ -910,9 +922,9 @@
   </section>
 
   <section aria-labelledby="packages-heading">
-    <h2 id="packages-heading">Loaded packages</h2>
+    <h2 id="packages-heading">{$t('Loaded packages')}</h2>
     {#if state.packages.length === 0}
-      <p class="empty">No package-created agents are loaded in this caller scope.</p>
+      <p class="empty">{$t('No package-created agents are loaded in this caller scope.')}</p>
     {:else}
       <ul class="compact-list">
         {#each state.packages as packageInstance}
@@ -926,36 +938,36 @@
   </section>
 
   <section aria-labelledby="tunables-heading">
-    <h2 id="tunables-heading">Operator tunables</h2>
+    <h2 id="tunables-heading">{$t('Operator tunables')}</h2>
     {#if state.tunables === null}
-      <p class="unavailable">Operator tunables are unavailable for this caller scope.</p>
+      <p class="unavailable">{$t('Operator tunables are unavailable for this caller scope.')}</p>
     {:else if state.tunables.length === 0}
-      <p class="empty">No live operator tunables are registered.</p>
+      <p class="empty">{$t('No live operator tunables are registered.')}</p>
     {:else}
       <ul class="tunable-list">
         {#each state.tunables as tunable}
           <li class="tunable-card">
             <strong>{tunable.name}</strong>
-            <p class="tunable-value">{tunable.value} · revision {tunable.revision} · {tunable.persisted ? 'persisted' : 'runtime only'}</p>
+            <p class="tunable-value">{tunable.value} · {$t('revision {revision}', { revision: tunable.revision })} · {tunable.persisted ? $t('persisted') : $t('runtime only')}</p>
             <p>{tunable.description}</p>
-            <p>Allowed range: {tunable.minimum} to {tunable.maximum}</p>
+            <p>{$t('Allowed range: {minimum} to {maximum}', { minimum: tunable.minimum, maximum: tunable.maximum })}</p>
             <div class="tunable-actions">
               <button
                 on:click={() => requestTunableControl('set', tunable)}
                 disabled={Boolean(tunableBusy)}
-                aria-label={`Set value: ${tunable.name}`}
-              >Set value</button>
+                aria-label={$t('Set value: {name}', { name: tunable.name })}
+              >{$t('Set value')}</button>
               <button
                 class="danger"
                 on:click={() => requestTunableControl('rollback', tunable)}
                 disabled={Boolean(tunableBusy) || tunable.revision <= 1}
-                aria-label={`Rollback ${tunable.name}`}
-              >Rollback</button>
+                aria-label={$t('Rollback {name}', { name: tunable.name })}
+              >{$t('Rollback')}</button>
               <button
                 on:click={() => loadTunableAudit(tunable.name)}
                 disabled={tunableAuditLoading}
-                aria-label={`View audit for ${tunable.name}`}
-              >Audit</button>
+                aria-label={$t('View audit for {name}', { name: tunable.name })}
+              >{$t('Audit')}</button>
             </div>
           </li>
         {/each}
@@ -964,24 +976,23 @@
       {#if pendingTunableControl}
         <div class="tunable-confirmation" role="group" aria-labelledby="tunable-confirmation-heading">
           <h3 id="tunable-confirmation-heading">
-            {pendingTunableControl.action === 'set' ? 'Set' : 'Rollback'} {pendingTunableControl.name}
+            {pendingTunableControl.action === 'set' ? $t('Set {name}', { name: pendingTunableControl.name }) : $t('Rollback {name}', { name: pendingTunableControl.name })}
           </h3>
           <p>
-            Frozen target: <code>{pendingTunableControl.name}</code>
-            at revision {pendingTunableControl.revision}, current value
-            {pendingTunableControl.value}. The server will reject this operation
-            if another operator changes the revision first.
+            {$t('Frozen target:')} <code>{pendingTunableControl.name}</code>
+            {$t('at revision {revision}, current value {value}.', { revision: pendingTunableControl.revision, value: pendingTunableControl.value })}
+            {$t('The server will reject this operation if another operator changes the revision first.')}
           </p>
           {#if pendingTunableControl.action === 'set'}
             <label for="tunable-control-input">
-              New value ({pendingTunableControl.minimum} to {pendingTunableControl.maximum})
+              {$t('New value ({minimum} to {maximum})', { minimum: pendingTunableControl.minimum, maximum: pendingTunableControl.maximum })}
             </label>
           {:else}
             <p>
-              Rollback changes live enforcement. Type an older retained revision,
-              a vertical bar, and the exact tunable name.
+              {$t('Rollback changes live enforcement.')}
+              {$t('Type an older retained revision, a vertical bar, and the exact tunable name.')}
             </p>
-            <label for="tunable-control-input">Target revision|exact tunable name</label>
+            <label for="tunable-control-input">{$t('Target revision|exact tunable name')}</label>
           {/if}
           <input
             id="tunable-control-input"
@@ -995,8 +1006,8 @@
               class:danger={pendingTunableControl.action === 'rollback'}
               on:click={executeTunableControl}
               disabled={!canSubmitTunableControl(pendingTunableControl, tunableInput, tunableBusy)}
-            >Confirm {pendingTunableControl.action}</button>
-            <button on:click={cancelTunableControl}>Cancel tunable change</button>
+            >{pendingTunableControl.action === 'set' ? $t('Confirm set') : $t('Confirm rollback')}</button>
+            <button on:click={cancelTunableControl}>{$t('Cancel tunable change')}</button>
           </div>
         </div>
       {/if}
@@ -1007,30 +1018,30 @@
       {#if tunableAuditTarget}
         <section class="tunable-audit" aria-labelledby="tunable-audit-heading">
           <div class="history-heading">
-            <h3 id="tunable-audit-heading">Tunable audit: {tunableAuditTarget}</h3>
+            <h3 id="tunable-audit-heading">{$t('Tunable audit: {name}', { name: tunableAuditTarget })}</h3>
             <button
               on:click={() => loadTunableAudit(tunableAuditTarget)}
               disabled={tunableAuditLoading}
-            >Refresh audit</button>
+            >{$t('Refresh audit')}</button>
           </div>
           {#if tunableAuditLoading}
-            <p class="operation-status" role="status">Loading tunable audit…</p>
+            <p class="operation-status" role="status">{$t('Loading tunable audit…')}</p>
           {:else if tunableAudit.length === 0}
-            <p class="empty">No retained audit entries for this tunable.</p>
+            <p class="empty">{$t('No retained audit entries for this tunable.')}</p>
           {:else}
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Time</th><th>Action</th><th>Outcome</th><th>Revision</th><th>Value</th><th>Actor</th><th>Reason</th></tr></thead>
+                <thead><tr><th>{$t('Time')}</th><th>{$t('Action')}</th><th>{$t('Outcome')}</th><th>{$t('Revision')}</th><th>{$t('Value')}</th><th>{$t('Actor')}</th><th>{$t('Reason')}</th></tr></thead>
                 <tbody>
                   {#each tunableAudit as entry}
                     <tr>
                       <th scope="row">{entry.created_at}</th>
                       <td>{entry.action}</td>
                       <td>{entry.outcome}</td>
-                      <td>{entry.revision ?? 'None'}</td>
-                      <td>{entry.effective_value ?? 'None'}</td>
+                      <td>{entry.revision ?? $t('None')}</td>
+                      <td>{entry.effective_value ?? $t('None')}</td>
                       <td>{entry.actor}</td>
-                      <td>{entry.reason || 'None'}</td>
+                      <td>{entry.reason || $t('None')}</td>
                     </tr>
                   {/each}
                 </tbody>

@@ -278,6 +278,7 @@ impl App {
                     "prompt": job.prompt,
                     "schedule": Schedule::from_spec(&job.spec)
                         .map_or_else(|_| job.schedule.clone(), |schedule| schedule.describe()),
+                    "schedule_text": job.schedule,
                     "next_run": job.next_run_at,
                     "paused": job.paused,
                     "last_run": job.last_run_at,

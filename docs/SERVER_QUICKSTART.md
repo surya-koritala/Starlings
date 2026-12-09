@@ -177,10 +177,69 @@ steps of `starlings setup` on first run. Turns run on this server's kernel
 and conversation hub like any other client's, with the same gate and
 approvals.
 
-The binary carries the UI when `crates/tauri-app/ui/dist` existed at build
-time (`npm ci && npm run build` there). Release archives are built without it
-for now: point `STARLINGS_WEB_UI_DIR` at a built `dist`, or the server serves
-a page that says so.
+Beyond the chat, the dashboard (and the desktop app, which shares its
+pages) has a page for each part of the agent: Sessions (search, rename, pin,
+archive, export, import, delete), Analytics (tokens, turns, tool calls and
+cost per day and model, achievements, and a map of the skills and memories
+it has learned), Usage, Jobs (add, edit, pause, resume, run now, remove,
+last result), Models (switch the default, fallback chain, per-task models),
+Configuration (every key of the configuration file, from its schema, with
+its default; or the whole file as text; a change is kept only when the file
+still loads), Keys, Channels (messaging platforms, pairing), Plugins
+(packages), Skills, MCP, Profiles, Files (the working, data and
+configuration directories and `[dashboard] file_roots`), Logs, Terminal and
+preview, System (version, paths, `starlings doctor` checks, updates,
+documentation) and Preferences (theme, font, text size, language, voice,
+and which server to use). A page has its own address (`#/files`).
+
+Release archives carry the UI: the release build compiles it first and fails
+without it. A build from source carries it when `crates/tauri-app/ui/dist`
+existed at build time (`npm ci && npm run build` there); otherwise point
+`STARLINGS_WEB_UI_DIR` at a built `dist`, or the server serves a page that
+says so.
+
+### `[dashboard]`
+
+```toml
+[dashboard]
+enabled = false                 # serve it without STARLINGS_SERVER_WEB
+address = "127.0.0.1:7780"
+# public_url = "https://agent.example.com"   # its host and origin are accepted
+allowed_origins = []            # other pages that may call the API
+# basic_auth_user = "ada"       # password: credential dashboard.basic or STARLINGS_DASHBOARD_PASSWORD
+trusted_proxies = []            # reverse proxies that sign people in (see below)
+# trusted_proxy_user_header = "X-Forwarded-User"
+trusted_proxy_users = []        # users that header may name; empty accepts any
+file_roots = []                 # more directories for the Files page
+files_writable = true           # the Files page may write, create and delete
+log_file = true                 # keep logs/server.log for the Logs page
+```
+
+A reverse proxy that signs people in is trusted only with a shared secret:
+set `STARLINGS_DASHBOARD_PROXY_SECRET` (or store the credential
+`dashboard.proxy_secret`, 24 characters or more) and have the proxy send it
+in `X-Starlings-Proxy-Secret` on every request. A request counts as the
+proxy's only when it comes from a `trusted_proxies` address **and** carries
+the secret, compared in constant time; the address alone proves nothing,
+because any process on the proxy's machine (or a page using DNS rebinding)
+shares it. Proxied requests still have to name the `public_url` host or a
+loopback host, and the user header signs someone in only on a request that
+carries the secret and names the `public_url` host (`trusted_proxy_user_header`
+therefore needs `public_url`). The server refuses to start with
+`trusted_proxies` and no secret, or with an unspecified address such as
+`0.0.0.0`.
+
+### Language
+
+The dashboard and the desktop app speak English, Afrikaans, Arabic, German,
+Spanish, French, Irish, Hungarian, Italian, Japanese, Korean, Portuguese,
+Russian, Turkish, Ukrainian, and Simplified and Traditional Chinese. They
+start in the language chosen before in that browser, then the configuration's
+top-level `language` key, then the browser's. Preferences → Language changes
+it and can save it to `language`, which the terminal clients use too
+(`starlings --language CODE` and `STARLINGS_LANGUAGE` override it there).
+Every language but English is a machine draft awaiting review by native
+speakers.
 
 ## Healthcheck
 

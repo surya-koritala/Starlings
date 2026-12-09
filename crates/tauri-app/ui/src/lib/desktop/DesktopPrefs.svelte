@@ -18,8 +18,8 @@
     try {
       view = await loadPrefs();
       prefs = structuredClone(view.prefs);
-      if (!web && prefs.updates.endpoint == null) prefs.updates.endpoint = '';
-      if (!web && prefs.terminal.shell == null) prefs.terminal.shell = '';
+      if (!view.web && prefs.updates.endpoint == null) prefs.updates.endpoint = '';
+      if (!view.web && prefs.terminal.shell == null) prefs.terminal.shell = '';
     } catch (error) {
       failure = String(error);
     }

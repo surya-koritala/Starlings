@@ -109,6 +109,32 @@ other addresses. On the web dashboard the pane previews a file you choose
 and links to local addresses, because the dashboard's content policy embeds
 no other origin.
 
+## Pages
+
+The app has the web dashboard's pages (see `docs/SERVER_QUICKSTART.md`,
+"Web dashboard"): sessions, analytics, usage, jobs, models, configuration,
+keys, channels, plugins, skills, MCP, profiles, files, logs, terminal and
+preview, system and preferences, besides the agent dashboard, agent status
+and these desktop settings.
+
+## Appearance, language and voice
+
+Preferences sets the theme (dark, light, midnight, high contrast, or the
+system's), the font, the text size and an optional moving star background
+(still when the system asks for reduced motion), and the interface language
+(17 languages; see the dashboard's Language section). With speech support in
+the system's web view, a microphone button in the chat turns speech into a
+message and answers can be read aloud with a chosen voice and speed.
+
+## Another server
+
+Preferences → Backend points the app at a `starlings-server` elsewhere (a
+server, a cloud machine, or one reached through SSH port forwarding) with its
+dashboard address and token; the server must list the app's origin
+(`tauri://localhost`, or `http://tauri.localhost` on Windows) in
+`[dashboard] allowed_origins`. "Use the local
+backend" switches back.
+
 ## Not available
 
 Haptic feedback: the desktop platforms expose none to the app.

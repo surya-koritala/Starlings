@@ -10,7 +10,7 @@ const binary = process.env.STARLINGS_WEB_SCRIPTED
 
 export default defineConfig({
   testDir: './tests/web',
-  testMatch: 'smoke.spec.js',
+  testMatch: ['smoke.spec.js', 'pages.spec.js'],
   workers: 1,
   reporter: 'line',
   use: { baseURL: `http://127.0.0.1:${port}`, trace: 'retain-on-failure' },

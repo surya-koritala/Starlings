@@ -4,6 +4,7 @@
   import TurnView from './TurnView.svelte';
   import { TURN_MODES, answerFor, applyItem, createTurn } from './turnState.js';
   import { applyBatch, frameBatcher } from './chatLogic.js';
+  import { t } from './i18n.js';
 
   export let agentId = null;
 
@@ -87,9 +88,9 @@
     input = '';
     try {
       const queued = await invoke('steer_turn', { threadId: target.threadId, turnId: target.turnId, text });
-      status = queued ? 'Message queued for the running turn' : 'The turn no longer takes messages';
+      status = queued ? $t('Message queued for the running turn') : $t('The turn no longer takes messages');
     } catch (error) {
-      status = `Steering failed: ${String(error)}`;
+      status = $t('Steering failed: {error}', { error: String(error) });
     }
   }
 
@@ -97,14 +98,14 @@
     if (!active || interruptPending) return;
     const target = active;
     interruptPending = true;
-    status = 'Requesting interruption…';
+    status = $t('Requesting interruption…');
     try {
       const accepted = await invoke('interrupt_turn', { threadId: target.threadId, turnId: target.turnId });
       status = accepted
-        ? 'Interruption accepted; waiting for the turn to end…'
-        : 'The turn already ended.';
+        ? $t('Interruption accepted; waiting for the turn to end…')
+        : $t('The turn already ended.');
     } catch (error) {
-      status = `Interruption failed: ${String(error)}`;
+      status = $t('Interruption failed: {error}', { error: String(error) });
       interruptPending = false;
     }
   }
@@ -118,9 +119,9 @@
         requestId: request.request_id,
         answer: answerFor(request, choice, text),
       });
-      status = `Request ${resolution}`;
+      status = $t('Request {resolution}', { resolution });
     } catch (error) {
-      status = `Answer failed: ${String(error)}`;
+      status = $t('Answer failed: {error}', { error: String(error) });
     } finally {
       answering = false;
     }
@@ -131,7 +132,7 @@
       files = await invoke('list_thread_files', { threadId: agentId });
       openFile = null;
     } catch (error) {
-      status = `Session files unavailable: ${String(error)}`;
+      status = $t('Session files unavailable: {error}', { error: String(error) });
     }
   }
 
@@ -139,7 +140,7 @@
     try {
       openFile = await invoke('read_thread_file', { threadId: agentId, name });
     } catch (error) {
-      status = `Could not read ${name}: ${String(error)}`;
+      status = $t('Could not read {name}: {error}', { name, error: String(error) });
     }
   }
 
@@ -155,35 +156,35 @@
   {#if !agentId}
     <div class="empty">
       <div class="empty-icon" aria-hidden="true">💬</div>
-      <p>Select an agent to start chatting</p>
+      <p>{$t('Select an agent to start chatting')}</p>
     </div>
   {:else}
     <div class="chat-header">
-      <h3>Chat</h3>
-      <button class="secondary" on:click={showFiles}>Session files</button>
+      <h3>{$t('Chat')}</h3>
+      <button class="secondary" on:click={showFiles}>{$t('Session files')}</button>
     </div>
     {#if files}
       <section class="files" aria-labelledby="session-files-heading">
-        <h4 id="session-files-heading">Session files</h4>
+        <h4 id="session-files-heading">{$t('Session files')}</h4>
         {#if files.length === 0}
-          <p>No session files yet. An orchestrated turn writes them.</p>
+          <p>{$t('No session files yet. An orchestrated turn writes them.')}</p>
         {:else}
           <ul>
             {#each files as file (file.name)}
-              <li><button class="link" on:click={() => readFile(file.name)}>{file.name}</button> version {file.version}</li>
+              <li><button class="link" on:click={() => readFile(file.name)}>{file.name}</button> {$t('version {version}', { version: file.version })}</li>
             {/each}
           </ul>
         {/if}
         {#if openFile}
-          <h5>{openFile.file.name}, version {openFile.file.version}</h5>
+          <h5>{$t('{name}, version {version}', { name: openFile.file.name, version: openFile.file.version })}</h5>
           <pre>{openFile.content}</pre>
         {/if}
-        <button class="secondary" on:click={() => { files = null; openFile = null; }}>Close session files</button>
+        <button class="secondary" on:click={() => { files = null; openFile = null; }}>{$t('Close session files')}</button>
       </section>
     {/if}
     <!-- A scrollable log must be reachable from the keyboard. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <div class="messages" bind:this={messagesEl} tabindex="0" aria-label="Messages" role="log" aria-live="polite" aria-relevant="additions text">
+    <div class="messages" bind:this={messagesEl} tabindex="0" aria-label={$t('Messages')} role="log" aria-live="polite" aria-relevant="additions text">
       {#each turns as turn (turn.turnId)}
         <TurnView {turn} {answering} on:answer={event => answer(event.detail.request, event.detail.choice, event.detail.text)} />
       {/each}
@@ -192,7 +193,7 @@
           <div class="avatar" aria-hidden="true">🤖</div>
           <div class="bubble">
             <div class="thinking">
-              <span class="dot-pulse" aria-hidden="true"></span> {status || 'Agent is working…'}
+              <span class="dot-pulse" aria-hidden="true"></span> {status || $t('Agent is working…')}
             </div>
           </div>
         </div>
@@ -201,32 +202,32 @@
       {/if}
     </div>
     <div class="input-area">
-      <label class="visually-hidden" for="turn-mode">Turn mode</label>
+      <label class="visually-hidden" for="turn-mode">{$t('Turn mode')}</label>
       <select id="turn-mode" bind:value={mode} disabled={Boolean(active)}>
         {#each TURN_MODES as option}
           <option value={option.value}>{option.label}</option>
         {/each}
       </select>
-      <label class="visually-hidden" for="chat-message">Message to the selected agent</label>
+      <label class="visually-hidden" for="chat-message">{$t('Message to the selected agent')}</label>
       <textarea
         id="chat-message"
         bind:value={input}
         on:keydown={handleKeydown}
-        placeholder={active ? 'Steer the running turn… (Enter to send)' : 'Ask anything… (Enter to send)'}
+        placeholder={active ? $t('Steer the running turn… (Enter to send)') : $t('Ask anything… (Enter to send)')}
         rows="1"
         disabled={Boolean(active) && !steering}
       ></textarea>
       {#if active}
         {#if steering}
-          <button class="send-button" aria-label="Steer the running turn" on:click={send} disabled={!input.trim()}>
+          <button class="send-button" aria-label={$t('Steer the running turn')} on:click={send} disabled={!input.trim()}>
             <span aria-hidden="true">↪</span>
           </button>
         {/if}
         <button class="cancel-button" on:click={interrupt} disabled={interruptPending}>
-          {interruptPending ? 'Interrupting…' : 'Interrupt turn'}
+          {interruptPending ? $t('Interrupting…') : $t('Interrupt turn')}
         </button>
       {:else}
-        <button class="send-button" aria-label="Send message" on:click={send} disabled={!input.trim()}>
+        <button class="send-button" aria-label={$t('Send message')} on:click={send} disabled={!input.trim()}>
           <span aria-hidden="true">↑</span>
         </button>
       {/if}

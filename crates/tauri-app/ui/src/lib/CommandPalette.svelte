@@ -2,6 +2,7 @@
   // The slash commands of the terminal chat, searchable (Ctrl+K or ⌘K).
   import { createEventDispatcher, onMount, tick } from 'svelte';
   import { filterCommands } from './chatLogic.js';
+  import { t } from './i18n.js';
 
   export let commands = [];
 
@@ -28,21 +29,21 @@
 
 <div class="backdrop" role="presentation" on:click|self={() => dispatch('close')}>
   <div class="palette" role="dialog" aria-modal="true" aria-labelledby="palette-title">
-    <h2 id="palette-title">Commands</h2>
-    <label class="visually-hidden" for="palette-search">Search commands</label>
+    <h2 id="palette-title">{$t('Commands')}</h2>
+    <label class="visually-hidden" for="palette-search">{$t('Search commands')}</label>
     <input
       id="palette-search"
       bind:this={search}
       bind:value={query}
       on:keydown={keydown}
-      placeholder="Type to search commands"
+      placeholder={$t('Type to search commands')}
       role="combobox"
       aria-expanded="true"
       aria-controls="palette-list"
       aria-activedescendant={matches.length ? `palette-option-${selected}` : undefined}
       autocomplete="off"
     />
-    <ul id="palette-list" role="listbox" aria-label="Commands">
+    <ul id="palette-list" role="listbox" aria-label={$t('Commands')}>
       {#each matches as command, index (command.usage)}
         <li
           id={`palette-option-${index}`}
@@ -57,7 +58,7 @@
           <span>{command.description}</span>
         </li>
       {:else}
-        <li class="none">No command matches.</li>
+        <li class="none">{$t('No command matches.')}</li>
       {/each}
     </ul>
   </div>

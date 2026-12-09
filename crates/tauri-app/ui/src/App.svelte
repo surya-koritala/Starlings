@@ -12,6 +12,28 @@
   import AgentDetail from './lib/AgentDetail.svelte';
   import Settings from './lib/Settings.svelte';
   import AgentStatus from './lib/AgentStatus.svelte';
+  import Starfield from './lib/Starfield.svelte';
+  import AnalyticsPage from './lib/pages/AnalyticsPage.svelte';
+  import ChannelsPage from './lib/pages/ChannelsPage.svelte';
+  import ExtensionsPage from './lib/pages/ExtensionsPage.svelte';
+  import FilesPage from './lib/pages/FilesPage.svelte';
+  import KeysPage from './lib/pages/KeysPage.svelte';
+  import LogsPage from './lib/pages/LogsPage.svelte';
+  import McpPage from './lib/pages/McpPage.svelte';
+  import ModelsPage from './lib/pages/ModelsPage.svelte';
+  import PreferencesPage from './lib/pages/PreferencesPage.svelte';
+  import ProfilesPage from './lib/pages/ProfilesPage.svelte';
+  import SessionsPage from './lib/pages/SessionsPage.svelte';
+  import SettingsPage from './lib/pages/SettingsPage.svelte';
+  import SkillsPage from './lib/pages/SkillsPage.svelte';
+  import SystemPage from './lib/pages/SystemPage.svelte';
+  import WorkbenchPage from './lib/pages/WorkbenchPage.svelte';
+  import { initLocale, t } from './lib/i18n.js';
+  import { pageFromHash } from './lib/nav.js';
+  import { openRequest } from './lib/shared.js';
+  import { appearance } from './lib/theme.js';
+  import { remoteBackend } from './lib/backend.js';
+  import { setTrayLabels } from './lib/desktop/shell.js';
   import {
     applyOperatorView,
     beginOperation,
@@ -27,7 +49,18 @@
   let boot = null;
   let failure = '';
   let activeAgentId = null;
-  let view = 'chat'; // 'chat' | 'usage' | 'jobs' | desktop: 'dashboard' | 'agent' | 'settings' | 'status'
+  // A page of nav.js, or 'agent' (desktop).
+  let view = pageFromHash(typeof location === 'undefined' ? '' : location.hash, desktop) ?? 'chat';
+  const PAGE_VIEWS = {
+    analytics: AnalyticsPage, channels: ChannelsPage, config: SettingsPage, extensions: ExtensionsPage, files: FilesPage,
+    keys: KeysPage, logs: LogsPage, mcp: McpPage, models: ModelsPage, preferences: PreferencesPage, profiles: ProfilesPage,
+    sessions: SessionsPage, skills: SkillsPage, system: SystemPage, usage: UsageView, jobs: JobsView, workbench: WorkbenchPage,
+  };
+  $: if (typeof history !== 'undefined' && boot && view !== 'agent' && !/token=/.test(location.hash)) {
+    history.replaceState(null, '', `${location.pathname}${location.search}${view === 'chat' ? '' : `#/${view}`}`);
+  }
+  // A page asking for the chat (open or start a conversation) switches to it.
+  $: if ($openRequest && view !== 'chat') view = 'chat';
   let operatorState = createOperatorState();
   let agents = [];
   let metrics = null;
@@ -41,12 +74,17 @@
       failure = String(error);
       return;
     }
+    await initLocale(boot.language);
+    if (desktop) {
+      setTrayLabels(Object.fromEntries(['show', 'new_conversation', 'quick_entry', 'check_for_updates', 'quit']
+        .map(key => [`tray.${key}`, $t(`desktop.tray.${key}`)]))).catch(() => {});
+    }
     if (!boot.setup_complete) { showSetup = true; return; }
     await refreshOperator();
   }
 
   async function refreshOperator() {
-    if (!desktop || showSetup || operatorState.refreshing) return;
+    if (!desktop || remoteBackend() || showSetup || operatorState.refreshing) return;
     operatorState = beginRefresh(operatorState);
     try {
       const operatorView = await invoke('get_operator_view');
@@ -79,21 +117,22 @@
   });
 </script>
 
+{#if $appearance.particles}<Starfield />{/if}
 <div class="app-shell">
   {#if failure}
     <main class="content failure" id="main-content">
       <h1>Starlings</h1>
-      <p role="alert">The chat backend is unreachable: {failure}</p>
-      {#if !desktop}<p>Open the dashboard with the address <code>starlings-server</code> printed, including its <code>#token=…</code> part.</p>{/if}
+      <p role="alert">{$t('The chat backend is unreachable: {error}', { error: failure })}</p>
+      {#if !desktop}<p>{$t('Open the dashboard with the address starlings-server printed, including its #token=… part.')}</p>{/if}
     </main>
   {:else if showSetup}
     <SetupModal on:complete={onSetupComplete} />
   {:else if boot}
-    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <a class="skip-link" href="#main-content">{$t('Skip to main content')}</a>
     <div class="app-layout">
       <Sidebar
         {agents} {activeAgentId} {view} {desktop}
-        on:view={event => { view = event.detail; activeAgentId = null; }}
+        on:view={event => { view = event.detail; activeAgentId = null; if (view === 'status' || view === 'dashboard') refreshOperator(); }}
         on:select={onSelectAgent}
         on:created={onAgentCreated}
         on:operation={onOperation}
@@ -114,16 +153,14 @@
         >
           <span>{statusMessage(operatorState)}</span>
           {#if operatorState.phase === 'stale' || operatorState.phase === 'partial'}
-            <button on:click={refreshOperator} disabled={operatorState.refreshing}>Retry now</button>
+            <button on:click={refreshOperator} disabled={operatorState.refreshing}>{$t('Retry now')}</button>
           {/if}
         </div>
         {/if}
         {#if view === 'chat'}
           <ChatView {boot} />
-        {:else if view === 'usage'}
-          <UsageView />
-        {:else if view === 'jobs'}
-          <JobsView />
+        {:else if PAGE_VIEWS[view]}
+          {#key view}<svelte:component this={PAGE_VIEWS[view]} />{/key}
         {:else if view === 'dashboard'}
           <Dashboard {agents} {metrics} on:select={onSelectAgent} />
         {:else if view === 'agent'}
@@ -143,7 +180,7 @@
         {/if}
       </main>
       {#if view === 'agent' && activeAgentId}
-        <aside class="detail-sidebar" aria-label="Selected agent details">
+        <aside class="detail-sidebar" aria-label={$t('Selected agent details')}>
           <AgentDetail
             agentId={activeAgentId}
             {agents}
@@ -159,7 +196,7 @@
 
 <style>
   :global(*) { box-sizing: border-box; }
-  :global(body) { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f0f1a; color: #e8e8f0; font-size: 14px; }
+  :global(body) { margin: 0; }
   :global(::selection) { background: #4a90d9; color: white; }
   :global(:focus-visible) { outline: 3px solid #facc15 !important; outline-offset: 3px; }
   :global(button), :global(input), :global(select), :global(textarea) { font: inherit; }
@@ -170,7 +207,7 @@
   .skip-link:focus { transform: translateY(0); }
   .app-layout { display: flex; width: 100%; height: 100%; }
   .content { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
-  .detail-sidebar { width: 280px; border-left: 1px solid #1e1e33; overflow-y: auto; }
+  .detail-sidebar { width: 280px; border-left: 1px solid var(--border-soft); overflow-y: auto; }
   .status-banner { min-height: 38px; padding: 0.55rem 1rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; background: #142b20; border-bottom: 1px solid #245b3d; color: #9ce7b7; }
   .status-banner.stale { background: #341a1a; border-color: #6b2a2a; color: #fca5a5; }
   .status-banner.partial { background: #352a12; border-color: #6b531c; color: #fde68a; }
