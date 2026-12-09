@@ -41,6 +41,11 @@ pub struct ChatSettings {
     pub shell: bool,
     /// Stop a `!command` after this many seconds; 0 never does.
     pub shell_timeout_secs: u64,
+    /// Show the agent's running background commands above the input.
+    pub process_dock: bool,
+    /// The key that records a spoken message in the full-screen chat
+    /// (`ctrl+CHAR`, `alt+CHAR` or `f1`..`f12`); empty turns it off.
+    pub push_to_talk: String,
     /// `@path` and `@url` add the file's or page's text to a message.
     pub references: bool,
     /// The most text one reference adds.
@@ -81,6 +86,8 @@ impl Default for ChatSettings {
             busy: "steer".into(),
             shell: true,
             shell_timeout_secs: 0,
+            process_dock: true,
+            push_to_talk: "ctrl+t".into(),
             references: true,
             reference_max_bytes: 1 << 20,
             goal_max_turns: 0,
@@ -129,6 +136,14 @@ impl ChatSettings {
         one_of("verbose", &self.verbose, Verbosity::NAMES)?;
         one_of("reasoning", &self.reasoning, ReasoningView::NAMES)?;
         one_of("busy", &self.busy, Busy::NAMES)?;
+        if !self.push_to_talk.is_empty()
+            && starlings_tui::chat::Key::parse(&self.push_to_talk).is_none()
+        {
+            return Err(format!(
+                "push_to_talk = \"{}\" is not a key like ctrl+t, alt+v or f5",
+                self.push_to_talk
+            ));
+        }
         one_of(
             "inline_images",
             &self.inline_images,
