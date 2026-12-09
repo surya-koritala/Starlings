@@ -9,6 +9,7 @@
 use kernel::context::memory_store::scope_section;
 use kernel::context::{Fact, MemoryActor, MemoryListFilter, MemoryTrust};
 use kernel::{AgentId, AgentKernelImpl};
+use starlings_i18n::t;
 
 /// Usage line of `/memory`.
 pub const MEMORY_USAGE: &str = "/memory [list] | show ID | forget ID | pin ID";
@@ -44,17 +45,18 @@ fn resolve(kernel: &AgentKernelImpl, agent: AgentId, id: &str) -> Result<Fact, S
         .collect::<String>()
         .to_lowercase();
     if wanted.len() < 4 {
-        return Err("give at least the first four characters of the entry id".into());
+        return Err(t!("give at least the first four characters of the entry id").into());
     }
     let mut matches: Vec<Fact> = visible(kernel, agent)?
         .into_iter()
         .filter(|fact| fact.id.simple().to_string().starts_with(&wanted))
         .collect();
     match matches.len() {
-        0 => Err(format!("no memory entry {id}")),
+        0 => Err(t!("no memory entry {id}", id = id)),
         1 => Ok(matches.remove(0)),
-        _ => Err(format!(
-            "{id} matches several entries; give more characters"
+        _ => Err(t!(
+            "{id} matches several entries; give more characters",
+            id = id
         )),
     }
 }
@@ -68,7 +70,7 @@ pub async fn run(kernel: &AgentKernelImpl, agent: AgentId, line: &str) -> String
         (Some("show"), Some(id)) => show(kernel, agent, id),
         (Some("forget"), Some(id)) => forget(kernel, agent, id),
         (Some("pin"), Some(id)) => pin(kernel, agent, id),
-        _ => Err(format!("usage: {MEMORY_USAGE}")),
+        _ => Err(t!("usage: {usage}", usage = MEMORY_USAGE)),
     };
     result.unwrap_or_else(|error| format!("memory: {error}"))
 }
@@ -117,13 +119,13 @@ pub fn entries(kernel: &AgentKernelImpl, agent: AgentId) -> Result<Vec<MemoryEnt
 fn list(kernel: &AgentKernelImpl, agent: AgentId) -> Result<String, String> {
     let entries = visible(kernel, agent)?;
     if entries.is_empty() {
-        return Ok("No memory entries yet. They are written by the background review, by the model's memory_store tool, and by `starlings import`.".into());
+        return Ok(t!("No memory entries yet. They are written by the background review, by the model's memory_store tool, and by `starlings import`.").into());
     }
     let mut out = String::new();
     for (section, title) in [
-        ("profile", "Profile (about you, every project)"),
-        ("project", "This project"),
-        ("agent", "This agent only"),
+        ("profile", t!("Profile (about you, every project)")),
+        ("project", t!("This project")),
+        ("agent", t!("This agent only")),
     ] {
         let rows: Vec<&Fact> = entries
             .iter()
@@ -135,9 +137,9 @@ fn list(kernel: &AgentKernelImpl, agent: AgentId) -> Result<String, String> {
         out.push_str(&format!("{title}:\n"));
         for fact in rows.iter().take(50) {
             let mark = if fact.is_user_backed() {
-                "pinned"
+                t!("pinned")
             } else {
-                "unverified"
+                t!("unverified")
             };
             out.push_str(&format!(
                 "  {}  {:<10} {:<12} {}\n",
@@ -148,10 +150,15 @@ fn list(kernel: &AgentKernelImpl, agent: AgentId) -> Result<String, String> {
             ));
         }
         if rows.len() > 50 {
-            out.push_str(&format!("  ({} more)\n", rows.len() - 50));
+            out.push_str(&format!(
+                "  ({})\n",
+                t!("{count} more", count = rows.len() - 50)
+            ));
         }
     }
-    out.push_str("/memory show ID · /memory pin ID (always remember) · /memory forget ID");
+    out.push_str(t!(
+        "/memory show ID · /memory pin ID (always remember) · /memory forget ID"
+    ));
     Ok(out)
 }
 
@@ -169,11 +176,11 @@ fn show(kernel: &AgentKernelImpl, agent: AgentId, id: &str) -> Result<String, St
         scope_section(&fact.scope),
         fact.category.label(),
         if fact.is_user_backed() {
-            "pinned (you stand behind it)"
+            t!("pinned (you stand behind it)")
         } else if fact.trust == MemoryTrust::Trusted {
-            "trusted"
+            t!("trusted")
         } else {
-            "unverified"
+            t!("unverified")
         },
         fact.source.label(),
         fact.confidence,
@@ -190,10 +197,11 @@ fn forget(kernel: &AgentKernelImpl, agent: AgentId, id: &str) -> Result<String, 
         .context_manager
         .retract_memory(agent, fact.id, "forgotten by the user", &MemoryActor::User)
         .map_err(|error| error.to_string())?;
-    Ok(format!(
-        "Forgotten: {}. It is no longer recalled; `starlingsctl memory show {agent} {}` lists the version to restore.",
-        one_line(&fact.content, 80),
-        fact.id
+    Ok(t!(
+        "Forgotten: {content}. It is no longer recalled; `starlingsctl memory show {agent} {id}` lists the version to restore.",
+        content = one_line(&fact.content, 80),
+        agent = agent,
+        id = fact.id
     ))
 }
 
@@ -203,10 +211,10 @@ fn pin(kernel: &AgentKernelImpl, agent: AgentId, id: &str) -> Result<String, Str
         .context_manager
         .confirm_memory(agent, fact.id)
         .map_err(|error| error.to_string())?
-        .ok_or("the entry is gone")?;
-    Ok(format!(
-        "Pinned: {}. It is trusted now and in the memory of every new conversation.",
-        one_line(&fact.content, 80)
+        .ok_or(t!("the entry is gone"))?;
+    Ok(t!(
+        "Pinned: {content}. It is trusted now and in the memory of every new conversation.",
+        content = one_line(&fact.content, 80)
     ))
 }
 

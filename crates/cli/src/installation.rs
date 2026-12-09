@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use starlings_i18n::t;
+
 /// The POSIX installer for Linux and macOS.
 pub const INSTALL_SH: &str = include_str!("../../../scripts/install.sh");
 /// The PowerShell installer for Windows.
@@ -96,14 +98,14 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 fn not_installed(exe: &Path) -> String {
     format!(
-        "{} was not installed by the Starlings installer, so it cannot update or remove itself.\n\
-         Use the way it was installed:\n  \
-         cargo:  cargo install --locked --force --git https://github.com/surya-koritala/Starlings starlings-cli\n          \
-         (remove with: cargo uninstall starlings-cli)\n  \
-         Docker: docker pull ghcr.io/surya-koritala/starlings:<version>\n  \
-         Nix:    nix profile upgrade --all\n\
-         Or install it with the installer: docs/INSTALL.md",
-        exe.display()
+        "{}\n{}\n  cargo:  cargo install --locked --force --git https://github.com/surya-koritala/Starlings starlings-cli\n          ({})\n  Docker: docker pull ghcr.io/surya-koritala/starlings:<version>\n  Nix:    nix profile upgrade --all\n{}",
+        t!(
+            "{path} was not installed by the Starlings installer, so it cannot update or remove itself.",
+            path = exe.display()
+        ),
+        t!("Use the way it was installed:"),
+        t!("remove with: {command}", command = "cargo uninstall starlings-cli"),
+        t!("Or install it with the installer: {path}", path = "docs/INSTALL.md")
     )
 }
 
@@ -122,7 +124,7 @@ pub fn installer_args(argv: &[String]) -> Result<Option<Vec<String>>, String> {
             &["--purge", "--yes", "--dry-run"],
             &[],
         ),
-        other => return Err(format!("unknown command '{other}'")),
+        other => return Err(t!("unknown command '{command}'", command = other)),
     };
     let mut rest = argv[2..].iter();
     while let Some(argument) = rest.next() {
@@ -136,10 +138,13 @@ pub fn installer_args(argv: &[String]) -> Result<Option<Vec<String>>, String> {
             let value = rest
                 .next()
                 .filter(|value| !value.starts_with('-'))
-                .ok_or_else(|| format!("{argument} needs a value"))?;
+                .ok_or_else(|| t!("{flag} needs a value", flag = argument))?;
             args.extend([argument.to_string(), value.clone()]);
         } else {
-            return Err(format!("unrecognized argument '{argument}'"));
+            return Err(t!(
+                "unrecognized argument '{argument}'",
+                argument = argument
+            ));
         }
     }
     Ok(Some(args))
@@ -223,10 +228,10 @@ pub fn backup_before_update(config: &kernel::config::Config) -> Result<PathBuf, 
     let database = kernel::storage::resolve_database_path(&config.data_dir);
     if database.exists() {
         let store = kernel::context::SqliteContextManager::new(&database)
-            .map_err(|error| format!("could not open the database: {error}"))?;
+            .map_err(|error| t!("could not open the database: {error}", error = error))?;
         store
             .create_backup(&root, &name)
-            .map_err(|error| format!("the database was not backed up: {error}"))?;
+            .map_err(|error| t!("the database was not backed up: {error}", error = error))?;
     }
     let settings = root.join(format!("{name}-configuration"));
     create_private_dir(&settings).map_err(|error| format!("{}: {error}", settings.display()))?;
@@ -313,9 +318,10 @@ pub fn update_notice(config: &kernel::config::Config) -> Option<String> {
     }
     let latest = cached["latest"].as_str()?;
     is_newer(latest, env!("CARGO_PKG_VERSION")).then(|| {
-        format!(
-            "Starlings {latest} is available (this is {}): starlings update   ([updates] check = false stops this notice)",
-            env!("CARGO_PKG_VERSION")
+        t!(
+            "Starlings {latest} is available (this is {current}): starlings update   ([updates] check = false stops this notice)",
+            latest = latest,
+            current = env!("CARGO_PKG_VERSION")
         )
     })
 }
@@ -371,32 +377,49 @@ pub fn run(argv: &[String]) -> i32 {
         {
             if !(allow_downgrade || config.updates.allow_downgrade) {
                 eprintln!(
-                    "starlings: {version} is older than this version ({}); add --allow-downgrade to install it",
-                    env!("CARGO_PKG_VERSION")
+                    "starlings: {}",
+                    t!(
+                        "{version} is older than this version ({current}); add --allow-downgrade to install it",
+                        version = version,
+                        current = env!("CARGO_PKG_VERSION")
+                    )
                 );
                 return 1;
             }
             eprintln!(
-                "Downgrading from {} to {version}.",
-                env!("CARGO_PKG_VERSION")
+                "{}",
+                t!(
+                    "Downgrading from {current} to {version}.",
+                    current = env!("CARGO_PKG_VERSION"),
+                    version = version
+                )
             );
         }
         if backup.unwrap_or(config.updates.backup) {
             match backup_before_update(&config) {
-                Ok(path) => eprintln!("Backup before the update: {}", path.display()),
+                Ok(path) => eprintln!(
+                    "{}",
+                    t!("Backup before the update: {path}", path = path.display())
+                ),
                 // An explicit --backup that cannot be made stops the update.
                 Err(error) if backup == Some(true) => {
                     eprintln!("starlings: {error}");
                     return 1;
                 }
-                Err(error) => eprintln!("starlings: no backup was made: {error}"),
+                Err(error) => eprintln!(
+                    "starlings: {}",
+                    t!("no backup was made: {error}", error = error)
+                ),
             }
         }
     }
     match run_installer(&installation.prefix, &args) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("starlings: could not run the installer: {error}");
+            eprintln!(
+                "starlings: {}",
+                t!("could not run the installer: {error}", error = error)
+            );
             1
         }
     }
