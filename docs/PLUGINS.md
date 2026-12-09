@@ -8,7 +8,7 @@ A plugin is a program that runs beside Starlings and adds one or more of:
 | `commands` | Slash commands in the chat (`/name`) | enabling the plugin |
 | `hooks` | Operator hooks around tool calls and turns ([HOOKS.md](HOOKS.md)) | enabling the plugin |
 | `provider` | A model provider | `llm_provider = "plugin:<name>"` |
-| `platform` | A chat platform of the gateway ([GATEWAY.md](GATEWAY.md)) | `starlings gateway` |
+| `platform` | A chat platform of the gateway ([GATEWAY.md](GATEWAY.md)), named `plugin:<name>` | `starlings gateway`; pair with `starlings gateway pair plugin:<name>` |
 | `memory` | An external memory provider ([MEMORY.md](MEMORY.md#external-memory-providers)) | `[external_memory] provider = "plugin:<name>"` |
 | `skills` | Skills in the plugin's `skills/` directory | enabling the plugin |
 
@@ -31,10 +31,10 @@ like any other tool; a hook it declares can only deny, never approve.
 ```bash
 starlings plugin list [--json]
 starlings plugin search [QUERY] [--kind KIND] [--index INDEX]
-starlings plugin install NAME|DIR|GIT_URL[#SUBDIR] [--disabled] [--yes] [--grant-path PATH]... [--force] [--index INDEX]
+starlings plugin install NAME|DIR|GIT_URL[#SUBDIR] [--disabled] [--yes] [--grant-path PATH]... [--grant-env NAME]... [--force] [--index INDEX]
 starlings plugin show NAME
 starlings plugin enable NAME | disable NAME
-starlings plugin update [NAME] [--check]
+starlings plugin update [NAME] [--check] [--yes] [--grant-path PATH]... [--grant-env NAME]...
 starlings plugin remove NAME
 starlings plugin validate DIR          # check a plugin directory and scan it
 starlings plugin adopt NAME            # accept files edited in place
@@ -117,10 +117,17 @@ ports, readable paths, the approval policy and trust in read-only hints) is a
   Starlings' data and configuration directories, `~/.ssh`, `~/.aws`,
   `~/.gnupg`, other credential stores and keychains, or a directory that
   holds one of them (such as the home directory).
+- Variables that look like secrets are granted only by name, in both modes:
+  `--grant-env NAME` or `env` under `[plugins.<name>]`. That covers names
+  with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE` or
+  `PRIVATE`, cloud and forge prefixes (`AWS_`, `GITHUB_`, `GH_`, `AZURE_`,
+  `GOOGLE_`, ...), provider prefixes (`ANTHROPIC_`, `OPENAI_`, ...) and the
+  variables the configuration names for provider keys and key pools.
 - The program runs with the part of its request that was granted, at install
-  or in the configuration, never more. An update keeps the grant; in open
-  mode it also accepts what the new version asks for, in guarded mode it
-  lists what is not granted.
+  or in the configuration, never more. An update keeps the grant and never
+  widens it silently: what the new version asks for beyond it is shown; open
+  mode then records it, guarded mode asks (`--yes` accepts) and otherwise
+  keeps the earlier grant. An automatic update never prompts.
 
 ```toml
 [plugins.weather]            # the user's grants for one plugin
@@ -216,7 +223,10 @@ answers every kind; the tests start it in the process sandbox.
 - Plugin programs need the process sandbox of the platform (Linux bubblewrap,
   macOS Seatbelt, a Windows AppContainer); where it is unavailable a plugin's
   program does not start and the plugin's other parts still load.
-- A plugin platform has no file attachments yet.
+- A plugin platform has no file attachments yet. It is named
+  `plugin:<name>`, so its owner, pairing and user identities are its own;
+  only the paired owner can talk to it (no allow-list yet), and a plugin
+  named like a built-in platform does not start.
 - There is no signature on plugins: trust comes from where you install them
   from, the grant and the sandbox. The digest recorded at install refuses a
   plugin whose files changed in place until `plugin adopt`.

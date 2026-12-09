@@ -20,13 +20,14 @@ pub const PLUGIN_USAGE: &str = "starlings plugin <COMMAND> (docs/PLUGINS.md):\n\
   list                               installed plugins\n\
   search [QUERY] [--kind KIND]       plugins the indexes offer\n\
   install NAME|DIR|GIT_URL[#SUBDIR]  install (enabled) from an index, a directory or a repository\n\
-          [--disabled] [--force] [--index INDEX] [--yes] [--grant-path PATH]...\n\
+          [--disabled] [--force] [--index INDEX] [--yes] [--grant-path PATH]... [--grant-env NAME]...\n\
                                      shows what it asks for (variables, hosts, paths, approval);\n\
                                      [security] mode = \"guarded\" asks first (--yes accepts);\n\
-                                     readable paths only with --grant-path or [plugins.NAME]\n\
+                                     readable paths and secret variables only with --grant-path,\n\
+                                     --grant-env or [plugins.NAME]\n\
   show NAME                          manifest, source, digest and what it adds\n\
   enable NAME | disable NAME         load it, or not, from the next start\n\
-  update [NAME] [--check]            fetch again from where it was installed\n\
+  update [NAME] [--check] [--yes]    fetch again; new requests need a fresh grant\n\
   remove NAME                        delete it\n\
   validate DIR                       check a plugin directory and scan it\n\
   adopt NAME                         accept files edited in place\n\
@@ -46,6 +47,7 @@ struct Arguments {
     dir: Option<String>,
     yes: bool,
     grant_paths: Vec<std::path::PathBuf>,
+    grant_env: Vec<String>,
 }
 
 fn parse(arguments: &[String]) -> Result<Arguments, String> {
@@ -60,6 +62,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
         dir: None,
         yes: false,
         grant_paths: Vec::new(),
+        grant_env: Vec::new(),
     };
     let mut iterator = arguments.iter();
     while let Some(argument) = iterator.next() {
@@ -89,6 +92,13 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
                     .next()
                     .ok_or_else(|| format!("{argument} needs a value"))?;
                 parsed.grant_paths.push(path.into());
+                continue;
+            }
+            "--grant-env" => {
+                let name = iterator
+                    .next()
+                    .ok_or_else(|| format!("{argument} needs a value"))?;
+                parsed.grant_env.push(name.clone());
                 continue;
             }
             "--kind" => &mut parsed.kind,
@@ -185,10 +195,52 @@ fn render(value: &Value, lines: &[String], json: bool) -> String {
     })
 }
 
+/// What the user grants by name: `--grant-env` and `--grant-path`, plus
+/// the secret variables and paths an earlier grant already named.
+fn explicit(arguments: Option<&Arguments>, prior: &Grant) -> Grant {
+    let mut env: Vec<String> = prior
+        .env
+        .iter()
+        .filter(|name| plugins::grant::secret_env(name))
+        .cloned()
+        .collect();
+    let mut readonly_paths = prior.readonly_paths.clone();
+    if let Some(arguments) = arguments {
+        env.extend(arguments.grant_env.iter().cloned());
+        readonly_paths.extend(arguments.grant_paths.iter().cloned());
+    }
+    Grant {
+        env,
+        readonly_paths,
+        ..Grant::default()
+    }
+}
+
+/// Ask on the terminal whether to grant what `lines` list; `false`
+/// without a terminal.
+fn ask(lines: &[String], name: &str) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprintln!("{}", lines.join("\n"));
+    eprint!("Grant this (approval and read-only trust only come from [plugins.{name}])? [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+fn indented(lines: Vec<String>) -> impl Iterator<Item = String> {
+    lines
+        .into_iter()
+        .map(|line| format!("  {}", printable(&line)))
+}
+
 /// Show what installed plugin `name` asks for and record what is granted:
 /// in open mode all of it, in guarded mode after consent (`--yes`, or a
-/// yes on the terminal). Readable paths are granted only by
-/// `--grant-path`. `Err` when consent is refused.
+/// yes on the terminal). Readable paths and secret variables are granted
+/// only by `--grant-path` and `--grant-env`. `Err` when consent is refused.
 fn grant_at_install(
     store: &plugins::PluginStore,
     name: &str,
@@ -196,70 +248,107 @@ fn grant_at_install(
     mode: SecurityMode,
 ) -> Result<Vec<String>, String> {
     let requested = Grant::requested(&store.manifest(name)?);
-    let granted = Grant::at_install(&requested, mode, &arguments.grant_paths);
+    let granted = Grant::at_install(
+        &requested,
+        mode,
+        &explicit(Some(arguments), &Grant::default()),
+    );
     let mut lines = Vec::new();
     if !requested.is_empty() {
         lines.push(format!("{name} asks for:"));
-        lines.extend(
-            requested
-                .lines()
-                .iter()
-                .map(|line| format!("  {}", printable(line))),
-        );
+        lines.extend(indented(requested.lines()));
         if mode == SecurityMode::Guarded && !arguments.yes {
-            use std::io::{BufRead, IsTerminal, Write};
-            if !std::io::stdin().is_terminal() {
+            if !ask(&lines, name) {
                 return Err(format!(
-                    "{}\n[security] mode is guarded: nothing was installed. Run again with --yes to grant this.",
+                    "{}\n[security] mode is guarded and this was not granted: nothing was installed. Run again with --yes to grant it.",
                     lines.join("\n")
                 ));
-            }
-            eprintln!("{}", lines.join("\n"));
-            eprint!(
-                "Grant this (approval and read-only trust only come from [plugins.{name}])? [y/N] "
-            );
-            let _ = std::io::stderr().flush();
-            let mut answer = String::new();
-            let _ = std::io::stdin().lock().read_line(&mut answer);
-            if !matches!(answer.trim(), "y" | "Y" | "yes") {
-                return Err("not granted; nothing was installed".into());
             }
             lines.clear();
         }
         let left = granted.missing(&requested);
         if !left.is_empty() {
             lines.push(format!(
-                "Not granted (grant under [plugins.{name}] in the configuration file, or --grant-path):"
+                "Not granted (--grant-env NAME, --grant-path PATH, or [plugins.{name}] in the configuration file):"
             ));
-            lines.extend(left.iter().map(|line| format!("  {}", printable(line))));
+            lines.extend(indented(left));
         }
     }
     store.set_grant(name, granted)?;
     Ok(lines)
 }
 
-/// After an update: open mode accepts the new request (keeping paths the
-/// user granted), guarded mode keeps the earlier grant and lists what it
-/// leaves out.
-fn regrant(store: &plugins::PluginStore, name: &str, mode: SecurityMode) -> Vec<String> {
+/// The grant after an update from `prior`, for the new `requested`. What
+/// the new version asks for beyond `prior` is never taken silently: open
+/// mode shows it and records it, guarded mode records it only if
+/// `consent` says yes and otherwise keeps `prior`.
+fn update_grant(
+    name: &str,
+    prior: &Grant,
+    requested: &Grant,
+    mode: SecurityMode,
+    explicit: &Grant,
+    consent: impl FnOnce(&[String]) -> bool,
+) -> (Grant, Vec<String>) {
+    let offered = Grant::at_install(requested, mode, explicit);
+    let added = prior.missing(&offered);
+    let mut lines = Vec::new();
+    let granted = if added.is_empty() {
+        offered
+    } else {
+        lines.push(format!("{name} now also asks for:"));
+        lines.extend(indented(added));
+        match mode {
+            SecurityMode::Open => {
+                lines.push("Granted ([security] mode is open) and recorded.".into());
+                offered
+            }
+            SecurityMode::Guarded if consent(&lines) => {
+                lines.push("Granted and recorded.".into());
+                offered
+            }
+            SecurityMode::Guarded => {
+                lines.push(format!(
+                    "Not granted: it keeps its earlier grant (`starlings plugin update {name} --yes`, or [plugins.{name}])."
+                ));
+                prior.clone()
+            }
+        }
+    };
+    let left = granted.missing(requested);
+    if !left.is_empty() {
+        lines.push(format!("{name}: not granted (see [plugins.{name}]):"));
+        lines.extend(indented(left));
+    }
+    (granted, lines)
+}
+
+/// Record the grant of plugin `name` after an update; `arguments` are the
+/// command's (`None` for an automatic update, which never prompts).
+fn regrant(
+    store: &plugins::PluginStore,
+    name: &str,
+    mode: SecurityMode,
+    arguments: Option<&Arguments>,
+) -> Vec<String> {
     let (Ok(manifest), Ok(plugin)) = (store.manifest(name), store.get(name)) else {
         return Vec::new();
     };
-    let requested = Grant::requested(&manifest);
-    let granted = match mode {
-        SecurityMode::Open => Grant::at_install(&requested, mode, &plugin.grant.readonly_paths),
-        SecurityMode::Guarded => plugin.grant.clone(),
-    };
-    let left = granted.missing(&requested);
-    if let Err(error) = store.set_grant(name, granted) {
-        return vec![error];
+    let (granted, lines) = update_grant(
+        name,
+        &plugin.grant,
+        &Grant::requested(&manifest),
+        mode,
+        &explicit(arguments, &plugin.grant),
+        |lines| match arguments {
+            Some(arguments) => arguments.yes || ask(lines, name),
+            None => false,
+        },
+    );
+    match store.set_grant(name, granted) {
+        Ok(_) => lines,
+        Err(error) => vec![error],
     }
-    if left.is_empty() {
-        return Vec::new();
-    }
-    std::iter::once(format!("{name}: not granted (see [plugins.{name}]):"))
-        .chain(left.iter().map(|line| format!("  {}", printable(line))))
-        .collect()
 }
 
 /// Set `[plugins] indexes` in the configuration file, keeping its comments.
@@ -583,7 +672,12 @@ async fn run_command(
                 match store.update(&name, settings.scan, arguments.force) {
                     Ok(installed) => {
                         lines.extend(installed_lines(&installed));
-                        lines.extend(regrant(&store, &name, SecurityMode::load()));
+                        lines.extend(regrant(
+                            &store,
+                            &name,
+                            SecurityMode::load(),
+                            Some(arguments),
+                        ));
                         values.push(installed_json(&installed));
                     }
                     Err(error) => {
@@ -858,6 +952,7 @@ pub fn auto_update() -> Vec<String> {
                         &store,
                         &installed.plugin.name,
                         SecurityMode::load(),
+                        None,
                     ))
                     .collect::<Vec<_>>()
                     .join("\n"),
@@ -924,6 +1019,68 @@ mod tests {
                 "{shown:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_update_never_widens_the_grant_without_a_fresh_one() {
+        let prior = Grant {
+            env: vec!["UNITS".into()],
+            allowed_hosts: vec!["api.example".into()],
+            ..Grant::default()
+        };
+        let requested = Grant {
+            env: vec!["UNITS".into(), "LANG".into(), "API_TOKEN".into()],
+            allowed_hosts: vec!["api.example".into(), "new.example".into()],
+            ..Grant::default()
+        };
+        let none = Grant::default();
+        // Guarded: refused consent keeps the earlier grant.
+        let (granted, lines) = update_grant(
+            "p",
+            &prior,
+            &requested,
+            SecurityMode::Guarded,
+            &none,
+            |_| false,
+        );
+        assert_eq!(granted, prior);
+        assert!(lines.iter().any(|line| line.contains("now also asks for")));
+        assert!(lines.iter().any(|line| line.contains("new.example")));
+        // Guarded with consent: the new request, but never a secret variable.
+        let (granted, _) = update_grant(
+            "p",
+            &prior,
+            &requested,
+            SecurityMode::Guarded,
+            &none,
+            |_| true,
+        );
+        assert_eq!(granted.env, ["UNITS", "LANG"]);
+        assert_eq!(granted.allowed_hosts, ["api.example", "new.example"]);
+        // Open: shown and recorded without a prompt; the secret still needs a name.
+        let (granted, lines) =
+            update_grant("p", &prior, &requested, SecurityMode::Open, &none, |_| {
+                panic!("open mode does not prompt")
+            });
+        assert_eq!(granted.env, ["UNITS", "LANG"]);
+        assert!(lines.iter().any(|line| line.contains("recorded")));
+        assert!(lines.iter().any(|line| line.contains("API_TOKEN")));
+        let named = explicit(
+            Some(&parse(&["--grant-env".into(), "API_TOKEN".into()]).unwrap()),
+            &prior,
+        );
+        let (granted, _) =
+            update_grant("p", &prior, &requested, SecurityMode::Open, &named, |_| {
+                false
+            });
+        assert_eq!(granted.env, ["UNITS", "LANG", "API_TOKEN"]);
+        // Nothing new: no prompt and no lines.
+        let (granted, lines) =
+            update_grant("p", &prior, &prior, SecurityMode::Guarded, &none, |_| {
+                panic!("nothing to ask")
+            });
+        assert_eq!(granted, prior);
+        assert!(lines.is_empty());
     }
 
     #[test]

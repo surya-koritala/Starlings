@@ -78,11 +78,14 @@ edits = true
     // The program lives in the build directory, outside the plugin's own:
     // the user grants it explicitly, as `--grant-path` does.
     let requested = Grant::requested(&store.manifest("example").unwrap());
-    let binaries = requested.readonly_paths.clone();
+    let explicit = Grant {
+        readonly_paths: requested.readonly_paths.clone(),
+        ..Grant::default()
+    };
     store
         .set_grant(
             "example",
-            Grant::at_install(&requested, SecurityMode::Open, &binaries),
+            Grant::at_install(&requested, SecurityMode::Open, &explicit),
         )
         .unwrap();
 

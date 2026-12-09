@@ -136,21 +136,28 @@ fn plugin_skills(hub: &crate::skill_hub::Hub) -> Vec<String> {
     with_plugins.sync_directories(None)
 }
 
-/// The chat platforms enabled plugins add to the gateway.
-pub fn platforms(kernel: &AgentKernelImpl) -> Vec<Arc<dyn gateway::platform::Platform>> {
+/// The chat platforms enabled plugins add to the gateway, named
+/// `plugin:<name>`; one that would collide with `taken` (the platforms
+/// already built) is refused. Returns the platforms and the problems.
+pub fn platforms(
+    kernel: &AgentKernelImpl,
+    taken: &[&str],
+) -> (Vec<Arc<dyn gateway::platform::Platform>>, Vec<String>) {
     let Some(loaded) = loaded() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    loaded
-        .plugins
-        .iter()
-        .filter(|(manifest, _)| manifest.platform.is_some())
-        .filter_map(|(manifest, _)| {
-            let channel = channel(kernel, &manifest.name).ok()?;
-            let platform = plugins::platform::PluginPlatform::new(manifest, channel).ok()?;
-            Some(Arc::new(platform) as Arc<dyn gateway::platform::Platform>)
-        })
-        .collect()
+    let (platforms, problems) = plugins::platform::plugin_platforms(
+        loaded.plugins.iter().map(|(manifest, _)| manifest),
+        taken,
+        |name| channel(kernel, name),
+    );
+    (
+        platforms
+            .into_iter()
+            .map(|platform| Arc::new(platform) as Arc<dyn gateway::platform::Platform>)
+            .collect(),
+        problems,
+    )
 }
 
 fn text(text: impl Into<String>) -> Outcome {

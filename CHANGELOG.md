@@ -19,8 +19,9 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   `plugin.toml` manifests, JSON or TOML indexes by URL, git repository or
   directory (`[plugins] indexes`), a content scan before install, and what a
   manifest asks for (variables, hosts, paths, approval) is shown and granted
-  by the user (`[security] mode`, `--yes`, `--grant-path`,
-  `[plugins.NAME]`). One example plugin of each kind in `examples/plugins/`
+  by the user (`[security] mode`, `--yes`, `--grant-path`, `--grant-env`,
+  `[plugins.NAME]`); secret-like variables are granted only by name, and a
+  plugin's chat platform is named `plugin:NAME`. One example plugin of each kind in `examples/plugins/`
   (`docs/PLUGINS.md`).
 - Skills hub: `starlings skill search|browse|install NAME|audit|update|diff|reset|publish|tap|bundle|curate`
   against the shipped library, indexes, git repositories and directories,

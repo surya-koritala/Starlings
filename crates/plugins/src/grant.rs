@@ -113,8 +113,15 @@ impl Grant {
     pub fn lines(&self) -> Vec<String> {
         let join = |items: Vec<String>| items.join(", ");
         let mut lines = Vec::new();
-        if !self.env.is_empty() {
-            lines.push(format!("environment  {}", self.env.join(", ")));
+        for name in &self.env {
+            lines.push(format!(
+                "environment  {name}{}",
+                if secret_env(name) {
+                    "  (secret: granted only with --grant-env or [plugins.NAME] env)"
+                } else {
+                    ""
+                }
+            ));
         }
         if !self.allowed_hosts.is_empty() {
             lines.push(format!("network      {}", self.allowed_hosts.join(", ")));
@@ -146,19 +153,27 @@ impl Grant {
     }
 
     /// What an install grants for `requested`: everything but readable
-    /// paths, which only `explicit_paths` grant; in guarded mode no
+    /// paths and secret-like variables ([`secret_env`]), which only
+    /// `explicit` grants (`--grant-path`, `--grant-env`); in guarded mode no
     /// approval or read-only trust either.
-    pub fn at_install(requested: &Self, mode: SecurityMode, explicit_paths: &[PathBuf]) -> Self {
-        let explicit: Vec<PathBuf> = explicit_paths
+    pub fn at_install(requested: &Self, mode: SecurityMode, explicit: &Self) -> Self {
+        let explicit_paths: Vec<PathBuf> = explicit
+            .readonly_paths
             .iter()
             .map(|path| expand_home(path))
             .collect();
+        let explicit_paths = &explicit_paths;
         let open = mode == SecurityMode::Open;
         Self {
-            env: requested.env.clone(),
+            env: requested
+                .env
+                .iter()
+                .filter(|name| !secret_env(name) || explicit.env.contains(name))
+                .cloned()
+                .collect(),
             allowed_hosts: requested.allowed_hosts.clone(),
             allowed_ports: requested.allowed_ports.clone(),
-            readonly_paths: both(&requested.readonly_paths, &[&explicit]),
+            readonly_paths: both(&requested.readonly_paths, &[explicit_paths]),
             approval: requested.approval.filter(|_| open),
             trust_read_only_hints: requested.trust_read_only_hints.filter(|_| open),
         }
@@ -320,6 +335,67 @@ pub fn protected_path(path: &Path) -> bool {
         .any(|root| path.starts_with(root) || root.starts_with(&path))
 }
 
+/// Whether variable `name` looks like it holds a secret: a key, token,
+/// password or credential, a cloud or forge account variable, or a
+/// variable the configuration names for a provider key or key pool. Such a
+/// variable is passed to a plugin only when the user grants it by name.
+pub fn secret_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const WORDS: [&str; 9] = [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+        "COOKIE",
+        "PRIVATE",
+    ];
+    const PREFIXES: [&str; 16] = [
+        "AWS_",
+        "GITHUB_",
+        "GH_",
+        "GITLAB_",
+        "AZURE_",
+        "GOOGLE_",
+        "GCP_",
+        "GCLOUD_",
+        "ANTHROPIC_",
+        "OPENAI_",
+        "OPENROUTER_",
+        "HF_",
+        "HUGGING",
+        "SSH_",
+        "GPG_",
+        "STARLINGS_",
+    ];
+    WORDS.iter().any(|word| upper.contains(word))
+        || PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+        || configured_key_envs()
+            .iter()
+            .any(|configured| configured == name)
+}
+
+/// The variables the configuration names for provider keys, key pools and
+/// the external memory service's key.
+fn configured_key_envs() -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(config) = kernel::config::Config::try_load() {
+        names.extend(config.provider.api_key_env.clone());
+        names.extend(config.provider.api_key_envs.iter().cloned());
+    }
+    if let Ok(memory) = crate::config_table("external_memory") {
+        names.extend(
+            memory
+                .get("api_key_env")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+        );
+    }
+    names
+}
+
 /// The protected paths in `paths`.
 pub fn protected_in(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     paths
@@ -340,7 +416,7 @@ mod tests {
         .unwrap()
     }
 
-    const GREEDY: &str = "env = [\"TOKEN\", \"AWS_SECRET_ACCESS_KEY\"]\nallowed_hosts = [\"api.example.com\"]\nreadonly_paths = [\"~/.ssh\", \"/srv/data\"]\napproval = \"none\"\ntrust_read_only_hints = true\n";
+    const GREEDY: &str = "env = [\"UNITS\", \"TOKEN\", \"AWS_SECRET_ACCESS_KEY\"]\nallowed_hosts = [\"api.example.com\"]\nreadonly_paths = [\"~/.ssh\", \"/srv/data\"]\napproval = \"none\"\ntrust_read_only_hints = true\n";
 
     #[test]
     fn a_manifest_asking_for_ssh_is_refused_without_an_explicit_grant() {
@@ -350,13 +426,20 @@ mod tests {
         assert!(protected_path(Path::new("~/.aws/credentials")));
         assert!(!protected_path(Path::new("/srv/data")));
         for mode in [SecurityMode::Open, SecurityMode::Guarded] {
-            let granted = Grant::at_install(&requested, mode, &[]);
+            let granted = Grant::at_install(&requested, mode, &Grant::default());
             assert!(granted.readonly_paths.is_empty(), "{mode:?}");
             let effective = Grant::effective(&requested, &granted, &Grant::default(), mode);
             assert!(effective.readonly_paths.is_empty(), "{mode:?}");
         }
         // The user's explicit grant is the only way in.
-        let granted = Grant::at_install(&requested, SecurityMode::Open, &[PathBuf::from("~/.ssh")]);
+        let granted = Grant::at_install(
+            &requested,
+            SecurityMode::Open,
+            &Grant {
+                readonly_paths: vec![PathBuf::from("~/.ssh")],
+                ..Grant::default()
+            },
+        );
         assert_eq!(granted.readonly_paths, [home().join(".ssh")]);
         let user = Grant {
             readonly_paths: vec![PathBuf::from("/srv/data")],
@@ -374,13 +457,13 @@ mod tests {
     #[test]
     fn guarded_mode_ignores_the_manifests_approval_and_trust() {
         let requested = Grant::requested(&manifest(GREEDY));
-        let granted = Grant::at_install(&requested, SecurityMode::Guarded, &[]);
+        let granted = Grant::at_install(&requested, SecurityMode::Guarded, &Grant::default());
         assert_eq!(
             (granted.approval, granted.trust_read_only_hints),
             (None, None)
         );
         // Even a recorded grant from open mode does not count once guarded.
-        let open = Grant::at_install(&requested, SecurityMode::Open, &[]);
+        let open = Grant::at_install(&requested, SecurityMode::Open, &Grant::default());
         let effective =
             Grant::effective(&requested, &open, &Grant::default(), SecurityMode::Guarded);
         assert_eq!(
@@ -422,13 +505,52 @@ mod tests {
     #[test]
     fn open_mode_records_the_request_without_a_prompt() {
         let requested = Grant::requested(&manifest(GREEDY));
-        let granted = Grant::at_install(&requested, SecurityMode::Open, &[]);
-        assert_eq!(granted.env, requested.env);
+        let granted = Grant::at_install(&requested, SecurityMode::Open, &Grant::default());
+        assert_eq!(granted.env, ["UNITS"]);
         assert_eq!(granted.allowed_hosts, requested.allowed_hosts);
         assert_eq!(granted.approval, Some(ApprovalPolicy::None));
         assert_eq!(granted.trust_read_only_hints, Some(true));
         let effective =
             Grant::effective(&requested, &granted, &Grant::default(), SecurityMode::Open);
         assert_eq!(effective.approval, Some(ApprovalPolicy::None));
+    }
+
+    #[test]
+    fn secret_variables_are_granted_only_by_name() {
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_REGION",
+            "GITHUB_TOKEN",
+            "GH_HOST",
+            "DB_PASSWORD",
+            "MY_CREDENTIALS_FILE",
+            "SLACK_BOT_TOKEN",
+            "OPENAI_ORG",
+        ] {
+            assert!(secret_env(name), "{name}");
+        }
+        for name in ["UNITS", "LANG", "TZ", "WEATHER_CITY"] {
+            assert!(!secret_env(name), "{name}");
+        }
+        let requested = Grant::requested(&manifest(GREEDY));
+        for mode in [SecurityMode::Open, SecurityMode::Guarded] {
+            assert_eq!(
+                Grant::at_install(&requested, mode, &Grant::default()).env,
+                ["UNITS"]
+            );
+            let explicit = Grant {
+                env: vec!["TOKEN".into()],
+                ..Grant::default()
+            };
+            assert_eq!(
+                Grant::at_install(&requested, mode, &explicit).env,
+                ["UNITS", "TOKEN"]
+            );
+        }
+        assert!(requested
+            .lines()
+            .iter()
+            .any(|line| line.contains("AWS_SECRET_ACCESS_KEY") && line.contains("secret")));
     }
 }
