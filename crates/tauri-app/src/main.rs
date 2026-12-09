@@ -76,6 +76,7 @@ fn main() {
         .manage(DesktopUpdateState::default())
         .invoke_handler(tauri::generate_handler![
             commands::app_call,
+            tauri_app::window_below::desktop_window_below,
             commands::create_agent,
             commands::send_message,
             commands::stream_message,

@@ -1663,6 +1663,13 @@ pub struct Config {
         skip_serializing_if = "crate::drivers::misc::IntegrationSettings::is_default"
     )]
     pub integrations: crate::drivers::misc::IntegrationSettings,
+    /// `[desktop_ui]`: the tools that act on the desktop app or web
+    /// dashboard window showing a conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::console::UiSettings::is_default"
+    )]
+    pub desktop_ui: crate::drivers::console::UiSettings,
     /// `[chat]`: settings of the interactive clients (skin, editor, display,
     /// quick commands). The kernel only carries the table; the clients read
     /// it (`docs/CHAT.md`).
@@ -1680,6 +1687,7 @@ impl Config {
             web: self.web_extract.clone(),
             board: self.task_board.clone(),
             misc: self.integrations.clone(),
+            ui: self.desktop_ui.clone(),
             data_dir: self.data_dir.clone(),
         }
     }
@@ -2201,6 +2209,7 @@ impl Default for Config {
             task_board: Default::default(),
             tools: Default::default(),
             integrations: Default::default(),
+            desktop_ui: Default::default(),
             chat: toml::Table::new(),
         }
     }

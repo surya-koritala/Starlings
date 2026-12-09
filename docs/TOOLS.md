@@ -71,6 +71,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 <!-- BEGIN GENERATED TOOL TABLE -->
 | Tool | Purpose | Action | Capability | Approval | Read-only | Core |
 |---|---|---|---|---|---|---|
+| `annotate_preview` | Mark an element of the page in the preview pane for the user: add draws a labelled outline that stays until removed, remove takes one mark away by its id, clear removes every mark | write | CAP_FILE_WRITE | none | no | no |
 | `apply_patch` | Change several files at once; if any operation fails nothing is changed | write | CAP_FILE_WRITE | none | no | yes |
 | `ask_parent` | Ask the agent that gave you this task one question when you cannot proceed without it | ipc | none | none | yes | no |
 | `ask_user` | Ask the user one question when you cannot proceed without their decision | ipc | none | none | yes | yes |
@@ -90,6 +91,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `browser_vault` | Use the logins the user saved: `list` names them (never their passwords); `fill` types one into the login form of the open page, which must be on the login's own host, and with submit also submits it | browser | CAP_NET_ACCESS, CAP_EXEC | none | no | no |
 | `browser_wait` | Wait until text appears on the page, until an element (ref) is present, or for a fixed time in milliseconds | browser | CAP_NET_ACCESS | none | yes | no |
 | `check_inbox` | Receive the next pending message from your agent inbox (empty if none) | ipc | none | none | no | no |
+| `close_terminal` | Close a terminal pane of the app window | write | CAP_FILE_WRITE | none | no | no |
 | `complete_delegation` | Mark a task delegated to you (by its task_id) as completed | ipc | none | none | no | no |
 | `computer_click` | Click at display coordinates (left button unless `button` says otherwise) | computer_use | CAP_COMPUTER_USE | user | no | no |
 | `computer_key` | Press one key or chord, for example enter, tab, escape or ctrl+s | computer_use | CAP_COMPUTER_USE | user | no | no |
@@ -101,16 +103,21 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `delegate_task` | Delegate a task to another agent by id; returns a task_id you can poll with delegation_status | ipc | none | none | no | no |
 | `delegation_status` | Check a delegated task's status by task_id (pending/in_progress/completed/failed/unknown) | ipc | none | none | yes | no |
 | `delete_file` | Delete a file | delete | CAP_FILE_DELETE | user | no | yes |
+| `desktop_preview` | The app's preview pane beside this chat | write | CAP_FILE_WRITE | none | no | no |
+| `desktop_project` | The app's projects | write | CAP_FILE_WRITE | none | no | no |
 | `discord` | Read and take part in Discord servers as the bot | net | CAP_NET_ACCESS | none | no | no |
 | `discord_admin` | Inspect and administer Discord servers as the bot | net | CAP_NET_ACCESS | none | no | no |
 | `discover_agents` | List the other agents you can address (name, id, state) so you can send_agent_message or delegate_task to them by name or id | ipc | none | none | yes | no |
+| `drive_preview` | Use the page in the preview pane | write | CAP_FILE_WRITE | none | no | no |
 | `edit_file` | Replace exact text in a file | write | CAP_FILE_WRITE | none | no | yes |
 | `execute_code` | Run a Python script in the sandbox | exec | CAP_EXEC | user | no | no |
+| `focus_pane` | Bring a pane of the app window forward: chat (the message box), conversations, memory, skills, mcp, terminal or preview | write | CAP_FILE_WRITE | none | no | no |
 | `git_commit` | Commit tracked changes with the given message (git commit -a -m) | exec | CAP_EXEC, CAP_FILE_WRITE | user | no | yes |
 | `git_diff` | Show the current git diff (unstaged changes) | exec | CAP_EXEC | none | yes | yes |
 | `git_status` | Get the git status of a repository | exec | CAP_EXEC | none | yes | yes |
 | `glob` | Find files under `path` ("." = workspace) by glob, newest first | read | none | none | yes | yes |
 | `grep` | Search file contents under `path` ("." = workspace) with a regular expression | read | none | none | yes | yes |
+| `gui_tour` | Walk the user through the app window | write | CAP_FILE_WRITE | none | no | no |
 | `http_get` | Make an HTTP GET request to a URL | net | CAP_NET_ACCESS | none | yes | no |
 | `image_generate` | Generate images from a text prompt (or edit the given input images) and save them | net | CAP_NET_ACCESS | none | no | no |
 | `ipc_stat` | Inspect your local mailbox depth and capacity | ipc | none | none | yes | no |
@@ -145,14 +152,19 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `process_kill` | Stop one of your background commands, with everything it started | exec | CAP_EXEC | none | no | no |
 | `process_list` | List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output | read | none | none | yes | no |
 | `process_wait` | Wait for one of your background commands to end (or, with until_output, to print something), up to timeout_secs; returns its status and the output since the last look | read | none | none | yes | no |
+| `react_to_message` | Put an emoji reaction on a message of this chat, as a person would | write | CAP_FILE_WRITE | none | no | no |
 | `read_file` | Read a text file | read | none | none | yes | yes |
 | `read_file_bytes` | Read a bounded binary file chunk inside your workspace | read | none | none | yes | no |
+| `read_terminal` | Read a terminal pane of the app window showing this chat | read | none | none | yes | no |
+| `read_window_below` | Name the application window right behind the Starlings desktop window, which is usually what the user is working in | read | none | none | yes | no |
 | `run_command` | Run `command` with `args` in the sandbox | exec | CAP_EXEC | user | no | yes |
 | `schedule_job` | Schedule a prompt to run later or repeatedly (a cron expression, `every 30m`, `every monday at 9am`, `in 2h`), its answer optionally delivered to a chat (`telegram:<chat id>`) | write | CAP_FILE_WRITE | user | no | no |
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | no |
 | `session_search` | Search your earlier conversations with this user by words; pass `conversation` (an id from the results) to read one | read | none | none | yes | no |
 | `session_summary` | Summarise earlier conversations with this user: the ones matching `query`, or the one named by `conversation` (an id from session_search) | read | none | none | yes | no |
+| `set_theme` | Change how the app window looks: colour mode (light, dark, system), accent colour and density | write | CAP_FILE_WRITE | none | no | no |
+| `show_tip` | Show a one-sentence tip bubble in the app window, pointing at a part of it (a selector from gui_tour targets) or centred | write | CAP_FILE_WRITE | none | no | no |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
 | `skill_propose` | Draft a skill from a procedure that worked | write | CAP_FILE_WRITE | none | no | no |
 | `skill_read` | Read one bundled reference file of a skill | read | none | none | yes | no |
@@ -651,3 +663,37 @@ once in the foreground and tool calls raise `ToolError`.
 | `allowed_tools` | `[]` (all) | Tools a script may call |
 | `max_tool_calls` | `0` (no limit) | Tool calls one script makes |
 | `max_output_bytes` | `0` (all) | Output returned to the model, start and end kept |
+
+## The app window (`desktop_ui`)
+
+These tools act on the desktop app or web dashboard window that shows the
+conversation. They are offered only while such a window is running the
+conversation's turn (a terminal chat, the messaging gateway and scheduled
+jobs never see them), and each call still goes through the syscall gate.
+The `desktop_ui` toolset holds all of them.
+
+| Tool | What it does | Declared as |
+|---|---|---|
+| `read_terminal` | Reads a terminal pane. Terminals mirror the commands the agent ran in this window; `start_line` and `count` page through one | read |
+| `close_terminal` | Closes a terminal pane | write |
+| `desktop_preview` | Opens a page served on this computer (`http://localhost:PORT/...`) or an `.html`, `.htm` or `.svg` file of the workspace in the preview pane, closes it, or reads its text. The file is read through the gate as the agent, at most 8 MiB | write |
+| `drive_preview` | Lists a file preview's links, buttons and fields as refs, then clicks, hovers, types, presses keys, scrolls, goes back or reloads; each action answers with the elements that changed | write |
+| `annotate_preview` | Draws a labelled outline on an element of a file preview, removes one, or clears them | write |
+| `read_window_below` | Names the application window behind the Starlings window (app, title, bounds); nothing is captured. Desktop app on macOS and Linux (X11, needs `xprop`) | read |
+| `focus_pane` | Brings forward the message box, the conversation list, or the memory, skills, MCP, terminal or preview panel | write |
+| `react_to_message` | Puts an emoji reaction on one of the user's messages | write |
+| `gui_tour` | Lists the parts of the window it can point at, shows one step, runs a tour (its own steps or the built-in one) and moves through it | write |
+| `show_tip` | Shows a one-sentence tip bubble, pointing at a part of the window or centred | write |
+| `set_theme` | Changes the colour mode (light, dark, system), the accent colour and the density; kept for that window | write |
+| `desktop_project` | Lists the project folder of new conversations and the recent conversations; `open` makes a folder inside the conversation's workspace (never the file-system root or the home folder) the project of new conversations and opens a new conversation there when the turn ends; `switch` opens another conversation when the turn ends | write |
+
+None needs an approval by default. The preview frame of a file runs
+without the window's origin, so a page can reach nothing outside its frame;
+served pages are shown, not driven (use the browser tools for those). Text
+read from a terminal, a page or another window is marked untrusted.
+
+`[desktop_ui]` in `config.toml`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Offer the `desktop_ui` tools in turns a desktop or web window runs; `false` hides them and refuses calls |

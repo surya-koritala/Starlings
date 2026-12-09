@@ -726,3 +726,77 @@ async fn first_token_overhead_against_the_bare_stream() {
         median(&mut overall)
     );
 }
+
+/// The `desktop_ui` tools: offered while a window runs the conversation's
+/// turn, carried to that window as `ui_action` items and answered with
+/// `ui_answer`; `desktop_project` open only takes a folder of the workspace.
+#[tokio::test]
+async fn desktop_ui_tools_reach_the_window_running_the_turn() {
+    let rig = Rig::new(|call| match call.tool_results.len() {
+        0 => Reply::Tool("focus_pane", json!({"pane": "terminal"})),
+        1 => Reply::Tool("desktop_project", json!({"action": "open", "path": ".."})),
+        2 => Reply::Tool("desktop_project", json!({"action": "open", "path": "site"})),
+        _ => Reply::Text(call.tool_results.join("\n")),
+    })
+    .await;
+    rig.kernel.resource_broker.drivers().attach(&rig.kernel);
+    std::fs::create_dir(rig.workspace.join("site")).unwrap();
+    let offered = |names: Vec<String>| names.iter().any(|name| name == "focus_pane");
+    assert!(!offered(
+        rig.kernel
+            .agent_offered_tool_names(rig.agent)
+            .await
+            .unwrap()
+    ));
+    let app = app_for(&rig).await;
+    // Registered, but no window shows the conversation yet.
+    assert!(!offered(
+        rig.kernel
+            .agent_offered_tool_names(rig.agent)
+            .await
+            .unwrap()
+    ));
+    let (turn, mut items) = start_turn(&app, json!({"thread": thread(&rig), "input": "show me"}));
+    let action = next_kind(&mut items, "ui_action").await;
+    assert_eq!(action["tool"], "focus_pane");
+    assert_eq!(action["arguments"], json!({"pane": "terminal"}));
+    assert!(offered(
+        rig.kernel
+            .agent_offered_tool_names(rig.agent)
+            .await
+            .unwrap()
+    ));
+    let answered = call(
+        &app,
+        "ui_answer",
+        json!({"id": action["id"], "result": {"focused": "terminal"}}),
+    )
+    .await;
+    assert_eq!(answered, true);
+    // `..` leaves the workspace and never reaches the window; `site` does.
+    let open = next_kind(&mut items, "ui_action").await;
+    assert_eq!(open["tool"], "desktop_project");
+    let folder = std::fs::canonicalize(rig.workspace.join("site")).unwrap();
+    assert_eq!(open["arguments"]["path"], folder.display().to_string());
+    call(
+        &app,
+        "ui_answer",
+        json!({"id": open["id"], "result": {"opening": true}}),
+    )
+    .await;
+    let result = turn.await.unwrap().unwrap();
+    let content = result["content"].as_str().unwrap();
+    assert!(content.contains("focused"), "{content}");
+    assert!(
+        content.contains("denied") || content.contains("outside"),
+        "{content}"
+    );
+    assert!(content.contains("opening"), "{content}");
+    // The turn is over: the window is detached again.
+    assert!(!offered(
+        rig.kernel
+            .agent_offered_tool_names(rig.agent)
+            .await
+            .unwrap()
+    ));
+}

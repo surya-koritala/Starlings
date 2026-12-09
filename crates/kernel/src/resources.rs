@@ -1196,6 +1196,11 @@ impl ResourceBrokerImpl {
 
 impl crate::tools::SandboxView for ResourceBrokerImpl {
     fn available(&self, agent: AgentId, binding: &crate::tools::ToolBinding) -> bool {
+        if binding.resource_type == ResourceType::Driver
+            && !self.drivers.reachable(agent, &binding.name)
+        {
+            return false;
+        }
         let Some(manager) = &self.sandbox_manager else {
             return true;
         };
