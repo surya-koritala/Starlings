@@ -258,8 +258,8 @@ impl TtsProvider for CloudTts {
                     )
                     .secret_header("xi-api-key", &key, &key);
                 let bytes = send(http, outgoing).await?.body;
-                Ok(if output.starts_with("pcm_") {
-                    let rate = output[4..].parse().unwrap_or(24000);
+                Ok(if let Some(rate) = output.strip_prefix("pcm_") {
+                    let rate = rate.parse().unwrap_or(24000);
                     Audio::new(wav_from_pcm(&bytes, rate, 1, 16), "wav")
                 } else {
                     Audio::new(bytes, format)
@@ -389,7 +389,7 @@ impl TtsProvider for CloudTts {
 
 fn from_hex(hex: &str) -> Option<Vec<u8>> {
     let hex = hex.trim().as_bytes();
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     hex.chunks(2)
@@ -547,7 +547,7 @@ impl TtsProvider for CommandTts {
         )?;
         // A command that names no text placeholder reads the text on stdin.
         let stdin = (!command::uses(&template, "text_file") && !command::uses(&template, "text"))
-            .then(|| request.text.as_bytes());
+            .then_some(request.text.as_bytes());
         let ran = command::run(&argv, stdin, self.timeout).await?;
         let bytes = match tokio::fs::read(&output).await {
             Ok(bytes) if !bytes.is_empty() => bytes,
