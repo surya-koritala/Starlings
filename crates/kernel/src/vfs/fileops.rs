@@ -257,12 +257,26 @@ pub fn execute(
     base: &str,
     parameters: &Value,
 ) -> Result<Value, String> {
+    execute_with(fs, operation, base, parameters, false)
+}
+
+/// [`execute`], with fuzzy matching for `edit` and `patch` when `fuzzy` is
+/// set: a search text that is not found exactly may match one region that
+/// differs only in whitespace or typographic characters
+/// (see [`crate::tool_guard::fuzzy`]).
+pub fn execute_with(
+    fs: &dyn WorkspaceFs,
+    operation: &str,
+    base: &str,
+    parameters: &Value,
+    fuzzy: bool,
+) -> Result<Value, String> {
     match operation {
         "read" => read_page(fs, base, parameters),
-        "edit" => edit(fs, base, parameters),
+        "edit" => edit(fs, base, parameters, fuzzy),
         "grep" => grep(fs, base, parameters),
         "glob" => glob(fs, base, parameters),
-        "patch" => patch(fs, base, parameters),
+        "patch" => patch(fs, base, parameters, fuzzy),
         _ => Err(format!("unsupported composite operation '{operation}'")),
     }
 }
@@ -422,7 +436,39 @@ pub fn replace_exact(
     }
 }
 
-fn edit(fs: &dyn WorkspaceFs, path: &str, parameters: &Value) -> Result<Value, String> {
+/// [`replace_exact`], falling back to one fuzzy match when `fuzzy` is set and
+/// the exact search found nothing. The third value names the fuzzy strategy
+/// that matched, if one did.
+fn replace_text(
+    content: &str,
+    search: &str,
+    replace: &str,
+    replace_all: bool,
+    path: &str,
+    fuzzy: bool,
+) -> Result<(String, usize, Option<&'static str>), String> {
+    use crate::tool_guard::fuzzy::{self, FuzzyMiss};
+    if !fuzzy || search.is_empty() || content.contains(search) {
+        return replace_exact(content, search, replace, replace_all, path)
+            .map(|(updated, count)| (updated, count, None));
+    }
+    match fuzzy::replace(content, search, replace) {
+        Ok(edit) => Ok((edit.content, 1, Some(edit.strategy))),
+        Err(FuzzyMiss::NotFound) => replace_exact(content, search, replace, replace_all, path)
+            .map(|(updated, count)| (updated, count, None)),
+        Err(FuzzyMiss::Ambiguous { strategy, matches }) => Err(format!(
+            "edit search text was not found exactly in '{path}', and ignoring {} it matches {matches} regions; add surrounding lines to make it unique",
+            strategy.replace('_', " ")
+        )),
+    }
+}
+
+fn edit(
+    fs: &dyn WorkspaceFs,
+    path: &str,
+    parameters: &Value,
+    fuzzy: bool,
+) -> Result<Value, String> {
     let search = required_str(parameters, "search")?;
     let replace = parameters
         .get("replace")
@@ -430,16 +476,21 @@ fn edit(fs: &dyn WorkspaceFs, path: &str, parameters: &Value) -> Result<Value, S
         .unwrap_or("");
     let replace_all = optional_bool(parameters, "replace_all")?;
     let original = fs.read(path)?;
-    let (updated, replacements) = replace_exact(&original, search, replace, replace_all, path)?;
+    let (updated, replacements, strategy) =
+        replace_text(&original, search, replace, replace_all, path, fuzzy)?;
     fs.write(path, &updated)?;
     let (diff, diff_truncated) = bounded_diff(&unified_diff(path, path, &original, &updated));
-    Ok(json!({
+    let mut result = json!({
         "edited": true,
         "path": path,
         "replacements": replacements,
         "diff": diff,
         "diff_truncated": diff_truncated,
-    }))
+    });
+    if let Some(strategy) = strategy {
+        result["matched"] = json!(strategy);
+    }
+    Ok(result)
 }
 
 // ─── unified diff ────────────────────────────────────────────────────────────
@@ -910,7 +961,12 @@ impl EditFs for TransactionFs<'_> {
     }
 }
 
-fn patch(fs: &dyn WorkspaceFs, base: &str, parameters: &Value) -> Result<Value, String> {
+fn patch(
+    fs: &dyn WorkspaceFs,
+    base: &str,
+    parameters: &Value,
+    fuzzy: bool,
+) -> Result<Value, String> {
     let operations = parameters
         .get("operations")
         .and_then(Value::as_array)
@@ -973,21 +1029,27 @@ fn patch(fs: &dyn WorkspaceFs, base: &str, parameters: &Value) -> Result<Value, 
                     fail(format!("'{path}' does not exist; use a create operation"))
                 })?;
                 let mut replacements = 0;
+                let mut matched = Vec::new();
                 for (hunk_index, hunk) in hunks.iter().enumerate() {
                     let hunk_fail =
                         |message: String| fail(format!("hunk {}: {message}", hunk_index + 1));
                     let search = required_str(hunk, "search").map_err(&hunk_fail)?;
                     let replace = required_str(hunk, "replace").map_err(&hunk_fail)?;
                     let replace_all = optional_bool(hunk, "replace_all").map_err(&hunk_fail)?;
-                    let (updated, count) =
-                        replace_exact(&content, search, replace, replace_all, &path)
+                    let (updated, count, strategy) =
+                        replace_text(&content, search, replace, replace_all, &path, fuzzy)
                             .map_err(&hunk_fail)?;
                     content = updated;
                     replacements += count;
+                    matched.extend(strategy);
                 }
                 overlay.insert(path.clone(), Some(content));
-                summary
-                    .push(json!({"path": path, "action": "updated", "replacements": replacements}));
+                let mut entry =
+                    json!({"path": path, "action": "updated", "replacements": replacements});
+                if !matched.is_empty() {
+                    entry["matched"] = json!(matched);
+                }
+                summary.push(entry);
             }
             "move" => {
                 let to = join_relative(base, required_str(operation, "to").map_err(&fail)?)
@@ -1561,5 +1623,76 @@ mod tests {
         assert_eq!(preview["applied"], false);
         assert!(preview["diff"].as_str().unwrap().contains("+beta"));
         assert_eq!(fs.get("a.txt").unwrap(), "alpha\n");
+    }
+
+    #[test]
+    fn fuzzy_edit_matches_reindented_text_once_and_names_the_strategy() {
+        let fs = DirFs::new();
+        fs.put("a.rs", "impl X {\n    fn a() {\n        one();\n    }\n}\n");
+        let call =
+            json!({"search": "fn a() {\n    one();\n}", "replace": "fn a() {\n    two();\n}"});
+        // Without fuzzy matching the miss is the exact-match error.
+        let error = execute(&fs, "edit", "a.rs", &call).unwrap_err();
+        assert!(error.contains("must match the file exactly"), "{error}");
+        let result = execute_with(&fs, "edit", "a.rs", &call, true).unwrap();
+        assert_eq!(result["matched"], "indentation");
+        assert_eq!(result["replacements"], 1);
+        assert_eq!(
+            fs.get("a.rs").unwrap(),
+            "impl X {\n    fn a() {\n        two();\n    }\n}\n"
+        );
+        // An exact match is reported as before, with no strategy.
+        let exact = execute_with(
+            &fs,
+            "edit",
+            "a.rs",
+            &json!({"search": "two();", "replace": "three();"}),
+            true,
+        )
+        .unwrap();
+        assert!(exact.get("matched").is_none());
+
+        fs.put("b.txt", "  x = 1\nmid\n    x = 1\n");
+        let error = execute_with(
+            &fs,
+            "edit",
+            "b.txt",
+            &json!({"search": "x = 1\nnope", "replace": "y"}),
+            true,
+        )
+        .unwrap_err();
+        assert!(error.contains("must match the file exactly"), "{error}");
+        let error = execute_with(
+            &fs,
+            "edit",
+            "b.txt",
+            &json!({"search": "x = 1 ", "replace": "y"}),
+            true,
+        )
+        .unwrap_err();
+        assert!(error.contains("matches 2 regions"), "{error}");
+        assert_eq!(fs.get("b.txt").unwrap(), "  x = 1\nmid\n    x = 1\n");
+    }
+
+    #[test]
+    fn fuzzy_patch_hunks_report_their_strategy_per_file() {
+        let fs = DirFs::new();
+        fs.put("a.txt", "say(\u{201C}hi\u{201D})\nkeep  \n");
+        let result = execute_with(
+            &fs,
+            "patch",
+            ".",
+            &json!({"operations": [{"op": "update", "path": "a.txt", "hunks": [
+                {"search": "say(\"hi\")", "replace": "say(\"yo\")"},
+                {"search": "keep\n", "replace": "kept\n"}
+            ]}]}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            result["files"][0]["matched"],
+            json!(["typographic", "trailing_whitespace"])
+        );
+        assert_eq!(fs.get("a.txt").unwrap(), "say(\"yo\")\nkept\n");
     }
 }
