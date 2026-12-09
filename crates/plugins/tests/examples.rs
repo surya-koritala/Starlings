@@ -81,7 +81,7 @@ fn manifest(name: &str) -> PluginManifest {
 #[test]
 fn there_is_one_clean_example_of_every_kind() {
     let index = Index::from_layout(&examples());
-    assert_eq!(index.plugins.len(), 7, "{:?}", index.plugins);
+    assert_eq!(index.plugins.len(), 8, "{:?}", index.plugins);
     for kind in [
         PluginKind::Tools,
         PluginKind::Commands,
@@ -89,6 +89,7 @@ fn there_is_one_clean_example_of_every_kind() {
         PluginKind::Provider,
         PluginKind::Platform,
         PluginKind::Memory,
+        PluginKind::Voice,
         PluginKind::Skills,
     ] {
         assert!(
@@ -179,6 +180,41 @@ async fn the_example_programs_answer_the_adapters() {
     assert!(recalled.unwrap().contains("Thursday"));
     assert_eq!(memory.prefetch("s", "unrelated words").await.unwrap(), None);
 
+    let problems = plugins::voice::register([&manifest("beep-voice")], |_| {
+        Ok(std::sync::Arc::new(
+            Pipe::start(&examples().join("beep-voice")).unwrap(),
+        ))
+    });
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut voice = kernel::drivers::sound::VoiceSettings::default();
+    voice.tts.provider = Some("plugin:beep-voice".into());
+    voice.stt.provider = Some("plugin:beep-voice".into());
+    let (audio, _) = kernel::drivers::sound::speak(
+        &voice,
+        &kernel::drivers::DirectHttp,
+        "two words",
+        &Default::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        audio.duration_ms(),
+        Some(375),
+        "a beep and a pause per word"
+    );
+    let heard = kernel::drivers::sound::transcribe(
+        &voice,
+        &kernel::drivers::DirectHttp,
+        &audio.bytes,
+        "reply.wav",
+        &Default::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(heard.text, "a recording of 0.4 seconds");
+
     let chat = Pipe::start(&examples().join("loopback-chat")).unwrap();
     chat.request(
         "starlings/platform/send",
@@ -224,7 +260,7 @@ fn the_published_index_matches_the_examples_it_lists() {
     )
     .unwrap();
     assert!(index.repository.is_some());
-    assert_eq!(index.plugins.len(), 7);
+    assert_eq!(index.plugins.len(), 8);
     for entry in &index.plugins {
         let manifest = PluginManifest::load(&root.join(&entry.source)).unwrap();
         assert_eq!(

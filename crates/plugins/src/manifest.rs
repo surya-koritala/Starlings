@@ -29,19 +29,22 @@ pub enum PluginKind {
     Platform,
     /// An external memory provider.
     Memory,
+    /// Text to speech and speech to text.
+    Voice,
     /// Skills shipped in the plugin's `skills/` directory.
     Skills,
 }
 
 impl PluginKind {
     /// Every kind, in listing order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Tools,
         Self::Commands,
         Self::Hooks,
         Self::Provider,
         Self::Platform,
         Self::Memory,
+        Self::Voice,
         Self::Skills,
     ];
 
@@ -54,6 +57,7 @@ impl PluginKind {
             Self::Provider => "provider",
             Self::Platform => "platform",
             Self::Memory => "memory",
+            Self::Voice => "voice",
             Self::Skills => "skills",
         }
     }
@@ -183,6 +187,33 @@ pub struct MemorySpec {
     pub description: String,
 }
 
+/// `[voice]`: the plugin speaks and/or transcribes, selected with
+/// `[voice.tts] provider = "plugin:<plugin name>"` and `[voice.stt]
+/// provider = "plugin:<plugin name>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceSpec {
+    /// It answers `starlings/voice/speak`.
+    pub tts: bool,
+    /// It answers `starlings/voice/transcribe`.
+    pub stt: bool,
+    /// Longest text of one speak request, in characters.
+    pub max_chars: usize,
+    /// Seconds one request may take.
+    pub timeout_secs: u64,
+}
+
+impl Default for VoiceSpec {
+    fn default() -> Self {
+        Self {
+            tts: true,
+            stt: true,
+            max_chars: 4000,
+            timeout_secs: 120,
+        }
+    }
+}
+
 /// A plugin's manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +249,9 @@ pub struct PluginManifest {
     /// `[memory]`: present (even empty) when the plugin is a memory provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemorySpec>,
+    /// `[voice]`: present when the plugin is a voice provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceSpec>,
 }
 
 /// Whether `name` can name a plugin (the rule of MCP server names).
@@ -309,6 +343,7 @@ impl PluginManifest {
             ("provider", self.provider.is_some()),
             ("platform", self.platform.is_some()),
             ("memory", self.memory.is_some()),
+            ("voice", self.voice.is_some()),
         ] {
             if present && !extension {
                 return Err(format!(
@@ -340,6 +375,12 @@ impl PluginManifest {
         }
         if self.memory.is_some() {
             derived.push(PluginKind::Memory);
+        }
+        if let Some(voice) = &self.voice {
+            if !voice.tts && !voice.stt {
+                return Err("[voice] serves neither tts nor stt".into());
+            }
+            derived.push(PluginKind::Voice);
         }
         if self.kinds.is_empty() {
             self.kinds = derived;
@@ -488,6 +529,9 @@ models = ["tiny"]
 max_len = 500
 
 [memory]
+
+[voice]
+stt = false
 "#;
 
     #[test]
@@ -501,9 +545,12 @@ max_len = 500
                 PluginKind::Hooks,
                 PluginKind::Provider,
                 PluginKind::Platform,
-                PluginKind::Memory
+                PluginKind::Memory,
+                PluginKind::Voice
             ]
         );
+        let voice = manifest.voice.clone().unwrap();
+        assert!(voice.tts && !voice.stt && voice.max_chars == 4000);
         let directory = std::env::temp_dir().join("plugins").join("weather");
         let directory = directory.as_path();
         let inside = |path: &str| directory.join(path).to_string_lossy().into_owned();

@@ -1,6 +1,6 @@
 //! The example plugin: one small program that answers every plugin kind
-//! (tools, a slash command, a model provider, a chat platform and a memory
-//! provider). `starlings-plugin-example` serves it on standard input and
+//! (tools, a slash command, a model provider, a chat platform, a memory
+//! provider and a voice provider). `starlings-plugin-example` serves it on standard input and
 //! output; tests also drive it in process through [`LocalChannel`]. It
 //! doubles as the reference for the protocol in `docs/PLUGINS.md`.
 
@@ -150,6 +150,32 @@ pub fn handle(state: &mut State, method: &str, params: &Value) -> Result<Value, 
                 .collect();
             Ok(
                 json!({"text": if lines.is_empty() { Value::Null } else { json!(lines.join("\n")) }}),
+            )
+        }
+        // Speech is a WAV whose samples are the text's bytes, so a
+        // transcription reads the text back.
+        "starlings/voice/speak" => {
+            use base64::Engine as _;
+            let mut bytes = text(params, "text")?.into_bytes();
+            if !bytes.len().is_multiple_of(2) {
+                bytes.push(0);
+            }
+            let wav = kernel::drivers::sound::audio::wav_from_pcm(&bytes, 16000, 1, 16);
+            Ok(
+                json!({"audio": base64::engine::general_purpose::STANDARD.encode(wav), "format": "wav"}),
+            )
+        }
+        "starlings/voice/transcribe" => {
+            use base64::Engine as _;
+            let audio = base64::engine::general_purpose::STANDARD
+                .decode(text(params, "audio")?)
+                .map_err(|_| "'audio' is not base64")?;
+            let wav = kernel::drivers::sound::audio::Wav::parse(&audio).ok_or("not a WAV file")?;
+            let words = String::from_utf8_lossy(wav.data)
+                .trim_end_matches('\0')
+                .to_string();
+            Ok(
+                json!({"text": words, "language": "en", "duration": wav.data.len() as f64 / 32000.0}),
             )
         }
         "starlings/memory/sync" => {

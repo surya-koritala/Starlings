@@ -1,0 +1,15 @@
+name = "beep-voice"
+version = "1.0.0"
+description = "Voice: speaks a beep per word and describes recordings, to show the voice protocol"
+license = "Apache-2.0"
+
+# [voice.tts] provider = "plugin:beep-voice" and
+# [voice.stt] provider = "plugin:beep-voice" select it.
+[run]
+command = "python3"
+args = ["{plugin_dir}/main.py"]
+
+[voice]
+tts = true
+stt = true
+max_chars = 2000
