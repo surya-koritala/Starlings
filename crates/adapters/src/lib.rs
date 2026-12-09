@@ -118,6 +118,20 @@ pub(crate) async fn provider_http_error(
     http_status_error(provider, status, Some(&detail), id, retry_after)
 }
 
+/// Longest a provider connection may deliver nothing before it is dropped.
+/// It is an idle limit, not a deadline: a reply that keeps arriving, however
+/// slowly and however long, is never cut.
+pub(crate) const PROVIDER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The HTTP client of a provider adapter.
+pub(crate) fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(PROVIDER_IDLE_TIMEOUT)
+        .build()
+        .unwrap_or_default()
+}
+
 pub(crate) fn http_status_error(
     provider: &str,
     status: reqwest::StatusCode,

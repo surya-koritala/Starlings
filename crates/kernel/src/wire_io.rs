@@ -39,8 +39,10 @@ pub const GRACEFUL_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 /// Maximum wall-clock duration of one wire or MCP request.
 ///
-/// Provider turns have their own 120-second timeout. This outer deadline leaves
-/// a small cleanup window while bounding all other dispatch paths as well.
+/// It bounds the unary dispatch paths, and the silence between two events of
+/// the legacy `SendMessageStream` call. Turns on the conversation hub, which
+/// every first-party surface uses, are not bounded by it: their stream
+/// carries keepalives and runs for as long as the turn does.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
 
 /// One incremental decoding step over a caller-provided transport fragment.

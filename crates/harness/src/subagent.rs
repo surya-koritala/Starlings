@@ -1220,14 +1220,14 @@ impl Shared {
         result.question_rounds = record.question_rounds;
         result.attempts = record.attempt;
         result.first_attempt = record.first_attempt.clone();
-        if outcome.llm_requests > budget.max_steps {
+        if budget.max_steps > 0 && outcome.llm_requests > budget.max_steps {
             result.status = SubagentStatus::BudgetExhausted;
             result.summary = format!(
                 "step budget ({} model rounds) exhausted. Last output: {}",
                 budget.max_steps,
                 truncate(&outcome.content, 2 * 1024)
             );
-        } else if tokens > budget.max_tokens {
+        } else if budget.max_tokens > 0 && tokens > budget.max_tokens {
             result.status = SubagentStatus::BudgetExhausted;
             result.summary = format!(
                 "token budget ({}) exhausted after {tokens} tokens. Last output: {}",

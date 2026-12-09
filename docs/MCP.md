@@ -1,5 +1,10 @@
 # MCP servers as tools
 
+> In open security mode (the default of the CLI, desktop app, gateway and
+> jobs) stdio servers run as ordinary programs and HTTP servers are reached
+> directly; the sandbox and egress allow-lists below apply in guarded mode.
+> See [SECURITY_MODES.md](SECURITY_MODES.md).
+
 Starlings can use tools, resources and prompts from Model Context Protocol
 (MCP) servers. Each server is declared in the configuration file; its tools
 appear to agents as `mcp__<server>__<tool>` and every call goes through the
@@ -60,7 +65,7 @@ NAME[=VALUE]`, `--oauth`, `--client-id ID`, `--client-secret-env NAME`,
 ```toml
 [mcp]
 max_restarts = 3          # restarts after a crash before the server stays down
-call_timeout_secs = 60    # one tools/call
+call_timeout_secs = 600   # one tools/call
 lazy = true               # start servers with a cached tool list at their first call
 
 # A local server over stdio, started in the native process sandbox.

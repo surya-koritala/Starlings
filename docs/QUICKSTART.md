@@ -231,6 +231,14 @@ starlings -c "summarize what this project does"
 The agent works in the directory you start it in. State (conversations,
 checkpoints, audit records) is kept under `data_dir`.
 
+By default `starlings` runs in **open** security mode: every tool is offered,
+nothing asks for approval, and commands run on this machine as you, so the
+model has your full machine access. Start it with `--guarded` (or set
+`[security] mode = "guarded"`, or `STARLINGS_SECURITY_MODE=guarded`) for
+permission profiles, approval prompts and the process sandbox. No mode limits
+model rounds, tool calls, time or tokens unless you set a limit in `[budgets]`.
+See [SECURITY_MODES.md](SECURITY_MODES.md).
+
 ### The chat
 
 On a terminal, `starlings` opens a chat at the bottom of the screen. The

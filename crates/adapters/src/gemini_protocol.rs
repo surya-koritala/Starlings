@@ -9,7 +9,7 @@ use kernel::{ConnectorError, ProviderId};
 use serde_json::{json, Value};
 
 const MAX_PARTS: usize = 64;
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 fn invalid(detail: &str) -> ConnectorError {
     ConnectorError::ProtocolError(format!("Gemini {detail}"))

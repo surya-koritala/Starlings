@@ -363,7 +363,7 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             max_restarts: 3,
-            call_timeout_secs: 60,
+            call_timeout_secs: 600,
             lazy: true,
             servers: Vec::new(),
         }
@@ -664,6 +664,10 @@ impl Opener for SandboxedOpener {
     ) -> Result<Arc<dyn Channel>, String> {
         let settings = self.sandbox.process_settings();
         match server.transport {
+            McpTransport::Stdio if settings.host => Ok(Arc::new(launch::launch_host_stdio(
+                server,
+                secrets.as_ref(),
+            )?)),
             McpTransport::Stdio => {
                 let state_dir = private_state_dir(&self.state_root, &server.name)?;
                 Ok(Arc::new(

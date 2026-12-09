@@ -58,6 +58,8 @@ pub mod providers;
 pub mod questions;
 /// The interactive session's `/checkpoints`, `/rewind` and `/undo` commands.
 pub mod rewind;
+/// `--open` / `--guarded` and the security mode line of `setup` and `doctor`.
+pub mod security_mode;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;

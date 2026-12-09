@@ -23,7 +23,7 @@ use crate::context::{
 use crate::quota_clock::{quota_epoch, QuotaClock, SystemQuotaClock, QUOTA_EPOCH_MILLIS};
 use crate::ContextError;
 
-/// Rate limiter configuration.
+/// Rate limiter configuration. The default sets no limit.
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
     /// Maximum requests in one fixed Unix-minute epoch. Zero is unlimited.
@@ -38,9 +38,9 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            rpm: 60,
-            tpm: 900_000,
-            max_concurrent: 3,
+            rpm: 0,
+            tpm: 0,
+            max_concurrent: 0,
         }
     }
 }
@@ -880,7 +880,14 @@ mod tests {
     #[tokio::test]
     async fn skipped_epochs_and_stale_reads_start_empty() {
         let clock = Arc::new(ManualQuotaClock::new(10));
-        let limiter = deterministic_limiter(RateLimitConfig::default(), clock.clone());
+        let limiter = deterministic_limiter(
+            RateLimitConfig {
+                rpm: 60,
+                tpm: 900_000,
+                max_concurrent: 3,
+            },
+            clock.clone(),
+        );
         drop(limiter.acquire_tokens(7).await.unwrap());
         assert_eq!(limiter.stats().requests_this_minute, 1);
         clock.set(180_000);
@@ -893,7 +900,14 @@ mod tests {
     #[tokio::test]
     async fn backward_clock_cannot_reopen_old_epoch() {
         let clock = Arc::new(ManualQuotaClock::new(120_000));
-        let limiter = deterministic_limiter(RateLimitConfig::default(), clock.clone());
+        let limiter = deterministic_limiter(
+            RateLimitConfig {
+                rpm: 60,
+                tpm: 900_000,
+                max_concurrent: 3,
+            },
+            clock.clone(),
+        );
         drop(limiter.acquire_tokens(7).await.unwrap());
         assert_eq!(limiter.stats().epoch, 2);
         clock.set(1);
@@ -1356,7 +1370,11 @@ mod tests {
 
     #[tokio::test]
     async fn record_tokens_uses_durable_token_only_charge() {
-        let limiter = RateLimiter::new(RateLimitConfig::default());
+        let limiter = RateLimiter::new(RateLimitConfig {
+            rpm: 60,
+            tpm: 900_000,
+            max_concurrent: 3,
+        });
         limiter.try_record_tokens(500).unwrap();
         limiter.try_record_tokens(300).unwrap();
         let stats = limiter.stats();
@@ -1408,7 +1426,16 @@ mod tests {
         let path = temporary_database_path("rate-poison");
         let store = Arc::new(SqliteContextManager::new(&path).unwrap());
         let clock = Arc::new(ManualQuotaClock::new(0));
-        let limiter = RateLimiter::with_store(RateLimitConfig::default(), store, clock).unwrap();
+        let limiter = RateLimiter::with_store(
+            RateLimitConfig {
+                rpm: 60,
+                tpm: 900_000,
+                max_concurrent: 3,
+            },
+            store,
+            clock,
+        )
+        .unwrap();
 
         let sabotage = rusqlite::Connection::open(&path).unwrap();
         sabotage

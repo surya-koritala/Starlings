@@ -96,6 +96,11 @@ OPTIONS:
   --no-project-instructions      Do not add AGENTS.md / CLAUDE.md files to the prompt
   --plain                        Use the line REPL instead of the full-screen chat
   --profile <NAME>               Use profile NAME (also STARLINGS_PROFILE)
+  --open | --guarded             Security mode of this run (default open; also
+                                 STARLINGS_SECURITY_MODE and [security] mode). Open gives
+                                 the model your full machine access: every tool, no
+                                 approval prompts, commands on this machine. See
+                                 docs/SECURITY_MODES.md
   -h, --help                     Print this help and exit
   -V, --version                  Print the exact build version and exit
 
@@ -174,6 +179,11 @@ fn main() {
     // `--profile NAME` selects the configuration, data and keys of every
     // command below, so it is taken first.
     if let Err(error) = starlings_cli::profile_cmd::select(&mut argv) {
+        eprintln!("starlings: {error}");
+        std::process::exit(2);
+    }
+    // `--open` / `--guarded` apply to every command, like `--profile`.
+    if let Err(error) = starlings_cli::security_mode::select(&mut argv) {
         eprintln!("starlings: {error}");
         std::process::exit(2);
     }

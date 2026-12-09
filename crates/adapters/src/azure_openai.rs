@@ -24,7 +24,7 @@ impl AzureOpenAiAdapter {
     pub fn new(endpoint: String, deployment: String, api_key: String) -> Self {
         Self {
             id: "azure-openai".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             api_key,
             endpoint,
             deployment,

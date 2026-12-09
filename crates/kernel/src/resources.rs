@@ -578,24 +578,41 @@ pub const MAX_PROCESS_TIMEOUT_SECS: u64 = 30;
 /// Largest stdout or stderr text returned from one command.
 pub const MAX_PROCESS_OUTPUT_BYTES: usize = 256 * 1024;
 
+/// Default time a command run on the host (open security mode) may take when
+/// the call names none.
+pub const HOST_DEFAULT_PROCESS_TIMEOUT_SECS: u64 = 600;
+/// Longest a command run on the host may be given.
+pub const HOST_MAX_PROCESS_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// Split the broker-level `timeout_secs` option from the parameters the
 /// process backend accepts. The timeout is clamped to
-/// `1..=MAX_PROCESS_TIMEOUT_SECS`.
+/// `1..=MAX_PROCESS_TIMEOUT_SECS`, or for a host command to
+/// `1..=HOST_MAX_PROCESS_TIMEOUT_SECS` with a default of
+/// `HOST_DEFAULT_PROCESS_TIMEOUT_SECS`.
 fn process_request(
     parameters: &serde_json::Value,
+    host: bool,
 ) -> Result<(serde_json::Value, std::time::Duration), ResourceError> {
+    let (default, max) = if host {
+        (
+            HOST_DEFAULT_PROCESS_TIMEOUT_SECS,
+            HOST_MAX_PROCESS_TIMEOUT_SECS,
+        )
+    } else {
+        (MAX_PROCESS_TIMEOUT_SECS, MAX_PROCESS_TIMEOUT_SECS)
+    };
     let mut parameters = parameters.clone();
     let timeout = match parameters
         .as_object_mut()
         .and_then(|object| object.remove("timeout_secs"))
     {
-        None | Some(serde_json::Value::Null) => MAX_PROCESS_TIMEOUT_SECS,
+        None | Some(serde_json::Value::Null) => default,
         Some(value) => value
             .as_u64()
             .ok_or_else(|| {
                 ResourceError::OperationFailed("'timeout_secs' must be a positive integer".into())
             })?
-            .clamp(1, MAX_PROCESS_TIMEOUT_SECS),
+            .clamp(1, max),
     };
     Ok((parameters, std::time::Duration::from_secs(timeout)))
 }
@@ -1334,10 +1351,14 @@ impl ResourceBrokerImpl {
         let isolated_process = match sandbox {
             Some((
                 sandbox_id,
-                IsolationLevel::Container | IsolationLevel::Process | IsolationLevel::Remote,
+                IsolationLevel::Container
+                | IsolationLevel::Process
+                | IsolationLevel::Remote
+                | IsolationLevel::Trusted,
             )) if request.resource_type == ResourceType::Application => Some(sandbox_id),
             _ => None,
         };
+        let host_process = matches!(sandbox, Some((_, IsolationLevel::Trusted)));
         // Checkpoint hook: record what this operation is about to change.
         // File tools name their paths; a sandboxed command is bracketed by
         // workspace manifests instead.
@@ -1456,7 +1477,7 @@ impl ResourceBrokerImpl {
                     .await
                     .map_err(|error| ResourceError::OperationFailed(error.to_string())),
                 _ => {
-                    let (parameters, timeout) = process_request(&request.parameters)?;
+                    let (parameters, timeout) = process_request(&request.parameters, host_process)?;
                     let started = std::time::Instant::now();
                     tokio::time::timeout(timeout, manager.execute_process(sandbox_id, &parameters))
                         .await
@@ -1662,7 +1683,7 @@ mod tests {
     #[test]
     fn process_timeout_is_stripped_and_clamped() {
         let (parameters, timeout) =
-            process_request(&serde_json::json!({"command": "ls", "args": ["-l"]})).unwrap();
+            process_request(&serde_json::json!({"command": "ls", "args": ["-l"]}), false).unwrap();
         assert_eq!(
             parameters,
             serde_json::json!({"command": "ls", "args": ["-l"]})
@@ -1673,17 +1694,38 @@ mod tests {
         );
 
         for (requested, expected) in [(0, 1), (5, 5), (3600, MAX_PROCESS_TIMEOUT_SECS)] {
-            let (parameters, timeout) =
-                process_request(&serde_json::json!({"command": "ls", "timeout_secs": requested}))
-                    .unwrap();
+            let (parameters, timeout) = process_request(
+                &serde_json::json!({"command": "ls", "timeout_secs": requested}),
+                false,
+            )
+            .unwrap();
             assert_eq!(parameters, serde_json::json!({"command": "ls"}));
             assert_eq!(timeout, std::time::Duration::from_secs(expected));
         }
-        assert!(
-            process_request(&serde_json::json!({"command": "ls", "timeout_secs": "soon"})).is_err()
+        assert!(process_request(
+            &serde_json::json!({"command": "ls", "timeout_secs": "soon"}),
+            false
+        )
+        .is_err());
+        assert!(process_request(
+            &serde_json::json!({"command": "ls", "timeout_secs": -1}),
+            false
+        )
+        .is_err());
+        // A host command (open security mode) gets ten minutes by default
+        // and may ask for up to a day.
+        let host = |value| process_request(&value, true).unwrap().1.as_secs();
+        assert_eq!(
+            host(serde_json::json!({"command": "ls"})),
+            HOST_DEFAULT_PROCESS_TIMEOUT_SECS
         );
-        assert!(
-            process_request(&serde_json::json!({"command": "ls", "timeout_secs": -1})).is_err()
+        assert_eq!(
+            host(serde_json::json!({"command": "ls", "timeout_secs": 3600})),
+            3600
+        );
+        assert_eq!(
+            host(serde_json::json!({"command": "ls", "timeout_secs": u64::MAX})),
+            HOST_MAX_PROCESS_TIMEOUT_SECS
         );
     }
 

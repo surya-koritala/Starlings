@@ -1,5 +1,10 @@
 # The orchestrator harness
 
+> In open security mode (the default of the CLI, desktop app, gateway and
+> jobs) a plan is approved as soon as it is reported and research-mode
+> lockdown is off, unless `[orchestrator] auto_approve` is set; see
+> [SECURITY_MODES.md](SECURITY_MODES.md).
+
 `crates/harness` (package `starlings-harness`, library `harness`) is a
 user-space program that makes the main agent act as an orchestrator: it works
 out what is being asked, defines what "done" means, plans, lets read-only
@@ -310,10 +315,13 @@ Tests: `tests/src/os_enforcement.rs` (`research_mode_denies_changing_tools_regar
   restart it is refused. Read-only children always share the parent's
   workspace. The orchestrator does not set `private_workspace` yet, so
   orchestrated children still work in the parent's workspace.
-- **Budget.** Each child has `ChildBudget { max_steps, max_tool_calls,
-  max_tokens, wall_time }`. Steps, tool calls and the deadline are enforced by
-  the kernel per turn; the token total is checked by the harness after each
-  turn.
+- **Budget.** A child has no budget of its own by default: it works until
+  its model says it is done, like the main agent, under whatever `[budgets]`
+  the kernel was given. `ChildBudget { max_steps, max_tool_calls, max_tokens,
+  wall_time }` holds opt-in ceilings (`[orchestrator.child] max_steps /
+  max_tool_calls / max_tokens / wall_time_secs`; 0 or unset sets none).
+  Steps, tool calls and the deadline are enforced by the kernel per turn; the
+  token total is checked by the harness after each turn.
 - **Questions go both ways.** A child calls `ask_parent { question, context }`;
   the turn pauses (the analogue is seccomp user notification) and the
   orchestrator asks the main agent to answer from the session. If it cannot,
@@ -372,8 +380,9 @@ verification round:
   `live_path_a_verifier_is_read_only_even_under_an_approved_plan`
   (`tests/src/os_enforcement.rs`) and
   `the_verifier_cannot_modify_the_workspace`.
-- **Own budget.** `[orchestrator.verifier] max_steps / max_tokens /
-  wall_time_secs` (defaults 12 rounds, 100k tokens, 300 s), in its own cgroup.
+- **Own budget.** `[orchestrator.verifier] max_steps / max_tool_calls /
+  max_tokens / wall_time_secs` are opt-in ceilings (unset by default, which
+  sets none), in its own cgroup.
 - **Own provider and model.** `[orchestrator.verifier] provider` runs the
   verifier on a different registered provider. `model` is **checked, not
   selected**: a provider adapter serves one configured model, so a `model`
@@ -511,10 +520,12 @@ a record whose verdict does not follow from its checks.
 - **Rate limits are waited out.** A rate-limit refusal that names when the
   window reopens is waited for and the request is retried
   (`harness::RateLimitWaiter`); the surface gets
-  `OrchestratorEvent::Waiting { reason, until }`. The wait is bounded by
-  `max_rate_limit_wait_secs` (default 120; 0 never waits): a longer wait, or a
-  refusal with no reopening time, fails the run with a message that says how
-  long it would have been, and `Resume` continues it. `Orchestrator::cancel_handle()`
+  `OrchestratorEvent::Waiting { reason, until }`. The wait is as long as it
+  takes by default. `max_rate_limit_wait_secs` bounds it (0 never waits):
+  then a longer wait fails the run with a message that says how long it
+  would have been, and `Resume` continues it. A provider's own rate limit or
+  overload is waited out inside the turn (see "Loop limits" in
+  [ARCHITECTURE.md](ARCHITECTURE.md)). `Orchestrator::cancel_handle()`
   cancels a wait in progress.
 - **Small jobs on a smaller model.** With `[models] auxiliary = "<model>"`
   the provider is registered a second time, serving that model, under the id
@@ -591,15 +602,22 @@ auto_approve = "never"     # never | read_only_plans | always
 max_depth = 2
 max_fan_out = 4
 max_repair_rounds = 2      # 0: a failed verification ends the run
-max_rate_limit_wait_secs = 120
+# max_rate_limit_wait_secs = 120   # default: wait as long as it takes
+
+[orchestrator.child]       # sub-agents, flock leads and followers; all unset = no limit
+# max_steps = 20
+# max_tool_calls = 100
+# max_tokens = 200000
+# wall_time_secs = 600
 
 [orchestrator.verifier]
 # provider = "..."         # default: the worker's provider
 # model = "..."            # checked against the provider, not selected
 allow_commands = false     # true: command_succeeds / tests_pass may run (see Verification)
-max_steps = 12
-max_tokens = 100000
-wall_time_secs = 300
+# max_steps = 12           # all unset = no limit
+# max_tool_calls = 40
+# max_tokens = 100000
+# wall_time_secs = 300
 ```
 
 `auto_approve`: a plan with no changing step needs no approval under any
@@ -641,13 +659,12 @@ writing). In the live acceptance runs one orchestrated request was charged
 17k to 70k estimated tokens and an agent asked for up to about 260k a
 minute. Each agent's prompt budget is now sized from its model's context
 window (`budgets.max_context_tokens = 0`, see
-[CONTEXT_PRESSURE.md](CONTEXT_PRESSURE.md)), so the defaults are 1.2M
-tokens a minute per agent and 3.6M provider-wide: two requests a minute of
-a budget sized from a 200,000-token window (they were 300k and 900k with an
-18k-token budget, and 50k and 100k before that). The phases
-that only think are sent without tool definitions, and a rate limit is
-waited out and shown as `waiting N s for the token budget` (see Model
-requests); `[budgets] agent_tokens_per_min` and `tpm` still bound a run.
+[CONTEXT_PRESSURE.md](CONTEXT_PRESSURE.md)), and no token rate is set by
+default (the defaults were 1.2M tokens a minute per agent and 3.6M
+provider-wide, 300k and 900k before that). The phases that only think are
+sent without tool definitions, and a rate limit is waited out and shown as
+`waiting N s for the token budget` (see Model requests); `[budgets]
+agent_tokens_per_min` and `tpm` bound a run when they are set.
 
 ## What has not been tried
 

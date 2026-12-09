@@ -184,42 +184,75 @@ an approval, and tools whose MAC verdict depends on the resource, stay offered.
 The filter reads the gate's own records and is advisory: a hidden tool that is
 called anyway is still denied by the gate.
 
-**Loop limits.** A turn ends when the model answers without tool calls, or at
-one of these budgets (`[budgets]` in `config.toml`, or the matching
-`AgentExecutor` setter):
+**Loop limits.** A turn ends when the model answers without tool calls. The
+harness sets no default limit on how much work a turn does: the model decides
+when it is done, and each request gets the model's documented output maximum
+and its whole context window. Every budget below is an opt-in ceiling
+(`[budgets]` in `config.toml`, or the matching `AgentExecutor` setter):
 
 | Budget | Config key | Default | Setter |
 |---|---|---|---|
-| Model rounds ("steps") | `max_steps` | 10 | `set_max_steps` |
+| Model rounds ("steps") | `max_steps` | 0 (unlimited) | `set_max_steps` |
 | Cumulative tool calls | `max_tool_calls` | 0 (unlimited) | `set_max_tool_calls` |
 | Whole-turn wall clock | `max_turn_seconds` | 0 (unlimited) | `set_turn_deadline` |
-| Malformed tool calls | `max_malformed_tool_calls` | 3 | `set_max_malformed_tool_calls` |
+| One model request, streamed reply included | `max_request_seconds` | 0 (no deadline) | `set_provider_request_timeout` |
+| Wait for a throttling or overloaded provider | `max_provider_wait_seconds` | 0 (as long as it takes) | `set_provider_throttle_wait` |
+| Output tokens per request | `max_output_tokens_per_request`, `[provider] max_output_tokens` | 0 (the model's maximum) | `set_max_output_tokens_per_request` |
+| Prompt budget | `max_context_tokens` | 0 (the model's context window) | `set_context_budget` |
+| Tokens and requests per minute, turns in flight | `agent_tokens_per_min`, `tenant_tokens_per_min`, `tpm`, `rpm`, `max_concurrent` | 0 (unlimited) | `set_rate_limiter` |
+| Malformed tool calls in a row | `max_malformed_tool_calls` | 25 | `set_max_malformed_tool_calls` |
 | USD spend | `max_usd`, `per_agent_max_usd`, `per_tenant_max_usd` | 0 (unlimited) | `set_budget_enforcer` |
+
+The same keys bound sub-agents, the verifier, flock leads and followers,
+gateway chats and scheduled jobs, which run the same loop; `starlings-server`
+reads them for every tenant and they are off there by default too.
 
 - The wall-clock budget is checked before each model round and before each
   tool call. A model request or tool already in flight finishes first, so a
   turn can overrun by the length of that step. The clock and the step count
-  restart when a paused checkpoint is resumed; the tool-call and
-  malformed-call counts are carried in the checkpoint.
-- When the step, tool-call, or wall-clock budget is reached, tool calls that
-  were requested but not started get an explicit "was not executed" result.
-  The executor then makes **one final model call with no tools offered**,
-  asking for a summary of what was done and what remains; that text is the
-  turn's output. If the call is refused by the USD ceiling, fails, or returns
-  no text, the output is a fixed message instead ("I've reached the maximum
-  number of tool call iterations…" for the step budget). Set
+  restart when a paused checkpoint is resumed; the tool-call count is carried
+  in the checkpoint.
+- When a configured step, tool-call, or wall-clock budget is reached, tool
+  calls that were requested but not started get an explicit "was not
+  executed" result. The executor then makes **one final model call with no
+  tools offered**, asking for a summary of what was done and what remains;
+  that text is the turn's output. If the call is refused by the USD ceiling,
+  fails, or returns no text, the output is a fixed message instead. Set
   `summarize_on_budget_stop = false` to always use the fixed message and skip
-  the extra call. A USD stop never makes an extra call.
+  the extra call. A USD stop never makes an extra call. None of this happens
+  unless a budget was set.
+- A model request has no deadline of its own. A reply that keeps arriving is
+  never cut, however long it takes; a connection that delivers nothing for
+  ten minutes is dropped and the request is retried.
+- A provider that answers with a rate limit (429) or an overload (503, 529)
+  is waited out, for the time it names or with a backoff that grows to 60 s,
+  and the request is sent again; the turn does not fail. Each wait is
+  announced (`StreamEvent::RateLimited`) and ends when the turn is cancelled.
+  Any other server error is tried five more times. A key with no quota left
+  is an error at once.
 - A tool call whose arguments are not a JSON object is not a provider error.
   The adapter returns it flagged (`ToolCall::malformed`, raw text kept), and
   the executor answers it with a tool result that explains the JSON error so
   the model can retry. It never reaches the gate and is counted in
-  `UsageTelemetry::malformed_tool_calls`, not `tool_calls_made`. One call past
-  `max_malformed_tool_calls` ends the turn with a protocol error. This covers
-  the OpenAI-shaped unary and streaming parsers, Anthropic streamed
+  `UsageTelemetry::malformed_tool_calls`, not `tool_calls_made`. A
+  well-formed call starts the count again, so a model that is making
+  progress is never stopped; only `max_malformed_tool_calls` malformed calls
+  in a row, plus one, end the turn with a protocol error. This covers the
+  OpenAI-shaped unary and streaming parsers, Anthropic streamed
   `input_json_delta` text, and Ollama string arguments. Gemini and unary
   Anthropic deliver arguments as structured JSON, so a non-object there is
   still a protocol error.
+- One reply may hold up to 1,024 tool calls. Calls past that are answered
+  with a tool error the model sees, and the turn goes on.
+- **Loop detection.** When the same tool call, with the same arguments,
+  fails three times in a row, its tool result ends with a notice that says
+  so and asks the model to change the call or its approach. The notice
+  informs the model; it never ends the turn, and it is repeated for as long
+  as the call keeps failing unchanged.
+- A reply cut off at the output limit before it held an answer or a
+  complete tool call is handed back to the model to be done in smaller
+  steps. Three such replies in a row end the turn with what was written; a
+  reply that holds an answer or a complete call starts the count again.
 
 **Steering.** `AgentExecutor::steering_handle()` returns a cloneable
 `SteeringHandle` that queues user messages for a running turn (at most 32
@@ -247,10 +280,11 @@ preemption.
 
 An agent is marked `Running` only for the duration of each turn (`set_running`/
 `set_queued`), so `running_agents` reflects real concurrency. Concurrent
-*execution* is bounded by the rate limiter (`max_concurrent`, default 3) and by
-`turn_admission`; the LLM-request step inside a turn is additionally bounded by
-`llm_scheduler` (a pool of "LLM cores", ordered by aged nice priority under
-contention and released between provider requests).
+*execution* is unbounded by default. When `[budgets] max_concurrent` is set it
+is bounded by the rate limiter and by `turn_admission`, and the LLM-request
+step inside a turn is additionally bounded by `llm_scheduler` (a pool of four
+"LLM cores", ordered by aged nice priority under contention and released
+between provider requests).
 
 ---
 
@@ -305,10 +339,12 @@ bypass the combined declaration/slot gate from a new execution path.
   *admits* to the system (non-blocking) and enqueues into the CFS run queue;
   creation never blocks on the concurrency gate. `wait_for_turn` races a notify
   against a 5ms poll to avoid lost-wakeups.
-- **TurnAdmission** — bounds concurrent *turns* to `max_concurrent`; under
-  contention grants the next slot to the CFS-preferred (lowest-vruntime) waiter.
-- **LlmScheduler** (`llm_sched.rs`) — a bounded pool of "LLM cores" gating one
-  provider request at a time; freed cores use aged nice priority.
+- **TurnAdmission** — bounds concurrent *turns* to `max_concurrent` when it is
+  set (0, the default, is unbounded); under contention grants the next slot to
+  the CFS-preferred (lowest-vruntime) waiter.
+- **LlmScheduler** (`llm_sched.rs`) — a pool of "LLM cores" gating one
+  provider request at a time, bounded only when `max_concurrent` is set; freed
+  cores use aged nice priority.
 
 ---
 

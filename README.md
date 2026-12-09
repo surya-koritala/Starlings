@@ -8,8 +8,13 @@
 </p>
 
 Starlings is an open-source agent runtime written in Rust. You give it a task; an agent reads, edits files, runs commands
-and searches the web to do it. Starlings decides what the agent is allowed to do, not the model: every tool call goes
-through one permission check, risky steps wait for your approval, and each turn leaves a signed record.
+and searches the web to do it. Every tool call goes through one permission check and each turn leaves a signed record.
+
+Two security modes ([docs/SECURITY_MODES.md](docs/SECURITY_MODES.md)): **open**, the default of the CLI, chat, desktop
+app, gateway and jobs, offers every tool with no approval prompts and runs commands on your machine with your
+permissions, so the model has your full machine access; **guarded** (`--guarded`, the default of `starlings-server`)
+keeps permission profiles, approvals and the process sandbox. Neither mode limits how much work the model does unless
+you set a limit.
 
 It works with any model endpoint: [Glyd](https://github.com/surya-koritala/Glyd), llama.cpp, Ollama, vLLM, OpenRouter,
 OpenAI, Anthropic and others. It does not run models itself.

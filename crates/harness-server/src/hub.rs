@@ -74,7 +74,7 @@ impl Default for HubConfig {
 impl HubConfig {
     /// Settings taken from the kernel configuration.
     pub fn from_config(config: &kernel::config::Config) -> Result<Self, String> {
-        let mut harness = HarnessConfig::from_settings(&config.orchestrator)?;
+        let mut harness = HarnessConfig::from_config(config)?;
         // Triage goes to the smaller model when `[models] auxiliary` names
         // one; the provider registers it under this id.
         harness.auxiliary_provider = config

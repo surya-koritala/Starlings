@@ -1,5 +1,9 @@
 # Command sandbox
 
+> This page describes guarded security mode. In open mode, the default of the
+> CLI, desktop app, gateway and jobs, commands run on the host without this
+> sandbox; see [SECURITY_MODES.md](SECURITY_MODES.md).
+
 How Starlings confines the commands an agent runs (`run_command` and the
 command-template tools), per platform, and what is and is not enforced. The
 qualified isolation contract for untrusted agents remains

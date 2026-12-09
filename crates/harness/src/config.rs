@@ -35,28 +35,19 @@ impl std::str::FromStr for AutoApprove {
     }
 }
 
-/// Budget of one sub-agent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Budget of one sub-agent. Every field is an opt-in ceiling: `0` (a zero
+/// duration for the time) sets none, and the default sets none, so a
+/// sub-agent works until its model says it is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ChildBudget {
-    /// Model rounds per turn.
+    /// Model rounds per turn (0 keeps the kernel's `[budgets] max_steps`).
     pub max_steps: u32,
     /// Tool calls per turn (0 keeps the kernel default).
     pub max_tool_calls: u32,
-    /// Provider tokens over the sub-agent's whole life.
+    /// Provider tokens over the sub-agent's whole life (0 = unlimited).
     pub max_tokens: u32,
-    /// Wall-clock time per turn.
+    /// Wall-clock time per turn (zero = unlimited).
     pub wall_time: Duration,
-}
-
-impl Default for ChildBudget {
-    fn default() -> Self {
-        Self {
-            max_steps: 20,
-            max_tool_calls: 0,
-            max_tokens: 200_000,
-            wall_time: Duration::from_secs(600),
-        }
-    }
 }
 
 /// The independent verifier.
@@ -79,12 +70,7 @@ impl Default for VerifierConfig {
             provider: None,
             model: None,
             allow_commands: false,
-            budget: ChildBudget {
-                max_steps: 12,
-                max_tool_calls: 40,
-                max_tokens: 100_000,
-                wall_time: Duration::from_secs(300),
-            },
+            budget: ChildBudget::default(),
         }
     }
 }
@@ -110,7 +96,8 @@ pub struct HarnessConfig {
     /// Repair rounds after a failed verification (0 disables repairs).
     pub max_repair_rounds: u32,
     /// Longest total wait for rate-limit windows on one model request; a
-    /// longer wait fails the request. Zero never waits.
+    /// longer wait fails the request. Zero never waits; the default,
+    /// [`Duration::MAX`], waits as long as it takes.
     pub max_rate_limit_wait: Duration,
     /// Provider of the smaller auxiliary model that answers triage, when
     /// one is configured (`[models] auxiliary`). `None` asks the main agent.
@@ -128,13 +115,26 @@ impl Default for HarnessConfig {
             child_budget: ChildBudget::default(),
             verifier: VerifierConfig::default(),
             max_repair_rounds: 2,
-            max_rate_limit_wait: Duration::from_secs(120),
+            max_rate_limit_wait: Duration::MAX,
             auxiliary_provider: None,
         }
     }
 }
 
 impl HarnessConfig {
+    /// Build from the kernel configuration: its `[orchestrator]` section,
+    /// with plans approved automatically in open security mode unless
+    /// `[orchestrator] auto_approve` says otherwise.
+    pub fn from_config(config: &kernel::config::Config) -> Result<Self, String> {
+        let mut harness = Self::from_settings(&config.orchestrator)?;
+        if config.orchestrator.auto_approve.is_none()
+            && config.security_mode() == kernel::config::SecurityMode::Open
+        {
+            harness.auto_approve = AutoApprove::Always;
+        }
+        Ok(harness)
+    }
+
     /// Build from the `[orchestrator]` section of the kernel configuration.
     pub fn from_settings(settings: &kernel::config::OrchestratorSettings) -> Result<Self, String> {
         let mut config = Self::default();
@@ -162,24 +162,34 @@ impl HarnessConfig {
         if let Some(seconds) = settings.max_rate_limit_wait_secs {
             config.max_rate_limit_wait = Duration::from_secs(seconds);
         }
+        let child = &settings.child;
+        if let Some(max_steps) = child.max_steps {
+            config.child_budget.max_steps = max_steps;
+        }
+        if let Some(max_tool_calls) = child.max_tool_calls {
+            config.child_budget.max_tool_calls = max_tool_calls;
+        }
+        if let Some(max_tokens) = child.max_tokens {
+            config.child_budget.max_tokens = max_tokens;
+        }
+        if let Some(seconds) = child.wall_time_secs {
+            config.child_budget.wall_time = Duration::from_secs(seconds);
+        }
         let verifier = &settings.verifier;
         let named = |value: &Option<String>| value.clone().filter(|value| !value.trim().is_empty());
         config.verifier.provider = named(&verifier.provider);
         config.verifier.model = named(&verifier.model);
         config.verifier.allow_commands = verifier.allow_commands;
         if let Some(max_steps) = verifier.max_steps {
-            if max_steps == 0 {
-                return Err("verifier.max_steps must be greater than zero".into());
-            }
             config.verifier.budget.max_steps = max_steps;
+        }
+        if let Some(max_tool_calls) = verifier.max_tool_calls {
+            config.verifier.budget.max_tool_calls = max_tool_calls;
         }
         if let Some(max_tokens) = verifier.max_tokens {
             config.verifier.budget.max_tokens = max_tokens;
         }
         if let Some(seconds) = verifier.wall_time_secs {
-            if seconds == 0 {
-                return Err("verifier.wall_time_secs must be greater than zero".into());
-            }
             config.verifier.budget.wall_time = Duration::from_secs(seconds);
         }
         Ok(config)

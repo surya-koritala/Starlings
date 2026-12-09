@@ -30,7 +30,7 @@ pub(crate) use approval_rules::{
 };
 pub use approval_rules::{
     ApprovalRule, RuleMatcher, SessionRuleOffer, SessionRuleRequest, CONTAINED_COMMAND_SOURCE,
-    MAX_RULES_PER_THREAD, MAX_RULE_TTL_SECONDS, SESSION_RULE_SOURCE_PREFIX,
+    MAX_RULES_PER_THREAD, MAX_RULE_TTL_SECONDS, OPEN_MODE_SOURCE, SESSION_RULE_SOURCE_PREFIX,
 };
 pub use run_mode::{PlanApprovalError, PlanIdentity, RunMode, RunModeStatus};
 pub use skill_scope::SkillScopeStatus;
@@ -579,6 +579,12 @@ pub struct SyscallGate {
     /// an executor cannot exist without a gate (it is a required constructor
     /// argument), so there is no "forgot to enable the gate" failure mode.
     unconfined: bool,
+    /// Open security mode (`[security] mode = "open"`): calls that need an
+    /// approval are approved by the mode (receipt source
+    /// [`OPEN_MODE_SOURCE`]), and the run-mode and skill-restriction stages
+    /// admit every call. Every other stage, the audit log and receipts work
+    /// as in guarded mode.
+    open: std::sync::atomic::AtomicBool,
     /// Default cgroup new agents are placed in if the caller doesn't specify one.
     default_cgroup: CgroupId,
     /// Kernel UUID → OS PID record.
@@ -840,6 +846,7 @@ impl SyscallGate {
             mac_label_revisions: DashMap::new(),
             cgroups,
             unconfined: false,
+            open: std::sync::atomic::AtomicBool::new(false),
             default_cgroup,
             records: DashMap::new(),
             mutation_lock: std::sync::Mutex::new(()),
@@ -893,6 +900,16 @@ impl SyscallGate {
         let mut gate = Self::new(std::sync::Arc::new(CgroupManager::new()));
         gate.unconfined = true;
         gate
+    }
+
+    /// Switch open security mode on or off (see the `open` field).
+    pub fn set_open(&self, open: bool) {
+        self.open.store(open, Ordering::Release);
+    }
+
+    /// Whether the gate runs in open security mode.
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
     }
 
     /// Whether this is the unconfined test gate, which admits every call.
@@ -1933,7 +1950,8 @@ impl SyscallGate {
                                 rule_subject
                                     .is_some_and(|subject| subject.contained)
                                     .then(|| CONTAINED_COMMAND_SOURCE.to_string())
-                            });
+                            })
+                            .or_else(|| self.is_open().then(|| OPEN_MODE_SOURCE.to_string()));
                         approval_source.is_some()
                     }
                 }
@@ -2096,7 +2114,7 @@ impl SyscallGate {
         //     namespace visibility (a hidden tool stays indistinguishable from
         //     a missing one) and before capability, MAC and per-tool approval,
         //     so the model is told the real reason: the plan is not approved.
-        if !agent.plan_gate.admits(tool_name, read_only) {
+        if !self.is_open() && !agent.plan_gate.admits(tool_name, read_only) {
             self.denied_approval.fetch_add(1, Ordering::Relaxed);
             let denial = GateDenial::ChangeRequiresPlanApproval {
                 tool: tool_name.to_string(),
@@ -2118,7 +2136,7 @@ impl SyscallGate {
         //     the loaded skills declared. Like the run-mode stage it sits
         //     after namespace visibility and before capability, MAC and
         //     per-tool approval, and it can only deny.
-        if !read_only {
+        if !read_only && !self.is_open() {
             let outside = self
                 .skill_scopes
                 .get(&kid)
@@ -2248,7 +2266,8 @@ impl SyscallGate {
                         false,
                     )
                     .is_some()
-                });
+                })
+                || self.is_open();
             if !approved {
                 fx.count(&self.denied_approval);
                 fx.record_agent_denial(

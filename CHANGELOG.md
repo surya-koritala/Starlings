@@ -10,6 +10,49 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Security modes: `[security] mode = "open" | "guarded"`, also `--open` /
+  `--guarded` and `STARLINGS_SECURITY_MODE`. Open is the default of the CLI,
+  chat, desktop app, headless runs, the gateway, scheduled jobs and flocks;
+  guarded is the default of `starlings-server`. In open mode every registered
+  tool is offered, calls that need an approval are approved by the mode
+  (receipt `approval_source = "mode:open"`), orchestrator plans are approved
+  automatically, research-mode lockdown and skill restrictions are off, the
+  `standard` profile admits every tool, imported skills are enabled at once,
+  commands run on the host with the user's permissions, environment, network
+  and working directory (600 s by default, up to a day), and MCP stdio servers
+  run unsandboxed. Open mode gives the model the user's full machine access.
+  Receipts, the audit log, authentication and untrusted-content labels are
+  kept in both modes; guarded mode is the previous behaviour. `starlings
+  setup` and `starlings doctor` show the mode. See `docs/SECURITY_MODES.md`.
+- No default work limits. The harness no longer limits how much work an
+  agent does: the model decides when a turn is done. Changed defaults, all in
+  `[budgets]` unless noted, each still available as an opt-in setting:
+  `max_steps` 10 to 0 (unlimited), for the main agent, sub-agents, the
+  verifier, flock leads and followers, gateway chats and scheduled jobs;
+  output tokens per request from 4,096 / 32,000 to the model's documented
+  maximum (`max_output_tokens_per_request = 0`); `agent_tokens_per_min`
+  (1,200,000), `tpm` (3,600,000), `rpm` (60) and `max_concurrent` (3) to 0
+  (unlimited), which also lifts sub-agent and follower token quotas and the
+  cap on the prompt budget, so the prompt budget is the model's context
+  window; tenant and kernel prompt-token and context-storage ceilings to 0;
+  the 120-second deadline on a model request removed (`max_request_seconds`
+  sets one; a connection that delivers nothing for ten minutes is dropped);
+  sub-agent budgets (20 rounds, 200,000 tokens, 600 s) and verifier budgets
+  (12 rounds, 40 tool calls, 100,000 tokens, 300 s) removed
+  (`[orchestrator.child]`, `[orchestrator.verifier]`); the orchestrator's
+  rate-limit wait from 120 s to as long as it takes; tool calls per reply
+  from 64 to 1,024, and a reply's wire, event and replay ceilings raised to
+  hold a maximum-length reply. `max_malformed_tool_calls` now counts
+  malformed calls in a row (default 25, was 3 per turn), so a model that
+  recovers is not stopped. A provider's rate limit or overload is waited out
+  and retried instead of failing the turn (`max_provider_wait_seconds`
+  bounds the wait). New: loop detection tells the model, in the tool result,
+  when the same call with the same arguments has failed three times in a
+  row; it never ends the turn. `[mcp] call_timeout_secs` 60 to 600. A
+  configuration that set
+  `max_output_tokens_per_request = 4096` explicitly now gets 4,096 for every
+  model; remove the line for the model's maximum.
+
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup

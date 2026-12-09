@@ -1,5 +1,10 @@
 # Skills
 
+> In open security mode (the default of the CLI, desktop app, gateway and
+> jobs) loading a skill restricts no tools and imported skills are enabled at
+> once; the restrictions below apply in guarded mode. See
+> [SECURITY_MODES.md](SECURITY_MODES.md).
+
 A skill is a reusable procedure: a `SKILL.md` file with instructions, and
 optionally reference files and scripts beside it. An agent sees the names and
 descriptions of the skills available to it and loads one when a task matches.

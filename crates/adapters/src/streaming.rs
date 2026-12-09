@@ -8,9 +8,23 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
-/// Aggregate wire ceiling, including comments and unfinished events.
-pub const MAX_OPENAI_STREAM_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TOOL_CALLS: usize = 64;
+/// Aggregate wire ceiling, including comments and unfinished events. It
+/// bounds memory, not work: a reply of a model's maximum length, one small
+/// event per token, stays well inside it.
+pub const MAX_OPENAI_STREAM_BYTES: usize = if cfg!(test) {
+    // The unit tests send a body this large to each adapter.
+    8 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
+/// One event or record. A server may send a whole tool call, a large file
+/// included, as one event.
+const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// Tool calls kept from one reply; calls past it are dropped, and the turn
+/// goes on (the executor answers what it does not run).
+const MAX_TOOL_CALLS: usize = 16 * kernel::execution::MAX_TOOL_CALLS_PER_REPLY;
+/// An index at or past this is not a call count; it is a broken stream.
+const MAX_TOOL_INDEX: usize = 1 << 20;
 const MAX_TOOL_IDENTITY_BYTES: usize = 1024;
 
 /// Compatibility events for callers of [`parse_azure_sse_stream`].
@@ -229,8 +243,11 @@ impl StreamState {
                         Value::Null => Some(position),
                         index => index.as_u64().and_then(|index| usize::try_from(index).ok()),
                     }
-                    .filter(|index| *index < MAX_TOOL_CALLS)
-                    .ok_or_else(|| protocol("invalid or excessive tool index"))?;
+                    .filter(|index| *index < MAX_TOOL_INDEX)
+                    .ok_or_else(|| protocol("invalid tool index"))?;
+                    if index >= MAX_TOOL_CALLS {
+                        continue;
+                    }
                     let pending = self.tools.entry(index).or_default();
                     update_identity(&mut pending.id, &call["id"])?;
                     update_identity(&mut pending.name, &call["function"]["name"])?;
@@ -447,7 +464,7 @@ pub(crate) async fn read_ndjson<D: NativeSseProtocol>(
         .content_length()
         .is_some_and(|size| size > MAX_OPENAI_STREAM_BYTES as u64)
     {
-        return Err(protocol("response exceeded the 8 MiB wire ceiling"));
+        return Err(protocol("response exceeded the 128 MiB wire ceiling"));
     }
     let mut bytes = response.bytes_stream();
     let mut total = 0_usize;
@@ -457,12 +474,12 @@ pub(crate) async fn read_ndjson<D: NativeSseProtocol>(
             chunk.map_err(|_| ConnectorError::StreamError("NDJSON transport failed".into()))?;
         total = total.saturating_add(chunk.len());
         if total > MAX_OPENAI_STREAM_BYTES {
-            return Err(protocol("response exceeded the 8 MiB wire ceiling"));
+            return Err(protocol("response exceeded the 128 MiB wire ceiling"));
         }
         for byte in chunk {
             if byte != b'\n' {
-                if line.len() >= 1024 * 1024 {
-                    return Err(protocol("NDJSON record exceeded the 1 MiB ceiling"));
+                if line.len() >= MAX_EVENT_BYTES {
+                    return Err(protocol("NDJSON record exceeded the 16 MiB ceiling"));
                 }
                 line.push(byte);
                 continue;
@@ -520,7 +537,7 @@ pub(crate) async fn send_native_sse_controlled<D: NativeSseProtocol>(
             .content_length()
             .is_some_and(|size| size > MAX_OPENAI_STREAM_BYTES as u64)
         {
-            return Err(protocol("response exceeded the 8 MiB wire ceiling"));
+            return Err(protocol("response exceeded the 128 MiB wire ceiling"));
         }
         let mut bytes = response.bytes_stream();
         let mut total = 0_usize;
@@ -530,7 +547,7 @@ pub(crate) async fn send_native_sse_controlled<D: NativeSseProtocol>(
                 .map_err(|_| ConnectorError::StreamError("native SSE transport failed".into()))?;
             total = total.saturating_add(chunk.len());
             if total > MAX_OPENAI_STREAM_BYTES {
-                return Err(protocol("response exceeded the 8 MiB wire ceiling"));
+                return Err(protocol("response exceeded the 128 MiB wire ceiling"));
             }
             for byte in chunk {
                 if let Some(data) = decoder.byte(byte) {
@@ -547,8 +564,8 @@ pub(crate) async fn send_native_sse_controlled<D: NativeSseProtocol>(
                         return state.finish();
                     }
                 }
-                if decoder.line.len().saturating_add(decoder.data.len()) > 1024 * 1024 {
-                    return Err(protocol("native SSE event exceeded the 1 MiB ceiling"));
+                if decoder.line.len().saturating_add(decoder.data.len()) > MAX_EVENT_BYTES {
+                    return Err(protocol("native SSE event exceeded the 16 MiB ceiling"));
                 }
             }
         }
@@ -606,7 +623,7 @@ async fn parse_openai_stream(
         })?;
         total_bytes = total_bytes.saturating_add(chunk.len());
         if total_bytes > MAX_OPENAI_STREAM_BYTES {
-            return Err(protocol("response exceeded the 8 MiB wire ceiling"));
+            return Err(protocol("response exceeded the 128 MiB wire ceiling"));
         }
         // Gateways sometimes rewrite Content-Type; inspect the actual prefix.
         if is_sse.is_none() {

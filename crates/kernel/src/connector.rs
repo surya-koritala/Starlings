@@ -816,35 +816,32 @@ pub struct ContextBudgetClamp {
     pub prompt_tokens: u32,
 }
 
-/// The built-in `[budgets] max_output_tokens_per_request`: the output
-/// allowance of a request to a model whose output maximum is not known.
+/// The output allowance of a request to a model whose output maximum is not
+/// known, when no limit is configured.
 pub const DEFAULT_OUTPUT_TOKENS: u32 = 4_096;
 
-/// The default output allowance of a request to a model whose output maximum
-/// is known, where that maximum allows it. 4096 cut replies off in the middle
-/// of ordinary tool calls (a whole file written in one call), and 32,000
-/// measured better than it on coding tasks. A reply longer than 16,000 tokens
-/// outlives common HTTP timeouts unless it is streamed: turns stream, and an
-/// adapter that also serves unary requests streams those above 16,000.
-pub const DEFAULT_MODEL_OUTPUT_TOKENS: u32 = 32_000;
+/// Output tokens the prompt budget always leaves free in the context
+/// window. A request asks for more, up to its allowance, when its prompt
+/// leaves room.
+pub const PROMPT_OUTPUT_RESERVE: u32 = 32_000;
 
 /// The output-token allowance of one request.
 ///
 /// `provider_limit` is `[provider] max_output_tokens`, `budget` is `[budgets]
-/// max_output_tokens_per_request` and `model_max` the model's output
-/// maximum, when known. The provider limit wins. Without it, a budget left at
-/// its built-in value becomes [`DEFAULT_MODEL_OUTPUT_TOKENS`] for a model
-/// whose maximum is known, and any other budget is kept. The result never
-/// exceeds a known model maximum.
+/// max_output_tokens_per_request` (0 = not set) and `model_max` the model's
+/// documented output maximum, when known. The provider limit wins, then the
+/// budget. With neither, the allowance is the model's maximum, so a reply is
+/// never cut short by a default of ours; [`DEFAULT_OUTPUT_TOKENS`] when the
+/// maximum is not known. The result never exceeds a known model maximum. A
+/// reply longer than 16,000 tokens outlives common HTTP timeouts unless it
+/// is streamed: turns stream, and an adapter that also serves unary requests
+/// streams those above 16,000.
 pub fn output_allowance(provider_limit: Option<u32>, budget: u32, model_max: Option<u32>) -> u32 {
     let model_max = model_max.filter(|max| *max > 0);
-    let wanted = match provider_limit {
-        Some(limit) => limit,
-        None if budget == DEFAULT_OUTPUT_TOKENS && model_max.is_some() => {
-            DEFAULT_MODEL_OUTPUT_TOKENS
-        }
-        None => budget,
-    };
+    let wanted = provider_limit
+        .or((budget > 0).then_some(budget))
+        .or(model_max)
+        .unwrap_or(DEFAULT_OUTPUT_TOKENS);
     model_max.map_or(wanted, |max| wanted.min(max))
 }
 
@@ -1013,7 +1010,9 @@ struct ProviderMessageMetadataWire {
 }
 
 impl ProviderMessageMetadata {
-    pub const MAX_BYTES: usize = 256 * 1024;
+    /// Largest replay payload. It holds one whole reply, so it is sized
+    /// for a reply of a model's maximum length, thinking included.
+    pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 
     pub fn new(
         provider_id: ProviderId,
@@ -3966,35 +3965,18 @@ mod tests {
 
     #[test]
     fn output_allowance_follows_the_provider_limit_then_the_model() {
-        // Unknown model: the budget, as before.
-        assert_eq!(output_allowance(None, DEFAULT_OUTPUT_TOKENS, None), 4_096);
-        assert_eq!(output_allowance(None, 2_048, None), 2_048);
-        // Known model and the built-in budget: 32,000, or the model's maximum.
-        assert_eq!(
-            output_allowance(None, DEFAULT_OUTPUT_TOKENS, Some(128_000)),
-            32_000
-        );
-        assert_eq!(
-            output_allowance(None, DEFAULT_OUTPUT_TOKENS, Some(16_000)),
-            16_000
-        );
-        assert_eq!(
-            output_allowance(None, DEFAULT_OUTPUT_TOKENS, Some(8_192)),
-            8_192
-        );
-        // A budget the operator chose is kept, below the model's maximum.
+        // Nothing configured: the model's documented maximum, whatever it is.
+        assert_eq!(output_allowance(None, 0, Some(128_000)), 128_000);
+        assert_eq!(output_allowance(None, 0, Some(8_192)), 8_192);
+        assert_eq!(output_allowance(None, 0, None), DEFAULT_OUTPUT_TOKENS);
+        assert_eq!(output_allowance(None, 0, Some(0)), DEFAULT_OUTPUT_TOKENS);
+        // An explicit budget is kept, within the model's maximum.
         assert_eq!(output_allowance(None, 2_048, Some(128_000)), 2_048);
-        assert_eq!(output_allowance(None, 200_000, Some(128_000)), 128_000);
+        assert_eq!(output_allowance(None, 32_000, Some(16_000)), 16_000);
+        assert_eq!(output_allowance(None, 2_048, None), 2_048);
         // `[provider] max_output_tokens` wins over both.
-        assert_eq!(
-            output_allowance(Some(32_000), DEFAULT_OUTPUT_TOKENS, Some(128_000)),
-            32_000
-        );
-        assert_eq!(
-            output_allowance(Some(4_096), DEFAULT_OUTPUT_TOKENS, Some(128_000)),
-            4_096
-        );
-        assert_eq!(output_allowance(Some(500_000), 2_048, Some(64_000)), 64_000);
+        assert_eq!(output_allowance(Some(32_000), 0, Some(128_000)), 32_000);
+        assert_eq!(output_allowance(Some(4_096), 16_000, Some(128_000)), 4_096);
         assert_eq!(output_allowance(Some(32_000), 2_048, None), 32_000);
     }
 
@@ -4819,7 +4801,7 @@ mod tests {
         assert!(legacy.provider_metadata.is_none());
         for payload in [
             serde_json::json!([]),
-            serde_json::json!({"x": "🦀".repeat(70_000)}),
+            serde_json::json!({"x": "🦀".repeat(ProviderMessageMetadata::MAX_BYTES / 4 + 1)}),
         ] {
             assert!(
                 ProviderMessageMetadata::new("gemini".into(), "model".into(), payload.clone())
