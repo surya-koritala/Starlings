@@ -46,6 +46,7 @@ pub const USAGE: &str = "\
 /// completion and for suggesting the nearest name.
 pub const COMMANDS: &[(&str, &[&str])] = &[
     ("acp", &["--orchestrate"]),
+    ("approvals", &["test"]),
     ("checkpoints", &["list", "stats", "clear"]),
     ("clipboard", &["image"]),
     ("completion", &["bash", "zsh", "fish", "powershell"]),
@@ -67,6 +68,7 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
     ),
     ("console", &[]),
     ("debug", &["share", "delete"]),
+    ("device", &["serve"]),
     ("doctor", &["--call", "--fix", "--json"]),
     ("dump", &["--show-keys"]),
     ("flock", &["run"]),
@@ -100,6 +102,7 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
     ),
     ("model", &["--provider"]),
     ("models", &["--json"]),
+    ("pause", &["--reason", "--status"]),
     ("policy", &[]),
     ("profile", &["list", "create", "use", "delete"]),
     ("project", &["create", "ls", "rm", "use", "path"]),
@@ -125,6 +128,7 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
             "repair",
         ],
     ),
+    ("security", &["audit"]),
     ("setup", &["--provider", "--model", "--non-interactive"]),
     (
         "skill",
@@ -134,6 +138,7 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
     ),
     ("status", &["--deep", "--full", "--json"]),
     ("tools", &["list", "enable", "disable", "--summary"]),
+    ("unpause", &[]),
     ("uninstall", &["--purge", "--dry-run"]),
     (
         "update",
@@ -146,6 +151,7 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
             "--allow-downgrade",
         ],
     ),
+    ("vault", &["init", "list", "set", "remove", "status"]),
     (
         "usage",
         &["--days", "--provider", "--model", "--account", "--json"],

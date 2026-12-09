@@ -341,10 +341,41 @@ impl Default for FilePolicy {
     }
 }
 
-fn components(path: &str) -> Vec<&str> {
-    path.split(['/', '\\'])
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect()
+/// The components of `path`, lower-cased (file systems that ignore case
+/// would otherwise let `agents.md` past `AGENTS.md`; on others a false match
+/// only adds a prompt), with `.` dropped and `..` taking one back.
+fn components(path: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part.to_lowercase()),
+        }
+    }
+    parts
+}
+
+/// Where `target` really is: joined to `workspace` when relative, with the
+/// parent directory and, when it is a link, the file itself resolved.
+fn resolved(target: &str, workspace: Option<&std::path::Path>) -> String {
+    let path = std::path::Path::new(target);
+    let joined = match workspace {
+        Some(workspace) if path.is_relative() => workspace.join(path),
+        _ => path.to_path_buf(),
+    };
+    if let Ok(real) = std::fs::canonicalize(&joined) {
+        return real.to_string_lossy().into_owned();
+    }
+    match (
+        joined.parent().map(std::fs::canonicalize),
+        joined.file_name(),
+    ) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name).to_string_lossy().into_owned(),
+        _ => joined.to_string_lossy().into_owned(),
+    }
 }
 
 impl FilePolicy {
@@ -353,13 +384,27 @@ impl FilePolicy {
     /// never approved by open mode itself: a person, an allow rule or the
     /// approval screen answers it.
     pub fn requires_approval(&self, action: &str, resource: &str) -> bool {
+        self.requires_approval_in(action, resource, None)
+    }
+
+    /// [`Self::requires_approval`] for a call whose relative paths name
+    /// files in `workspace`: the target is resolved (links followed) and
+    /// both the path as given and the resolved one are checked.
+    pub fn requires_approval_in(
+        &self,
+        action: &str,
+        resource: &str,
+        workspace: Option<&std::path::Path>,
+    ) -> bool {
         if !matches!(action, "write" | "delete") {
             return false;
         }
         match self.approval {
             WriteApproval::Off => false,
             WriteApproval::All => true,
-            WriteApproval::Protected => self.is_protected(resource),
+            WriteApproval::Protected => {
+                self.is_protected(resource) || self.is_protected(&resolved(resource, workspace))
+            }
         }
     }
 
@@ -553,6 +598,32 @@ mod tests {
         };
         assert!(protected.requires_approval("write", "docs/a.md"));
         assert!(!protected.requires_approval("write", "AGENTS.md"));
+    }
+
+    #[test]
+    fn protection_ignores_case_and_follows_links_and_dot_forms() {
+        let guarded = FileSettings::default().policy(true);
+        for variant in [
+            "agents.md",
+            "Agents.MD",
+            "./sub/../AGENTS.md",
+            "sub/./claude.MD",
+            ".Starlings/x",
+        ] {
+            assert!(guarded.requires_approval("write", variant), "{variant}");
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("AGENTS.md"), "rules").unwrap();
+        std::fs::create_dir(workspace.path().join(".starlings")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("AGENTS.md", workspace.path().join("notes.md")).unwrap();
+            std::os::unix::fs::symlink(".starlings", workspace.path().join("state")).unwrap();
+            assert!(guarded.requires_approval_in("write", "notes.md", Some(workspace.path())));
+            assert!(guarded.requires_approval_in("write", "state/plan.md", Some(workspace.path())));
+        }
+        assert!(!guarded.requires_approval_in("write", "other.md", Some(workspace.path())));
+        assert!(guarded.requires_approval_in("write", "sub/../AGENTS.md", Some(workspace.path())));
     }
 
     #[test]

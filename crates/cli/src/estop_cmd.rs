@@ -1,14 +1,15 @@
-//! `starlings pause [--reason TEXT]`, `starlings resume`, `starlings pause
-//! --status`: the emergency stop for every agent of this installation.
+//! `starlings pause [--reason TEXT]`, `starlings pause --status` and
+//! `starlings unpause`: the emergency stop for every agent of this
+//! installation.
 
 use kernel::config::Config;
 use kernel::estop;
 
 const USAGE: &str = "\
 starlings pause [--reason TEXT]   Stop every agent: no new tool call or turn starts,
-                                  on any surface, until `starlings resume`
+                                  on any surface, until `starlings unpause`
 starlings pause --status          Show whether the stop is engaged
-starlings resume                  Release the stop";
+starlings unpause                 Release the stop";
 
 /// One line describing `stop`.
 pub fn describe(stop: Option<&estop::Stop>) -> String {
@@ -45,7 +46,7 @@ pub fn switch(data_dir: &std::path::Path, engage: Option<&str>, by: &str) -> Str
     }
 }
 
-/// `starlings pause ARGS` (`resume` = false) or `starlings resume`.
+/// `starlings pause ARGS` (`resume` = false) or `starlings unpause`.
 pub fn run(resume: bool, args: &[String]) -> i32 {
     if args
         .iter()
@@ -63,7 +64,7 @@ pub fn run(resume: bool, args: &[String]) -> i32 {
     };
     if resume {
         if !args.is_empty() {
-            eprintln!("starlings resume takes no arguments\n\n{USAGE}");
+            eprintln!("starlings unpause takes no arguments\n\n{USAGE}");
             return 2;
         }
         println!("{}", switch(&config.data_dir, None, "cli"));

@@ -89,6 +89,7 @@ pub mod timers;
 pub mod tool_registry_share;
 pub mod tools;
 pub mod tracepoints;
+pub mod vault;
 pub mod vfs;
 pub mod vision;
 pub mod web;
@@ -1341,6 +1342,8 @@ pub struct AgentKernelImpl {
     prompt_cache: std::sync::atomic::AtomicBool,
     /// Provider serving the smaller auxiliary model, when one is set.
     auxiliary_provider: std::sync::RwLock<Option<ProviderId>>,
+    /// The encrypted vault while it is unlocked (`starlings vault`).
+    vault: std::sync::RwLock<Option<Arc<crate::vault::Vault>>>,
     /// Provider of the model that writes compaction summaries.
     compaction_provider: std::sync::RwLock<Option<ProviderId>>,
     /// Provider sub-agents run on when their spawn names none.
@@ -1818,11 +1821,30 @@ impl AgentKernelImpl {
         kernel.configure_desktop(config.desktop.clone());
         kernel.set_computer_use_enabled(config.computer_use.enabled);
         kernel.set_security_mode(config.security_mode());
+        // `[vault] passphrase_env`: unlock the encrypted vault at start.
+        if let Some(passphrase) = config
+            .vault
+            .passphrase_env
+            .as_deref()
+            .and_then(|name| std::env::var(name).ok())
+        {
+            if let Err(error) = kernel.unlock_vault(&config.data_dir, &passphrase) {
+                tracing::warn!(%error, "the vault stays locked");
+            }
+        }
         // In open mode the gate approves only while `[approvals]` resolves
         // to `off`; a `manual` or `smart` setting answers requests instead.
         kernel.syscall_gate.set_open_approvals(
             config.effective_approval_mode() == crate::approvals::ApprovalMode::Off,
         );
+        {
+            let sandboxes = std::sync::Arc::clone(&kernel.sandbox_manager);
+            kernel
+                .syscall_gate
+                .set_workspace_resolver(std::sync::Arc::new(move |agent| {
+                    sandboxes.workspace_dir_for_agent(agent)
+                }));
+        }
         kernel.syscall_gate.set_file_policy(
             config
                 .files
@@ -2191,6 +2213,7 @@ impl AgentKernelImpl {
             agent_reasoning_effort: DashMap::new(),
             prompt_cache: std::sync::atomic::AtomicBool::new(true),
             auxiliary_provider: std::sync::RwLock::new(None),
+            vault: std::sync::RwLock::new(None),
             compaction_provider: std::sync::RwLock::new(None),
             subagent_provider: std::sync::RwLock::new(None),
             review: Default::default(),
@@ -7053,6 +7076,32 @@ impl AgentKernelImpl {
     /// with `None`. The provider must be registered; its calls go through
     /// the same admission, budgets and accounting as any other. Applies to
     /// executors created afterwards.
+    /// Unlock the data directory's encrypted vault for this kernel.
+    pub fn unlock_vault(&self, data_dir: &std::path::Path, passphrase: &str) -> Result<(), String> {
+        let vault = crate::vault::Vault::unlock(data_dir, passphrase)?;
+        *self.vault.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(vault));
+        Ok(())
+    }
+
+    /// Lock the vault: its key is dropped from memory.
+    pub fn lock_vault(&self) -> bool {
+        self.vault
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some()
+    }
+
+    /// The unlocked vault as a credential store (for saved logins and MCP
+    /// keys), or `None` while it is locked.
+    pub fn vault_store(&self) -> Option<Arc<dyn crate::mcp::secrets::McpSecretStore>> {
+        self.vault
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|vault| Arc::new(crate::vault::VaultStore(vault)) as _)
+    }
+
     pub fn set_auxiliary_provider(&self, provider: Option<ProviderId>) {
         *self
             .auxiliary_provider
@@ -7487,7 +7536,7 @@ impl AgentKernelImpl {
         images: Vec<crate::connector::ImagePart>,
     ) -> Result<AgentOutput, KernelError> {
         if let Some(stop) = crate::estop::engaged() {
-            return Err(KernelError::PermissionDenied(stop.message()));
+            return Err(KernelError::Policy(stop.message()));
         }
         // Serialize executor creation against pause/stop/kill and reject work
         // unless the agent is currently runnable.

@@ -121,6 +121,8 @@ pub mod skill_hub;
 pub mod slash;
 /// `starlings usage`: rate limits and account credit of the provider.
 pub mod usage_cmd;
+/// `starlings vault`: the encrypted vault.
+pub mod vault_cmd;
 
 /// Dispatch of the subcommands in this library; completion and console.
 pub mod subcommands;

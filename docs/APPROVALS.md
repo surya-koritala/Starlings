@@ -117,7 +117,7 @@ recognised; these settings add personal data.
 `starlings pause [--reason TEXT]` stops every agent of this installation: no
 tool call and no turn starts, on any surface (CLI, chat, server, gateway,
 scheduled jobs, desktop, dashboard) or in any process that shares the data
-directory, until `starlings resume`. A step already past the check finishes.
+directory, until `starlings unpause`. A step already past the check finishes.
 The switch is `emergency-stop.json` in the data directory, so it survives a
 restart; `starlings pause --status` shows it. The same switch is
 `/emergency stop [REASON]` and `/emergency resume` in the chat, the dashboard
@@ -138,3 +138,22 @@ With `protected`, writing or deleting one of these files (a name matches at
 any depth; `dir/**` covers everything under a directory) needs an approval;
 with `all`, every file write does. Open mode does not approve these calls by
 itself: you, an `always_allow` rule or the `smart` screen answer them.
+
+## Encrypted vault
+
+`starlings vault init` makes `vault.json` in the data directory: every secret
+in it is sealed with ChaCha20-Poly1305 under a key derived from your
+passphrase (PBKDF2-HMAC-SHA256, 600,000 rounds), and the file is readable by
+you only. `starlings vault set NAME`, `list` and `remove` manage it; the
+passphrase comes from `[vault] passphrase_env`, else
+`STARLINGS_VAULT_PASSPHRASE`, else a hidden prompt.
+
+```toml
+[vault]
+passphrase_env = "STARLINGS_VAULT_PASSPHRASE"   # unlock at start
+```
+
+In a chat, `/vault unlock` unlocks it for the session (the passphrase is taken
+from the environment, never typed into the chat), `/vault lock` drops the key
+from memory, `/vault` shows which. While it is unlocked the kernel serves it
+as a credential store (the same interface as the operating system's store).

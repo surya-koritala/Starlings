@@ -217,6 +217,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/update [--check]", "update Starlings"),
     ("/usage", "tokens, cost and rate limits"),
     (
+        "/vault [status|unlock|lock]",
+        "the encrypted vault of saved logins and keys",
+    ),
+    (
         "/verbose [off|new|all|verbose] [--save]",
         "how much of the tools' work is shown",
     ),
@@ -740,6 +744,7 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/usage" => info::usage(chat),
         "/insights" => info::insights(chat, &words),
         "/debug" => info::debug(chat).await,
+        "/vault" => control::vault(chat, &words),
         "/whoami" => info::whoami(chat),
         "/version" | "/v" => text(format!("Starlings {}", env!("CARGO_PKG_VERSION"))),
         "/config" => info::config(chat, argument),

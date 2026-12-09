@@ -137,6 +137,7 @@ which CI verifies against every public kernel module.
 | `approvals` | polkit agent: who answers approval requests (a person, a screening model, allow rules) ([APPROVALS.md](APPROVALS.md)) | `tool-governance` |
 | `injection_scan` | IMA appraisal: prompt-injection scan of instruction text | `tool-governance` |
 | `estop` | SysRq emergency stop: one persisted switch that stops every tool call and turn | `tool-governance` |
+| `vault` | Encrypted keyring: passphrase-sealed secrets for saved logins and keys | `tool-governance` |
 | `privacy` | `dmesg_restrict`: e-mail and phone redaction in logs, receipts and outbound messages | `tool-governance` |
 | `hooks` | LSM / audit hooks in the syscall path, decided in user space like `seccomp` user notification ([HOOKS.md](HOOKS.md)) | `tool-governance` |
 | `sandbox`, `docker_sandbox`, `process_sandbox`, `seccomp`, `netfilter`, `resources` | Process/container/resource isolation | `sandbox-isolation` |

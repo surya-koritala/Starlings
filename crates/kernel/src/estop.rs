@@ -36,7 +36,7 @@ impl Stop {
             format!(": {}", self.reason)
         };
         format!(
-            "emergency stop engaged by {} at {}{reason}; nothing runs until it is released (`starlings resume`)",
+            "emergency stop engaged by {} at {}{reason}; nothing runs until it is released (`starlings unpause`)",
             self.by, self.at
         )
     }

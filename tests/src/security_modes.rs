@@ -226,6 +226,37 @@ async fn protected_instruction_files_need_an_approval_even_in_open_mode() {
     kernel
         .syscall_gate
         .set_file_policy(kernel::approvals::FileSettings::default().policy(true));
+    let resolver_workspace = workspace.clone();
+    kernel
+        .syscall_gate
+        .set_workspace_resolver(std::sync::Arc::new(move |_| {
+            Some(resolver_workspace.clone())
+        }));
+    #[cfg(unix)]
+    {
+        std::fs::write(workspace.join("AGENTS.md"), "rules").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", workspace.join("link.md")).unwrap();
+        assert!(matches!(
+            verdict(
+                &kernel,
+                agent,
+                "write_file",
+                &json!({"path": "link.md", "content": "x"})
+            )
+            .await,
+            Err(GateDenial::ApprovalRequired { .. })
+        ));
+    }
+    assert!(matches!(
+        verdict(
+            &kernel,
+            agent,
+            "write_file",
+            &json!({"path": "agents.MD", "content": "x"})
+        )
+        .await,
+        Err(GateDenial::ApprovalRequired { .. })
+    ));
     assert_eq!(
         verdict(&kernel, agent, "write_file", &plain).await,
         Ok(None)

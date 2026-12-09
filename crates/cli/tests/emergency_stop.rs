@@ -1,4 +1,4 @@
-//! `starlings pause` / `resume`: one switch in the data directory stops
+//! `starlings pause` / `unpause`: one switch in the data directory stops
 //! every turn and tool call until it is released.
 
 use std::path::Path;
@@ -45,8 +45,8 @@ fn a_paused_installation_starts_no_turn_until_resumed() {
     assert!(!turn.status.success(), "{said}");
     assert!(said.contains("emergency stop engaged"), "{said}");
 
-    let resumed = starlings(root.path(), &["resume"]);
+    let resumed = starlings(root.path(), &["unpause"]);
     assert!(stdout(&resumed).contains("released"), "{resumed:?}");
     assert!(!root.path().join("data/emergency-stop.json").exists());
-    assert!(stdout(&starlings(root.path(), &["resume"])).contains("No emergency stop was engaged"));
+    assert!(stdout(&starlings(root.path(), &["unpause"])).contains("No emergency stop was engaged"));
 }

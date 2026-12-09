@@ -1557,6 +1557,12 @@ pub struct Config {
     /// See `docs/SANDBOX.md`.
     #[serde(default)]
     pub sandbox: crate::process_sandbox::ProcessSandboxSettings,
+    /// `[vault]`: the encrypted vault for saved logins and keys.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::vault::VaultSettings::is_default"
+    )]
+    pub vault: crate::vault::VaultSettings,
     /// `[files]`: which file writes need an approval (protected instruction
     /// files in guarded mode by default). See `docs/APPROVALS.md`.
     #[serde(
@@ -2408,6 +2414,7 @@ impl Default for Config {
             secrets: SecretsSettings::default(),
             privacy: crate::privacy::PrivacySettings::default(),
             files: crate::approvals::FileSettings::default(),
+            vault: crate::vault::VaultSettings::default(),
             hooks: Vec::new(),
             allow_workspace_hooks: false,
             orchestrator: OrchestratorSettings::default(),
