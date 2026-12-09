@@ -70,6 +70,8 @@ pub mod skill_commands;
 
 /// `-t/--toolsets`, `starlings toolsets`, `starlings tools`, `/toolsets`, `/tools`.
 pub mod toolsets_cmd;
+/// `/voice`: voice mode of the interactive chat.
+pub mod voice_cmd;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///

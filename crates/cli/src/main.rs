@@ -645,6 +645,7 @@ async fn run(argv: Vec<String>) {
         orchestrated,
         dry_run,
         workspace: std::env::current_dir().ok(),
+        voice: Default::default(),
     };
     chat.refresh_model();
     // A resumed orchestrated conversation shows a plan left waiting again.

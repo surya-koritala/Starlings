@@ -57,6 +57,7 @@ fn chat_for(rig: &Rig) -> Chat {
         orchestrated: false,
         dry_run: false,
         workspace: Some(rig.workspace.clone()),
+        voice: Default::default(),
     }
 }
 

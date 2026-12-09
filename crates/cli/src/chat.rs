@@ -9,10 +9,12 @@
 
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harness_server::{ConversationHub, LocalEvent};
-use kernel::conversation::{ClientCapabilities, TurnMode};
+use kernel::conversation::{ClientCapabilities, TurnItem, TurnMode};
+use kernel::drivers::sound::VoiceSettings;
 use kernel::AgentId;
 use starlings_sdk::TurnEvent;
 use starlings_tui::chat::{
@@ -22,6 +24,7 @@ use starlings_tui::chat::{
 use tokio::sync::mpsc;
 
 use crate::commands::{self, Chat, Effect};
+use crate::voice_cmd::VoiceMode;
 
 /// The shortest time between two frames of a streaming update (60 a second).
 const FRAME: Duration = Duration::from_millis(16);
@@ -59,6 +62,7 @@ fn start_turn(
     input: String,
     mode: TurnMode,
     updates: &mpsc::UnboundedSender<ChatUpdate>,
+    voice: (Arc<VoiceMode>, VoiceSettings),
 ) {
     let hub = hub.clone();
     let updates = updates.clone();
@@ -79,7 +83,11 @@ fn start_turn(
         let _ = updates.send(ChatUpdate::TurnOpened {
             turn_id: turn.turn_id().to_string(),
         });
+        let mut answer = String::new();
         while let Some(event) = turn.next().await {
+            if let LocalEvent::Item(TurnItem::TurnCompleted { content, .. }) = &event {
+                answer.clone_from(content);
+            }
             let event = match event {
                 LocalEvent::Item(item) => TurnEvent::Item(item),
                 LocalEvent::Request(request) => TurnEvent::Request(request),
@@ -91,6 +99,7 @@ fn start_turn(
             .is_none()
             .then(|| "the turn ended without a result".to_string());
         let _ = updates.send(ChatUpdate::TurnEnded { error, cost: None });
+        voice.0.reply(&voice.1, &answer);
     });
 }
 
@@ -258,6 +267,7 @@ impl<W: Write> Loop<'_, W> {
                 input,
                 self.mode,
                 &self.updates,
+                (Arc::clone(&self.chat.voice), self.chat.config.voice.clone()),
             ),
             ChatAction::Steer { turn_id, text } => {
                 let (hub, thread, updates) = (
