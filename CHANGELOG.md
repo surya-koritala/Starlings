@@ -10,6 +10,21 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Reasoning is shown apart from the answer: Anthropic thinking, OpenAI and
+  Responses reasoning summaries, Gemini thoughts, `reasoning_content` of
+  chat-completions services, Ollama and Bedrock reasoning reach the chat as
+  `reasoning` items (`/reasoning show|hide|full`).
+- `--reasoning` passes every effort level unchanged (`none` turns thinking
+  off); `/fast` toggles `[provider] service_tier` in a conversation; `/login
+  NAME` runs a provider sign-in from the chat; `starlings fallback
+  list|add|remove|clear|check [--live]`.
+- `[models]` takes a model per task for reviews, titles, approval screening,
+  triage, the verifier, MCP sampling, image descriptions for models without
+  vision and the `/moa` references and aggregator.
+- Every built-in sign-in has its endpoints (xAI device flow, Nous device flow,
+  Qwen device flow with PKCE, MiniMax user-code flow); Starlings ships no
+  OAuth client ids (`docs/AUTH.md` lists the registrations). xAI uses the
+  Responses API by default.
 - MCP client (`docs/MCP.md`): servers may ask the model for completions
   (sampling, per-server `sampling`, `sampling_provider`,
   `sampling_max_tokens`) and the user for values (elicitation, shown as

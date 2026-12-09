@@ -218,11 +218,27 @@ These `[provider]` keys apply to the configured provider:
   providers; they never replace `messages`, `tools` or `model`.
 - `service_tier`: `priority`, `flex`, `default` or `auto` for OpenAI and
   compatible services (sent as `service_tier`); `fast` for Anthropic models
-  that have a fast mode.
+  that have a fast mode. `/fast [on|off|TIER] [--save]` changes it in a
+  conversation (no word toggles it).
 - `api = "responses"`: use the Responses API instead of chat completions
-  (`openai`, `xai`, the presets and `openai-compatible`).
+  (`openai`, the presets and `openai-compatible`). `xai`, `meta-ai` and
+  `router` use it by default; `api = "chat"` keeps chat completions.
 - `reasoning_effort`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; a
-  level a model lacks becomes the nearest one it has.
+  level a model lacks becomes the nearest one it has. `--reasoning LEVEL`
+  sets it for one run (`ultra` is `max`; `none` is `minimal` with thinking
+  off).
+
+### Reasoning shown apart from the answer
+
+Reasoning text a provider streams is shown apart from the answer: Anthropic
+thinking, OpenAI and Responses reasoning summaries (asked for when a
+reasoning effort is set), Gemini thought summaries (asked for on Gemini 2.5
+and later), `reasoning_content` or `reasoning` of chat-completions services
+(DeepSeek, vLLM, OpenRouter and others), Ollama's `thinking` and Bedrock's
+reasoning content. It reaches clients as `reasoning` turn items, a paragraph
+at a time; `/reasoning show|hide|full` sets how much the chat shows, and the
+line REPL shows the first line of each. It never counts as answer text, and a
+retry or failover after reasoning alone is still allowed.
 
 ### An external ACP agent as the model
 
@@ -270,6 +286,10 @@ it with `[local_models] server_command` (`llama-server` by default) on
 `[local_models] port`, for the `llamacpp` provider.
 
 ### Fallback chains
+
+`starlings fallback list|add|remove|clear|check [--live]` edits and checks the
+chain below without opening the file (`--live` makes one short, billed call to
+each entry).
 
 `[[fallback]]` entries are tried in order when the provider before them fails
 with a rate limit, a server error (5xx), a timeout or a dropped connection,
@@ -353,8 +373,22 @@ flock_lead = "anthropic:claude-opus-5-5"   # starlings flock run (flags still wi
 flock_follower = "local:qwen3:8b"
 ```
 
-Each is registered under its task name (`auxiliary`, `compaction`, `subagent`)
-and goes through the same admission, budgets, receipts and gate as the main
+More tasks take their own model; each falls back to `auxiliary`, then to the
+main model:
+
+| Key | What it serves |
+|---|---|
+| `review` | background memory and skill reviews |
+| `title` | conversation titles (`[sessions] auto_title`) |
+| `approval` | the screen of `[approvals] mode = "smart"` |
+| `triage` | the orchestrator's choice of mode |
+| `verifier` | the orchestrator's independent verifier (unless `[orchestrator.verifier] provider` names one) |
+| `mcp` | MCP servers' sampling requests that name no provider |
+| `vision` | describes the user's images when the main model has no vision (the description is sent instead, once per image set) |
+| `moa_reference` | `/moa` reference models when no preset is configured (comma-separated) |
+| `moa_aggregator` | the aggregator of `/moa` presets that name none |
+
+Each is registered under its task name and goes through the same admission, budgets, receipts and gate as the main
 model; a model that cannot be set up leaves its task on the main model, with a
 warning. In a session, `/model --for TASK` shows a task's model and `/model
 --for TASK MODEL [--save]` changes it for agents started afterwards (`default`

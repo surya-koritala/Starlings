@@ -50,4 +50,8 @@ instructions. `privacy_filter = "display"` removes secrets (key-shaped
 words), e-mail addresses and phone numbers from what is shown and saved;
 `"full"` also from what the aggregator reads.
 
+Without a preset, `[models] moa_reference = "MODEL, PROVIDER:MODEL"` is used
+as one (named `models`), and `[models] moa_aggregator` aggregates for every
+preset that names no aggregator.
+
 `[moa] enabled = false` turns `/moa` and `starlings moa run` off.
