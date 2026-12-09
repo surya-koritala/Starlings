@@ -668,9 +668,25 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
                 MemoryScope::Project(project_key.clone())
             };
             let mut written = 0;
+            let scan = config.security.injection_scan;
             for entry in entries(&text) {
                 if !known.insert(entry.to_lowercase()) {
                     continue;
+                }
+                let found = match scan {
+                    kernel::injection_scan::ScanAction::Off => Vec::new(),
+                    _ => kernel::injection_scan::scan(&entry),
+                };
+                if !found.is_empty() {
+                    let skipped = scan == kernel::injection_scan::ScanAction::Block;
+                    lines.push(format!(
+                        "  memory  {shown}: possible prompt injection ({}){}",
+                        found.join("; "),
+                        if skipped { ": entry skipped" } else { "" }
+                    ));
+                    if skipped {
+                        continue;
+                    }
                 }
                 let mut new = NewMemory::unverified(
                     entry,
