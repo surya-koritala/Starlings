@@ -395,7 +395,7 @@ budget, conversion ratio and source. An unknown window changes nothing.
 The clamped budget is computed in two steps:
 
 1. Prompt tokens = window minus the completion allowance
-   (see "Output limit" below; 4096 or 16,000 by default, at most half the
+   (see "Output limit" below; 4096 or 32,000 by default, at most half the
    window).
 2. Budget = prompt tokens x `context_bytes_per_token` (default 3).
 
@@ -550,7 +550,7 @@ reasoning_effort = "medium"  # low | medium | high; omit for the provider defaul
 **Output limit.** The output-token allowance of one request is, in order:
 
 1. `[provider] max_output_tokens`, when set;
-2. 16,000 for a model whose output maximum is known (the documented maximum
+2. 32,000 for a model whose output maximum is known (the documented maximum
    of a Claude model, a discovered value, or `[provider.capabilities]
    max_output_tokens`), when `[budgets] max_output_tokens_per_request` is
    left at its built-in 4096;
@@ -561,9 +561,10 @@ It is never above a known model maximum (128,000 for Claude Opus 4.6 and
 later, Sonnet 4.6 and later, Haiku 5.5, Fable and Mythos; 64,000 for Haiku
 4.5, Sonnet 4.5 and Opus 4.5; 4096 for older Claude models). The kernel
 reserves this allowance for every request, and thinking counts toward it.
-16,000 is the most a request can ask for and still be answered without
-streaming inside common HTTP timeouts; the Anthropic adapter streams any
-request above it. To keep the earlier limit, set `max_output_tokens = 4096`.
+A reply longer than 16,000 tokens outlives common HTTP timeouts unless it is
+streamed: turns are streamed, and the Anthropic adapter streams any other
+request above 16,000. Claude on Amazon Bedrock is not streamed, so its known
+maximum is 16,000. To keep the earlier limit, set `max_output_tokens = 4096`.
 One reply is held to 256 KiB for replay, so a limit near the maximum can end
 in "stream exceeds the replay byte limit" on a very long reply.
 

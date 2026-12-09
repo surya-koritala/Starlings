@@ -821,11 +821,12 @@ pub struct ContextBudgetClamp {
 pub const DEFAULT_OUTPUT_TOKENS: u32 = 4_096;
 
 /// The default output allowance of a request to a model whose output maximum
-/// is known. 4096 cut replies off in the middle of ordinary tool calls (a
-/// whole file written in one call); 16,000 is the most a request can ask for
-/// and still be answered without streaming inside common HTTP timeouts, so
-/// one default serves the streaming and the unary path alike.
-pub const DEFAULT_MODEL_OUTPUT_TOKENS: u32 = 16_000;
+/// is known, where that maximum allows it. 4096 cut replies off in the middle
+/// of ordinary tool calls (a whole file written in one call), and 32,000
+/// measured better than it on coding tasks. A reply longer than 16,000 tokens
+/// outlives common HTTP timeouts unless it is streamed: turns stream, and an
+/// adapter that also serves unary requests streams those above 16,000.
+pub const DEFAULT_MODEL_OUTPUT_TOKENS: u32 = 32_000;
 
 /// The output-token allowance of one request.
 ///
@@ -3968,9 +3969,13 @@ mod tests {
         // Unknown model: the budget, as before.
         assert_eq!(output_allowance(None, DEFAULT_OUTPUT_TOKENS, None), 4_096);
         assert_eq!(output_allowance(None, 2_048, None), 2_048);
-        // Known model and the built-in budget: 16,000, or the model's maximum.
+        // Known model and the built-in budget: 32,000, or the model's maximum.
         assert_eq!(
             output_allowance(None, DEFAULT_OUTPUT_TOKENS, Some(128_000)),
+            32_000
+        );
+        assert_eq!(
+            output_allowance(None, DEFAULT_OUTPUT_TOKENS, Some(16_000)),
             16_000
         );
         assert_eq!(

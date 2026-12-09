@@ -909,7 +909,9 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
                 Some(key) => BedrockAuth::ApiKey(key),
                 None => BedrockAuth::SigV4(adapters::sigv4::AwsCredentials::from_env()?),
             };
-            let mut adapter = AnthropicAdapter::bedrock(region, auth).with_model(model(config));
+            let mut adapter = AnthropicAdapter::bedrock(region, auth)
+                .with_model(model(config))
+                .with_thinking(config.provider.thinking);
             if let Some(url) = config.provider.base_url.clone() {
                 adapter = adapter.with_base_url(url);
             }
@@ -938,8 +940,9 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
                 Some(token) => VertexToken::fixed(token),
                 None => VertexToken::gcloud(),
             };
-            let mut adapter =
-                AnthropicAdapter::vertex(project, region, token).with_model(model(config));
+            let mut adapter = AnthropicAdapter::vertex(project, region, token)
+                .with_model(model(config))
+                .with_thinking(config.provider.thinking);
             if let Some(url) = config.provider.base_url.clone() {
                 adapter = adapter.with_base_url(url);
             }

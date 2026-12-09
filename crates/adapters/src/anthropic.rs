@@ -389,9 +389,12 @@ impl LlmSession for AnthropicSession {
             self.thinking,
             false,
         )?;
-        if body["max_tokens"].as_u64() > Some(protocol::UNARY_MAX_TOKENS) {
+        if body["max_tokens"].as_u64() > Some(protocol::UNARY_MAX_TOKENS)
+            && !matches!(self.platform, Platform::Bedrock { .. })
+        {
             // A reply this long must stream; the caller still gets one
-            // complete response.
+            // complete response. Bedrock is not streamed by this adapter
+            // (`stream` calls back here), so its replies stay unary.
             return self
                 .stream(
                     messages,
@@ -572,8 +575,15 @@ impl LlmProviderAdapter for AnthropicAdapter {
         // Listing is for operators; opening a session does not wait on it.
         // The documented output maximum of a known model id lets the kernel
         // size the default output allowance for it.
+        // Bedrock replies are never streamed here, so a request to it asks
+        // for no more than a unary reply can carry.
+        let unary_only = matches!(self.platform, Platform::Bedrock { .. });
         let mut capabilities = self.capabilities();
-        capabilities.max_output_tokens = protocol::documented_max_output(model_id);
+        capabilities.max_output_tokens =
+            protocol::documented_max_output(model_id).map(|max| match unary_only {
+                true => max.min(protocol::UNARY_MAX_TOKENS as u32),
+                false => max,
+            });
         ModelInfo::new(model_id, capabilities, ModelSource::Default)
     }
 
