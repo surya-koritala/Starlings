@@ -11,6 +11,7 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 ## [Unreleased]
 
 - Voice: `text_to_speech` and `transcribe_audio` with cloud and local providers, `/voice` mode in the chat, voice messages in and out on the gateway (`docs/VOICE.md`).
+- Voice: realtime speech and transcription (`streaming = "realtime"`: ElevenLabs stream input, chunked OpenAI speech, Deepgram live, local streaming engines), built-in openWakeWord and sherpa-onnx wake word adapters with `starlings voice models`, voice plugins (`plugin:<name>`), and one speech service for gateway voice notes.
 - Media: `image_generate`, `video_generate`, `video_edit`, `video_extend`, `vision_analyze`, `video_analyze`, and `[media.vision]` image limits with automatic shrinking.
 - Web: more search backends with a keyless default and fallback chain, a result cache, `web_extract`, `x_search` and `session_summary`.
 - Browser: attach to a running browser, cloud browsers and Lightpanda; `browser_dialog`, `browser_cdp`, `browser_exec` and `browser_vault` (saved logins).

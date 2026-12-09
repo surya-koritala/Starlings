@@ -77,9 +77,12 @@ workspace under `attachments/`, and the agent is told their names.
 
 ## Voice messages
 
-A voice note or audio file is transcribed before the agent sees it (`[voice]
-voice_messages`), and with `[voice] auto_tts` the answer is also sent as
-audio (Telegram and Discord). Providers and settings are in
+Voice notes go through the gateway's speech service, the one voice path of
+the gateway: a voice note or audio file is transcribed by it before the
+agent sees it (`[voice] voice_messages`), and with `[voice] auto_tts` the
+answer is also spoken by it and sent as audio where the platform takes
+audio. The service is built from the `[voice]` settings, so the providers,
+including realtime and plugin providers, are the ones in
 [VOICE.md](VOICE.md).
 
 ## Approvals and questions
