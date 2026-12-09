@@ -137,6 +137,23 @@ impl DockerBackend {
             "-w".into(),
             "/workspace".into(),
         ]);
+        // Repository metadata and Starlings' own state stay read-only, and
+        // commands run as this user, as in the local process sandbox.
+        for name in super::protected_entries(&self.workspace) {
+            args.extend([
+                "-v".into(),
+                format!(
+                    "{}:/workspace/{name}:ro",
+                    self.workspace.join(name).display()
+                ),
+            ]);
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: getuid and getgid have no preconditions.
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            args.extend(["--user".into(), format!("{uid}:{gid}")]);
+        }
         if let Some(memory) = settings.memory_mb {
             args.extend(["--memory".into(), format!("{memory}m")]);
         }
@@ -280,6 +297,9 @@ pub(crate) mod tests {
     async fn the_container_starts_once_binds_the_workspace_and_is_removed_at_the_end() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join(".git")).unwrap();
+        std::fs::write(workspace.path().join(".env"), "A=1").unwrap();
+        std::os::unix::fs::symlink("/tmp", workspace.path().join(".starlings")).unwrap();
         let settings = DockerSettings {
             image: "alpine:3".into(),
             memory_mb: Some(512),
@@ -321,9 +341,24 @@ pub(crate) mod tests {
             "--cpus 2",
             "-e MODE=test",
             "alpine:3 sh -c",
+            &format!(
+                "-v {}:/workspace/.git:ro",
+                workspace.path().join(".git").display()
+            ),
+            &format!(
+                "-v {}:/workspace/.env:ro",
+                workspace.path().join(".env").display()
+            ),
+            &format!("--user {}:{}", unsafe { libc::getuid() }, unsafe {
+                libc::getgid()
+            }),
         ] {
             assert!(run.contains(expected), "{expected} in {run}");
         }
+        assert!(
+            !run.contains("/workspace/.starlings"),
+            "a link is not bound: {run}"
+        );
         assert!(calls.contains("exec -i starlings-run-abc sh -c"));
         assert!(calls.trim_end().ends_with("rm -f starlings-run-abc"));
     }

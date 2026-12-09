@@ -93,6 +93,16 @@ impl ApptainerBackend {
             "--bind".into(),
             format!("{}:/workspace", self.workspace.display()),
         ]);
+        // Repository metadata and Starlings' own state stay read-only.
+        for name in super::protected_entries(&self.workspace) {
+            args.extend([
+                "--bind".into(),
+                format!(
+                    "{}:/workspace/{name}:ro",
+                    self.workspace.join(name).display()
+                ),
+            ]);
+        }
         for bind in &self.settings.binds {
             args.extend(["--bind".into(), bind.clone()]);
         }
@@ -183,6 +193,7 @@ mod tests {
     async fn commands_run_in_one_contained_instance_with_the_workspace_bound() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join(".git")).unwrap();
         let settings = ApptainerSettings {
             image: "docker://alpine:3".into(),
             binds: vec!["/data:/data:ro".into()],
@@ -205,8 +216,8 @@ mod tests {
         backend.close().await;
         let calls = std::fs::read_to_string(directory.path().join("calls.log")).unwrap();
         let start = format!(
-            "instance start --containall --bind {}:/workspace --bind /data:/data:ro docker://alpine:3 starlings-k1",
-            workspace.path().display()
+            "instance start --containall --bind {ws}:/workspace --bind {ws}/.git:/workspace/.git:ro --bind /data:/data:ro docker://alpine:3 starlings-k1",
+            ws = workspace.path().display()
         );
         assert_eq!(
             calls.lines().filter(|line| *line == start).count(),

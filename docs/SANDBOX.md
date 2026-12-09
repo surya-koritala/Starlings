@@ -156,10 +156,13 @@ interface, so they all have the same behaviour:
   it with everything it started, and the agent is told when it ends by itself.
 - **Terminals.** `pty: true` runs a command under a pseudo-terminal;
   `process_input` types into a background one (a REPL, a prompt).
-- **sudo.** With `[sandbox.sudo] password_env`, `sudo` on the backend gets the
-  password from an askpass helper; it never appears on a command line. A
-  result whose output shows `sudo` could not get a password carries a `note`
-  saying what to set.
+- **sudo.** With `[sandbox.sudo] password_env`, a `sudo` command run without
+  `pty` gets the password on its standard input (`sudo -S`), written by
+  Starlings and then closed; it never appears on a command line, in a file or
+  in an environment variable on the backend, so other commands cannot read
+  it. Backends that stage input in a file (Modal, Daytona, Vercel, plugins)
+  do not get it. A result whose output shows `sudo` could not get a password
+  carries a `note` saying what to do.
 - **Gate.** Every command still passes the syscall gate; a remote command is
   never "contained", so where approvals apply it is approved like any other.
 
@@ -204,8 +207,10 @@ run_args = []                    # extra `docker run` arguments
 # docker_path = "/usr/local/bin/docker"
 ```
 
-One container is started per agent sandbox with the workspace bind-mounted at
-the same path, and removed when the sandbox ends (kept with `persistent`). It
+One container is started per agent sandbox, as your user (`--user` with your
+uid and gid), with the workspace bind-mounted at `/workspace` and `.git`,
+`.env`, `.starlings` and the workspace markers bound read-only over it, as in
+the local process sandbox, and removed when the sandbox ends (kept with `persistent`). It
 uses the `docker` command, so it works wherever Docker does: Linux, Docker
 Desktop on macOS and Windows, Podman with its Docker command, or a remote
 engine through `DOCKER_HOST`.
@@ -223,7 +228,8 @@ binds = []                       # extra "src:dest[:ro]"
 start_args = []                  # e.g. ["--nv"] for GPUs
 ```
 
-One instance per agent sandbox, with the workspace bound; `apptainer` is
+One instance per agent sandbox, with the workspace bound and the same entries
+(`.git`, `.env`, `.starlings`, markers) bound read-only; `apptainer` is
 used, else `singularity`.
 
 ### Modal, Daytona, Vercel
