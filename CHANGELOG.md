@@ -10,6 +10,13 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Voice: `text_to_speech` and `transcribe_audio` with cloud and local providers, `/voice` mode in the chat, voice messages in and out on the gateway (`docs/VOICE.md`).
+- Media: `image_generate`, `video_generate`, `video_edit`, `video_extend`, `vision_analyze`, `video_analyze`, and `[media.vision]` image limits with automatic shrinking.
+- Web: more search backends with a keyless default and fallback chain, a result cache, `web_extract`, `x_search` and `session_summary`.
+- Browser: attach to a running browser, cloud browsers and Lightpanda; `browser_dialog`, `browser_cdp`, `browser_exec` and `browser_vault` (saved logins).
+- `execute_code`: a Python script that calls tools through the gate, with persistent sessions; `process_wait`, `process_write`, and `shell`, `pty` and `stdin` on `run_command`.
+- Tools: named toolsets (`[agent] toolsets`, `-t/--toolsets`, `starlings toolsets`, `/toolsets`, `/tools`), the task board (`kanban_*`, `starlings kanban`), `discord` and `discord_admin`, and the `[tools]` guards (repeat detector, read de-duplication, stale-write guard, fuzzy matching, checks after a write).
+
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup
