@@ -374,7 +374,7 @@ impl Gateway {
         let gateway = Arc::clone(self);
         tokio::spawn(async move {
             gateway
-                .run_turn(platform, chat, key, thread, owner, input, spoke)
+                .run_turn(platform, chat, key, thread, owner, (input, spoke))
                 .await
         });
     }
@@ -580,8 +580,8 @@ impl Gateway {
         key: String,
         thread: AgentId,
         owner: String,
-        input: String,
-        spoke: bool,
+        // The message, and whether the person spoke it (a voice message).
+        (input, spoke): (String, bool),
     ) {
         let turn_id = uuid::Uuid::new_v4().to_string();
         lock(&self.chats).entry(key.clone()).or_default().turn = Some((thread, turn_id.clone()));

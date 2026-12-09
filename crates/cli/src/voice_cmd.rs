@@ -344,9 +344,11 @@ mod tests {
 
     #[test]
     fn configured_commands_win_over_detected_ones() {
-        let mut voice = VoiceSettings::default();
-        voice.record_command = strings(&["my-rec", "{output}"]);
-        voice.play_command = strings(&["my-play", "{input}"]);
+        let voice = VoiceSettings {
+            record_command: strings(&["my-rec", "{output}"]),
+            play_command: strings(&["my-play", "{input}"]),
+            ..VoiceSettings::default()
+        };
         assert_eq!(recorder(&voice).unwrap()[0], "my-rec");
         assert_eq!(player(&voice, "opus").unwrap()[0], "my-play");
     }
@@ -390,15 +392,17 @@ mod tests {
     async fn spoken_replies_are_played_piece_by_piece() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("played");
-        let mut voice = VoiceSettings::default();
-        voice.play_command = strings(&[
-            "sh",
-            "-c",
-            "cat \"$1\" >> \"$2\"",
-            "sh",
-            "{input}",
-            log.to_str().unwrap(),
-        ]);
+        let mut voice = VoiceSettings {
+            play_command: strings(&[
+                "sh",
+                "-c",
+                "cat \"$1\" >> \"$2\"",
+                "sh",
+                "{input}",
+                log.to_str().unwrap(),
+            ]),
+            ..VoiceSettings::default()
+        };
         voice.providers.insert(
             "mouth".into(),
             sound::ProviderSettings {
