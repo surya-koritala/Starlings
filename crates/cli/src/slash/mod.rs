@@ -100,7 +100,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "changes in the workspace",
     ),
     (
-        "/fast [on|off] [--save]",
+        "/fast [on|off|TIER|status] [--save]",
         "the provider's faster service tier",
     ),
     ("/footer [on|off]", "the gateway's reply footer"),
@@ -124,8 +124,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/insights [DAYS]", "usage by day and model"),
     ("/kanban …", "the task board"),
     (
-        "/login [PROVIDER]",
-        "which providers have a key, and how to add one",
+        "/login [NAME] [--device]",
+        "sign in to a provider (browser or device code); alone: keys and sign-ins",
     ),
     (
         "/loop [EVERY] PROMPT [--times N] [--until TEXT]",
@@ -744,7 +744,7 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/learning" | "/memory-graph" => info::journey(chat, argument).await,
         // The plugins workstream owns these: `commands.rs` runs them.
         "/plugins" | "/personality" | "/journey" | "/learn" => return None,
-        "/login" => info::login(chat, &words),
+        "/login" => info::login(chat, &words).await,
         // ---- the agent ----
         "/prompt" | "/compose" => client(
             Vec::new(),

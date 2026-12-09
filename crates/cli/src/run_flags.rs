@@ -19,8 +19,8 @@ pub const USAGE: &str = "\
                                  provider's environment variable: an argument is
                                  visible to other processes)
   --reasoning <LEVEL>            none, minimal, low, medium, high, xhigh, max or
-                                 ultra; levels the provider setting lacks use the
-                                 nearest of low, medium and high
+                                 ultra (= max); none also turns thinking off. A
+                                 level a model lacks becomes the nearest it has
   -t, --toolsets <A,B>           Offer only these toolsets ([toolsets] names, or a
                                  tool-name prefix such as browser or memory)
   -s, --skills <A,B>             Load these skills at the start of the conversation
@@ -75,6 +75,8 @@ pub struct RunOptions {
     pub ignore_user_config: bool,
     pub ignore_rules: bool,
     pub safe_mode: bool,
+    /// `--reasoning none`: thinking off.
+    pub thinking_off: bool,
 }
 
 fn list(value: &str) -> Vec<String> {
@@ -86,14 +88,18 @@ fn list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// `--reasoning` levels as the `--reasoning-effort` setting providers take;
-/// `None` for `none`.
-pub fn reasoning_effort(level: &str) -> Result<Option<&'static str>, String> {
+/// A `--reasoning` level as the kernel's effort level (every level it has,
+/// unchanged): `none` is the least effort with thinking turned off (the
+/// second value), `ultra` is `max`.
+pub fn reasoning_effort(level: &str) -> Result<(&'static str, bool), String> {
     match level.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => Ok(None),
-        "minimal" | "low" => Ok(Some("low")),
-        "medium" => Ok(Some("medium")),
-        "high" | "xhigh" | "max" | "ultra" => Ok(Some("high")),
+        "none" | "off" => Ok(("minimal", true)),
+        "minimal" => Ok(("minimal", false)),
+        "low" => Ok(("low", false)),
+        "medium" => Ok(("medium", false)),
+        "high" => Ok(("high", false)),
+        "xhigh" => Ok(("xhigh", false)),
+        "max" | "ultra" => Ok(("max", false)),
         other => Err(format!(
             "--reasoning '{other}' is not one of none, minimal, low, medium, high, xhigh, max, ultra"
         )),
@@ -213,17 +219,14 @@ impl RunOptions {
                 "--usage-file" => options.usage_file = Some(PathBuf::from(value)),
                 "--cpu-profile" => options.cpu_profile = Some(PathBuf::from(value)),
                 "--reasoning" => {
+                    let (effort, thinking_off) = reasoning_effort(&value)?;
+                    options.thinking_off |= thinking_off;
                     argv.splice(
                         index..index + used,
-                        reasoning_effort(&value)?.into_iter().flat_map(|effort| {
-                            ["--reasoning-effort".to_string(), effort.to_string()]
-                        }),
+                        ["--reasoning-effort".to_string(), effort.to_string()],
                     );
                     // Step over what was put in its place.
-                    index += argv[index..]
-                        .first()
-                        .filter(|argument| *argument == "--reasoning-effort")
-                        .map_or(0, |_| 2);
+                    index += 2;
                     continue;
                 }
                 "--continue" | "-c" => {
@@ -287,6 +290,9 @@ impl RunOptions {
         }
         if let Some(key) = &self.api_key {
             config.set_api_key(&config.llm_provider.clone(), key.clone());
+        }
+        if self.thinking_off {
+            config.provider.thinking = Some(kernel::connector::ThinkingMode::Off);
         }
         if let Some(steps) = self.max_turns {
             config.budgets.max_steps = steps;
@@ -619,7 +625,7 @@ mod tests {
             args,
             argv(&[
                 "--reasoning-effort",
-                "high",
+                "xhigh",
                 "-c",
                 "do it",
                 "--output",
@@ -657,7 +663,35 @@ mod tests {
         let options = RunOptions::take(&mut args).unwrap();
         assert_eq!(options.resume.as_deref(), Some("latest"));
         assert!(!options.yolo);
-        assert_eq!(args, argv(&["--", "--yolo"]));
+        assert!(options.thinking_off);
+        assert_eq!(
+            args,
+            argv(&["--reasoning-effort", "minimal", "--", "--yolo"])
+        );
+    }
+
+    #[test]
+    fn every_reasoning_level_reaches_the_kernel_unchanged() {
+        for (level, effort) in [
+            ("minimal", kernel::connector::ReasoningEffort::Minimal),
+            ("low", kernel::connector::ReasoningEffort::Low),
+            ("medium", kernel::connector::ReasoningEffort::Medium),
+            ("high", kernel::connector::ReasoningEffort::High),
+            ("xhigh", kernel::connector::ReasoningEffort::Xhigh),
+            ("max", kernel::connector::ReasoningEffort::Max),
+            ("ultra", kernel::connector::ReasoningEffort::Max),
+        ] {
+            let (spelled, off) = reasoning_effort(level).unwrap();
+            assert_eq!(spelled.parse(), Ok(effort), "{level}");
+            assert!(!off);
+        }
+        let mut config = Config::default();
+        let mut args = argv(&["--reasoning", "none"]);
+        RunOptions::take(&mut args).unwrap().apply(&mut config);
+        assert_eq!(
+            config.provider.thinking,
+            Some(kernel::connector::ThinkingMode::Off)
+        );
     }
 
     #[test]

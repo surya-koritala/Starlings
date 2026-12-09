@@ -97,6 +97,8 @@ USAGE:
                                      code; logout NAME forgets it (docs/AUTH.md)
   starlings auth list|add|remove|priority|refresh
                                      Stored keys, key pools and sign-ins (no values shown)
+  starlings fallback list|add|remove|clear|check [--live]
+                                     The fallback provider chain
   starlings usage [--provider ID]    The provider's rate limits and account credit
   starlings moa list|configure|delete|run
                                      Mixtures of agents (docs/MOA.md); /moa in a conversation
@@ -313,6 +315,7 @@ async fn run(mut argv: Vec<String>) {
         Some("login" | "logout" | "auth") => {
             std::process::exit(starlings_cli::auth::run(&argv).await)
         }
+        Some("fallback") => std::process::exit(starlings_cli::fallback_cmd::run(&argv[2..]).await),
         Some("local") => std::process::exit(starlings_cli::local_cmd::run(&argv[2..]).await),
         Some("moa") => std::process::exit(starlings_cli::moa::run(&argv[2..]).await),
         Some("usage") => std::process::exit(starlings_cli::usage_cmd::run(&argv[2..]).await),

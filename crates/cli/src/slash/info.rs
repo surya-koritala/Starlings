@@ -857,7 +857,20 @@ pub async fn journey(chat: &mut Chat, argument: &str) -> Outcome {
 /// `/login [PROVIDER]`: which providers have a key in the environment or
 /// the configuration, and how to add one. A key is never typed in the chat:
 /// it would stay in the input history.
-pub fn login(chat: &mut Chat, words: &[&str]) -> Outcome {
+pub async fn login(chat: &mut Chat, words: &[&str]) -> Outcome {
+    // A sign-in entry (`starlings login` lists them) runs its OAuth flow.
+    let device = words.contains(&"--device");
+    let words: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|word| *word != "--device")
+        .collect();
+    let words = words.as_slice();
+    if let [name] = words {
+        if crate::auth::entry(&chat.config, name).is_ok() {
+            return lines(crate::auth::start_chat_sign_in(&chat.config, name, device).await);
+        }
+    }
     let has_key = |known: &crate::providers::KnownProvider| {
         chat.config
             .get_api_key(known.id)
@@ -877,6 +890,20 @@ pub fn login(chat: &mut Chat, words: &[&str]) -> Outcome {
                     |source| format!("key from {source}")
                 )
             )];
+            if let Some(result) = crate::auth::chat_sign_in_result() {
+                shown.push(format!("Last sign-in: {result}"));
+            }
+            if let Ok(entries) = crate::auth::entries(&chat.config) {
+                let names: Vec<String> = entries
+                    .iter()
+                    .filter(|entry| crate::auth::refusal(&chat.config, entry).is_none())
+                    .map(|entry| entry.name.clone())
+                    .collect();
+                shown.push(format!(
+                    "Sign in with /login NAME [--device]: {}",
+                    names.join(", ")
+                ));
+            }
             for known in crate::providers::KNOWN_PROVIDERS
                 .iter()
                 .filter(|known| known.listed)
@@ -917,7 +944,7 @@ pub fn login(chat: &mut Chat, words: &[&str]) -> Outcome {
                 )),
             }
         }
-        _ => text("Use: /login [PROVIDER]"),
+        _ => text("Use: /login [NAME|PROVIDER] [--device]"),
     }
 }
 

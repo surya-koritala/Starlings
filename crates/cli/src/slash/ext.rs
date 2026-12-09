@@ -32,8 +32,6 @@ pub enum Feature {
     Board,
     /// `/browser connect|disconnect`.
     Browser,
-    /// `/fast`: a provider's faster service tier.
-    ServiceTier,
 }
 
 impl Feature {
@@ -47,7 +45,6 @@ impl Feature {
             Self::MixtureOfAgents => "mixture of agents",
             Self::Board => "the task board",
             Self::Browser => "attaching to a running browser",
-            Self::ServiceTier => "a faster service tier",
         }
     }
 }
