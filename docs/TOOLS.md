@@ -99,6 +99,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `delete_file` | Delete a file | delete | CAP_FILE_DELETE | user | no | yes |
 | `discover_agents` | List the other agents you can address (name, id, state) so you can send_agent_message or delegate_task to them by name or id | ipc | none | none | yes | no |
 | `edit_file` | Replace exact text in a file | write | CAP_FILE_WRITE | none | no | yes |
+| `execute_code` | Run a Python script in the sandbox | exec | CAP_EXEC | user | no | no |
 | `git_commit` | Commit tracked changes with the given message (git commit -a -m) | exec | CAP_EXEC, CAP_FILE_WRITE | user | no | yes |
 | `git_diff` | Show the current git diff (unstaged changes) | exec | CAP_EXEC | none | yes | yes |
 | `git_status` | Get the git status of a repository | exec | CAP_EXEC | none | yes | yes |
@@ -106,6 +107,20 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `grep` | Search file contents under `path` ("." = workspace) with a regular expression | read | none | none | yes | yes |
 | `http_get` | Make an HTTP GET request to a URL | net | CAP_NET_ACCESS | none | yes | no |
 | `ipc_stat` | Inspect your local mailbox depth and capacity | ipc | none | none | yes | no |
+| `kanban_attach` | Attach a file to a task: a file of your workspace (`path`) or inline bytes (`content_base64` with `filename`) | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_attach_url` | Attach a file to a task by http(s) URL: it is downloaded once and the task keeps the copy | net | CAP_NET_ACCESS | none | no | no |
+| `kanban_attachments` | List a task's attached files: id, file name, type, size, where it came from and the stored path | read | none | none | yes | no |
+| `kanban_block` | Stop work on a task you cannot finish and say why | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_comment` | Add a comment to a task: notes that should outlive this conversation (questions, partial findings, reasons) | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_complete` | Mark a task done with a short summary of what was done; tasks that waited only for it become ready | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_create` | Create a task on the shared task board | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_heartbeat` | Say you are working on a task | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_link` | Make one task wait for another: `child_id` stays in `todo` until `parent_id` is done | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_list` | List tasks of the shared task board: id, title, column, assignee, priority, and whether a running task has gone stale | read | none | none | yes | no |
+| `kanban_request_changes` | Reviewer's verdict on a task in `review`: send it back to the queue with the changes that are required | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_request_review` | Hand a finished, self-checked task to a reviewer: it moves to `review` | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_show` | Read one task of the shared task board in full: body, column, assignee, the tasks it waits for and that wait for it, comments, recent history and attachments | read | none | none | yes | no |
+| `kanban_unblock` | Return a blocked task to the queue: `ready` when everything it waits for is done, else `todo` | write | CAP_FILE_WRITE | none | no | no |
 | `kv_directory_stat` | Access your agent-owned persistent data using kv_dir_stat | read | none | none | yes | no |
 | `kv_get` | Read a value from your key-value store | read | none | none | yes | no |
 | `kv_list` | Access your agent-owned persistent data using kv_list | read | none | none | yes | no |
@@ -121,13 +136,16 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `memory_update` | Correct an unverified memory entry's text or confidence | write | CAP_FILE_WRITE | none | no | no |
 | `process_kill` | Stop one of your background commands, with everything it started | exec | CAP_EXEC | none | no | no |
 | `process_list` | List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output | read | none | none | yes | no |
+| `process_wait` | Wait for one of your background commands to end (or, with until_output, to print something), up to timeout_secs; returns its status and the output since the last look | read | none | none | yes | no |
+| `process_write` | Write `data` to the standard input of one of your background commands started with stdin (newline adds a line end, close ends the input) | exec | CAP_EXEC | none | no | no |
 | `read_file` | Read a text file | read | none | none | yes | yes |
 | `read_file_bytes` | Read a bounded binary file chunk inside your workspace | read | none | none | yes | no |
-| `run_command` | Run `command` with `args` in the sandbox, without a shell | exec | CAP_EXEC | user | no | yes |
+| `run_command` | Run `command` with `args` in the sandbox | exec | CAP_EXEC | user | no | yes |
 | `schedule_job` | Schedule a prompt to run later or repeatedly (a cron expression, `every 30m`, `every monday at 9am`, `in 2h`), its answer optionally delivered to a chat (`telegram:<chat id>`) | write | CAP_FILE_WRITE | user | no | no |
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | no |
 | `session_search` | Search your earlier conversations with this user by words; pass `conversation` (an id from the results) to read one | read | none | none | yes | no |
+| `session_summary` | Summarise earlier conversations with this user: the ones matching `query`, or the one named by `conversation` (an id from session_search) | read | none | none | yes | no |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
 | `skill_propose` | Draft a skill from a procedure that worked | write | CAP_FILE_WRITE | none | no | no |
 | `skill_read` | Read one bundled reference file of a skill | read | none | none | yes | no |
@@ -146,10 +164,12 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `ui_screenshot` | Save a PNG of a window, or of one element given its ref, into the workspace | desktop | CAP_EXEC | none | yes | no |
 | `ui_tree` | Read one window as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=u12] | desktop | CAP_EXEC | none | yes | no |
 | `ui_type_text` | Last resort: type text with the keyboard into whatever has focus in the focused window | desktop | CAP_EXEC | none | no | no |
+| `web_extract` | Read one or more web pages as Markdown | net | CAP_NET_ACCESS | none | no | no |
 | `web_fetch` | Fetch a URL | net | CAP_NET_ACCESS | none | yes | yes |
 | `web_search` | Search the web | net | CAP_NET_ACCESS | none | yes | yes |
 | `write_file` | Write content to a file at the given path | write | CAP_FILE_WRITE | none | no | yes |
 | `write_file_bytes` | Atomically replace a workspace file with bounded base64-encoded bytes | write | CAP_FILE_WRITE | none | no | no |
+| `x_search` | Search posts on X | net | CAP_NET_ACCESS | none | no | no |
 <!-- END GENERATED TOOL TABLE -->
 
 ## Result shapes
@@ -406,3 +426,74 @@ grant is bound to all its arguments, and a session approval rule never covers
 a call that sets either (it needs its own approval). `process_list` and `process_kill` need
 no approval; a profile that may not launch commands may not use them either.
 They are outside the core set: the model loads them with `tool_search`.
+
+### Shell lines, terminals and standard input
+
+- `shell: true` runs `command` as a shell command line (`sh -c`, or
+  `[terminal] shell`); it takes no `args`.
+- `pty: true` gives the command a pseudo-terminal as standard input, output
+  and error (native process sandbox only).
+- `stdin: true` (with `background: true`) keeps the command's standard input
+  open; `process_write { process_id, data, newline?, close? }` writes to it.
+- `process_wait { process_id, timeout_secs?, until_output? }` (read-only)
+  waits until the command ends, or with `until_output` until it prints
+  something, and returns its status with the output since the last look.
+  `process_list { process_id, new_output: true }` returns only new output
+  without waiting.
+
+A call that sets `shell`, `pty` or `stdin` needs its own approval, like
+`cwd` and `background`.
+
+`[terminal]` in `config.toml`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `shell` | `sh` (`cmd /C` on Windows) | Program that runs a `shell: true` line |
+| `max_background_processes` | `16` | Background commands one agent runs at once (`0`: no limit) |
+| `background_lifetime_secs` | `0` | Seconds before a running background command is stopped (`0`: never) |
+| `sudo_password_env` | unset | Environment variable holding the password for `sudo` |
+| `sudo_password` | `supply` | `never`: run `sudo` with `-n` even when a password is configured |
+
+`sudo` never prompts. Without a password it runs with `-n`. A configured
+password goes only to the system's own sudo (root-owned, setuid, at a system
+path; a workspace `./sudo` is an ordinary program), only for a plain
+`sudo <command> [args...]` call (never a shell line, never with sudo options,
+pty, stdin or background), and only on a backend that runs that binary
+directly on the host: it is written to sudo's standard input, an anonymous
+pipe the kernel closes at once, and the command runs with `/dev/null` as its
+input. The password is redacted from the output and appears in no argument,
+file or environment variable. The process sandbox sets no-new-privileges and
+a remote host's sudo cannot be verified, so neither gets the password; the
+result's `hint` says why. With `[security] mode = "open"` the agent runs with
+your own permissions, so a supplied password gives it root for that command.
+
+## `execute_code`
+
+`execute_code { code, session?, reset?, timeout_secs? }` runs a Python script
+in the agent's sandbox. The script imports nothing to reach tools: `tools`
+is predefined (also `import starlings_tools`), and `tools.read_file(path="a")`
+or `tools.call("grep", {"pattern": "x"})` returns the tool's result; a failed
+or denied call raises `tools.ToolError`. The interpreter runs as a
+background command of the sandbox with an open standard input, and every
+tool call it makes goes through the syscall gate as the same agent, exactly
+like a call the model made. The interpreter itself is the command the gate
+admitted with `execute_code`, which therefore needs the same approval as
+`run_command`. Its standard input carries the tool replies.
+
+The result is `{status, output, stderr?, error?, tool_calls, duration_ms,
+session?}`: `output` is what the script printed, `error` its traceback.
+With `session`, the interpreter stays alive and keeps its variables and
+imports for the next call with the same name; `reset: true` starts it again.
+Sandboxes without background commands with standard input run the script
+once in the foreground and tool calls raise `ToolError`.
+
+`[code_execution]` in `config.toml`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Offer `execute_code` |
+| `interpreter` | `python3` | Interpreter run in the sandbox |
+| `timeout_secs` | `900` | Longest one call runs when it gives none (`0`: no limit) |
+| `allowed_tools` | `[]` (all) | Tools a script may call |
+| `max_tool_calls` | `0` (no limit) | Tool calls one script makes |
+| `max_output_bytes` | `0` (all) | Output returned to the model, start and end kept |
