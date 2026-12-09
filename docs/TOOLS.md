@@ -559,3 +559,24 @@ py = ["python3", "-m", "py_compile", "{path}"]
   The refusal tells the model to read the file again.
 - Findings of the checks after a write are added to the tool result under
   `lint`; a check that cannot run is reported as skipped, never as a failure.
+
+## Discord (`[integrations]`)
+
+`discord` (fetch_messages, search_members, create_thread, send_message) and
+`discord_admin` (list_guilds, server_info, list_channels, channel_info,
+list_roles, member_info, list_pins, pin_message, unpin_message,
+delete_message, add_role, remove_role) speak the Discord bot API with the
+token in `DISCORD_BOT_TOKEN`. They are offered when the token is set.
+
+```toml
+[integrations]
+discord_token_env = "DISCORD_BOT_TOKEN"   # where the bot token is
+discord_api_url = "https://discord.com/api/v10"
+discord_actions = []                      # empty: every action; else only these
+discord_timeout_secs = 30
+```
+
+Ids are checked to be Discord snowflakes before they go into a request path;
+sent messages mention no one (`allowed_mentions` is empty); the token never
+appears in a result or an error. Message text comes back marked as untrusted
+web content.
