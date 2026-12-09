@@ -254,7 +254,7 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
             ));
         }
     }
-    found.sort_by(|a, b| b.severity.cmp(&a.severity));
+    found.sort_by_key(|item| std::cmp::Reverse(item.severity));
     found
 }
 
