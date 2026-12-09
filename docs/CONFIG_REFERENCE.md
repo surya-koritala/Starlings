@@ -53,7 +53,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
-| `approvals.mode` | one of manual, smart, off | unset |
+| `approvals.mode` | one of manual, smart, off, optional | unset |
 | `approvals.screen_timeout_secs` | integer | unset |
 | `approvals.smart_deny` | one of deny, ask | unset |
 
@@ -126,7 +126,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
-| `budgets.agent_tokens_per_min` | integer | `1200000` |
+| `budgets.agent_tokens_per_min` | integer | `0` |
 | `budgets.compaction_summary_max_tokens` | integer | `2048` |
 | `budgets.context_spill_retention_seconds` | integer | `2592000` |
 
@@ -142,15 +142,17 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
-| `budgets.global_max_context_storage_bytes` | integer | `2147483648` |
-| `budgets.global_max_context_tokens` | integer | `8388608` |
-| `budgets.max_concurrent` | integer | `3` |
+| `budgets.global_max_context_storage_bytes` | integer | `0` |
+| `budgets.global_max_context_tokens` | integer | `0` |
+| `budgets.max_concurrent` | integer | `0` |
 | `budgets.max_concurrent_tool_calls` | integer | `0` |
-| `budgets.max_context_storage_bytes` | integer | `67108864` |
+| `budgets.max_context_storage_bytes` | integer | `0` |
 | `budgets.max_context_tokens` | integer | `0` |
-| `budgets.max_malformed_tool_calls` | integer | `3` |
-| `budgets.max_output_tokens_per_request` | integer | `4096` |
-| `budgets.max_steps` | integer | `10` |
+| `budgets.max_malformed_tool_calls` | integer | `25` |
+| `budgets.max_output_tokens_per_request` | integer | `0` |
+| `budgets.max_provider_wait_seconds` | integer | `0` |
+| `budgets.max_request_seconds` | integer | `0` |
+| `budgets.max_steps` | integer | `0` |
 | `budgets.max_tool_calls` | integer | `0` |
 | `budgets.max_turn_seconds` | integer | `0` |
 | `budgets.max_usd` | number | `0.0` |
@@ -186,12 +188,12 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
-| `budgets.rpm` | integer | `60` |
+| `budgets.rpm` | integer | `0` |
 | `budgets.summarize_on_budget_stop` | boolean | `true` |
-| `budgets.tenant_max_context_storage_bytes` | integer | `536870912` |
-| `budgets.tenant_max_context_tokens` | integer | `2097152` |
+| `budgets.tenant_max_context_storage_bytes` | integer | `0` |
+| `budgets.tenant_max_context_tokens` | integer | `0` |
 | `budgets.tenant_tokens_per_min` | integer | `0` |
-| `budgets.tpm` | integer | `3600000` |
+| `budgets.tpm` | integer | `0` |
 | `budgets.usd_per_1k_tokens` | number | `0.0` |
 
 ## Top level
@@ -426,6 +428,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `hooks[].headers` | table of string | unset |
 | `hooks[].name` | string, optional | unset |
 | `hooks[].read_only_paths` | list of string | unset |
+| `hooks[].rewrite` | boolean | unset |
 | `hooks[].timeout_ms` | integer | unset |
 | `hooks[].tool` | string, optional | unset |
 | `hooks[].url` | string, optional | unset |
@@ -434,6 +437,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
+| `hooks_auto_reload` | boolean | `true` |
 | `huggingface_api_mode` | one of text-generation, chat-completions | `"text-generation"` |
 | `huggingface_base_url` | string, optional | unset |
 | `llm_provider` | string | `""` |
@@ -506,7 +510,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | Key | Type | Default |
 |---|---|---|
 | `mcp.auto_reload` | boolean | `true` |
-| `mcp.call_timeout_secs` | integer | `60` |
+| `mcp.call_timeout_secs` | integer | `600` |
 
 ## `[mcp.events]`
 
@@ -536,6 +540,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `mcp.servers[].args` | list of string | unset |
 | `mcp.servers[].bearer_token_env` | string, optional | unset |
 | `mcp.servers[].command` | string, optional | unset |
+| `mcp.servers[].connector` | string, optional | unset |
 | `mcp.servers[].elicitation` | boolean | unset |
 | `mcp.servers[].enabled` | boolean | unset |
 | `mcp.servers[].env` | list of string | unset |
@@ -658,6 +663,20 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | Key | Type | Default |
 |---|---|---|
 | `orchestrator.auto_approve` | string, optional | unset |
+
+## `[orchestrator.child]`
+
+| Key | Type | Default |
+|---|---|---|
+| `orchestrator.child.max_steps` | integer, optional | unset |
+| `orchestrator.child.max_tokens` | integer, optional | unset |
+| `orchestrator.child.max_tool_calls` | integer, optional | unset |
+| `orchestrator.child.wall_time_secs` | integer, optional | unset |
+
+## `[orchestrator]`
+
+| Key | Type | Default |
+|---|---|---|
 | `orchestrator.enabled` | boolean | `false` |
 | `orchestrator.max_depth` | integer, optional | unset |
 | `orchestrator.max_fan_out` | integer, optional | unset |
@@ -672,6 +691,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `orchestrator.verifier.allow_commands` | boolean | `false` |
 | `orchestrator.verifier.max_steps` | integer, optional | unset |
 | `orchestrator.verifier.max_tokens` | integer, optional | unset |
+| `orchestrator.verifier.max_tool_calls` | integer, optional | unset |
 | `orchestrator.verifier.model` | string, optional | unset |
 | `orchestrator.verifier.provider` | string, optional | unset |
 | `orchestrator.verifier.wall_time_secs` | integer, optional | unset |
@@ -859,6 +879,12 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 |---|---|---|
 | `secrets.env` | table of string | unset |
 | `secrets.provider_key` | string, optional | unset |
+
+## `[security]`
+
+| Key | Type | Default |
+|---|---|---|
+| `security.mode` | one of open, guarded, optional | unset |
 
 ## Top level
 
