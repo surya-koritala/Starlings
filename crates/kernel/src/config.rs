@@ -1498,6 +1498,48 @@ pub struct Config {
     /// `[agent]`: what an agent starts with when nothing sets its own.
     #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
     pub agent: AgentSettings,
+    /// `[acp]`: the Agent Client Protocol agent (`starlings acp`). See
+    /// `docs/ACP.md`.
+    #[serde(default, skip_serializing_if = "AcpSettings::is_default")]
+    pub acp: AcpSettings,
+}
+
+/// `[acp]`: what `starlings acp` offers an editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AcpSettings {
+    /// Mode of a new session: `direct`, `auto`, `orchestrate` or `dry-run`.
+    /// Unset: `auto` with `--orchestrate` or `[orchestrator] enabled`, else
+    /// `direct`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<String>,
+    /// Accept image blocks in a prompt.
+    pub images: bool,
+    /// Show the agent's questions to the user (a form where the client has
+    /// one, else a permission card with the choices).
+    pub questions: bool,
+    /// Ask the provider for its models so the editor can switch.
+    pub list_models: bool,
+    /// Offer the chat's slash commands besides the session commands.
+    pub chat_commands: bool,
+}
+
+impl Default for AcpSettings {
+    fn default() -> Self {
+        Self {
+            default_mode: None,
+            images: true,
+            questions: true,
+            list_models: true,
+            chat_commands: true,
+        }
+    }
+}
+
+impl AcpSettings {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// `[agent]`: the defaults of an agent's prompt and tool list.
@@ -1963,6 +2005,7 @@ impl Default for Config {
             fallback: Vec::new(),
             project_instructions: ProjectInstructionSettings::default(),
             agent: AgentSettings::default(),
+            acp: AcpSettings::default(),
         }
     }
 }

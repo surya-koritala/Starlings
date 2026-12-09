@@ -202,7 +202,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
     )
     .with(
         Feature::UserQuestions,
-        Support::Unsupported("ACP protocol version 1 has no free-text question to the user; the turn proceeds unanswered"),
+        Support::Partial("a form (`elicitation/create`) where the client declares `elicitation.form`; any other client gets a permission card with the suggested answers and Skip, so a question without suggestions can only be skipped there"),
     )
     .with(Feature::ToolApprovals, Support::Supported)
     .with(
@@ -212,7 +212,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
     .with(Feature::SubagentVisibility, Support::Supported)
     .with(
         Feature::MemoryCommands,
-        Support::Unsupported("ACP has no memory operations; use `starlingsctl memory`"),
+        Support::Partial("`/memory` as a prompt lists, shows, pins and forgets what the agent remembers; editing and exporting is `starlingsctl memory`"),
     )
     .with(Feature::Receipts, Support::Supported)
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
@@ -224,7 +224,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
     .with(Feature::DryRun, Support::Supported)
     .with(
         Feature::Compaction,
-        Support::Partial("automatic compaction applies to its turns; `starlings acp` has no `/compact` command, so there is no compacting by hand"),
+        Support::Partial("automatic compaction on every turn and `/compress [focus]` (also `/compact`) as a prompt"),
     )
     .with(
         Feature::ComputerControlVisibility,
