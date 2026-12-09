@@ -1,7 +1,7 @@
 //! What a run loads besides the kernel's own configuration: plugins, an
 //! external memory provider, the persona, and skills kept in directories.
-//! Every entry point calls [`prepare`] before the kernel is built and
-//! [`install`] after its providers are registered, so the terminal client,
+//! Every entry point calls `prepare` before the kernel is built and
+//! `install` after its providers are registered, so the terminal client,
 //! the gateway and the server load the same things.
 
 use std::path::Path;
