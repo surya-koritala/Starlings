@@ -47,7 +47,9 @@ pub fn headless_prompt(args: &[String], piped: Option<&str>) -> Option<String> {
                 command = args.get(index + 1).cloned();
                 index += 1;
             }
-            "--conversation" | "--output" | "--reasoning-effort" => index += 1,
+            "--conversation" | "--output" | "--reasoning-effort" | "--backend" | "--approvals" => {
+                index += 1
+            }
             "--" => {
                 if positional.is_none() {
                     positional = args.get(index + 1).cloned();
@@ -92,7 +94,7 @@ pub async fn load_project_instructions(
     kernel: &kernel::AgentKernelImpl,
     enabled: bool,
     working_dir: Option<&std::path::Path>,
-    max_bytes: usize,
+    settings: &kernel::config::ProjectInstructionSettings,
 ) -> Vec<String> {
     if !enabled {
         kernel.set_project_instructions(None).await;
@@ -101,12 +103,30 @@ pub async fn load_project_instructions(
     let Some(working_dir) = working_dir else {
         return vec!["Project instructions: none (no working directory)".into()];
     };
-    match harness::instructions::load(working_dir, max_bytes) {
+    match harness::instructions::load(working_dir, settings.max_bytes) {
         Some(instructions) => {
-            let lines = harness::instructions::describe(&instructions)
+            let mut lines: Vec<String> = harness::instructions::describe(&instructions)
                 .into_iter()
                 .map(|file| format!("Project instructions: {file}"))
                 .collect();
+            use kernel::injection_scan::{scan, ScanAction};
+            let found = match settings.injection_scan {
+                ScanAction::Off => Vec::new(),
+                _ => scan(&instructions.text),
+            };
+            for line in &found {
+                lines.push(format!(
+                    "Project instructions: possible prompt injection: {line}"
+                ));
+            }
+            if settings.injection_scan == ScanAction::Block && !found.is_empty() {
+                kernel.set_project_instructions(None).await;
+                lines.push(
+                    "Project instructions: left out ([project_instructions] injection_scan = \"block\")"
+                        .into(),
+                );
+                return lines;
+            }
             kernel.set_project_instructions(Some(instructions)).await;
             lines
         }
@@ -764,12 +784,26 @@ pub async fn run_turn(
     mode: TurnMode,
     terminal: &mut Terminal<'_>,
 ) -> Result<TurnReport, ConversationError> {
+    run_turn_images(hub, thread, input, mode, terminal, Vec::new()).await
+}
+
+/// [`run_turn`], with images on the input (direct turns only).
+pub async fn run_turn_images(
+    hub: &ConversationHub,
+    thread: AgentId,
+    input: &str,
+    mode: TurnMode,
+    terminal: &mut Terminal<'_>,
+    images: Vec<kernel::vision::ImageInput>,
+) -> Result<TurnReport, ConversationError> {
     let client = if terminal.read_line.is_some() {
         ClientCapabilities::interactive()
     } else {
         ClientCapabilities::default()
     };
-    let mut turn = hub.start_local_turn(thread, input, mode, client).await?;
+    let mut turn = hub
+        .start_local_turn_images(thread, input, mode, client, false, images)
+        .await?;
     let turn_id = turn.turn_id().to_string();
     let mut verification = None;
     let mut report: Option<Report> = None;

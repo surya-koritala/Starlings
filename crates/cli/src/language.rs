@@ -24,18 +24,6 @@ fn take_flag(argv: &mut Vec<String>) -> Option<String> {
     None
 }
 
-/// The slash commands with their descriptions in the language in use.
-pub fn commands() -> &'static [(&'static str, &'static str)] {
-    static TRANSLATED: std::sync::OnceLock<Vec<(&'static str, &'static str)>> =
-        std::sync::OnceLock::new();
-    TRANSLATED.get_or_init(|| {
-        crate::commands::COMMANDS
-            .iter()
-            .map(|(usage, description)| (*usage, starlings_i18n::tr(description)))
-            .collect()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -52,7 +40,10 @@ mod tests {
 
     #[test]
     fn every_command_description_is_in_the_catalog() {
-        for (usage, description) in crate::commands::COMMANDS {
+        for (usage, description) in crate::commands::COMMANDS
+            .iter()
+            .chain(crate::slash::COMMANDS)
+        {
             assert!(
                 starlings_i18n::is_known(description),
                 "{usage}: {description:?}"

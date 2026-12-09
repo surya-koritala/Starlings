@@ -96,6 +96,15 @@
     {#if !error}<p>{$t('Loading…')}</p>{/if}
   {:else if tab === 'keys'}
     <p class="pg-muted">{schema.path} · {$t(schema.note)}</p>
+    <div class="pg-toolbar approvals">
+      <label for="approvals-mode"><strong>{$t('Approvals')}</strong></label>
+      <select id="approvals-mode" class="pg-input" value={schema.keys.find(key => key.key === 'approvals.mode')?.value ?? 'manual'} disabled={busy} on:change={event => save({ key: 'approvals.mode', kind: 'string' }, event.currentTarget.value)}>
+        <option value="manual">{$t('Ask me (manual)')}</option>
+        <option value="smart">{$t('A second model screens each call (smart)')}</option>
+        <option value="off">{$t('Approve every call I may approve (off)')}</option>
+      </select>
+      <span class="pg-muted">{$t('The gate still decides every call; this only changes who answers approval requests.')}</span>
+    </div>
     <div class="pg-toolbar">
       <label class="visually-hidden" for="settings-search">{$t('Search settings')}</label>
       <input id="settings-search" class="pg-input" type="search" placeholder={$t('Search settings')} bind:value={query} />

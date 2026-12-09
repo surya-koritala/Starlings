@@ -121,6 +121,11 @@ impl App {
             }
             "mcp_remove" => self.mcp_remove(args).await,
             "mcp_reconnect" => Ok(json!(self.kernel.connect_mcp_servers().await)),
+            "plugins" => match arg::<Vec<String>>(args, "args") {
+                Ok(arguments) => crate::plugin_cmd::call(&arguments).await,
+                Err(error) => Err(error),
+            },
+            "skill_hub" => self.skill_hub(args).await,
             "profiles" => Ok(profiles()),
             "profile_create" => profile_create(args),
             "profile_use" => profile_use(args),
@@ -1161,7 +1166,7 @@ impl App {
         let since = (chrono::Utc::now() - chrono::Duration::days(days - 1))
             .format("%Y-%m-%d")
             .to_string();
-        let rows = self.kernel.context_manager.usage_by_day(&since);
+        let rows = self.kernel.context_manager.daily_usage(&since);
         let mut by_day: BTreeMap<String, (u64, u64, u64, f64, bool)> = BTreeMap::new();
         let mut models: BTreeMap<(String, String), (u64, u64, f64)> = BTreeMap::new();
         for row in &rows {
@@ -1205,6 +1210,17 @@ impl App {
             "tool_calls": rows.iter().map(|row| row.tool_calls).sum::<u64>(),
             "active_days": by_day.len(),
         }))
+    }
+
+    /// A skills-hub command (`search`, `browse`, `install`, …) as `/skills` runs it.
+    async fn skill_hub(&self, args: &Value) -> Result<Value, String> {
+        let line: String = arg(args, "line")?;
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let data_dir = self.config().data_dir.clone();
+        crate::skill_hub::chat_command(&self.kernel, &data_dir, &words)
+            .await
+            .map(Value::String)
+            .ok_or_else(|| crate::skill_hub::HUB_USAGE.to_string())
     }
 
     fn system(&self) -> Value {

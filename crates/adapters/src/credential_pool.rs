@@ -23,8 +23,41 @@ pub const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 /// Cool-down of a key the provider rejected or whose account has no credit.
 pub const REJECTED_KEY_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 
+/// How a pool picks among the keys that are not cooling down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PoolStrategy {
+    /// The first key, in the order given, until it is limited.
+    #[default]
+    FillFirst,
+    /// Each request starts with the key after the last one used.
+    RoundRobin,
+    /// Each request starts with a key picked at random.
+    Random,
+    /// Each request starts with the key used least so far.
+    LeastUsed,
+}
+
+impl std::str::FromStr for PoolStrategy {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "" | "fill_first" => Ok(Self::FillFirst),
+            "round_robin" => Ok(Self::RoundRobin),
+            "random" => Ok(Self::Random),
+            "least_used" => Ok(Self::LeastUsed),
+            other => Err(format!(
+                "invalid pool_strategy '{other}' (expected fill_first, round_robin, random or least_used)"
+            )),
+        }
+    }
+}
+
 struct PoolState {
     cooling_until: Mutex<Vec<Option<Instant>>>,
+    strategy: PoolStrategy,
+    /// Requests started with each key.
+    uses: Mutex<Vec<u64>>,
+    turn: std::sync::atomic::AtomicUsize,
 }
 
 impl PoolState {
@@ -40,12 +73,50 @@ impl PoolState {
             .filter(|&index| cooling[index].is_none_or(|until| until <= now))
             .collect();
         if !free.is_empty() {
-            return free;
+            return self.arrange(free);
         }
         (0..cooling.len())
             .min_by_key(|&index| cooling[index])
             .into_iter()
             .collect()
+    }
+
+    /// The key a question that sends no request goes to: the first one
+    /// not cooling down.
+    fn peek(&self) -> usize {
+        let now = Instant::now();
+        let cooling = self
+            .cooling_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (0..cooling.len())
+            .find(|&index| cooling[index].is_none_or(|until| until <= now))
+            .unwrap_or(0)
+    }
+
+    /// `free` (keys by index) with the strategy's choice first.
+    fn arrange(&self, mut free: Vec<usize>) -> Vec<usize> {
+        let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut uses = self
+            .uses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = match self.strategy {
+            PoolStrategy::FillFirst => 0,
+            PoolStrategy::RoundRobin => turn % free.len(),
+            PoolStrategy::Random => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.subsec_nanos() as usize);
+                (nanos ^ turn.wrapping_mul(0x9e37_79b9)) % free.len()
+            }
+            PoolStrategy::LeastUsed => (0..free.len())
+                .min_by_key(|&position| uses[free[position]])
+                .unwrap_or(0),
+        };
+        free.rotate_left(first);
+        uses[free[0]] += 1;
+        free
     }
 
     fn cool(&self, index: usize, error: &ConnectorError) -> bool {
@@ -95,8 +166,25 @@ impl CredentialPool {
         Self {
             state: Arc::new(PoolState {
                 cooling_until: Mutex::new(vec![None; members.len()]),
+                strategy: PoolStrategy::default(),
+                uses: Mutex::new(vec![0; members.len()]),
+                turn: std::sync::atomic::AtomicUsize::new(0),
             }),
             members: Arc::new(members),
+        }
+    }
+
+    /// The same pool picking keys by `strategy`.
+    pub fn with_strategy(self, strategy: PoolStrategy) -> Self {
+        let keys = self.members.len();
+        Self {
+            state: Arc::new(PoolState {
+                cooling_until: Mutex::new(vec![None; keys]),
+                strategy,
+                uses: Mutex::new(vec![0; keys]),
+                turn: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            members: self.members,
         }
     }
 
@@ -132,11 +220,11 @@ impl LlmProviderAdapter for CredentialPool {
         self.first().provider_type()
     }
     async fn is_available(&self) -> bool {
-        let index = self.state.order()[0];
+        let index = self.state.peek();
         self.members[index].is_available().await
     }
     async fn create_session(&self) -> Result<Box<dyn LlmSession>, ConnectorError> {
-        let index = self.state.order()[0];
+        let index = self.state.peek();
         let head: Arc<dyn LlmSession> = Arc::from(self.members[index].create_session().await?);
         Ok(Box::new(PooledSession {
             members: Arc::clone(&self.members),
@@ -153,7 +241,7 @@ impl LlmProviderAdapter for CredentialPool {
         self.first().capabilities()
     }
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
-        let index = self.state.order()[0];
+        let index = self.state.peek();
         self.members[index].list_models().await
     }
     async fn unavailability_hint(&self) -> Option<String> {
@@ -395,5 +483,33 @@ impl LlmSession for PooledSession {
         self.head
             .max_provider_attempts()
             .saturating_mul(u32::try_from(self.members.len()).unwrap_or(u32::MAX))
+    }
+}
+
+#[cfg(test)]
+mod strategy_tests {
+    use super::*;
+
+    #[test]
+    fn strategies_choose_the_first_key_of_each_request() {
+        let state = |strategy| PoolState {
+            cooling_until: Mutex::new(vec![None; 3]),
+            strategy,
+            uses: Mutex::new(vec![0; 3]),
+            turn: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let fill = state(PoolStrategy::FillFirst);
+        assert_eq!(fill.order(), vec![0, 1, 2]);
+        assert_eq!(fill.order(), vec![0, 1, 2]);
+        let round = state(PoolStrategy::RoundRobin);
+        let firsts: Vec<usize> = (0..4).map(|_| round.order()[0]).collect();
+        assert_eq!(firsts, vec![0, 1, 2, 0]);
+        let least = state(PoolStrategy::LeastUsed);
+        let firsts: Vec<usize> = (0..6).map(|_| least.order()[0]).collect();
+        assert_eq!(firsts, vec![0, 1, 2, 0, 1, 2]);
+        let random = state(PoolStrategy::Random);
+        assert_eq!(random.order().len(), 3);
+        assert_eq!("round-robin".parse(), Ok(PoolStrategy::RoundRobin));
+        assert!("fastest".parse::<PoolStrategy>().is_err());
     }
 }

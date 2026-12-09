@@ -12,6 +12,7 @@ members = [
     "crates/harness-server",
     "crates/gateway",
     "crates/i18n",
+    "crates/plugins",
     "tests",
     "examples",
     "benchmarks",

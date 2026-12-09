@@ -299,7 +299,7 @@ impl App {
                 || crate::providers::provider_from_config(&config).is_some(),
             "provider": config.llm_provider,
             "model": configured_model(&config),
-            "commands": crate::commands::COMMANDS
+            "commands": crate::slash::catalog()
                 .iter()
                 .filter(|(usage, _)| !usage.starts_with("/quit"))
                 .map(|(usage, description)| json!({"usage": usage, "description": description}))
@@ -363,6 +363,7 @@ impl App {
             kernel: Arc::clone(&self.kernel),
             hub: self.hub.clone(),
             model: configured_model(&config),
+            session: crate::slash::Session::persistent(&config, self.config_path.clone()),
             config,
             thread,
             provider,
@@ -414,8 +415,21 @@ impl App {
         let thread = thread_arg(&args)?;
         let input: String = arg(&args, "input")?;
         let mode: TurnMode = arg::<Option<TurnMode>>(&args, "mode")?.unwrap_or_default();
-        let images: Vec<TurnImage> =
+        let mut images: Vec<TurnImage> =
             arg::<Option<Vec<TurnImage>>>(&args, "images")?.unwrap_or_default();
+        // What `!command`s printed, `@references` and `/image` attachments
+        // go with the message, as in the terminal.
+        let input = {
+            let chat = self.chat(thread).await;
+            let chat = chat.lock().await;
+            let (input, attached, _) = crate::slash::prepare(&chat, &input).await;
+            images.extend(
+                attached
+                    .iter()
+                    .map(|image| TurnImage::from_bytes(image.media_type.clone(), &image.bytes)),
+            );
+            input
+        };
         let mut options = TurnOptions::interactive().with_mode(mode);
         if let Some(turn_id) = arg::<Option<String>>(&args, "turn_id")? {
             options = options.with_turn_id(turn_id);
@@ -501,6 +515,7 @@ impl App {
         let now = chat.thread;
         let effect = match result.effect {
             Effect::None | Effect::Exit => json!(null),
+            Effect::Client(effect) => effect.json(),
             Effect::Turn(input) => json!({"kind": "turn", "input": input}),
             Effect::Pick(_) => json!({"kind": "pick"}),
             Effect::Switched { history, new } => {
@@ -523,7 +538,12 @@ impl App {
                 *self.config.lock().expect("config lock") = config;
             }
         }
-        Ok(outcome(now, result.lines, effect))
+        let mut result_json = outcome(now, result.lines, effect);
+        // Text a command left for the input (an earlier prompt to edit).
+        if let Some(draft) = self.chat(now).await.lock().await.session.take_draft() {
+            result_json["draft"] = json!(draft);
+        }
+        Ok(result_json)
     }
 
     async fn header(&self, thread: AgentId) -> Result<Value, String> {

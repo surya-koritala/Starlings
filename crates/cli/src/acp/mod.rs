@@ -173,7 +173,7 @@ pub fn tool_kind(name: &str) -> ToolKind {
         | "memory_store" | "git_commit" => ToolKind::Edit,
         "delete_file" => ToolKind::Delete,
         "grep" | "glob" | "web_search" | "discover_agents" | "tool_search" => ToolKind::Search,
-        "run_command" | "process_kill" => ToolKind::Execute,
+        "run_command" | "process_kill" | "process_input" => ToolKind::Execute,
         "web_fetch" | "browse_url" | "http_get" => ToolKind::Fetch,
         "ask_user" => ToolKind::Think,
         _ => ToolKind::Other,

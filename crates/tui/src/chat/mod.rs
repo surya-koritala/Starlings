@@ -12,12 +12,15 @@
 //! [`render::Frame`] it produces with a [`render::Painter`].
 
 pub mod editor;
+pub mod image;
 pub mod render;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use starlings_i18n::t;
 use starlings_sdk::{
     ServerRequest, ServerRequestAnswer, ServerRequestBody, StopReason, TurnEvent, TurnItem,
@@ -25,13 +28,13 @@ use starlings_sdk::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::conversation::{
-    compaction_note, report_lines, session_rule_label, stop_name, suggested_rule,
-};
+pub use crate::conversation::suggested_rule;
+use crate::conversation::{compaction_note, report_lines, session_rule_label, stop_name};
 pub use editor::Editor;
 pub use ratatui::crossterm;
 pub use render::{
     sanitize, sanitize_lines, Cursor, Frame, Markdown, Painter, Span, StyledLine, Theme, Tone,
+    SKINS,
 };
 
 /// A key or a paste, as the chat sees it.
@@ -92,6 +95,12 @@ pub fn translate(event: Event) -> Option<Result<Input, (u16, u16)>> {
     match event {
         Event::Key(key) if key.kind != KeyEventKind::Release => Some(Ok(Input::Key(key.into()))),
         Event::Paste(text) => Some(Ok(Input::Paste(text))),
+        // The wheel (with mouse reporting on) moves like the arrow keys.
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => Some(Ok(Input::Key(Key::plain(KeyCode::Up)))),
+            MouseEventKind::ScrollDown => Some(Ok(Input::Key(Key::plain(KeyCode::Down)))),
+            _ => None,
+        },
         Event::Resize(width, height) => Some(Err((width, height))),
         _ => None,
     }
@@ -133,6 +142,138 @@ pub struct SessionEntry {
     pub current: bool,
 }
 
+/// What choosing an entry of a picker does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChoiceRun {
+    /// Switch to this saved conversation.
+    Resume(String),
+    /// Run this command line.
+    Command(String),
+    /// Put this text in the input, to edit and send.
+    Draft(String),
+}
+
+/// An entry of a picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub label: String,
+    pub detail: String,
+    /// Also matched by the filter, from its start (an id).
+    pub key: String,
+    pub run: ChoiceRun,
+}
+
+impl Choice {
+    /// An entry that runs `command`.
+    pub fn command(
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        command: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            key: String::new(),
+            run: ChoiceRun::Command(command.into()),
+        }
+    }
+}
+
+/// How much of the tools' work is shown (`/verbose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Verbosity {
+    /// Nothing of the tool calls.
+    Off,
+    /// A call's line only when the tool differs from the one before.
+    New,
+    /// Every call with the first lines of its result.
+    #[default]
+    All,
+    /// Every call with its whole arguments and more of its result.
+    Verbose,
+}
+
+/// How the model's reasoning is shown (`/reasoning show|hide|full`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningView {
+    Hide,
+    /// Its first line.
+    #[default]
+    Summary,
+    Full,
+}
+
+/// What a message typed while the agent works does (`/busy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Busy {
+    /// It waits for the turn to end.
+    Queue,
+    /// It joins the running turn.
+    #[default]
+    Steer,
+    /// It stops the turn and goes next.
+    Interrupt,
+}
+
+macro_rules! named {
+    ($type:ident { $($variant:ident => $name:literal),+ $(,)? }) => {
+        impl $type {
+            pub const NAMES: &'static [&'static str] = &[$($name),+];
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+
+            pub fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+named!(Verbosity { Off => "off", New => "new", All => "all", Verbose => "verbose" });
+named!(ReasoningView { Hide => "hide", Summary => "summary", Full => "full" });
+named!(Busy { Queue => "queue", Steer => "steer", Interrupt => "interrupt" });
+
+/// How the chat shows things: what the display commands change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Display {
+    /// `[HH:MM]` before each message.
+    pub timestamps: bool,
+    /// The status line under the input.
+    pub statusbar: bool,
+    pub verbosity: Verbosity,
+    pub reasoning: ReasoningView,
+    pub busy: Busy,
+    /// The battery's charge, for the status line.
+    pub battery: Option<String>,
+    /// A mascot for the status line: its faces, resting then working.
+    pub pet: Option<(String, String)>,
+    /// Ask for attention (a bell, a notification) when a turn ends or
+    /// waits for an answer.
+    pub attention: bool,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            timestamps: false,
+            statusbar: true,
+            verbosity: Verbosity::default(),
+            reasoning: ReasoningView::default(),
+            busy: Busy::default(),
+            battery: None,
+            pet: None,
+            attention: false,
+        }
+    }
+}
+
 /// I/O for the event loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatAction {
@@ -152,7 +293,16 @@ pub enum ChatAction {
         request_id: String,
         answer: ServerRequestAnswer,
     },
-    /// A slash command for the event loop, as typed.
+    /// Approve the pending tool call once, and keep an exact rule for it:
+    /// a later call of the same tool with the same arguments, in the same
+    /// workspace, is approved without asking.
+    AnswerAlways {
+        request_id: String,
+        tool: String,
+        /// The digest of the call's arguments: what the kept rule matches.
+        digest: String,
+    },
+    /// A command for the event loop, as typed (`/name …` or `!shell`).
     Command(String),
     /// Switch to this saved conversation.
     Resume(String),
@@ -187,6 +337,17 @@ pub enum ChatUpdate {
     Status(StatusInfo),
     /// Open the resume picker on these conversations.
     Sessions(Vec<SessionEntry>),
+    /// Open a picker on these entries.
+    Choose {
+        title: String,
+        items: Vec<Choice>,
+    },
+    /// Lines above the input while they hold: the goal, a loop, the todo
+    /// list, queued messages, background work, attachments.
+    Panels(Vec<StyledLine>),
+    Display(Display),
+    /// Put this text in the input.
+    Draft(String),
     /// Now on another thread: forget the turn state and show `lines`.
     Reset {
         thread_id: String,
@@ -216,23 +377,32 @@ struct Turn {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Picker {
-    items: Vec<SessionEntry>,
+    title: String,
+    items: Vec<Choice>,
     selected: usize,
     filter: String,
 }
 
 impl Picker {
-    fn visible(&self) -> Vec<&SessionEntry> {
+    fn visible(&self) -> Vec<&Choice> {
         let filter = self.filter.to_lowercase();
         self.items
             .iter()
             .filter(|item| {
                 filter.is_empty()
-                    || item.title.to_lowercase().contains(&filter)
-                    || item.thread_id.starts_with(&filter)
+                    || item.label.to_lowercase().contains(&filter)
+                    || (!item.key.is_empty() && item.key.starts_with(&filter))
             })
             .collect()
     }
+
+    fn choose(&self, index: usize) -> Option<ChoiceRun> {
+        self.visible().get(index).map(|item| item.run.clone())
+    }
+}
+
+fn clock() -> String {
+    chrono::Local::now().format("%H:%M").to_string()
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -240,6 +410,10 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const RESULT_LINES: usize = 4;
 /// A second Ctrl+C within this long of the first exits.
 const EXIT_WINDOW: Duration = Duration::from_secs(2);
+/// A second Esc within this long of the first opens the rewind browser.
+const DOUBLE_ESCAPE: Duration = Duration::from_millis(600);
+/// Lines of a tool result shown under the call when `/verbose verbose`.
+const VERBOSE_RESULT_LINES: usize = 20;
 
 /// The chat's state.
 #[derive(Debug)]
@@ -264,7 +438,16 @@ pub struct ChatView {
     picker: Option<Picker>,
     notice: Option<String>,
     exit_armed: Option<Instant>,
+    escaped: Option<Instant>,
     pub should_quit: bool,
+    pub display: Display,
+    panels: Vec<StyledLine>,
+    /// The tool of the last call line shown, for [`Verbosity::New`].
+    last_tool: Option<String>,
+    /// Why the person should look now, until the event loop takes it.
+    attention: Option<String>,
+    /// The time of day for timestamps.
+    pub clock: fn() -> String,
 }
 
 /// Up to `max` display columns of `text`, with `…` when cut.
@@ -466,8 +649,49 @@ impl ChatView {
             picker: None,
             notice: None,
             exit_armed: None,
+            escaped: None,
             should_quit: false,
+            display: Display::default(),
+            panels: Vec::new(),
+            last_tool: None,
+            attention: None,
+            clock,
         }
+    }
+
+    /// Messages waiting for the turn to end, taken by the event loop, which
+    /// keeps the queue (`/queue`).
+    pub fn take_queued(&mut self) -> Vec<String> {
+        self.queued.drain(..).collect()
+    }
+
+    /// Why the person should look now (a turn ended, a request waits),
+    /// once, when [`Display::attention`] is on.
+    pub fn take_attention(&mut self) -> Option<String> {
+        self.attention.take()
+    }
+
+    fn attend(&mut self, why: impl Into<String>) {
+        if self.display.attention {
+            self.attention = Some(why.into());
+        }
+    }
+
+    /// `[HH:MM] ` when timestamps are on.
+    fn stamp(&self) -> Option<String> {
+        self.display
+            .timestamps
+            .then(|| format!("[{}] ", (self.clock)()))
+    }
+
+    /// The lines shown above the input ([`ChatUpdate::Panels`]).
+    pub fn panels(&self) -> &[StyledLine] {
+        &self.panels
+    }
+
+    /// Whether a picker is open.
+    pub fn picking(&self) -> bool {
+        self.picker.is_some()
     }
 
     pub fn in_turn(&self) -> bool {
@@ -510,6 +734,9 @@ impl ChatView {
         if let Some(line) = self.markdown.line(raw, first) {
             if first {
                 self.commit(StyledLine::new());
+                if let Some(stamp) = self.stamp() {
+                    self.commit(StyledLine::toned(stamp, Tone::Dim));
+                }
             }
             self.commit(line);
         } else if first {
@@ -568,6 +795,8 @@ impl ChatView {
                 if let Some(error) = error {
                     self.note(format!("✗ {error}"), Tone::Error);
                 }
+                self.attend(t!("the turn ended"));
+                self.last_tool = None;
                 self.turn = None;
                 self.pending = None;
                 self.answering = false;
@@ -594,12 +823,45 @@ impl ChatView {
                     self.notice(t!("no saved conversations"));
                 } else {
                     self.picker = Some(Picker {
+                        title: t!("Resume a conversation").into(),
+                        items: items
+                            .into_iter()
+                            .map(|item| Choice {
+                                detail: format!(
+                                    "{} · {}{}",
+                                    item.when,
+                                    item.thread_id.get(..8).unwrap_or(&item.thread_id),
+                                    if item.current {
+                                        format!(" · {}", t!("current"))
+                                    } else {
+                                        String::new()
+                                    }
+                                ),
+                                label: item.title,
+                                run: ChoiceRun::Resume(item.thread_id.clone()),
+                                key: item.thread_id,
+                            })
+                            .collect(),
+                        selected: 0,
+                        filter: String::new(),
+                    });
+                }
+            }
+            ChatUpdate::Choose { title, items } => {
+                if items.is_empty() {
+                    self.notice(t!("nothing to choose from"));
+                } else {
+                    self.picker = Some(Picker {
+                        title,
                         items,
                         selected: 0,
                         filter: String::new(),
                     });
                 }
             }
+            ChatUpdate::Panels(panels) => self.panels = panels,
+            ChatUpdate::Display(display) => self.display = display,
+            ChatUpdate::Draft(text) => self.editor.set(text),
             ChatUpdate::Reset { thread_id, lines } => {
                 self.end_message();
                 self.thread_id = thread_id;
@@ -638,9 +900,22 @@ impl ChatView {
                 }
             }
             TurnItem::Reasoning { text } => {
-                let first = text.lines().find(|line| !line.trim().is_empty());
-                if let Some(first) = first {
-                    self.note(format!("∴ {}", truncate(first.trim(), 120)), Tone::Italic);
+                let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+                match self.display.reasoning {
+                    ReasoningView::Hide => {}
+                    ReasoningView::Summary => {
+                        if let Some(first) = lines.next() {
+                            self.note(format!("∴ {}", truncate(first.trim(), 120)), Tone::Italic);
+                        }
+                    }
+                    ReasoningView::Full => {
+                        for (index, line) in lines.enumerate() {
+                            self.note(
+                                format!("{} {}", if index == 0 { "∴" } else { " " }, line.trim_end()),
+                                Tone::Italic,
+                            );
+                        }
+                    }
                 }
             }
             TurnItem::ToolCallStarted {
@@ -925,6 +1200,19 @@ impl ChatView {
         result_preview: &str,
         error: Option<String>,
     ) {
+        let verbosity = self.display.verbosity;
+        let failed = decision != "allowed" || error.is_some();
+        let repeated = self.last_tool.as_deref() == Some(name);
+        self.last_tool = Some(name.to_string());
+        // A refused or failed call is always shown.
+        if !failed && (verbosity == Verbosity::Off || (verbosity == Verbosity::New && repeated)) {
+            return;
+        }
+        let (argument_columns, result_lines) = match verbosity {
+            Verbosity::Verbose => (4_000, VERBOSE_RESULT_LINES),
+            Verbosity::Off => (160, 0),
+            Verbosity::New | Verbosity::All => (160, RESULT_LINES),
+        };
         let (mark, tone, detail) = match (decision, error) {
             ("allowed", Some(error)) => {
                 ("✗", Tone::Error, Some(t!("failed: {error}", error = error)))
@@ -943,7 +1231,10 @@ impl ChatView {
             .push(format!("{mark} "), tone)
             .push(name, Tone::Tool);
         if !arguments.is_empty() {
-            line = line.push(format!(" {}", truncate(arguments, 160)), Tone::Plain);
+            line = line.push(
+                format!(" {}", truncate(arguments, argument_columns)),
+                Tone::Plain,
+            );
         }
         if duration_ms > 0 {
             line = line.push(format!("  {duration_ms} ms"), Tone::Dim);
@@ -963,18 +1254,21 @@ impl ChatView {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .collect();
-        for (index, text) in lines.iter().take(RESULT_LINES).enumerate() {
+        if result_lines == 0 {
+            return;
+        }
+        for (index, text) in lines.iter().take(result_lines).enumerate() {
             self.commit(
                 StyledLine::new()
                     .push(if index == 0 { "  ⎿ " } else { "    " }, Tone::Dim)
                     .push(truncate(text.trim_end(), 200), Tone::Dim),
             );
         }
-        if lines.len() > RESULT_LINES {
+        if lines.len() > result_lines {
             self.commit(StyledLine::toned(
                 format!(
                     "    … {}",
-                    t!("{count} more line(s)", count = lines.len() - RESULT_LINES)
+                    t!("{count} more line(s)", count = lines.len() - result_lines)
                 ),
                 Tone::Dim,
             ));
@@ -1092,6 +1386,7 @@ impl ChatView {
             }
         }
         self.pending = Some(request);
+        self.attend(t!("the agent is waiting for you"));
     }
 
     // ---- keys ----
@@ -1099,10 +1394,12 @@ impl ChatView {
     fn submit(&mut self, text: String, now: Instant) -> ChatAction {
         self.commit(StyledLine::new());
         let mut lines = text.lines();
+        let stamp = self.stamp().unwrap_or_default();
         match lines.next() {
             Some(first) => self.commit(
                 StyledLine::new()
                     .push("› ", Tone::Accent)
+                    .push(stamp, Tone::Dim)
                     .push(first, Tone::User)
                     .hang(2),
             ),
@@ -1198,8 +1495,10 @@ impl ChatView {
         let ctrl_c = key.ctrl && key.code == KeyCode::Char('c');
         match body {
             ServerRequestBody::ToolApproval {
+                tool,
                 session_rule,
                 origin,
+                arguments_digest,
                 ..
             } => match key.code {
                 _ if ctrl_c => self.answer(ServerRequestAnswer::Deny { reason: None }),
@@ -1209,6 +1508,17 @@ impl ChatView {
                     self.answer(ServerRequestAnswer::ApproveSession {
                         rule: suggested_rule(&offer),
                         approved_by: String::new(),
+                    })
+                }
+                // Always: this exact call is approved now, and the event
+                // loop keeps it for later sessions in this workspace.
+                KeyCode::Char('a' | 'A') if origin.is_none() && !arguments_digest.is_empty() => {
+                    let request_id = self.pending.as_ref()?.request_id.clone();
+                    self.answering = true;
+                    Some(ChatAction::AnswerAlways {
+                        request_id,
+                        tool,
+                        digest: arguments_digest,
                     })
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
@@ -1241,23 +1551,16 @@ impl ChatView {
             KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
             KeyCode::Down => picker.selected = (picker.selected + 1).min(count.saturating_sub(1)),
             KeyCode::Enter => {
-                let chosen = picker
-                    .visible()
-                    .get(picker.selected)
-                    .map(|item| item.thread_id.clone());
+                let chosen = picker.choose(picker.selected);
                 self.picker = None;
-                return chosen.map(ChatAction::Resume);
+                return chosen.and_then(|run| self.chosen(run));
             }
             KeyCode::Char(digit @ '1'..='9') if picker.filter.is_empty() => {
-                let index = digit as usize - '1' as usize;
-                let chosen = picker
-                    .visible()
-                    .get(index)
-                    .map(|item| item.thread_id.clone());
+                let chosen = picker.choose(digit as usize - '1' as usize);
                 if chosen.is_some() {
                     self.picker = None;
                 }
-                return chosen.map(ChatAction::Resume);
+                return chosen.and_then(|run| self.chosen(run));
             }
             KeyCode::Char(character) => {
                 picker.filter.push(character);
@@ -1272,9 +1575,35 @@ impl ChatView {
         None
     }
 
+    fn chosen(&mut self, run: ChoiceRun) -> Option<ChatAction> {
+        match run {
+            ChoiceRun::Resume(thread) => Some(ChatAction::Resume(thread)),
+            ChoiceRun::Command(line) => Some(ChatAction::Command(line)),
+            ChoiceRun::Draft(text) => {
+                self.editor.set(text);
+                None
+            }
+        }
+    }
+
     fn editing_key(&mut self, key: Key, now: Instant) -> Option<ChatAction> {
+        if key.code != KeyCode::Esc {
+            self.escaped = None;
+        }
         let editor = &mut self.editor;
         match (key.code, key.ctrl, key.alt) {
+            // The input in $EDITOR, the command palette, an image from the
+            // clipboard: commands of the event loop.
+            (KeyCode::Char('g'), true, _) if self.pending.is_none() => {
+                let draft = editor.take();
+                return Some(ChatAction::Command(format!("/prompt {draft}")));
+            }
+            (KeyCode::Char('p'), true, _) if self.pending.is_none() => {
+                return Some(ChatAction::Command("/palette".into()));
+            }
+            (KeyCode::Char('v'), true, _) if self.pending.is_none() => {
+                return Some(ChatAction::Command("/paste".into()));
+            }
             (KeyCode::Char('c'), true, _) => {
                 if self.typing_changes {
                     self.typing_changes = false;
@@ -1336,8 +1665,18 @@ impl ChatView {
                     self.editor.clear();
                 } else if self.turn.is_some() {
                     return self.interrupt();
+                } else if self.editor.is_empty()
+                    && self.pending.is_none()
+                    && self
+                        .escaped
+                        .take()
+                        .is_some_and(|first| now.saturating_duration_since(first) < DOUBLE_ESCAPE)
+                {
+                    // Esc Esc: the earlier prompts, to edit one and send it again.
+                    return Some(ChatAction::Command("/rewind browse".into()));
                 } else {
                     self.notice = None;
+                    self.escaped = Some(now);
                 }
             }
             (KeyCode::Enter, _, _) => {
@@ -1396,6 +1735,16 @@ impl ChatView {
         if trimmed.starts_with('/') && !trimmed.starts_with("//") {
             return self.slash(trimmed);
         }
+        // `!command` runs in a shell, also while the agent works.
+        if trimmed.len() > 1 && trimmed.starts_with('!') {
+            self.commit(
+                StyledLine::new()
+                    .push("› ", Tone::Dim)
+                    .push(trimmed, Tone::Dim)
+                    .hang(2),
+            );
+            return Some(ChatAction::Command(trimmed.to_string()));
+        }
         if let Some(turn) = &self.turn {
             let target = turn.id.clone().filter(|_| !turn.completed);
             let text = trimmed.to_string();
@@ -1405,9 +1754,13 @@ impl ChatView {
                     .push(text.clone(), Tone::Dim)
                     .hang(2),
             );
-            return match target {
-                Some(turn_id) => Some(ChatAction::Steer { turn_id, text }),
-                None => {
+            return match (self.display.busy, target) {
+                (Busy::Steer, Some(turn_id)) => Some(ChatAction::Steer { turn_id, text }),
+                (Busy::Interrupt, Some(_)) => {
+                    self.queued.push_front(text);
+                    self.interrupt()
+                }
+                _ => {
                     self.queued.push_back(text);
                     None
                 }
@@ -1420,10 +1773,11 @@ impl ChatView {
         let name = line.split_whitespace().next().unwrap_or("");
         match name {
             "/help" | "/?" => {
-                self.help();
+                self.help(line[name.len()..].trim());
                 None
             }
-            "/quit" | "/exit" | "/q" => {
+            // `/q TEXT` queues a prompt; `/q` alone leaves.
+            "/quit" | "/exit" | "/q" if name != "/q" || line.trim() == "/q" => {
                 self.should_quit = true;
                 Some(ChatAction::Quit)
             }
@@ -1438,16 +1792,36 @@ impl ChatView {
         }
     }
 
-    fn help(&mut self) {
+    /// The commands and keys; with `filter`, the commands that mention it.
+    fn help(&mut self, filter: &str) {
+        let filter = filter.to_lowercase();
+        let commands = self.commands;
+        let matching: Vec<_> = commands
+            .iter()
+            .filter(|(usage, description)| {
+                usage.to_lowercase().contains(&filter)
+                    || description.to_lowercase().contains(&filter)
+            })
+            .collect();
         self.commit(StyledLine::new());
+        if matching.is_empty() {
+            self.commit(StyledLine::toned(
+                t!("No command mentions {filter}.", filter = filter),
+                Tone::Dim,
+            ));
+            return;
+        }
         self.commit(StyledLine::toned(t!("Commands"), Tone::Heading));
-        for (usage, description) in self.commands {
+        for (usage, description) in matching {
             self.commit(
                 StyledLine::new()
                     .push(column(usage, 32), Tone::Accent)
                     .push(*description, Tone::Plain)
                     .hang(34),
             );
+        }
+        if !filter.is_empty() {
+            return;
         }
         self.commit(StyledLine::toned(t!("Keys"), Tone::Heading));
         for (keys, description) in [
@@ -1468,9 +1842,17 @@ impl ChatView {
             ),
             ("Ctrl+L", t!("clear the screen")),
             ("Ctrl+D", t!("exit at an empty prompt")),
+            ("Ctrl+G", t!("write the message in your editor ($EDITOR)")),
+            ("Ctrl+P", t!("the command palette")),
+            ("Ctrl+V", t!("attach the image on the clipboard")),
+            ("Esc Esc", t!("earlier prompts: edit one and send it again")),
             (
-                "y / s / n",
-                t!("at an approval: allow once, allow for this session, deny"),
+                "!command",
+                t!("run a shell command; @path or @url adds its text"),
+            ),
+            (
+                "y / s / a / n",
+                t!("at an approval: allow once, for this session, always, deny"),
             ),
         ] {
             self.commit(
@@ -1561,11 +1943,21 @@ impl ChatView {
                     .push(truncate(text, width.saturating_sub(14)), Tone::Dim),
             );
         }
+        for panel in &self.panels {
+            let mut line = StyledLine::new();
+            let mut room = width;
+            for span in &panel.spans {
+                let text = truncate(&span.text, room);
+                room = room.saturating_sub(text.width());
+                line = line.push(text, span.tone);
+            }
+            live.push(line);
+        }
         if let Some(picker) = &self.picker {
             live.push(StyledLine::new());
             live.push(
                 StyledLine::new()
-                    .push(t!("Resume a conversation"), Tone::Heading)
+                    .push(picker.title.clone(), Tone::Heading)
                     .push(
                         if picker.filter.is_empty() {
                             format!("  {}", t!("↑/↓ Enter · 1-9 · type to filter · Esc"))
@@ -1584,15 +1976,18 @@ impl ChatView {
                         .push(if selected { "› " } else { "  " }, Tone::Accent)
                         .push(format!("{} ", index + 1), Tone::Dim)
                         .push(
-                            truncate(&item.title, width.saturating_sub(40)),
+                            truncate(&item.label, width.saturating_sub(40)),
                             if selected { Tone::Strong } else { Tone::Plain },
                         )
                         .push(
                             format!(
-                                "  {} · {}{}",
-                                item.when,
-                                item.thread_id.get(..8).unwrap_or(&item.thread_id),
-                                if item.current { t!(" · current") } else { "" }
+                                "  {}",
+                                truncate(
+                                    &item.detail,
+                                    width
+                                        .saturating_sub(item.label.width().min(width) + 8)
+                                        .max(36)
+                                )
                             ),
                             Tone::Dim,
                         ),
@@ -1638,6 +2033,12 @@ impl ChatView {
                         Tone::Plain,
                     );
                 }
+                if origin.is_none() {
+                    line = line.push("a", Tone::Accent).push(
+                        format!(" {}  ", t!("always (this exact call, here)")),
+                        Tone::Plain,
+                    );
+                }
                 live.push(
                     line.push("n", Tone::Accent)
                         .push(format!(" {}", t!("deny")), Tone::Plain)
@@ -1672,7 +2073,9 @@ impl ChatView {
                 live.extend(rows);
             }
         }
-        live.push(self.status_line(width, now));
+        if self.display.statusbar || self.notice.is_some() || self.turn.is_some() {
+            live.push(self.status_line(width, now));
+        }
         Frame {
             commit: std::mem::take(&mut self.commit),
             live,
@@ -1683,6 +2086,14 @@ impl ChatView {
     fn status_line(&self, width: usize, now: Instant) -> StyledLine {
         let status = &self.status;
         let mut left: Vec<(String, Tone)> = Vec::new();
+        if let Some((resting, working)) = &self.display.pet {
+            let face = if self.turn.is_some() {
+                working
+            } else {
+                resting
+            };
+            left.push((face.clone(), Tone::Accent));
+        }
         if !status.model.is_empty() {
             left.push((status.model.clone(), Tone::Accent));
         }
@@ -1723,6 +2134,12 @@ impl ChatView {
         }
         if status.dry_run {
             left.push((t!("dry run").into(), Tone::Warn));
+        }
+        if let Some(battery) = &self.display.battery {
+            left.push((battery.clone(), Tone::Dim));
+        }
+        if self.display.timestamps {
+            left.push(((self.clock)(), Tone::Dim));
         }
         let right = match (&self.turn, &self.notice) {
             (_, Some(notice)) => (notice.clone(), Tone::Warn),

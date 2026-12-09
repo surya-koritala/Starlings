@@ -28,6 +28,15 @@
     } catch (failure) { error = String(failure); }
   }
 
+  let hubLine = 'browse';
+  let hubOutput = '';
+  let hubBusy = false;
+
+  async function hub(line = hubLine) {
+    hubBusy = true;
+    try { hubOutput = await call('skill_hub', { line }); error = ''; await load(); } catch (failure) { hubOutput = String(failure.message ?? failure); } finally { hubBusy = false; }
+  }
+
   onMount(load);
 </script>
 
@@ -57,4 +66,17 @@
       {/each}
     </ul>
   {/if}
+  <h2 id="hub-heading">{$t('Skills hub')}</h2>
+  <p class="pg-muted">{$t('Search, browse, install, audit, update and compare skills from the built-in catalog and the configured sources.')}</p>
+  <form class="pg-toolbar" aria-labelledby="hub-heading" on:submit|preventDefault={() => hub()}>
+    <label class="visually-hidden" for="hub-line">{$t('Hub command')}</label>
+    <input id="hub-line" class="pg-input wide" placeholder="search release notes | browse | install NAME | audit --all | update --check" bind:value={hubLine} />
+    <button class="pg-btn primary" disabled={hubBusy}>{$t('Run')}</button>
+    <button type="button" class="pg-btn" disabled={hubBusy} on:click={() => hub('update --check')}>{$t('Check for updates')}</button>
+  </form>
+  {#if hubOutput}<pre class="pg-pre" aria-live="polite">{hubOutput}</pre>{/if}
 </section>
+
+<style>
+  .wide { flex: 1; min-width: 16rem; }
+</style>

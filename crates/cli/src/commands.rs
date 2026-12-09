@@ -45,6 +45,20 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "skills for this conversation; /skill enable|disable NAME",
     ),
     (
+        "/skills search|browse|install|audit|update ...",
+        "the skills hub (also /NAME runs an enabled skill)",
+    ),
+    (
+        "/learn [WHAT]",
+        "write a skill from this chat, a directory or a URL",
+    ),
+    ("/plugins", "installed plugins and their commands"),
+    (
+        "/personality [NAME|none]",
+        "how the agent speaks (SOUL.md and named personalities)",
+    ),
+    ("/journey [graph]", "what Starlings has learned over time"),
+    (
         crate::memory_cmd::MEMORY_USAGE,
         "what Starlings remembers about you and this project",
     ),
@@ -55,6 +69,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     (
         "/cost",
         "tokens and cost of this conversation (also /usage)",
+    ),
+    (
+        "/moa [PRESET] PROMPT",
+        "several models answer, then one writes the answer (/moa list)",
     ),
     ("/status", "model, context, workspace and settings"),
     (
@@ -89,7 +107,8 @@ pub fn needs_idle(name: &str) -> bool {
             | "/history"
             | "/switch"
             | "/continue"
-    )
+            | "/moa"
+    ) || crate::slash::needs_idle(name)
 }
 
 /// The conversation the commands act on.
@@ -105,6 +124,8 @@ pub struct Chat {
     pub orchestrated: bool,
     pub dry_run: bool,
     pub workspace: Option<std::path::PathBuf>,
+    /// What the commands keep between lines: settings, the queue, a goal.
+    pub session: crate::slash::Session,
 }
 
 /// A saved conversation.
@@ -130,6 +151,8 @@ pub enum Effect {
         history: Vec<(String, String)>,
         new: bool,
     },
+    /// Something only the client can do (open an editor, copy, repaint).
+    Client(crate::slash::ClientEffect),
 }
 
 /// Lines to show and what follows.
@@ -263,6 +286,9 @@ pub fn sessions(
                         })
                 })
                 .unwrap_or_else(|| t!("(no messages yet)").into());
+            if let Some(title) = crate::slash::title_of(kernel, session.thread) {
+                session.title = title;
+            }
             session
         })
         .collect()
@@ -342,6 +368,10 @@ impl Chat {
 
     /// Run one command line. `None` when `line` is not a command.
     pub async fn run(&mut self, line: &str) -> Option<Outcome> {
+        // The commands of `slash` (and `!command`) come first.
+        if let Some(outcome) = Box::pin(crate::slash::run(self, line)).await {
+            return Some(outcome);
+        }
         let mut words = line.split_whitespace();
         let name = words.next()?;
         if !name.starts_with('/') {
@@ -354,14 +384,32 @@ impl Chat {
                 lines: Vec::new(),
                 effect: Effect::Exit,
             },
-            "/help" | "/?" => Outcome::lines(
-                crate::language::commands()
+            "/help" | "/?" => {
+                let skills: Vec<String> = self
+                    .hub
+                    .thread_skills(self.thread)
+                    .await
+                    .map(|skills| {
+                        skills
+                            .into_iter()
+                            .filter(|skill| skill.enabled)
+                            .map(|skill| skill.name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut lines: Vec<String> = COMMANDS
                     .iter()
                     .map(|(usage, description)| {
-                        format!("{}{description}", starlings_tui::chat::column(usage, 30))
+                        format!(
+                            "{}{}",
+                            starlings_tui::chat::column(usage, 30),
+                            starlings_i18n::tr(description)
+                        )
                     })
-                    .collect(),
-            ),
+                    .collect();
+                lines.extend(crate::extensions::help_lines(&skills));
+                Outcome::lines(lines)
+            }
             "/id" => Outcome::text(self.thread.to_string()),
             "/status" => self.status(),
             "/cost" | "/usage" => self.cost(),
@@ -381,6 +429,16 @@ impl Chat {
             "/continue" => Outcome::text(t!(
                 "Only an orchestrated run (--orchestrate) can be continued."
             )),
+            "/skills" if !rest.is_empty() => {
+                let data_dir = self.config.data_dir.clone();
+                match crate::skill_hub::chat_command(&self.kernel, &data_dir, &rest).await {
+                    Some(text) => Outcome::text(text),
+                    None => Outcome::text(crate::skill_hub::HUB_USAGE),
+                }
+            }
+            "/plugins" | "/personality" | "/journey" | "/learn" => {
+                crate::extensions::slash(self, name, argument).await
+            }
             "/skills" => match self.hub.thread_skills(self.thread).await {
                 Ok(skills) if skills.is_empty() => {
                     Outcome::text(t!("No skills apply to this conversation."))
@@ -412,6 +470,18 @@ impl Chat {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
             "/mcp" => self.mcp().await,
+            "/moa" => match crate::moa::parse(&self.config, argument) {
+                crate::moa::Request::List => Outcome::lines(crate::moa::list_lines(&self.config)),
+                crate::moa::Request::Run { preset, prompt } => {
+                    let gathered =
+                        crate::moa::run_in_conversation(&self.config, preset.as_deref(), &prompt)
+                            .await;
+                    Outcome {
+                        lines: gathered.lines,
+                        effect: gathered.turn.map_or(Effect::None, Effect::Turn),
+                    }
+                }
+            },
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
                     [] => !self.dry_run,
@@ -453,7 +523,10 @@ impl Chat {
             "/peripheral" => Outcome::text(
                 crate::peripheral::run(&self.kernel, line, on_terminal()).unwrap_or_default(),
             ),
-            _ => Outcome::text(t!("Unknown command {name}. /help lists them.", name = name)),
+            _ => match crate::extensions::dynamic(self, name, argument).await {
+                Some(outcome) => outcome,
+                None => Outcome::text(t!("Unknown command {name}. /help lists them.", name = name)),
+            },
         })
     }
 
@@ -522,7 +595,7 @@ impl Chat {
         Outcome::lines(lines)
     }
 
-    fn cost(&self) -> Outcome {
+    pub(crate) fn cost(&self) -> Outcome {
         let rows = self
             .kernel
             .context_manager
@@ -677,6 +750,7 @@ impl Chat {
             Ok(thread) => {
                 self.kernel.set_dry_run(thread, self.dry_run);
                 self.thread = thread;
+                crate::slash::entered(self).await;
                 Outcome {
                     lines: vec![t!("New conversation {thread}.", thread = thread)],
                     effect: Effect::Switched {
@@ -755,6 +829,7 @@ impl Chat {
         self.thread = thread;
         self.provider = provider;
         self.kernel.set_dry_run(thread, self.dry_run);
+        crate::slash::entered(self).await;
         self.refresh_model();
         let history = recent_history(&self.kernel, thread, 12).await;
         Outcome {
@@ -870,11 +945,12 @@ mod tests {
 
     #[test]
     fn removed_commands_stay_unknown() {
-        // `/plan` and `/learn` once printed success without doing anything.
+        // `/plan` and `/unlearn` once printed success without doing anything.
+        // (`/learn` is back as a real turn: see `skill_hub::learn_prompt`.)
         let source = include_str!("commands.rs");
         let start = source.find("Some(match name {").unwrap();
         let body = &source[start..start + source[start..].find("fn status(").unwrap()];
-        for removed in ["/plan", "/learn", "/unlearn"] {
+        for removed in ["/plan", "/unlearn"] {
             assert!(!body.contains(&format!("\"{removed}\"")), "{removed}");
             assert!(!COMMANDS.iter().any(|(usage, _)| usage.starts_with(removed)));
         }

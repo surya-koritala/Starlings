@@ -133,16 +133,16 @@ pub fn store(provider: &str, key: &str) -> Result<KeyLocation, String> {
     write_file(&keys).map(KeyLocation::File)
 }
 
-/// Forget the stored key of `provider`, in the file and in the credential
-/// store; whether there was one.
-pub fn remove(provider: &str) -> Result<bool, String> {
+/// Forget what is kept under `name`, in the credential store and in the
+/// file. True when something was removed.
+pub fn remove(name: &str) -> Result<bool, String> {
     let mut keys = read_file();
-    let mut removed = keys.remove(provider).is_some();
+    let mut removed = keys.remove(name).is_some();
     if removed {
         write_file(&keys)?;
     }
     if !file_only() {
-        let account = account(provider);
+        let account = account(name);
         removed |= bounded(move || {
             keyring::Entry::new(CREDENTIAL_SERVICE, &account)
                 .and_then(|entry| entry.delete_credential())
@@ -198,6 +198,7 @@ pub fn key_source(config: &Config) -> Option<String> {
 /// when neither the configuration file nor the environment supplies one.
 /// Never save a configuration after this: the key would be written to it.
 pub fn hydrate(config: &mut Config) {
+    crate::secret_store::apply(config);
     let provider = config.llm_provider.clone();
     let Some(known) = known_provider(&provider) else {
         return;
@@ -217,5 +218,8 @@ pub fn hydrate(config: &mut Config) {
     }
     if let Some((key, _)) = load(&provider) {
         config.set_api_key(&provider, key);
+        return;
     }
+    // No key anywhere: a sign-in (`starlings login`), when there is one.
+    crate::auth::hydrate(config);
 }

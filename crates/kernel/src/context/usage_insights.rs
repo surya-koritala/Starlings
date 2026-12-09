@@ -23,7 +23,7 @@ pub struct DailyUsage {
 impl SqliteContextManager {
     /// Usage recorded on or after `since` (RFC 3339 or `YYYY-MM-DD`), per
     /// day and model, oldest day first.
-    pub fn usage_by_day(&self, since: &str) -> Vec<DailyUsage> {
+    pub fn daily_usage(&self, since: &str) -> Vec<DailyUsage> {
         let conn = self.locked_conn();
         let Ok(mut statement) = conn.prepare(
             "SELECT substr(timestamp, 1, 10), COALESCE(provider, ''), COALESCE(model, ''), \

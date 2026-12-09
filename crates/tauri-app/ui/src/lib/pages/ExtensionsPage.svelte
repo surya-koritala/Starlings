@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import { call } from '../backend.js';
   import { t } from '../i18n.js';
+  import PluginsPanel from './PluginsPanel.svelte';
 
   let data = null;
   let error = '';
@@ -28,6 +29,8 @@
   <header class="pg-head"><h1 id="extensions-heading">{$t('Plugins')}</h1></header>
   {#if error}<p class="pg-error" role="alert">{error}</p>{/if}
   {#if notice}<p class="pg-notice" role="status">{notice}</p>{/if}
+  <PluginsPanel />
+  <h2>{$t('Signed packages, command tools and hooks')}</h2>
   {#if !data}
     {#if !error}<p>{$t('Loading…')}</p>{/if}
   {:else}

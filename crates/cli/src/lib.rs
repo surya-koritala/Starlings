@@ -10,8 +10,14 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 
 /// `starlings acp`: an Agent Client Protocol agent over stdio.
 pub mod acp;
+/// An external Agent Client Protocol agent used as a model (`acp-agent`).
+pub mod acp_backend;
 /// The chat backend shared by the desktop app and the web dashboard.
 pub mod app;
+/// `starlings login`, `logout` and `auth`: provider sign-in and stored keys.
+pub mod auth;
+/// The model catalog: context windows and list prices (`[model_catalog]`).
+pub mod catalog;
 /// The full-screen chat, the interactive client on a terminal.
 pub mod chat;
 /// `starlingsctl cluster ...`: kernel-backed cluster administration.
@@ -20,8 +26,12 @@ pub mod cluster;
 pub mod commands;
 /// Where provider keys entered in setup are kept.
 pub mod credentials;
+/// `starlings device serve`: run a hosted agent's commands on this computer.
+pub mod device_cmd;
 /// `starlings doctor`: checks with a fix for each problem.
 pub mod doctor;
+/// Plugins, external memory, the persona and skill directories a run loads.
+pub mod extensions;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
 /// `starlings gateway` (chat platforms) and `starlings jobs` (scheduled jobs).
@@ -30,13 +40,19 @@ pub mod gateway_cmd;
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// `starlings journey` and `/journey`: what Starlings has learned over time.
+pub mod journey;
 /// The language of the terminal clients.
 pub mod language;
+/// `starlings local`: model files on this machine.
+pub mod local_cmd;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
 /// `/memory`: list, show, forget and pin memory entries.
 pub mod memory_cmd;
+/// Mixtures of agents: `/moa` and `starlings moa`.
+pub mod moa;
 /// `/model` in the interactive session.
 pub mod model_switch;
 /// Model and capability listing for the configured provider.
@@ -45,6 +61,10 @@ pub mod models;
 pub mod orchestrate;
 /// `/peripheral`: the trusted local operator surface for peripheral grants.
 pub mod peripheral;
+/// `SOUL.md` and named personalities (`/personality`).
+pub mod persona;
+/// `starlings plugin ...`: install, list, enable, update, search and remove plugins.
+pub mod plugin_cmd;
 /// Policy authoring reports for `starlings policy` and `starlingsctl policy-*`.
 pub mod policy;
 /// List prices of well-known models, for cost estimates.
@@ -60,6 +80,10 @@ pub mod providers;
 pub mod questions;
 /// The interactive session's `/checkpoints`, `/rewind` and `/undo` commands.
 pub mod rewind;
+/// `[secrets]`: keys from 1Password or Bitwarden.
+pub mod secret_store;
+/// `starlings security audit`: settings that weaken security, with fixes.
+pub mod security_cmd;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;
@@ -67,6 +91,12 @@ pub mod session;
 pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
+/// The skills hub: search, browse, install by name, update and audit.
+pub mod skill_hub;
+/// The rest of the slash commands, `!command`, and the work controls.
+pub mod slash;
+/// `starlings usage`: rate limits and account credit of the provider.
+pub mod usage_cmd;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///
@@ -236,4 +266,15 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
         Feature::Skills,
         Support::Partial("`/skills` lists the skills that apply to the session and `/skill enable|disable` switches one (announced with `available_commands_update`); the model loads enabled skills through the `skill` tools; installing is `starlingsctl skill`"),
     )
+}
+
+/// Serializes tests that change process environment variables.
+#[cfg(test)]
+pub(crate) mod test_env {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub fn lock() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }

@@ -88,3 +88,23 @@ test('the language switcher translates the interface and keeps the choice', asyn
   await page.getByRole('combobox').filter({ has: page.locator('option[value=en]') }).last().selectOption('en');
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');
 });
+
+test('approvals, plugins and the skills hub reach their backends', async ({ page }) => {
+  await page.goto(`/#token=${TOKEN}`);
+  await open(page, 'Configuration');
+  await page.getByLabel('Approvals', { exact: true }).selectOption('smart');
+  await expect(page.getByRole('status')).toContainText('Saved approvals.mode.');
+  await page.reload();
+  await expect(page.getByLabel('Approvals', { exact: true })).toHaveValue('smart');
+  await page.getByLabel('Approvals', { exact: true }).selectOption('manual');
+  await expect(page.getByRole('status')).toContainText('Saved approvals.mode.');
+
+  await open(page, 'Plugins');
+  await expect(page.getByRole('heading', { name: 'Installed plugins' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Installed plugins' }).getByRole('alert')).toHaveCount(0);
+
+  await open(page, 'Skills');
+  await page.getByRole('textbox', { name: 'Hub command' }).fill('browse');
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(page.locator('pre.pg-pre')).not.toBeEmpty();
+});
