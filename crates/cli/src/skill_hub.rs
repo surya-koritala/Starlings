@@ -345,7 +345,7 @@ impl Hub {
         if let Some(report) = &report {
             result["audit"] = report_json(report);
         }
-        result["note"] = json!("installed unsigned and untrusted: it is listed to agents as unverified and loading it limits the turn to read-only tools plus the tools it declares; `starlings skill trust NAME` once you have read it");
+        result["warning"] = json!("installed unsigned and untrusted: it is listed to agents as unverified and loading it limits the turn to read-only tools plus the tools it declares; `starlings skill trust NAME` once you have read it");
         Ok(result)
     }
 
