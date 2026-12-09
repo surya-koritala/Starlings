@@ -8,6 +8,16 @@ type and default. Read one with `starlings config get KEY`, change one with
 `starlings config list` shows the values in effect. In a key, `<name>` is a name you
 choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
+## `[acp]`
+
+| Key | Type | Default |
+|---|---|---|
+| `acp.chat_commands` | boolean | unset |
+| `acp.default_mode` | string, optional | unset |
+| `acp.images` | boolean | unset |
+| `acp.list_models` | boolean | unset |
+| `acp.questions` | boolean | unset |
+
 ## `[agent]`
 
 | Key | Type | Default |
@@ -409,12 +419,16 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
+| `hooks[].blocking` | boolean, optional | unset |
 | `hooks[].command` | list of string | unset |
-| `hooks[].event` | one of pre_tool_use, post_tool_use, turn_end, session_start | unset |
+| `hooks[].event` | one of pre_tool_use, tool_start, post_tool_use, tool_error, pre_llm_call, post_llm_call, llm_error, pre_provider_request, post_provider_request, provider_request_error, pre_auxiliary_call, post_auxiliary_call, rate_limited, stream_start, stream_delta, stream_end, user_prompt_submit, turn_start, turn_end, turn_paused, turn_resumed, turn_interrupted, steering_applied, session_start, session_open, session_end, session_reset, session_fork, session_delete, pre_compact, post_compact, approval_requested, approval_resolved, question_asked, question_answered, subagent_start, subagent_stop, skill_loaded, memory_write, gateway_startup, pre_gateway_dispatch, post_gateway_admission, gateway_message_sent, job_run, task_claimed, task_completed, task_blocked, pre_transcription | unset |
+| `hooks[].fail_closed` | boolean | unset |
+| `hooks[].headers` | table of string | unset |
 | `hooks[].name` | string, optional | unset |
 | `hooks[].read_only_paths` | list of string | unset |
 | `hooks[].timeout_ms` | integer | unset |
 | `hooks[].tool` | string, optional | unset |
+| `hooks[].url` | string, optional | unset |
 
 ## Top level
 
@@ -491,9 +505,25 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
+| `mcp.auto_reload` | boolean | `true` |
 | `mcp.call_timeout_secs` | integer | `60` |
+
+## `[mcp.events]`
+
+| Key | Type | Default |
+|---|---|---|
+| `mcp.events.events` | list of string | unset |
+| `mcp.events.secret_env` | string, optional | unset |
+| `mcp.events.webhook_url` | string, optional | unset |
+
+## `[mcp]`
+
+| Key | Type | Default |
+|---|---|---|
 | `mcp.lazy` | boolean | `true` |
+| `mcp.legacy_sse_fallback` | boolean | `true` |
 | `mcp.max_restarts` | integer | `3` |
+| `mcp.sampling_provider` | string, optional | unset |
 | `mcp.servers` | list of tables | `[]` |
 
 ## `[mcp.servers[]]`
@@ -506,8 +536,11 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `mcp.servers[].args` | list of string | unset |
 | `mcp.servers[].bearer_token_env` | string, optional | unset |
 | `mcp.servers[].command` | string, optional | unset |
+| `mcp.servers[].elicitation` | boolean | unset |
 | `mcp.servers[].enabled` | boolean | unset |
 | `mcp.servers[].env` | list of string | unset |
+| `mcp.servers[].event_stream` | boolean | unset |
+| `mcp.servers[].exclude_tools` | list of string | unset |
 | `mcp.servers[].group` | string, optional | unset |
 | `mcp.servers[].memory_mb` | integer, optional | unset |
 | `mcp.servers[].name` | string | unset |
@@ -526,7 +559,12 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | Key | Type | Default |
 |---|---|---|
 | `mcp.servers[].readonly_paths` | list of string | unset |
-| `mcp.servers[].transport` | one of stdio, http | unset |
+| `mcp.servers[].sampling` | boolean | unset |
+| `mcp.servers[].sampling_max_tokens` | integer, optional | unset |
+| `mcp.servers[].sampling_provider` | string, optional | unset |
+| `mcp.servers[].subscribe` | list of string | unset |
+| `mcp.servers[].tools` | list of string | unset |
+| `mcp.servers[].transport` | one of stdio, http, sse | unset |
 | `mcp.servers[].trust_read_only_hints` | boolean | unset |
 | `mcp.servers[].url` | string, optional | unset |
 
