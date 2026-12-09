@@ -24,7 +24,7 @@ use crate::quota_clock::{quota_epoch, QuotaClock, SystemQuotaClock, QUOTA_EPOCH_
 use crate::ContextError;
 
 /// Rate limiter configuration. The default sets no limit.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RateLimitConfig {
     /// Maximum requests in one fixed Unix-minute epoch. Zero is unlimited.
     pub rpm: u32,
@@ -33,16 +33,6 @@ pub struct RateLimitConfig {
     pub tpm: u64,
     /// Maximum simultaneous provider calls. Zero is unlimited.
     pub max_concurrent: u32,
-}
-
-impl Default for RateLimitConfig {
-    fn default() -> Self {
-        Self {
-            rpm: 0,
-            tpm: 0,
-            max_concurrent: 0,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
