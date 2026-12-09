@@ -249,6 +249,7 @@ scopes = ["openid", "email", "profile"]    # openid is always added
 allowed_emails = ["ada@example.com"]
 allowed_domains = []                  # e.g. ["example.com"]: any verified address there
 allowed_subjects = []                 # `sub` claims
+trust_unverified_email = false        # true also matches emails the issuer did not verify
 groups_claim = "groups"
 allowed_groups = []                   # when set, the user must also be in one
 session_hours = 12
@@ -276,8 +277,10 @@ state once, exchanges the code at the token endpoint and checks the ID
 token: its signature with the issuer's published keys (RS256, RS384, RS512,
 PS256, ES256, ES384; `none` and shared-secret algorithms are refused), the
 issuer, the audience (`client_id`), the expiry and issue time (one minute of
-clock skew) and the nonce. Emails count only when `email_verified` is not
-false. The browser then gets a `starlings_session` cookie: a random id,
+clock skew) and the nonce. Emails count only when the token says
+`email_verified` is true; an issuer that never sends that claim is matched
+with `allowed_subjects` (or, if you trust its addresses,
+`trust_unverified_email = true`). The browser then gets a `starlings_session` cookie: a random id,
 `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on an https
 `public_url`; the server keeps the session with its expiry, in memory (a
 restart signs everyone out). `/auth/logout` ends it.

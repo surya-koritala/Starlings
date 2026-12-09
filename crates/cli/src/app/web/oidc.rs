@@ -42,6 +42,10 @@ pub struct OidcOptions {
     pub allowed_domains: Vec<String>,
     /// `sub` claims that may sign in.
     pub allowed_subjects: Vec<String>,
+    /// Match `email` even when the token does not say it is verified
+    /// (`email_verified` missing or false). Off: an issuer that lets people
+    /// register any address could otherwise sign in a stranger.
+    pub trust_unverified_email: bool,
     /// The claim that lists a user's groups.
     pub groups_claim: String,
     /// When set, the user must also be in one of these groups.
@@ -59,6 +63,7 @@ impl Default for OidcOptions {
             allowed_emails: Vec::new(),
             allowed_domains: Vec::new(),
             allowed_subjects: Vec::new(),
+            trust_unverified_email: false,
             groups_claim: "groups".into(),
             allowed_groups: Vec::new(),
             session_lifetime: Duration::from_secs(12 * 3600),
@@ -543,8 +548,11 @@ impl Oidc {
             .get("sub")
             .and_then(Value::as_str)
             .filter(|sub| !sub.is_empty())?;
-        let verified = !matches!(claims.get("email_verified"), Some(Value::Bool(false)))
-            && claims.get("email_verified").and_then(Value::as_str) != Some("false");
+        // Only an address the issuer says it verified counts; issuers
+        // without the claim are matched by `allowed_subjects`.
+        let verified = options.trust_unverified_email
+            || matches!(claims.get("email_verified"), Some(Value::Bool(true)))
+            || claims.get("email_verified").and_then(Value::as_str) == Some("true");
         let email = claims
             .get("email")
             .and_then(Value::as_str)
@@ -757,10 +765,46 @@ mod tests {
         let oidc = Oidc::new(&options, Some("https://agent.example")).unwrap();
         let mut member = claims();
         member["groups"] = json!(["staff"]);
+        assert!(oidc.allowed(&member).is_none(), "email_verified missing");
+        member["email_verified"] = json!(true);
         assert_eq!(oidc.allowed(&member).as_deref(), Some("ada@example.com"));
         assert!(oidc.allowed(&claims()).is_none(), "not in the group");
         member["email_verified"] = json!(false);
         assert!(oidc.allowed(&member).is_none(), "unverified email");
+        member["email_verified"] = json!("true");
+        assert_eq!(oidc.allowed(&member).as_deref(), Some("ada@example.com"));
+        member["email_verified"] = json!(true);
+        assert_eq!(oidc.allowed(&member).as_deref(), Some("ada@example.com"));
+        let trusting = Oidc::new(
+            &OidcOptions {
+                trust_unverified_email: true,
+                ..options.clone()
+            },
+            Some("https://agent.example"),
+        )
+        .unwrap();
+        let mut unverified = claims();
+        unverified["groups"] = json!(["staff"]);
+        assert_eq!(
+            trusting.allowed(&unverified).as_deref(),
+            Some("ada@example.com"),
+            "trust_unverified_email opts in"
+        );
+        let mut subject_only = claims();
+        subject_only["groups"] = json!(["staff"]);
+        let by_subject = Oidc::new(
+            &OidcOptions {
+                allowed_domains: Vec::new(),
+                allowed_subjects: vec!["u1".into()],
+                ..options.clone()
+            },
+            Some("https://agent.example"),
+        )
+        .unwrap();
+        assert!(
+            by_subject.allowed(&subject_only).is_some(),
+            "subject without the claim"
+        );
         member["email_verified"] = json!(true);
         member["email"] = json!("ada@evil.example");
         assert!(oidc.allowed(&member).is_none(), "other domain");

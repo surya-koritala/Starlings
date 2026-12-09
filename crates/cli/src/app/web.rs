@@ -153,6 +153,7 @@ impl WebOptions {
                 allowed_emails: oidc.allowed_emails.clone(),
                 allowed_domains: oidc.allowed_domains.clone(),
                 allowed_subjects: oidc.allowed_subjects.clone(),
+                trust_unverified_email: oidc.trust_unverified_email,
                 groups_claim: oidc.groups_claim.clone(),
                 allowed_groups: oidc.allowed_groups.clone(),
                 session_lifetime: Duration::from_secs(oidc.session_hours.saturating_mul(3600)),

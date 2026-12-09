@@ -71,6 +71,10 @@ pub struct OidcSettings {
     pub allowed_domains: Vec<String>,
     /// `sub` claims that may sign in.
     pub allowed_subjects: Vec<String>,
+    /// Also match `email` when the ID token does not say it is verified.
+    /// Off: only `email_verified = true` counts; for an issuer that never
+    /// sends the claim, use `allowed_subjects`.
+    pub trust_unverified_email: bool,
     /// The ID token claim that lists the user's groups.
     pub groups_claim: String,
     /// When set, the user must also be in one of these groups.
@@ -88,6 +92,7 @@ impl Default for OidcSettings {
             allowed_emails: Vec::new(),
             allowed_domains: Vec::new(),
             allowed_subjects: Vec::new(),
+            trust_unverified_email: false,
             groups_claim: "groups".into(),
             allowed_groups: Vec::new(),
             session_hours: 12,
