@@ -150,9 +150,10 @@ impl SecurityAction {
             ) => Some(Self::Network),
             (
                 ResourceType::Application,
-                "launch" | "close" | "send_input" | "read_output" | "process_kill",
+                "launch" | "close" | "send_input" | "read_output" | "process_kill"
+                | "process_write",
             ) => Some(Self::Execute),
-            (ResourceType::Application, "process_list") => Some(Self::Read),
+            (ResourceType::Application, "process_list" | "process_wait") => Some(Self::Read),
             (ResourceType::Application, "install" | "uninstall") => Some(Self::PackageInstall),
             (ResourceType::Application, "credential" | "credential_access" | "read_credential") => {
                 Some(Self::CredentialAccess)
@@ -1940,11 +1941,14 @@ impl ToolRegistry {
             // A call that asks for a sandbox escalation, another working
             // directory (it changes what relative arguments name) or a
             // background job needs its own grant.
-            if ["escalation", "cwd", "background"].iter().any(|key| {
-                parameters
-                    .get(key)
-                    .is_some_and(|value| !value.is_null() && value != false)
-            }) {
+            if ["escalation", "cwd", "background", "shell", "pty", "stdin"]
+                .iter()
+                .any(|key| {
+                    parameters
+                        .get(key)
+                        .is_some_and(|value| !value.is_null() && value != false)
+                })
+            {
                 eligible = false;
             }
             let mut argv = Vec::new();
@@ -2799,7 +2803,7 @@ impl ToolRegistry {
 
         self.register(ToolBinding {
             name: "run_command".into(),
-            description: "Run `command` with `args` in the sandbox, without a shell. Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_kill).".into(),
+            description: "Run `command` with `args` in the sandbox. With shell, `command` is a shell command line (pipes, redirects). Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_wait, process_write, process_kill); pty gives the command a terminal, stdin keeps a background command's input open for process_write.".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2807,6 +2811,9 @@ impl ToolRegistry {
                     "args": {"type": "array", "items": {"type": "string"}},
                     "cwd": {"type": "string", "description": "workspace subdirectory"},
                     "background": {"type": "boolean"},
+                    "shell": {"type": "boolean", "description": "command is a shell command line; no args"},
+                    "pty": {"type": "boolean", "description": "run on a pseudo-terminal"},
+                    "stdin": {"type": "boolean", "description": "background only: keep standard input open"},
                     "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30},
                     "escalation": crate::process_sandbox::escalation_parameter_schema()
                 },
@@ -2846,6 +2853,43 @@ impl ToolRegistry {
             security: ToolSecurity::constant(SecurityAction::Execute, "process:self").sandboxed(),
         })
         .expect("built-in process_kill security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: "process_wait".into(),
+            description: "Wait for one of your background commands to end (or, with until_output, to print something), up to timeout_secs; returns its status and the output since the last look".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "timeout_secs": {"type": "integer", "minimum": 0},
+                    "until_output": {"type": "boolean"}
+                },
+                "required": ["process_id"]
+            }),
+            resource_type: ResourceType::Application,
+            operation: "process_wait".into(),
+            security: ToolSecurity::constant(SecurityAction::Read, "process:self").sandboxed(),
+        })
+        .expect("built-in process_wait security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: "process_write".into(),
+            description: "Write `data` to the standard input of one of your background commands started with stdin (newline adds a line end, close ends the input)".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "data": {"type": "string"},
+                    "newline": {"type": "boolean"},
+                    "close": {"type": "boolean"}
+                },
+                "required": ["process_id"]
+            }),
+            resource_type: ResourceType::Application,
+            operation: "process_write".into(),
+            security: ToolSecurity::constant(SecurityAction::Execute, "process:self").sandboxed(),
+        })
+        .expect("built-in process_write security declaration must be valid");
 
         self.register_command_tool(
             ToolBinding {

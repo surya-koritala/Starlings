@@ -1152,6 +1152,8 @@ impl ResourceProvider for BuiltinAppProvider {
             "launch".into(),
             "process_list".into(),
             "process_kill".into(),
+            "process_wait".into(),
+            "process_write".into(),
         ]
     }
     async fn execute(
@@ -1159,7 +1161,10 @@ impl ResourceProvider for BuiltinAppProvider {
         operation: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ResourceError> {
-        if matches!(operation, "process_list" | "process_kill") {
+        if matches!(
+            operation,
+            "process_list" | "process_kill" | "process_wait" | "process_write"
+        ) {
             return Err(ResourceError::OperationFailed(
                 "background commands exist only in the native process sandbox".into(),
             ));
@@ -1755,6 +1760,9 @@ impl AgentKernelImpl {
         kernel
             .sandbox_manager
             .configure_process_sandbox(config.sandbox.resolved(&config.data_dir));
+        kernel
+            .sandbox_manager
+            .configure_terminal(config.terminal.clone());
         kernel
             .sandbox_manager
             .set_workspace_root(&config.sandbox.workspace_root_for(&config.data_dir))
@@ -10644,9 +10652,20 @@ mod tests {
         let provider = BuiltinAppProvider;
         assert_eq!(
             provider.supported_operations(),
-            vec!["launch", "process_list", "process_kill"]
+            vec![
+                "launch",
+                "process_list",
+                "process_kill",
+                "process_wait",
+                "process_write"
+            ]
         );
-        for operation in ["process_list", "process_kill"] {
+        for operation in [
+            "process_list",
+            "process_kill",
+            "process_wait",
+            "process_write",
+        ] {
             let error = provider
                 .execute(operation, &serde_json::json!({}))
                 .await

@@ -147,9 +147,10 @@ pub(crate) fn provider_target_spec(
             ))
         }
         (ResourceType::Application, "launch") => Some(ProviderTargetSpec::Argument("command")),
-        (ResourceType::Application, "process_list" | "process_kill") => {
-            Some(ProviderTargetSpec::Constant("process:self"))
-        }
+        (
+            ResourceType::Application,
+            "process_list" | "process_kill" | "process_wait" | "process_write",
+        ) => Some(ProviderTargetSpec::Constant("process:self")),
         (ResourceType::Application, "install" | "uninstall") => {
             Some(ProviderTargetSpec::Argument("package"))
         }
@@ -1637,6 +1638,14 @@ impl ResourceBrokerImpl {
                     .map_err(|error| ResourceError::OperationFailed(error.to_string())),
                 "process_kill" => manager
                     .kill_process(sandbox_id, &request.parameters)
+                    .await
+                    .map_err(|error| ResourceError::OperationFailed(error.to_string())),
+                "process_wait" => manager
+                    .wait_process(sandbox_id, &request.parameters)
+                    .await
+                    .map_err(|error| ResourceError::OperationFailed(error.to_string())),
+                "process_write" => manager
+                    .write_process(sandbox_id, &request.parameters)
                     .await
                     .map_err(|error| ResourceError::OperationFailed(error.to_string())),
                 _ => {

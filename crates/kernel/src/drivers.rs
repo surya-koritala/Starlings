@@ -131,14 +131,19 @@ impl DriverTool {
     /// The registry binding of this tool.
     pub fn binding(&self) -> ToolBinding {
         let target = format!("{DRIVER_TARGET_PREFIX}{}", self.name);
+        let mut security =
+            ToolSecurity::constant(self.class.action(), &target).with_approval(self.approval);
+        // A tool that runs a program runs it in the agent's sandbox.
+        if self.class == DriverClass::Exec {
+            security = security.sandboxed();
+        }
         ToolBinding {
             name: self.name.to_string(),
             description: self.description.clone(),
             parameters_schema: self.schema.clone(),
             resource_type: ResourceType::Driver,
             operation: self.class.operation().to_string(),
-            security: ToolSecurity::constant(self.class.action(), &target)
-                .with_approval(self.approval),
+            security,
         }
     }
 }
@@ -616,6 +621,7 @@ pub struct DriverContext {
     /// Operator settings.
     pub settings: Arc<DriverSettings>,
     kernel: Weak<crate::AgentKernelImpl>,
+    sandbox: Option<(Arc<dyn SandboxManager>, SandboxId)>,
 }
 
 impl DriverContext {
@@ -626,6 +632,7 @@ impl DriverContext {
             http: Arc::new(DirectHttp),
             settings,
             kernel: Weak::new(),
+            sandbox: None,
         }
     }
 
@@ -674,6 +681,21 @@ impl DriverContext {
                 response.error.unwrap_or_default()
             ))
         }
+    }
+
+    /// Launch a command in the calling agent's sandbox, with
+    /// `run_command`'s parameters. Only for a driver tool whose own
+    /// declaration (class `Exec`, the approval `run_command` needs) the gate
+    /// has just admitted: the call it serves is that command.
+    pub async fn launch(&self, parameters: &Value) -> Result<Value, String> {
+        let (manager, sandbox) = self
+            .sandbox
+            .as_ref()
+            .ok_or("this tool needs an agent sandbox")?;
+        manager
+            .execute_process(*sandbox, parameters)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Read a whole file of the agent's workspace (through `read_file_bytes`).
@@ -948,7 +970,16 @@ impl DriverHost {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .unwrap_or_else(|| Arc::new(SandboxHttp { manager, sandbox }));
+            .unwrap_or_else(|| {
+                Arc::new(SandboxHttp {
+                    manager: manager.clone(),
+                    sandbox: sandbox.clone(),
+                })
+            });
+        let launcher = manager
+            .zip(sandbox)
+            .filter(|_| tool.class == DriverClass::Exec)
+            .map(|(manager, (sandbox, _))| (manager, sandbox));
         let context = DriverContext {
             agent,
             http,
@@ -958,6 +989,7 @@ impl DriverHost {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            sandbox: launcher,
         };
         match tokio::time::timeout(tool.timeout, (family.call)(name, arguments, &context)).await {
             Ok(result) => result.map_err(ResourceError::OperationFailed),

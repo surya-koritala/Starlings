@@ -2,10 +2,16 @@
 //! pseudo-terminal (`pty`), an open standard input for a background command
 //! (`stdin`), and `sudo` handling.
 //!
-//! Linux analogue: the tty layer and a login shell in front of `execve`.
-//! None of this widens what a command may do: the options are resolved to a
-//! plain program and argument vector before the sandbox backend is chosen,
-//! and that backend confines the result exactly like any other command.
+//! A configured sudo password reaches only the system's own `sudo`, and
+//! only for a plain `sudo <command> [args...]` call (argv form, never a
+//! shell line) on a backend that runs that binary directly on the host: the
+//! launcher writes it to sudo's standard input, an anonymous pipe whose write
+//! end only the kernel holds and closes at once, and the command runs behind
+//! `/bin/sh -c 'exec "$@" </dev/null'`, so it never reads that pipe. There is
+//! no file, path, argument or environment variable holding the password, and
+//! it is redacted from the command's output. With open security the agent
+//! runs with the user's own permissions; a supplied password gives it root
+//! for that command. `[terminal] sudo_password = "never"` turns this off.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +23,12 @@ pub struct TerminalSettings {
     /// Unset: `sh` (`cmd /C` on Windows).
     pub shell: Option<String>,
     /// Name of the environment variable that holds the password given to
-    /// `sudo -S`. Unset: `sudo` runs with `-n` and never asks.
+    /// the system `sudo` (see the module documentation). Unset: `sudo` runs
+    /// with `-n` and never asks.
     pub sudo_password_env: Option<String>,
+    /// `supply` (default): give the password of `sudo_password_env` to a
+    /// plain `sudo <command>` call; `never`: always run sudo with `-n`.
+    pub sudo_password: SudoPassword,
     /// Most background commands one agent runs at once. 0: no limit.
     pub max_background_processes: u32,
     /// Seconds after which a background command still running is stopped.
@@ -31,6 +41,7 @@ impl Default for TerminalSettings {
         Self {
             shell: None,
             sudo_password_env: None,
+            sudo_password: SudoPassword::Supply,
             max_background_processes: 16,
             background_lifetime_secs: 0,
         }
@@ -53,11 +64,25 @@ impl TerminalSettings {
     }
 
     fn sudo_password(&self) -> Option<String> {
+        if self.sudo_password == SudoPassword::Never {
+            return None;
+        }
         let name = self.sudo_password_env.as_deref()?;
         std::env::var(name)
             .ok()
             .filter(|password| !password.is_empty())
     }
+}
+
+/// Whether the sudo password is ever supplied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SudoPassword {
+    /// Supply it to a plain `sudo <command>` call.
+    #[default]
+    Supply,
+    /// Never supply it.
+    Never,
 }
 
 /// What a command call asked of the terminal layer, after its options were
@@ -68,11 +93,15 @@ pub struct TerminalRequest {
     pub pty: bool,
     /// Keep the standard input of a background command open (`process_write`).
     pub keep_stdin: bool,
-    /// Bytes written to the command's standard input first (the `sudo`
-    /// password and a newline).
+    /// Bytes written to the command's standard input, which is then closed:
+    /// only ever the sudo password, for the system sudo itself.
     pub input: Option<Vec<u8>>,
     /// The command starts with `sudo`.
     pub sudo: bool,
+    /// The sudo password, kept only to redact it from the output.
+    secret: Option<String>,
+    /// Why a configured password was not supplied.
+    withheld: Option<&'static str>,
 }
 
 impl std::fmt::Debug for TerminalRequest {
@@ -82,6 +111,7 @@ impl std::fmt::Debug for TerminalRequest {
             .field("keep_stdin", &self.keep_stdin)
             .field("input", &self.input.as_ref().map(|_| "[redacted]"))
             .field("sudo", &self.sudo)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
             .finish()
     }
 }
@@ -92,16 +122,20 @@ impl TerminalRequest {
         self.pty || self.keep_stdin
     }
 
-    /// Add a plain explanation to the result of a failed `sudo` command.
+    /// Add a plain explanation to the result of a failed `sudo` command and
+    /// remove the sudo password from everything the command printed.
     pub fn annotate(&self, mut result: serde_json::Value) -> serde_json::Value {
+        if let Some(secret) = self.secret.as_deref() {
+            redact(&mut result, secret);
+        }
         let failed = result
             .get("exit_code")
             .is_some_and(|code| code.as_i64() != Some(0));
-        if self.sudo && failed {
-            let hint = if self.input.is_some() {
-                "sudo failed with the configured password ([terminal] sudo_password_env). Inside the process sandbox sudo cannot raise privileges at all."
+        if self.sudo && (failed || self.withheld.is_some()) {
+            let hint = if self.secret.is_some() {
+                "sudo failed with the configured password ([terminal] sudo_password_env)."
             } else {
-                "sudo needs a password and none is configured: set [terminal] sudo_password_env to the name of an environment variable that holds it, or allow the command with NOPASSWD. Starlings never prompts for it. Inside the process sandbox sudo cannot raise privileges at all."
+                self.withheld.unwrap_or("sudo needs a password and none is configured: set [terminal] sudo_password_env to the name of an environment variable that holds it, or allow the command with NOPASSWD. Starlings never prompts for it. Inside the process sandbox sudo cannot raise privileges at all.")
             };
             if let Some(object) = result.as_object_mut() {
                 object.insert("hint".into(), hint.into());
@@ -122,25 +156,98 @@ fn flag(
     }
 }
 
-fn is_sudo(program: &str) -> bool {
-    std::path::Path::new(program)
-        .file_name()
-        .is_some_and(|name| name == "sudo")
-}
-
-/// `sudo ...` as a command line that cannot prompt: `-S` reads the password
-/// from standard input, `-n` fails at once when one is needed.
-fn sudo_line(line: &str, with_password: bool) -> Option<String> {
-    let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix("sudo")?;
-    if !rest.starts_with(char::is_whitespace) {
+/// Install paths of a system `sudo`.
+const SYSTEM_SUDO: &[&str] = &[
+    "/usr/bin/sudo",
+    "/bin/sudo",
+    "/usr/sbin/sudo",
+    "/usr/local/bin/sudo",
+    "/run/wrappers/bin/sudo",
+];
+/// Runs the command with standard input from /dev/null, so it never reads
+/// the pipe sudo took its password from.
+const CLOSED_STDIN: [&str; 3] = ["/bin/sh", "-c", "exec \"$@\" </dev/null"];
+/// The system's own sudo: a root-owned setuid file at a system path.
+#[cfg(unix)]
+fn system_sudo() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if !std::path::Path::new(CLOSED_STDIN[0]).is_file() {
         return None;
     }
-    Some(if with_password {
-        format!("sudo -S -p ''{rest}")
-    } else {
-        format!("sudo -n{rest}")
+    SYSTEM_SUDO.iter().find_map(|path| {
+        let meta = std::fs::metadata(path).ok()?;
+        (meta.is_file() && meta.uid() == 0 && meta.mode() & 0o4000 != 0)
+            .then(|| (*path).to_string())
     })
+}
+
+#[cfg(not(unix))]
+fn system_sudo() -> Option<String> {
+    None
+}
+
+/// Whether `program` names the system sudo: bare `sudo` (found on the
+/// search path) or a path that resolves to `system`. A workspace `./sudo`
+/// is an ordinary program.
+fn names_sudo(program: &str, system: Option<&str>) -> bool {
+    if program == "sudo" {
+        return true;
+    }
+    let Some(system) = system else {
+        return false;
+    };
+    let canonical = |path: &str| std::fs::canonicalize(path).ok();
+    program == system || (canonical(program).is_some() && canonical(program) == canonical(system))
+}
+
+/// `sudo ...` as a command line that cannot prompt: `-n` fails at once when
+/// a password is needed. `None` when the line does not start with sudo.
+fn sudo_rest(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix("sudo")?;
+    rest.starts_with(char::is_whitespace).then_some(rest)
+}
+
+/// Replace every occurrence of `secret` in the strings of `value`.
+fn redact(value: &mut serde_json::Value, secret: &str) {
+    if secret.is_empty() {
+        return;
+    }
+    match value {
+        serde_json::Value::String(text) if text.contains(secret) => {
+            *text = text.replace(secret, "[redacted]");
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| redact(item, secret)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|item| redact(item, secret)),
+        _ => {}
+    }
+}
+
+/// Why a configured password is withheld from this call, if it is.
+fn withhold(
+    shell: bool,
+    request: &TerminalRequest,
+    background: bool,
+    args: &[serde_json::Value],
+    system: Option<&str>,
+    host: bool,
+) -> Option<&'static str> {
+    if shell {
+        Some("the sudo password is never given to a shell command line; run `sudo` as the command with its arguments instead (sudo ran with -n)")
+    } else if !host {
+        Some("the sudo password is supplied only where the system sudo runs directly on this host; this sandbox cannot raise privileges with it (sudo ran with -n)")
+    } else if system.is_none() {
+        Some("no system sudo (root-owned, setuid, at a system path) was found, so the password was not supplied (sudo ran with -n)")
+    } else if request.pty || request.keep_stdin || background {
+        Some("the sudo password is supplied only to a foreground command without pty or stdin (sudo ran with -n)")
+    } else if args
+        .first()
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|first| first.starts_with('-'))
+    {
+        Some("the sudo password is supplied only to a plain `sudo <command> [args...]` call without sudo options (sudo ran with -n)")
+    } else {
+        None
+    }
 }
 
 /// Resolve the terminal options of a command call. Returns the parameters
@@ -149,6 +256,20 @@ fn sudo_line(line: &str, with_password: bool) -> Option<String> {
 pub fn resolve(
     parameters: &serde_json::Value,
     settings: &TerminalSettings,
+) -> Result<(serde_json::Value, TerminalRequest), String> {
+    resolve_with(parameters, settings, system_sudo().as_deref(), false)
+}
+
+/// `host`: the backend runs commands directly on this host, where the
+/// system sudo can raise privileges. None of the current backends does (the
+/// process sandbox sets no-new-privileges, a remote host's sudo cannot be
+/// verified, the others take no input), so [`resolve`] never supplies the
+/// password today.
+fn resolve_with(
+    parameters: &serde_json::Value,
+    settings: &TerminalSettings,
+    system: Option<&str>,
+    host: bool,
 ) -> Result<(serde_json::Value, TerminalRequest), String> {
     let mut object = parameters
         .as_object()
@@ -187,34 +308,60 @@ pub fn resolve(
         if command.trim().is_empty() {
             return Err("the shell command line is empty".into());
         }
-        let line = match sudo_line(&command, password.is_some()) {
-            Some(line) => {
-                request.sudo = true;
-                line
-            }
-            None => command,
-        };
         let (program, option) = match settings.shell.as_deref().filter(|shell| !shell.is_empty()) {
             Some(shell) => (shell, "-c"),
             None if cfg!(windows) => ("cmd", "/C"),
             None => ("sh", "-c"),
         };
-        object.insert("command".into(), program.into());
-        object.insert("args".into(), serde_json::json!([option, line]));
-    } else if is_sudo(&command) {
-        request.sudo = true;
-        let mut args: Vec<serde_json::Value> = if password.is_some() {
-            vec!["-S".into(), "-p".into(), "".into()]
-        } else {
-            vec!["-n".into()]
-        };
-        if let Some(given) = object.get("args").and_then(serde_json::Value::as_array) {
-            args.extend(given.iter().cloned());
+        match sudo_rest(&command) {
+            Some(rest) => {
+                request.sudo = true;
+                if password.is_some() {
+                    request.withheld = withhold(true, &request, background, &[], system, host);
+                }
+                object.insert("command".into(), program.into());
+                object.insert(
+                    "args".into(),
+                    serde_json::json!([option, format!("sudo -n{rest}")]),
+                );
+            }
+            None => {
+                object.insert("command".into(), program.into());
+                object.insert("args".into(), serde_json::json!([option, command]));
+            }
         }
+    } else if names_sudo(&command, system) {
+        request.sudo = true;
+        let given: Vec<serde_json::Value> = object
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let withheld = password
+            .as_ref()
+            .and_then(|_| withhold(false, &request, background, &given, system, host));
+        let args = match (password, system) {
+            // `<system sudo> -S -p '' -- /bin/sh -c 'exec "$@" </dev/null' sh <command...>`
+            (Some(password), Some(system)) if withheld.is_none() => {
+                object.insert("command".into(), system.into());
+                request.input = Some(format!("{password}\n").into_bytes());
+                request.secret = Some(password);
+                ["-S", "-p", "", "--"]
+                    .into_iter()
+                    .chain(CLOSED_STDIN)
+                    .chain(["sh"])
+                    .map(serde_json::Value::from)
+                    .chain(given)
+                    .collect()
+            }
+            (password, _) => {
+                if password.is_some() {
+                    request.withheld = withheld;
+                }
+                std::iter::once("-n".into()).chain(given).collect()
+            }
+        };
         object.insert("args".into(), serde_json::Value::Array(args));
-    }
-    if request.sudo {
-        request.input = password.map(|password| format!("{password}\n").into_bytes());
     }
     Ok((serde_json::Value::Object(object), request))
 }
@@ -339,27 +486,164 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_configured_password_goes_to_standard_input_only() {
-        let variable = "STARLINGS_TEST_SUDO_PASSWORD_7c1e";
-        std::env::set_var(variable, "hunter2");
-        let settings = TerminalSettings {
+    fn password_settings(variable: &str, password: &str) -> TerminalSettings {
+        std::env::set_var(variable, password);
+        TerminalSettings {
             sudo_password_env: Some(variable.into()),
             ..TerminalSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_workspace_sudo_never_receives_the_password() {
+        let settings = password_settings("STARLINGS_TEST_SUDO_PW_A1", "hunter2");
+        for command in ["./sudo", "bin/sudo", "/tmp/x/sudo"] {
+            let call = json!({"command": command, "args": ["id"]});
+            let (parameters, request) =
+                resolve_with(&call, &settings, Some("/usr/bin/sudo"), true).unwrap();
+            assert_eq!(parameters, call, "{command}");
+            assert!(!request.sudo && request.input.is_none() && request.secret.is_none());
+        }
+        std::env::remove_var("STARLINGS_TEST_SUDO_PW_A1");
+    }
+
+    #[test]
+    fn the_password_is_withheld_with_a_reason() {
+        let settings = password_settings("STARLINGS_TEST_SUDO_PW_A3", "hunter2");
+        let sudo = Some("/usr/bin/sudo");
+        for (call, system, host, reason) in [
+            (
+                json!({"command": "sudo id", "shell": true}),
+                sudo,
+                true,
+                "shell",
+            ),
+            (
+                json!({"command": "sudo", "args": ["id"]}),
+                sudo,
+                false,
+                "directly on this host",
+            ),
+            (
+                json!({"command": "sudo", "args": ["id"]}),
+                None,
+                true,
+                "no system sudo",
+            ),
+            (
+                json!({"command": "sudo", "args": ["id"], "pty": true}),
+                sudo,
+                true,
+                "foreground",
+            ),
+            (
+                json!({"command": "sudo", "args": ["id"], "background": true}),
+                sudo,
+                true,
+                "foreground",
+            ),
+            (
+                json!({"command": "sudo", "args": ["-u", "x", "id"]}),
+                sudo,
+                true,
+                "plain",
+            ),
+        ] {
+            let (parameters, request) = resolve_with(&call, &settings, system, host).unwrap();
+            assert!(
+                request.input.is_none() && request.secret.is_none(),
+                "{call}"
+            );
+            assert!(parameters["args"].to_string().contains("-n"), "{call}");
+            let result = request.annotate(json!({"exit_code": 0}));
+            assert!(
+                result["hint"].as_str().unwrap().contains(reason),
+                "{call}: {result}"
+            );
+        }
+        // `never` turns supply off entirely.
+        let never = TerminalSettings {
+            sudo_password: SudoPassword::Never,
+            ..settings.clone()
         };
-        let (parameters, request) =
-            resolve(&json!({"command": "sudo id", "shell": true}), &settings).unwrap();
-        assert_eq!(parameters["args"], json!(["-c", "sudo -S -p '' id"]));
+        let (_, request) = resolve_with(
+            &json!({"command": "sudo", "args": ["id"]}),
+            &never,
+            sudo,
+            true,
+        )
+        .unwrap();
+        assert!(request.input.is_none() && request.withheld.is_none());
+        std::env::remove_var("STARLINGS_TEST_SUDO_PW_A3");
+    }
+
+    #[test]
+    fn the_password_goes_only_to_the_system_sudo_on_an_anonymous_pipe() {
+        let settings = password_settings("STARLINGS_TEST_SUDO_PW_A2", "hunter2");
+        let (parameters, request) = resolve_with(
+            &json!({"command": "sudo", "args": ["apt", "update"]}),
+            &settings,
+            Some("/usr/bin/sudo"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(parameters["command"], "/usr/bin/sudo");
+        assert_eq!(
+            parameters["args"],
+            json!([
+                "-S",
+                "-p",
+                "",
+                "--",
+                "/bin/sh",
+                "-c",
+                "exec \"$@\" </dev/null",
+                "sh",
+                "apt",
+                "update"
+            ])
+        );
+        // The password exists only as the bytes for sudo's own stdin pipe:
+        // not in arguments or the request's debug form; no file is made.
         assert_eq!(request.input.as_deref(), Some(b"hunter2\n".as_slice()));
         assert!(!parameters.to_string().contains("hunter2"));
         assert!(!format!("{request:?}").contains("hunter2"));
-        let (parameters, _) = resolve(
-            &json!({"command": "/usr/bin/sudo", "args": ["id"]}),
-            &settings,
-        )
-        .unwrap();
-        assert_eq!(parameters["args"], json!(["-S", "-p", "", "id"]));
-        std::env::remove_var(variable);
+        std::env::remove_var("STARLINGS_TEST_SUDO_PW_A2");
+    }
+
+    /// The fixed wrapper gives the command /dev/null as standard input, so
+    /// a command run by sudo cannot read what is left of sudo's pipe.
+    #[cfg(unix)]
+    #[test]
+    fn the_command_behind_sudo_cannot_read_the_password_pipe() {
+        use std::io::Write;
+        let mut child = std::process::Command::new(CLOSED_STDIN[0])
+            .args(&CLOSED_STDIN[1..])
+            .args(["sh", "cat"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(b"hunter2\n").unwrap();
+        drop(pipe);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+
+    #[test]
+    fn the_password_is_redacted_from_the_result() {
+        let request = TerminalRequest {
+            sudo: true,
+            secret: Some("hunter2".into()),
+            ..TerminalRequest::default()
+        };
+        let result = request.annotate(json!({
+            "exit_code": 0, "stdout": "pw=hunter2\n", "stderr": ["x hunter2"]
+        }));
+        assert!(!result.to_string().contains("hunter2"));
+        assert_eq!(result["stdout"], "pw=[redacted]\n");
     }
 
     #[cfg(unix)]
@@ -386,5 +670,7 @@ mod tests {
         assert_eq!(settings.max_background_processes, 0);
         assert!(!settings.is_default() && TerminalSettings::default().is_default());
         assert!(toml::from_str::<TerminalSettings>("sudo_password = \"x\"").is_err());
+        let never: TerminalSettings = toml::from_str("sudo_password = \"never\"").unwrap();
+        assert_eq!(never.sudo_password, SudoPassword::Never);
     }
 }

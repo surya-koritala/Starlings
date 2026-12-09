@@ -103,6 +103,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `delete_file` | Delete a file | delete | CAP_FILE_DELETE | user | no | yes |
 | `discover_agents` | List the other agents you can address (name, id, state) so you can send_agent_message or delegate_task to them by name or id | ipc | none | none | yes | no |
 | `edit_file` | Replace exact text in a file | write | CAP_FILE_WRITE | none | no | yes |
+| `execute_code` | Run a Python script in the sandbox | exec | CAP_EXEC | user | no | no |
 | `git_commit` | Commit tracked changes with the given message (git commit -a -m) | exec | CAP_EXEC, CAP_FILE_WRITE | user | no | yes |
 | `git_diff` | Show the current git diff (unstaged changes) | exec | CAP_EXEC | none | yes | yes |
 | `git_status` | Get the git status of a repository | exec | CAP_EXEC | none | yes | yes |
@@ -140,9 +141,11 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `memory_update` | Correct an unverified memory entry's text or confidence | write | CAP_FILE_WRITE | none | no | no |
 | `process_kill` | Stop one of your background commands, with everything it started | exec | CAP_EXEC | none | no | no |
 | `process_list` | List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output | read | none | none | yes | no |
+| `process_wait` | Wait for one of your background commands to end (or, with until_output, to print something), up to timeout_secs; returns its status and the output since the last look | read | none | none | yes | no |
+| `process_write` | Write `data` to the standard input of one of your background commands started with stdin (newline adds a line end, close ends the input) | exec | CAP_EXEC | none | no | no |
 | `read_file` | Read a text file | read | none | none | yes | yes |
 | `read_file_bytes` | Read a bounded binary file chunk inside your workspace | read | none | none | yes | no |
-| `run_command` | Run `command` with `args` in the sandbox, without a shell | exec | CAP_EXEC | user | no | yes |
+| `run_command` | Run `command` with `args` in the sandbox | exec | CAP_EXEC | user | no | yes |
 | `schedule_job` | Schedule a prompt to run later or repeatedly (a cron expression, `every 30m`, `every monday at 9am`, `in 2h`), its answer optionally delivered to a chat (`telegram:<chat id>`) | write | CAP_FILE_WRITE | user | no | no |
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | no |
@@ -582,3 +585,73 @@ Ids are checked to be Discord snowflakes before they go into a request path;
 sent messages mention no one (`allowed_mentions` is empty); the token never
 appears in a result or an error. Message text comes back marked as untrusted
 web content.
+### Shell lines, terminals and standard input
+
+- `shell: true` runs `command` as a shell command line (`sh -c`, or
+  `[terminal] shell`); it takes no `args`.
+- `pty: true` gives the command a pseudo-terminal as standard input, output
+  and error (native process sandbox only).
+- `stdin: true` (with `background: true`) keeps the command's standard input
+  open; `process_write { process_id, data, newline?, close? }` writes to it.
+- `process_wait { process_id, timeout_secs?, until_output? }` (read-only)
+  waits until the command ends, or with `until_output` until it prints
+  something, and returns its status with the output since the last look.
+  `process_list { process_id, new_output: true }` returns only new output
+  without waiting.
+
+A call that sets `shell`, `pty` or `stdin` needs its own approval, like
+`cwd` and `background`.
+
+`[terminal]` in `config.toml`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `shell` | `sh` (`cmd /C` on Windows) | Program that runs a `shell: true` line |
+| `max_background_processes` | `16` | Background commands one agent runs at once (`0`: no limit) |
+| `background_lifetime_secs` | `0` | Seconds before a running background command is stopped (`0`: never) |
+| `sudo_password_env` | unset | Environment variable holding the password for `sudo` |
+| `sudo_password` | `supply` | `never`: run `sudo` with `-n` even when a password is configured |
+
+`sudo` never prompts. Without a password it runs with `-n`. A configured
+password goes only to the system's own sudo (root-owned, setuid, at a system
+path; a workspace `./sudo` is an ordinary program), only for a plain
+`sudo <command> [args...]` call (never a shell line, never with sudo options,
+pty, stdin or background), and only on a backend that runs that binary
+directly on the host: it is written to sudo's standard input, an anonymous
+pipe the kernel closes at once, and the command runs with `/dev/null` as its
+input. The password is redacted from the output and appears in no argument,
+file or environment variable. The process sandbox sets no-new-privileges and
+a remote host's sudo cannot be verified, so neither gets the password; the
+result's `hint` says why. With `[security] mode = "open"` the agent runs with
+your own permissions, so a supplied password gives it root for that command.
+
+## `execute_code`
+
+`execute_code { code, session?, reset?, timeout_secs? }` runs a Python script
+in the agent's sandbox. The script imports nothing to reach tools: `tools`
+is predefined (also `import starlings_tools`), and `tools.read_file(path="a")`
+or `tools.call("grep", {"pattern": "x"})` returns the tool's result; a failed
+or denied call raises `tools.ToolError`. The interpreter runs as a
+background command of the sandbox with an open standard input, and every
+tool call it makes goes through the syscall gate as the same agent, exactly
+like a call the model made. The interpreter itself is the command the gate
+admitted with `execute_code`, which therefore needs the same approval as
+`run_command`. Its standard input carries the tool replies.
+
+The result is `{status, output, stderr?, error?, tool_calls, duration_ms,
+session?}`: `output` is what the script printed, `error` its traceback.
+With `session`, the interpreter stays alive and keeps its variables and
+imports for the next call with the same name; `reset: true` starts it again.
+Sandboxes without background commands with standard input run the script
+once in the foreground and tool calls raise `ToolError`.
+
+`[code_execution]` in `config.toml`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Offer `execute_code` |
+| `interpreter` | `python3` | Interpreter run in the sandbox |
+| `timeout_secs` | `900` | Longest one call runs when it gives none (`0`: no limit) |
+| `allowed_tools` | `[]` (all) | Tools a script may call |
+| `max_tool_calls` | `0` (no limit) | Tool calls one script makes |
+| `max_output_bytes` | `0` (all) | Output returned to the model, start and end kept |
