@@ -147,7 +147,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/palette", "pick a command from a list (also Ctrl+P)"),
     ("/paste", "attach the image on the clipboard (also Ctrl+V)"),
     ("/pause [off|REASON]", "stop new work until /pause off"),
-    ("/personality [NAME|none] [--save]", "how the agent speaks"),
     (
         "/pet [NAME|off|list] [--save]",
         "a mascot for the status line",
@@ -156,7 +155,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/platforms [list|pause NAME|resume NAME]",
         "messaging platforms",
     ),
-    ("/plugins", "installed plugins"),
     (
         "/processes [show ID|kill ID]",
         "the agent's background commands (also /ps)",
@@ -755,7 +753,9 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/config" => info::config(chat, argument),
         "/diff" => info::diff(chat, &words).await,
         "/worktree" => info::worktree(chat, &words).await,
-        "/journey" | "/learning" | "/memory-graph" => info::journey(chat, argument).await,
+        "/learning" | "/memory-graph" => info::journey(chat, argument).await,
+        // The plugins workstream owns these: `commands.rs` runs them.
+        "/plugins" | "/personality" | "/journey" | "/learn" => return None,
         "/login" => info::login(chat, &words),
         // ---- the agent ----
         "/prompt" | "/compose" => client(
@@ -780,13 +780,11 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/yolo" => control::yolo(chat),
         "/reasoning" => control::reasoning(chat, &words).await,
         "/fast" => control::fast(chat, name, argument).await,
-        "/personality" => control::personality(chat, &words).await,
         "/reload" => control::reload(chat, &words).await,
         "/autoprune" => control::autoprune(chat, &words),
         "/image" => control::image(chat, argument),
         "/paste" => control::paste(chat),
         "/init" => control::init(chat, argument),
-        "/learn" => control::learn(argument),
         "/refine" => control::refine(chat, argument).await,
         "/review" => control::review(chat, argument).await,
         "/curator" => control::curator(chat, &words),
@@ -803,9 +801,6 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
             fronts::extension(chat, ext::Feature::Cron, name, argument, "Scheduled jobs are /cron.").await
         }
         "/voice" | "/wake" => fronts::voice(chat, name, &words, argument).await,
-        "/plugins" => {
-            fronts::extension(chat, ext::Feature::Plugins, name, argument, "Tools come from MCP servers (/mcp) and skills (/skills).").await
-        }
         // Mixtures of agents are built in: `commands.rs` runs them.
         "/moa" => return None,
         "/kanban" => fronts::extension(chat, ext::Feature::Board, name, argument, "").await,
