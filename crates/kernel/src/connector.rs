@@ -1300,6 +1300,9 @@ pub struct LlmResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderStreamEvent {
     TextDelta(String),
+    /// Reasoning (thinking) text the provider exposes, shown apart from the
+    /// answer. It does not count as visible output for retry and failover.
+    ReasoningDelta(String),
 }
 
 /// Cloneable bounded event sink that records whether output became visible.
@@ -1364,7 +1367,8 @@ impl ProviderEventSink {
     }
 
     async fn forward(&self, event: ProviderStreamEvent) {
-        if self.sender.send(event).await.is_ok() {
+        let visible = matches!(event, ProviderStreamEvent::TextDelta(_));
+        if self.sender.send(event).await.is_ok() && visible {
             self.emitted
                 .store(true, std::sync::atomic::Ordering::Release);
         }
@@ -1926,6 +1930,10 @@ pub struct AgentConnectorImpl {
     /// open `arguments` object of the JSON-schema envelope: they are sent the
     /// strict dialect (see [`crate::function_calling::EnvelopeDialect`]).
     strict_envelopes: DashMap<String, ()>,
+    /// Provider that describes the user's images to a model without vision
+    /// (`[models] vision`), and the descriptions it gave, by image.
+    vision_provider: RwLock<Option<ProviderId>>,
+    image_descriptions: DashMap<String, String>,
 }
 
 impl Default for AgentConnectorImpl {
@@ -1949,7 +1957,97 @@ impl AgentConnectorImpl {
             attachment_store: std::sync::OnceLock::new(),
             degradation_audit: RwLock::new(None),
             strict_envelopes: DashMap::new(),
+            vision_provider: RwLock::new(None),
+            image_descriptions: DashMap::new(),
         }
+    }
+
+    /// Have `provider` describe the images a user sends to a model without
+    /// vision, instead of refusing them; `None` refuses them again.
+    pub fn set_vision_provider(&self, provider: Option<ProviderId>) {
+        *self
+            .vision_provider
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = provider;
+    }
+
+    /// Replace the images of the last user message with the vision model's
+    /// description of them. False when there is no vision model, or it
+    /// could not describe them (the images are then refused as before).
+    async fn describe_images(&self, messages: &mut [StandardMessage]) -> bool {
+        let Some(provider) = self
+            .vision_provider
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return false;
+        };
+        let Some(adapter) = self.provider(&provider) else {
+            return false;
+        };
+        let Some(user) = messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == "user")
+        else {
+            return false;
+        };
+        if user.attachments.is_empty() {
+            return true;
+        }
+        let key: String = user
+            .attachments
+            .iter()
+            .map(|part| part.data_ref.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let description = match self.image_descriptions.get(&key) {
+            Some(known) => known.clone(),
+            None => {
+                let mut request = StandardMessage::user(
+                    "Describe each image below in detail for a model that cannot see it: \
+                     what it shows, any text in it word for word, and anything else needed \
+                     to answer questions about it.",
+                );
+                request.attachments = user.attachments.clone();
+                let mut batch = [request];
+                if crate::vision::prepare_attachments(
+                    &mut batch,
+                    true,
+                    self.attachment_store.get().map(Arc::as_ref),
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                let described = async {
+                    let session = adapter.create_session().await.ok()?;
+                    let options = LlmRequestOptions {
+                        timeout: Some(std::time::Duration::from_secs(120)),
+                        ..LlmRequestOptions::default()
+                    };
+                    session
+                        .send_with_options(batch.to_vec(), &[], options)
+                        .await
+                        .ok()
+                };
+                match described.await {
+                    Some(response) if !response.content.trim().is_empty() => {
+                        self.image_descriptions
+                            .insert(key, response.content.clone());
+                        response.content
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        user.attachments.clear();
+        user.content.push_str(&format!(
+            "\n\n[The attached image(s), as described by {provider}: {}]",
+            description.trim()
+        ));
+        true
     }
 
     /// Install the store image attachments are resolved from. Only the
@@ -2690,6 +2788,11 @@ impl AgentConnectorImpl {
                         }
                         None => self.effective_capabilities(adapter.as_ref()).vision,
                     };
+                if !vision {
+                    // A vision model, when configured, describes the user's
+                    // images; the description is sent instead.
+                    self.describe_images(&mut messages).await;
+                }
                 crate::vision::prepare_attachments(
                     &mut messages,
                     vision,
@@ -4050,6 +4153,57 @@ mod tests {
         );
         assert_eq!("max".parse::<ReasoningEffort>(), Ok(ReasoningEffort::Max));
         assert!("extreme".parse::<ReasoningEffort>().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_vision_model_describes_images_for_a_model_without_vision() {
+        let connector = fast_connector();
+        let store = Arc::new(crate::vision::AttachmentStore::in_memory());
+        connector.set_attachment_store(store.clone());
+        let (text_seen, vision_seen) = (
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        for (id, seen) in [("text", &text_seen), ("vision", &vision_seen)] {
+            connector
+                .register_provider(Arc::new(OptionsRecordingAdapter {
+                    id: id.into(),
+                    capabilities: ProviderCapabilities::default(),
+                    seen: seen.clone(),
+                }))
+                .unwrap();
+        }
+        let image = store
+            .put(uuid::Uuid::new_v4(), "image/png", b"\x89PNG fixture")
+            .unwrap();
+        let mut message = StandardMessage::user("what is this?");
+        message.attachments = vec![image];
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let text: ProviderId = "text".into();
+        let send = || {
+            connector.send_with_failover_controlled(
+                &text,
+                vec![message.clone()],
+                &[],
+                SendMode::NonStreaming,
+                LlmRequestOptions::default(),
+                &cancellation,
+            )
+        };
+        // No vision model: the image is refused before any request.
+        assert!(matches!(
+            send().await,
+            Err(ConnectorError::UnsupportedContent(_))
+        ));
+        connector.set_vision_provider(Some("vision".into()));
+        send().await.unwrap();
+        send().await.unwrap();
+        assert_eq!(
+            vision_seen.lock().unwrap().len(),
+            1,
+            "described once, then reused"
+        );
+        assert_eq!(text_seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

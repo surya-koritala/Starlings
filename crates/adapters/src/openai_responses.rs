@@ -97,7 +97,12 @@ pub(crate) fn request_body(
     }
     if let Some(effort) = options.reasoning_effort {
         if !options.reasoning_parameter.is_none() {
-            body["reasoning"] = json!({"effort": crate::openai_chat::openai_effort(effort)});
+            // `summary` asks for the reasoning summaries that are streamed
+            // as reasoning.
+            body["reasoning"] = json!({
+                "effort": crate::openai_chat::openai_effort(effort),
+                "summary": "auto"
+            });
         }
     }
     if stream {
@@ -192,6 +197,7 @@ pub(crate) fn parse_response(
 pub(crate) struct ResponsesStream {
     provider: String,
     finished: Option<Value>,
+    reasoning: Vec<String>,
 }
 
 impl ResponsesStream {
@@ -199,11 +205,16 @@ impl ResponsesStream {
         Self {
             provider: provider.to_string(),
             finished: None,
+            reasoning: Vec::new(),
         }
     }
 }
 
 impl crate::streaming::NativeSseProtocol for ResponsesStream {
+    fn take_reasoning(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reasoning)
+    }
+
     fn event(&mut self, json: Value) -> Result<Vec<String>, ConnectorError> {
         match json["type"].as_str().unwrap_or_default() {
             "response.output_text.delta" => Ok(json["delta"]
@@ -211,6 +222,12 @@ impl crate::streaming::NativeSseProtocol for ResponsesStream {
                 .map(str::to_string)
                 .into_iter()
                 .collect()),
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(text) = json["delta"].as_str() {
+                    self.reasoning.push(text.to_string());
+                }
+                Ok(Vec::new())
+            }
             "response.completed" | "response.incomplete" => {
                 self.finished = Some(json["response"].clone());
                 Ok(Vec::new())

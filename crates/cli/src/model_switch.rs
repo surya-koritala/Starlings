@@ -210,6 +210,19 @@ fn set_task_model(
             kernel.set_subagent_provider(id);
             found
         }
+        "review" | "title" | "approval" | "triage" | "verifier" | "mcp" | "vision" => {
+            let id = crate::providers::register_task_model(kernel, &next, task);
+            let found = id.is_some();
+            match task {
+                "mcp" => kernel.set_default_sampling_provider(
+                    id.clone().or_else(|| Some(next.llm_provider.clone())),
+                ),
+                "vision" => kernel.connector.set_vision_provider(id.clone()),
+                _ => {}
+            }
+            kernel.set_task_provider(task, id);
+            found
+        }
         _ => true,
     };
     if model.is_some() && !registered {

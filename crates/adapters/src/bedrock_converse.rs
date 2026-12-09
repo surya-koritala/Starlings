@@ -272,6 +272,7 @@ pub(crate) struct ConverseStream {
     stop_reason: Option<String>,
     usage: Option<LlmUsage>,
     stopped: bool,
+    reasoning: Vec<String>,
 }
 
 impl ConverseStream {
@@ -284,6 +285,10 @@ impl ConverseStream {
 }
 
 impl crate::streaming::NativeSseProtocol for ConverseStream {
+    fn take_reasoning(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reasoning)
+    }
+
     fn event(&mut self, json: Value) -> Result<Vec<String>, ConnectorError> {
         let index = json["contentBlockIndex"].as_u64().unwrap_or(0);
         let mut texts = Vec::new();
@@ -302,6 +307,9 @@ impl crate::streaming::NativeSseProtocol for ConverseStream {
                 if let Some(text) = json["delta"]["text"].as_str() {
                     block.text.push_str(text);
                     texts.push(text.to_string());
+                }
+                if let Some(text) = json["delta"]["reasoningContent"]["text"].as_str() {
+                    self.reasoning.push(text.to_string());
                 }
                 if let Some(part) = json["delta"]["toolUse"]["input"].as_str() {
                     block.arguments.push_str(part);

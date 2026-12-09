@@ -705,7 +705,7 @@ fn allow_rule(workspace: Option<&Path>, words: &[&str]) -> Result<AllowRule, &'s
     Ok(rule)
 }
 
-/// `/reasoning [low|medium|high|default | show|hide|full] [--save]`.
+/// `/reasoning [minimal|low|medium|high|xhigh|max|default | show|hide|full] [--save]`.
 pub async fn reasoning(chat: &mut Chat, words: &[&str]) -> Outcome {
     let (words, save) = save_flag(words);
     match words.as_slice() {
@@ -737,7 +737,7 @@ pub async fn reasoning(chat: &mut Chat, words: &[&str]) -> Outcome {
                     level => match level.parse::<kernel::connector::ReasoningEffort>() {
                         Ok(effort) => Some(effort),
                         Err(_) => return text(
-                            "Use: /reasoning [low|medium|high|default | show|hide|full] [--save]",
+                            "Use: /reasoning [minimal|low|medium|high|xhigh|max|default | show|hide|full] [--save]",
                         ),
                     },
                 };
@@ -770,7 +770,9 @@ pub async fn reasoning(chat: &mut Chat, words: &[&str]) -> Outcome {
                 effort.map_or("the provider's default", |effort| effort.as_str())
             ))
         }
-        _ => text("Use: /reasoning [low|medium|high|default | show|hide|full] [--save]"),
+        _ => text(
+            "Use: /reasoning [minimal|low|medium|high|xhigh|max|default | show|hide|full] [--save]",
+        ),
     }
 }
 
@@ -809,17 +811,80 @@ fn write_provider_key(
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// `/fast [on|off]`: the provider's faster service tier, where the build
-/// has it.
-pub async fn fast(chat: &mut Chat, name: &str, argument: &str) -> Outcome {
-    super::fronts::extension(
-        chat,
-        super::ext::Feature::ServiceTier,
-        name,
-        argument,
-        "The provider adapters of this build send no service tier; requests run at the provider's standard one.",
-    )
-    .await
+/// The service tier `/fast WORD` asks for, given the current one: `on` is
+/// `fast` for Anthropic and `priority` elsewhere, `off` the provider's
+/// standard tier, nothing toggles, and any other word is a tier name.
+pub fn next_service_tier(
+    provider: &str,
+    current: Option<&str>,
+    word: Option<&str>,
+) -> Result<Option<String>, String> {
+    let fast = if matches!(provider, "anthropic" | "bedrock" | "vertex") {
+        "fast"
+    } else {
+        "priority"
+    };
+    Ok(match word {
+        None if current.is_some() => None,
+        None | Some("on") => Some(fast.to_string()),
+        Some("off" | "standard" | "default") => None,
+        Some(tier @ ("fast" | "priority" | "flex" | "auto")) => Some(tier.to_string()),
+        Some(other) => {
+            return Err(format!(
+            "Use: /fast [on|off|priority|flex|auto|fast|status] [--save] ('{other}' is not a tier)"
+        ))
+        }
+    })
+}
+
+/// `/fast [on|off|TIER|status] [--save]`: the provider's faster service tier
+/// (`[provider] service_tier`) for this conversation, toggled with no word.
+pub async fn fast(chat: &mut Chat, _name: &str, argument: &str) -> Outcome {
+    let words: Vec<&str> = argument.split_whitespace().collect();
+    let (words, save) = save_flag(&words);
+    let current = chat.config.provider.service_tier.clone();
+    if words.first() == Some(&"status") {
+        return text(format!(
+            "Service tier: {}.",
+            current.as_deref().unwrap_or("the provider's standard one")
+        ));
+    }
+    let tier = match next_service_tier(
+        &chat.config.llm_provider,
+        current.as_deref(),
+        words.first().copied(),
+    ) {
+        Ok(tier) => tier,
+        Err(error) => return text(error),
+    };
+    let mut next = chat.config.clone();
+    next.provider.service_tier = tier.clone();
+    if crate::providers::provider_from_config(&next).is_none() {
+        return text("/fast: the provider cannot be set up again; nothing was changed.");
+    }
+    crate::providers::register_providers(&chat.kernel, &next);
+    if let Err(error) = chat
+        .kernel
+        .set_agent_provider(chat.thread, &next.llm_provider)
+    {
+        return text(format!("/fast: {error}"));
+    }
+    chat.config = next;
+    let kept = if save {
+        match chat.session.lock().config_path.clone() {
+            Some(path) => match write_provider_key(&path, "service_tier", tier.as_deref()) {
+                Ok(()) => format!(" Saved to {}.", path.display()),
+                Err(error) => format!(" Not saved: {error}"),
+            },
+            None => " Not saved: this session has no configuration file.".to_string(),
+        }
+    } else {
+        String::new()
+    };
+    text(format!(
+        "Service tier: {} for this conversation.{kept}",
+        tier.as_deref().unwrap_or("the provider's standard one")
+    ))
 }
 
 fn personality_text(chat: &Chat, name: &str) -> Option<String> {
@@ -1211,6 +1276,28 @@ pub fn bundles(chat: &mut Chat) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_toggles_the_providers_faster_tier() {
+        assert_eq!(
+            next_service_tier("anthropic", None, None),
+            Ok(Some("fast".into()))
+        );
+        assert_eq!(next_service_tier("anthropic", Some("fast"), None), Ok(None));
+        assert_eq!(
+            next_service_tier("openai", None, Some("on")),
+            Ok(Some("priority".into()))
+        );
+        assert_eq!(
+            next_service_tier("openai", Some("priority"), Some("flex")),
+            Ok(Some("flex".into()))
+        );
+        assert_eq!(
+            next_service_tier("openai", Some("flex"), Some("off")),
+            Ok(None)
+        );
+        assert!(next_service_tier("openai", None, Some("turbo")).is_err());
+    }
 
     #[test]
     fn the_a_key_keeps_the_exact_call_for_its_workspace_only() {

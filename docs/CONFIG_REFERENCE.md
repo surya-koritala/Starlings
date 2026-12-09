@@ -72,6 +72,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `auth.providers.<name>.authorize_url` | string, optional | unset |
 | `auth.providers.<name>.client_id` | string, optional | unset |
 | `auth.providers.<name>.client_secret_env` | string, optional | unset |
+| `auth.providers.<name>.device_pkce` | boolean, optional | unset |
 | `auth.providers.<name>.device_url` | string, optional | unset |
 | `auth.providers.<name>.flow` | string, optional | unset |
 | `auth.providers.<name>.provider` | string, optional | unset |
@@ -304,15 +305,6 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `cluster_raft.voter_ids` | list of integer | `[]` |
 | `cluster_raft.voter_set_generation` | integer | `0` |
 
-## `[compaction]`
-
-| Key | Type | Default |
-|---|---|---|
-| `compaction.micro_compact` | boolean | unset |
-| `compaction.protect_last_n` | integer | unset |
-| `compaction.target_ratio` | number | unset |
-| `compaction.threshold` | number | unset |
-
 ## `[computer_use]`
 
 | Key | Type | Default |
@@ -419,13 +411,6 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `fallback[].base_url` | string, optional | unset |
 | `fallback[].model` | string, optional | unset |
 | `fallback[].provider` | string | unset |
-
-## `[files]`
-
-| Key | Type | Default |
-|---|---|---|
-| `files.protected` | list of string, optional | unset |
-| `files.write_approval` | one of off, protected, all, optional | unset |
 
 ## Top level
 
@@ -661,7 +646,15 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `models.compaction` | string, optional | unset |
 | `models.flock_follower` | string, optional | unset |
 | `models.flock_lead` | string, optional | unset |
+| `models.mcp` | string, optional | unset |
+| `models.moa_aggregator` | string, optional | unset |
+| `models.moa_reference` | string, optional | unset |
+| `models.review` | string, optional | unset |
 | `models.subagent` | string, optional | unset |
+| `models.title` | string, optional | unset |
+| `models.triage` | string, optional | unset |
+| `models.verifier` | string, optional | unset |
+| `models.vision` | string, optional | unset |
 
 ## `[network]`
 
@@ -728,16 +721,6 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `permission_profile` | string | `"standard"` |
 | `platform_hints` | table of string | unset |
 | `policy_file` | string, optional | unset |
-
-## `[privacy]`
-
-| Key | Type | Default |
-|---|---|---|
-| `privacy.logs` | boolean | unset |
-| `privacy.outbound` | boolean | unset |
-| `privacy.receipts` | boolean | unset |
-| `privacy.redact_emails` | boolean | unset |
-| `privacy.redact_phone_numbers` | boolean | unset |
 
 ## `[project_instructions]`
 
@@ -812,6 +795,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `provider.reasoning_effort` | one of minimal, low, medium, high, xhigh, max, optional | unset |
 | `provider.region` | string, optional | unset |
 | `provider.service_tier` | string, optional | unset |
+| `provider.show_thinking` | boolean | `true` |
 | `provider.thinking` | one of off, adaptive, optional | unset |
 | `provider.tool_mode` | one of auto, native, json-schema, prompt | `"auto"` |
 
@@ -907,8 +891,6 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
-| `security.advisories_url` | string, optional | unset |
-| `security.injection_scan` | one of off, warn, block | unset |
 | `security.mode` | one of open, guarded, optional | unset |
 
 ## Top level
@@ -971,12 +953,6 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `updates.backup` | boolean | `true` |
 | `updates.check` | boolean | `true` |
 | `updates.interval_hours` | integer | `24` |
-
-## `[vault]`
-
-| Key | Type | Default |
-|---|---|---|
-| `vault.passphrase_env` | string, optional | unset |
 
 ## `[web_search]`
 

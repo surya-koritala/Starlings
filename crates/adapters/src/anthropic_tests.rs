@@ -394,10 +394,11 @@ mod tests {
         let body = sent_body("claude-haiku-5-5", adaptive, options, true).await;
         assert_eq!(body["max_tokens"], 32_000, "{body}");
         assert_eq!(body["stream"], true, "{body}");
-        // Adaptive only: a token budget is rejected by current models.
+        // Adaptive only: a token budget is rejected by current models. The
+        // summarized thinking is asked for, to be shown as reasoning.
         assert_eq!(
             body["thinking"],
-            serde_json::json!({"type": "adaptive"}),
+            serde_json::json!({"type": "adaptive", "display": "summarized"}),
             "{body}"
         );
         // Effort sits inside `output_config`, not at the top level.
@@ -681,7 +682,11 @@ mod tests {
             .unwrap();
         let request = &server.received_requests().await.unwrap()[0];
         let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!(sent["thinking"], json!({"type": "adaptive"}), "{sent}");
+        assert_eq!(
+            sent["thinking"],
+            json!({"type": "adaptive", "display": "summarized"}),
+            "{sent}"
+        );
         assert!(request.headers.get("anthropic-beta").is_none());
         let blocks = response.provider_metadata.as_ref().unwrap().payload()["blocks"].clone();
         assert_eq!(

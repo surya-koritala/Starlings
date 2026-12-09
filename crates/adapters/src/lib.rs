@@ -345,6 +345,9 @@ mod model_discovery_tests;
 mod openai_tests;
 
 #[cfg(test)]
+mod reasoning_stream_tests;
+
+#[cfg(test)]
 mod openai_compatible_tests;
 
 #[cfg(test)]

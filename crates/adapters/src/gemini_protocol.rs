@@ -534,6 +534,7 @@ pub(super) struct GeminiStream {
     usage: Value,
     finish_reason: Option<String>,
     has_calls: bool,
+    reasoning: Vec<String>,
 }
 
 impl GeminiStream {
@@ -547,11 +548,16 @@ impl GeminiStream {
             usage: Value::Null,
             finish_reason: None,
             has_calls: false,
+            reasoning: Vec::new(),
         }
     }
 }
 
 impl crate::streaming::NativeSseProtocol for GeminiStream {
+    fn take_reasoning(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reasoning)
+    }
+
     fn event(&mut self, json: Value) -> Result<Vec<String>, ConnectorError> {
         if json.get("error").is_some() {
             return Err(invalid("stream returned an in-band error"));
@@ -612,10 +618,10 @@ impl crate::streaming::NativeSseProtocol for GeminiStream {
                         if self.retained_bytes > ProviderMessageMetadata::MAX_BYTES - 16 * 1024 {
                             return Err(invalid("stream exceeds the replay byte limit"));
                         }
-                        if part["thought"].as_bool() != Some(true) {
-                            if let Some(text) =
-                                part["text"].as_str().filter(|text| !text.is_empty())
-                            {
+                        if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+                            if part["thought"].as_bool() == Some(true) {
+                                self.reasoning.push(text.to_string());
+                            } else {
                                 texts.push(text.to_string());
                             }
                         }

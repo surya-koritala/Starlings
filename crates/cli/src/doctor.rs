@@ -489,15 +489,7 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
             ));
         }
         for (index, entry) in config.fallback.iter().enumerate() {
-            let mut fallback = config.clone();
-            if entry.provider != config.llm_provider {
-                fallback.provider = kernel::config::ProviderSettings::default();
-            }
-            fallback.llm_provider = entry.provider.clone();
-            fallback.default_model = entry.model.clone().unwrap_or_default();
-            if entry.base_url.is_some() {
-                fallback.provider.base_url = entry.base_url.clone();
-            }
+            let fallback = crate::providers::fallback_config(&config, entry);
             let name = format!(
                 "{}{}",
                 entry.provider,

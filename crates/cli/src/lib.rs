@@ -42,6 +42,8 @@ pub mod doctor_fix;
 pub mod estop_cmd;
 /// Plugins, external memory, the persona and skill directories a run loads.
 pub mod extensions;
+/// `starlings fallback`: the `[[fallback]]` chain.
+pub mod fallback_cmd;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
 /// `starlings gateway` (chat platforms) and `starlings jobs` (scheduled jobs).

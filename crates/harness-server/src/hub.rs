@@ -82,10 +82,18 @@ impl HubConfig {
         let mut harness = HarnessConfig::from_config(config)?;
         // Triage goes to the smaller model when `[models] auxiliary` names
         // one; the provider registers it under this id.
-        harness.auxiliary_provider = config
-            .models
-            .auxiliary()
-            .map(|_| kernel::config::AUXILIARY_PROVIDER_ID.to_string());
+        harness.auxiliary_provider = match config.models.task("triage") {
+            Some(_) => Some("triage".to_string()),
+            None => config
+                .models
+                .auxiliary()
+                .map(|_| kernel::config::AUXILIARY_PROVIDER_ID.to_string()),
+        };
+        // `[models] verifier` serves the independent verifier unless
+        // `[orchestrator.verifier] provider` names one.
+        if harness.verifier.provider.is_none() && config.models.task("verifier").is_some() {
+            harness.verifier.provider = Some("verifier".to_string());
+        }
         Ok(Self {
             default_provider: config.llm_provider.clone(),
             default_profile: config.permission_profile.clone(),
@@ -1295,6 +1303,14 @@ impl ConversationHost for ConversationHub {
     }
 }
 
+/// Take the complete paragraphs (up to the last blank line) out of
+/// `reasoning`, leaving the paragraph still being written.
+fn complete_paragraphs(reasoning: &mut String) -> Option<String> {
+    let end = reasoning.rfind("\n\n")?;
+    let rest = reasoning.split_off(end + 2);
+    Some(std::mem::replace(reasoning, rest))
+}
+
 struct TurnDriver {
     hub: ConversationHub,
     kernel: Arc<AgentKernelImpl>,
@@ -1343,9 +1359,35 @@ impl TurnDriver {
             .flatten()
     }
 
-    fn map_event(&self, event: StreamEvent, announced: &mut HashSet<String>) {
+    /// Send the reasoning held so far as one item.
+    fn flush_reasoning(&self, reasoning: &mut String) {
+        let text = std::mem::take(reasoning);
+        if !text.trim().is_empty() {
+            self.turn.push(TurnItem::Reasoning {
+                text: text.trim().to_string(),
+            });
+        }
+    }
+
+    fn map_event(
+        &self,
+        event: StreamEvent,
+        announced: &mut HashSet<String>,
+        reasoning: &mut String,
+    ) {
+        if let StreamEvent::Reasoning(text) = event {
+            // Reasoning streams in small pieces; it is sent a paragraph at a
+            // time, and whatever is held when anything else happens.
+            reasoning.push_str(&text);
+            if let Some(mut complete) = complete_paragraphs(reasoning) {
+                self.flush_reasoning(&mut complete);
+            }
+            return;
+        }
+        self.flush_reasoning(reasoning);
         let item = match event {
             StreamEvent::Token(delta) => TurnItem::AgentMessageDelta { delta },
+            StreamEvent::Reasoning(_) => return,
             StreamEvent::ToolCallStarted {
                 call_id,
                 name,
@@ -1484,19 +1526,21 @@ impl TurnDriver {
             }),
         };
         tokio::pin!(run);
+        let mut reasoning = String::new();
         let result = loop {
             tokio::select! {
                 biased;
                 event = events.recv() => match event {
-                    Some(event) => self.map_event(event, announced),
+                    Some(event) => self.map_event(event, announced, &mut reasoning),
                     None => break run.await,
                 },
                 result = &mut run => break result,
             }
         };
         while let Ok(event) = events.try_recv() {
-            self.map_event(event, announced);
+            self.map_event(event, announced, &mut reasoning);
         }
+        self.flush_reasoning(&mut reasoning);
         result
     }
 
@@ -2347,5 +2391,22 @@ mod approval_summary_tests {
         assert!(!line.contains('\n'));
         assert!(line.chars().count() < 140, "{line}");
         assert_eq!(describe_action(&serde_json::json!({"element": {}})), None);
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::complete_paragraphs;
+
+    #[test]
+    fn reasoning_is_released_a_paragraph_at_a_time() {
+        let mut held = "First thought".to_string();
+        assert_eq!(complete_paragraphs(&mut held), None);
+        held.push_str(" ends.\n\nSecond starts");
+        assert_eq!(
+            complete_paragraphs(&mut held).as_deref(),
+            Some("First thought ends.\n\n")
+        );
+        assert_eq!(held, "Second starts");
     }
 }

@@ -770,10 +770,16 @@ pub async fn auto_title(kernel: &AgentKernelImpl, config: &Config, thread: Agent
         .find(|message| message.role == "assistant" && !message.content.trim().is_empty())
         .map(|message| short(message.content.trim(), 600))
         .unwrap_or_default();
-    let mut title_config = config.clone();
-    if let Some(auxiliary) = config.models.auxiliary() {
-        title_config.default_model = auxiliary.to_string();
-    }
+    // `[models] title`, else the auxiliary model, else the main one.
+    let title_config = match config.models.task("title").or(config.models.auxiliary()) {
+        Some(spec) => {
+            let (provider, model) = crate::providers::split_model_spec_in(config, spec);
+            let mut role = crate::providers::config_for_model(config, provider, Some(model), None);
+            crate::credentials::hydrate(&mut role);
+            role
+        }
+        None => config.clone(),
+    };
     let Some(adapter) = crate::providers::provider_from_config(&title_config) else {
         return;
     };

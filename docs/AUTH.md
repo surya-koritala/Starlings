@@ -47,6 +47,33 @@ configuration, the environment or the credential store always wins.
 | `openrouter` | `openrouter` | key exchange | nothing |
 | `huggingface` | `huggingface` | PKCE or device | an OAuth app's `client_id` |
 | `google` | `vertex` | PKCE or device | an OAuth client's `client_id` (and `client_secret_env` for a desktop client) |
+| `anthropic` | `anthropic` | PKCE | subscription switch and a `client_id` |
+| `openai-codex` | `openai-codex` | PKCE | subscription switch and a `client_id` |
+| `xai` | `xai` | device (PKCE also set up) | subscription switch and a `client_id` |
+| `qwen-oauth` | `qwen-oauth` | device bound with PKCE | subscription switch and a `client_id` |
+| `nous` | `nous` | device | subscription switch and a `client_id` |
+| `minimax` | `minimax` | user code bound with PKCE | subscription switch and a `client_id` |
+
+Every entry has its endpoints (the xAI, Google and Hugging Face ones are the
+addresses their OpenID discovery documents publish). Starlings ships no OAuth
+client id: each provider issues one to the application that registers with it,
+and it is set as `client_id` under `[auth.providers.NAME]`. These are the
+registrations a deployment needs before the matching sign-in works:
+
+| Sign-in | Where the client id comes from | Redirect to register |
+|---|---|---|
+| `huggingface` | an OAuth app in the Hugging Face account settings (scopes `openid`, `inference-api`) | `http://localhost:PORT/callback`, with `redirect_port = PORT` |
+| `google` | an OAuth client of type "Desktop app" in a Google Cloud project (scope `cloud-platform`) | none (loopback is allowed for desktop clients) |
+| `anthropic` | Anthropic, for an application allowed to use Claude accounts | as Anthropic registers it |
+| `openai-codex` | OpenAI, for an application allowed to use ChatGPT accounts | as OpenAI registers it |
+| `xai` | xAI, for an application allowed to use xAI accounts | none (device flow) |
+| `qwen-oauth` | Qwen (Alibaba), for its Qwen Portal | none (device flow) |
+| `nous` | Nous Research, for its Nous Portal | none (device flow) |
+| `minimax` | MiniMax, for its account sign-in | none (user-code flow) |
+
+`/login NAME [--device]` in a conversation starts the same sign-in: the
+address or code is shown at once, the flow finishes in the background, and
+`/login` shows how it ended.
 
 Any other OAuth server is added as `[auth.providers.NAME]`, and the same
 table completes or replaces a built-in entry:
@@ -57,13 +84,14 @@ client_id = "your-oauth-app-id"
 
 [auth.providers.corp]
 provider = "corp-gateway"          # the llm_provider the token is for
-flow = "pkce"                      # or "device"
+flow = "pkce"                      # or "device", "user_code"
 client_id = "starlings"
 authorize_url = "https://sso.example.com/authorize"
 token_url = "https://sso.example.com/token"
 device_url = "https://sso.example.com/device"
 scopes = ["openid", "inference"]
 redirect_port = 8123               # when the app registered a fixed port
+device_pkce = false                # bind the device flow with PKCE
 ```
 
 ## Subscription accounts (off by default)

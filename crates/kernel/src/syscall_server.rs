@@ -8123,6 +8123,8 @@ fn public_stream_event(event: crate::execution::StreamEvent) -> Option<MessageSt
         // Steering is an in-process surface; the wire protocol has no event
         // for it.
         | crate::execution::StreamEvent::SteeringApplied { .. }
+        // Reasoning reaches clients through the conversation protocol.
+        | crate::execution::StreamEvent::Reasoning(_)
         // Compaction is reported on conversation turns (`context_compacted`)
         // and in the run receipt; the page-out itself is `ContextPressure`.
         | crate::execution::StreamEvent::ContextCompacted(_)

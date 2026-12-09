@@ -1351,6 +1351,8 @@ pub struct AgentKernelImpl {
     compaction_provider: std::sync::RwLock<Option<ProviderId>>,
     /// Provider sub-agents run on when their spawn names none.
     subagent_provider: std::sync::RwLock<Option<ProviderId>>,
+    /// Providers of the other `[models]` tasks (`review`, `title`, ...).
+    task_providers: DashMap<String, ProviderId>,
     /// Background memory and skill reviews (`crate::context::review`).
     pub(crate) review: crate::context::review::ReviewDaemon,
     /// Process-wide prompt-cache token counters for the metrics endpoint.
@@ -2222,6 +2224,7 @@ impl AgentKernelImpl {
             vault: std::sync::RwLock::new(None),
             compaction_provider: std::sync::RwLock::new(None),
             subagent_provider: std::sync::RwLock::new(None),
+            task_providers: DashMap::new(),
             review: Default::default(),
             prompt_cache_counters: PromptCacheCounters::default(),
             turn_admission: Arc::new(if budgets.max_waiting_turns == 0 {
@@ -7176,6 +7179,36 @@ impl AgentKernelImpl {
             .clone()
     }
 
+    /// Serve `[models]` task `task` (one of
+    /// [`MODEL_TASKS`](config::MODEL_TASKS)) from the model `provider`
+    /// serves, or clear it with `None`. The provider must be registered; its
+    /// calls are admitted and charged like any other.
+    pub fn set_task_provider(&self, task: &str, provider: Option<ProviderId>) {
+        match provider {
+            Some(provider) => {
+                self.task_providers.insert(task.to_string(), provider);
+            }
+            None => {
+                self.task_providers.remove(task);
+            }
+        }
+    }
+
+    /// Answer MCP servers' sampling requests that name no provider with
+    /// `provider`.
+    pub fn set_default_sampling_provider(&self, provider: Option<String>) {
+        self.mcp.set_default_sampling_provider(provider);
+    }
+
+    /// The provider serving `task`: its own model, else the auxiliary
+    /// model, else `None` (the agent's own model serves it).
+    pub fn task_provider(&self, task: &str) -> Option<ProviderId> {
+        self.task_providers
+            .get(task)
+            .map(|provider| provider.clone())
+            .or_else(|| self.auxiliary_provider())
+    }
+
     /// Prompt tokens, and how many of them were read from or written to a
     /// provider's prompt cache, since the process started.
     pub fn prompt_cache_totals(&self) -> PromptCacheTotals {
@@ -8016,6 +8049,19 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_task_uses_its_own_model_else_the_auxiliary_one() {
+        let kernel = AgentKernelImpl::new().unwrap();
+        assert_eq!(kernel.task_provider("review"), None);
+        kernel.set_auxiliary_provider(Some("auxiliary".into()));
+        assert_eq!(kernel.task_provider("review").as_deref(), Some("auxiliary"));
+        kernel.set_task_provider("review", Some("review".into()));
+        assert_eq!(kernel.task_provider("review").as_deref(), Some("review"));
+        assert_eq!(kernel.task_provider("title").as_deref(), Some("auxiliary"));
+        kernel.set_task_provider("review", None);
+        assert_eq!(kernel.task_provider("review").as_deref(), Some("auxiliary"));
+    }
     use super::*;
 
     #[test]

@@ -483,6 +483,7 @@ pub(super) struct AnthropicStream {
     finish_reason: Option<String>,
     usage: Value,
     retained_bytes: usize,
+    reasoning: Vec<String>,
 }
 
 impl AnthropicStream {
@@ -495,6 +496,7 @@ impl AnthropicStream {
             stopped: false,
             finish_reason: None,
             usage: Value::Null,
+            reasoning: Vec::new(),
             retained_bytes: 0,
         }
     }
@@ -578,6 +580,10 @@ pub(super) fn unary_tool_calls(json: &Value) -> Vec<ToolCall> {
 }
 
 impl crate::streaming::NativeSseProtocol for AnthropicStream {
+    fn take_reasoning(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reasoning)
+    }
+
     fn event(&mut self, json: Value) -> Result<Vec<String>, ConnectorError> {
         let kind = json["type"]
             .as_str()
@@ -691,6 +697,8 @@ impl crate::streaming::NativeSseProtocol for AnthropicStream {
                             }
                             if field == "text" {
                                 texts.push(fragment.to_string());
+                            } else if field == "thinking" {
+                                self.reasoning.push(fragment.to_string());
                             }
                         }
                     }

@@ -341,8 +341,9 @@ pub const MORE_HOSTED_PRESETS: &[HostedPreset] = &[
     },
 ];
 
-/// Presets whose service speaks the Responses API, not chat completions.
-pub const RESPONSES_PRESETS: &[&str] = &["meta-ai", "router"];
+/// Presets served through the Responses API by default (`[provider] api =
+/// "chat"` keeps chat completions where the service has both: xAI).
+pub const RESPONSES_PRESETS: &[&str] = &["meta-ai", "router", "xai"];
 
 /// Context windows by model family: the longest name found in the model id
 /// (after any `vendor/` prefix, case ignored) gives the window.
