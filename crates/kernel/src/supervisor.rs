@@ -111,7 +111,19 @@ impl AgentKernelImpl {
         parent: AgentId,
         spec: SubagentSpec,
     ) -> Result<AgentId, KernelError> {
-        self.spawn_child(parent, spec, None).await
+        let name = spec.name.clone();
+        let read_only = spec.read_only;
+        let child = self.spawn_child(parent, spec, None).await?;
+        self.emit_hook(parent, crate::hooks::HookEvent::SubagentStart, || {
+            serde_json::json!({
+                "child_id": child.to_string(),
+                "name": name,
+                "read_only": read_only,
+                "verifier": false,
+            })
+        })
+        .await;
+        Ok(child)
     }
 
     /// Start an independent verifier of `parent`'s work. Linux analogue: a
@@ -166,6 +178,14 @@ impl AgentKernelImpl {
             let _ = self.kill_agent(child).await;
             return Err(error);
         }
+        self.emit_hook(parent, crate::hooks::HookEvent::SubagentStart, || {
+            serde_json::json!({
+                "child_id": child.to_string(),
+                "read_only": true,
+                "verifier": true,
+            })
+        })
+        .await;
         Ok(child)
     }
 
