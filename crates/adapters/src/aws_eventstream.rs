@@ -181,14 +181,8 @@ pub(crate) async fn send_controlled<D: crate::streaming::NativeSseProtocol>(
                 let Some(json) = event_json(&message)? else {
                     continue;
                 };
-                for text in state.event(json)? {
-                    if !text.is_empty() {
-                        if let Some(sink) = &events {
-                            sink.emit(kernel::connector::ProviderStreamEvent::TextDelta(text))
-                                .await;
-                        }
-                    }
-                }
+                let texts = state.event(json)?;
+                crate::streaming::publish(&mut state, texts, &events).await;
                 if state.complete() {
                     return state.finish();
                 }

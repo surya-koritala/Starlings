@@ -122,6 +122,8 @@ pub enum StreamEvent {
     Started { request_id: String },
     /// A text token from the LLM.
     Token(String),
+    /// Reasoning (thinking) text from the LLM, when its provider exposes it.
+    Reasoning(String),
     /// A tool call is starting.
     /// `call_id` is the provider's tool call id; the matching
     /// [`ToolCallResult`](Self::ToolCallResult) carries it in its receipt.
@@ -2428,9 +2430,31 @@ impl AgentExecutor {
         self.activity_hook = Some(hook);
     }
 
+    /// Forward one provider delta: answer text as a token, reasoning as
+    /// reasoning. Neither is sent when token events are suppressed.
+    async fn provider_event(
+        &self,
+        event: crate::connector::ProviderStreamEvent,
+        streamed_chars: &mut usize,
+    ) {
+        match event {
+            crate::connector::ProviderStreamEvent::TextDelta(delta) => {
+                self.stream_delta_hooks(streamed_chars, &delta).await;
+                if !self.suppress_token_events {
+                    self.emit(StreamEvent::Token(delta)).await;
+                }
+            }
+            crate::connector::ProviderStreamEvent::ReasoningDelta(text) => {
+                if !self.suppress_token_events {
+                    self.emit(StreamEvent::Reasoning(text)).await;
+                }
+            }
+        }
+    }
+
     async fn emit(&self, event: StreamEvent) {
         self.note_activity();
-        if !matches!(event, StreamEvent::Token(_)) {
+        if !matches!(event, StreamEvent::Token(_) | StreamEvent::Reasoning(_)) {
             self.stream_event_hooks(&event).await;
         }
         if let Some(observer) = &self.turn_observer {
@@ -4102,23 +4126,15 @@ impl AgentExecutor {
                     _ = heartbeat.tick() => self.note_activity(),
                     event = provider_events_rx.recv(), if provider_events_open => {
                         match event {
-                            Some(crate::connector::ProviderStreamEvent::TextDelta(delta)) => {
-                                self.stream_delta_hooks(&mut streamed_chars, &delta).await;
-                                if !self.suppress_token_events {
-                                    self.emit(StreamEvent::Token(delta)).await;
-                                }
+                            Some(event) => {
+                                self.provider_event(event, &mut streamed_chars).await;
                             }
                             None => provider_events_open = false,
                         }
                     }
                     result = &mut send => {
-                        while let Ok(crate::connector::ProviderStreamEvent::TextDelta(delta)) =
-                            provider_events_rx.try_recv()
-                        {
-                            self.stream_delta_hooks(&mut streamed_chars, &delta).await;
-                            if !self.suppress_token_events {
-                                self.emit(StreamEvent::Token(delta)).await;
-                            }
+                        while let Ok(event) = provider_events_rx.try_recv() {
+                            self.provider_event(event, &mut streamed_chars).await;
                         }
                         break result;
                     }

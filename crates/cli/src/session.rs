@@ -601,6 +601,11 @@ pub fn render_item(item: &TurnItem) -> Option<String> {
             ..
         } => compaction_line(outcome, *messages, *untrusted, fallback_reason.as_deref()),
         TurnItem::SteeringApplied { message } => format!("  · steering applied: {message}"),
+        // The progress stream shows the first line of reasoning, dimmed.
+        TurnItem::Reasoning { text } => {
+            let first = text.lines().find(|line| !line.trim().is_empty())?;
+            format!("  ∴ {}", first.trim().chars().take(120).collect::<String>())
+        }
         TurnItem::ModeChosen { mode, reason } => format!("Mode: {mode} — {reason}"),
         TurnItem::PhaseChanged { to, .. } => format!("· {to}"),
         TurnItem::SubagentStarted {
@@ -1222,6 +1227,13 @@ mod tests {
             "  ✗ delete_file denied: approval required"
         );
         assert!(render_item(&TurnItem::AgentMessageDelta { delta: "x".into() }).is_none());
+        assert_eq!(
+            render_item(&TurnItem::Reasoning {
+                text: "\nWeigh both.\nThen answer.".into()
+            })
+            .unwrap(),
+            "  ∴ Weigh both."
+        );
     }
 
     #[test]

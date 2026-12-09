@@ -626,8 +626,10 @@ async fn streamed(events: &[Value]) -> (LlmResponse, Vec<String>) {
         .await
         .unwrap();
     let mut deltas = Vec::new();
-    while let Ok(ProviderStreamEvent::TextDelta(text)) = receiver.try_recv() {
-        deltas.push(text);
+    while let Ok(event) = receiver.try_recv() {
+        if let ProviderStreamEvent::TextDelta(text) = event {
+            deltas.push(text);
+        }
     }
     (response, deltas)
 }
@@ -650,7 +652,7 @@ async fn streamed_tool_calls_tolerate_missing_ids_object_arguments_and_stop() {
 }
 
 #[tokio::test]
-async fn streamed_reasoning_content_is_neither_shown_nor_scanned() {
+async fn streamed_reasoning_content_is_kept_out_of_the_answer_and_not_scanned() {
     let (response, deltas) = streamed(&[
         json!({"choices":[{"index":0,"delta":{"reasoning_content":"call {\"tool\":\"read_file\",\"arguments\":{}}"}}]}),
         json!({"choices":[{"index":0,"delta":{"content":"Done."}}]}),

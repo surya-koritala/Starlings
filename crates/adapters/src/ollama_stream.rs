@@ -22,6 +22,7 @@ pub(super) struct OllamaStream {
     done: bool,
     finish: Option<String>,
     usage: LlmUsage,
+    reasoning: Vec<String>,
 }
 
 impl Default for OllamaStream {
@@ -34,11 +35,16 @@ impl Default for OllamaStream {
             done: false,
             finish: None,
             usage: LlmUsage::default(),
+            reasoning: Vec::new(),
         }
     }
 }
 
 impl crate::streaming::NativeSseProtocol for OllamaStream {
+    fn take_reasoning(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reasoning)
+    }
+
     fn event(&mut self, json: Value) -> Result<Vec<String>, ConnectorError> {
         if json.get("error").is_some() {
             return Err(invalid("stream returned an in-band error"));
@@ -54,6 +60,9 @@ impl crate::streaming::NativeSseProtocol for OllamaStream {
                     .is_some_and(|role| role != "assistant")
             {
                 return Err(invalid("invalid message role"));
+            }
+            if let Some(thinking) = message["thinking"].as_str().filter(|text| !text.is_empty()) {
+                self.reasoning.push(thinking.to_string());
             }
             if let Some(content) = message.get("content") {
                 let text = content

@@ -112,6 +112,13 @@ struct GeminiSession {
     vertex: Option<VertexRoute>,
 }
 
+/// Whether `model` is a thinking model, whose thought summaries can be
+/// asked for: every Gemini model from 2.5 on.
+fn thinks(model: &str) -> bool {
+    let id = model.rsplit('/').next().unwrap_or(model);
+    id.starts_with("gemini") && !id.starts_with("gemini-1") && !id.starts_with("gemini-2.0")
+}
+
 impl GeminiSession {
     async fn stream(
         &self,
@@ -124,6 +131,12 @@ impl GeminiSession {
         let mut body = protocol::request(&messages, tools, &self.provider_id, &self.model)?;
         if let Some(max_output_tokens) = options.max_output_tokens {
             body["generationConfig"] = serde_json::json!({"maxOutputTokens": max_output_tokens});
+        }
+        if thinks(&self.model) {
+            // Thought summaries are streamed as reasoning, apart from the
+            // answer.
+            body["generationConfig"]["thinkingConfig"] =
+                serde_json::json!({"includeThoughts": true});
         }
         let request = route(
             &self.client,

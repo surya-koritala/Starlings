@@ -76,6 +76,22 @@ pub(super) async fn collect(
     adapter: &dyn LlmProviderAdapter,
     tools: &[ToolDefinition],
 ) -> Result<(LlmResponse, Vec<String>), ConnectorError> {
+    let (response, events) = collect_events(adapter, tools).await?;
+    let deltas = events
+        .into_iter()
+        .filter_map(|event| match event {
+            ProviderStreamEvent::TextDelta(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    Ok((response, deltas))
+}
+
+/// Every event a streamed request sent, reasoning included.
+pub(super) async fn collect_events(
+    adapter: &dyn LlmProviderAdapter,
+    tools: &[ToolDefinition],
+) -> Result<(LlmResponse, Vec<ProviderStreamEvent>), ConnectorError> {
     let session = adapter.create_session().await?;
     let cancellation = CancellationToken::new();
     let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
@@ -92,8 +108,8 @@ pub(super) async fn collect(
     );
     let drain = async {
         let mut deltas = Vec::new();
-        while let Some(ProviderStreamEvent::TextDelta(text)) = receiver.recv().await {
-            deltas.push(text);
+        while let Some(event) = receiver.recv().await {
+            deltas.push(event);
         }
         deltas
     };

@@ -42,6 +42,13 @@ enum StreamSink {
 }
 
 impl StreamSink {
+    async fn reasoning(&self, text: &str) {
+        if let Self::Kernel(Some(sink)) = self {
+            sink.emit(ProviderStreamEvent::ReasoningDelta(text.to_string()))
+                .await;
+        }
+    }
+
     async fn text(&self, text: &str) {
         match self {
             Self::Kernel(Some(sink)) => {
@@ -229,6 +236,15 @@ impl StreamState {
                 self.finish_reason = Some(reason.to_string());
             }
             let delta = &choice["delta"];
+            // `reasoning_content` (DeepSeek, vLLM, Qwen, ...) or `reasoning`
+            // (OpenRouter and others): shown apart, never part of the answer.
+            if let Some(text) = delta["reasoning_content"]
+                .as_str()
+                .or_else(|| delta["reasoning"].as_str())
+                .filter(|text| !text.is_empty())
+            {
+                sink.reasoning(text).await;
+            }
             if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
                 self.content.push_str(text);
                 sink.text(text).await;
@@ -425,6 +441,10 @@ impl SseDecoder {
 /// Provider-specific state consumes complete JSON events from common framing.
 pub(crate) trait NativeSseProtocol: Send {
     fn event(&mut self, json: Value) -> Result<Vec<String>, ConnectorError>;
+    /// Reasoning text the events since the last call carried.
+    fn take_reasoning(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     fn complete(&self) -> bool;
     fn finish(self) -> Result<LlmResponse, ConnectorError>;
 }
@@ -452,6 +472,24 @@ where
             _ = cancellation.cancelled() => Err(ConnectorError::cancelled(provider.to_string(), None)),
             result = &mut send => result,
         },
+    }
+}
+
+/// Send what one event carried: its reasoning, then its answer text.
+pub(crate) async fn publish<D: NativeSseProtocol>(
+    state: &mut D,
+    texts: Vec<String>,
+    events: &Option<ProviderEventSink>,
+) {
+    let reasoning = state.take_reasoning();
+    let Some(sink) = events else {
+        return;
+    };
+    for text in reasoning.into_iter().filter(|text| !text.is_empty()) {
+        sink.emit(ProviderStreamEvent::ReasoningDelta(text)).await;
+    }
+    for text in texts.into_iter().filter(|text| !text.is_empty()) {
+        sink.emit(ProviderStreamEvent::TextDelta(text)).await;
     }
 }
 
@@ -488,13 +526,8 @@ pub(crate) async fn read_ndjson<D: NativeSseProtocol>(
             if line.iter().any(|byte| !byte.is_ascii_whitespace()) {
                 let json = serde_json::from_slice(&line)
                     .map_err(|_| protocol("malformed NDJSON record"))?;
-                for text in state.event(json)? {
-                    if !text.is_empty() {
-                        if let Some(sink) = &events {
-                            sink.emit(ProviderStreamEvent::TextDelta(text)).await;
-                        }
-                    }
-                }
+                let texts = state.event(json)?;
+                publish(&mut state, texts, &events).await;
                 if state.complete() {
                     return state.finish();
                 }
@@ -505,13 +538,8 @@ pub(crate) async fn read_ndjson<D: NativeSseProtocol>(
     if line.iter().any(|byte| !byte.is_ascii_whitespace()) {
         let json = serde_json::from_slice(&line)
             .map_err(|_| ConnectorError::StreamError("NDJSON ended within a record".into()))?;
-        for text in state.event(json)? {
-            if !text.is_empty() {
-                if let Some(sink) = &events {
-                    sink.emit(ProviderStreamEvent::TextDelta(text)).await;
-                }
-            }
-        }
+        let texts = state.event(json)?;
+        publish(&mut state, texts, &events).await;
     }
     state.finish()
 }
@@ -555,13 +583,8 @@ pub(crate) async fn send_native_sse_controlled<D: NativeSseProtocol>(
                 if let Some(data) = decoder.byte(byte) {
                     let json: Value = serde_json::from_slice(&data)
                         .map_err(|_| protocol("malformed native SSE JSON"))?;
-                    for text in state.event(json)? {
-                        if !text.is_empty() {
-                            if let Some(sink) = &events {
-                                sink.emit(ProviderStreamEvent::TextDelta(text)).await;
-                            }
-                        }
-                    }
+                    let texts = state.event(json)?;
+                    publish(&mut state, texts, &events).await;
                     if state.complete() {
                         return state.finish();
                     }
