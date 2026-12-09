@@ -275,6 +275,12 @@ buttons only you can press. `starlings jobs add "every day at 9am" "..."`
 runs prompts on a schedule, and `--profile NAME` keeps a separate
 configuration, data and keys. See [GATEWAY.md](GATEWAY.md).
 
+### From other programs
+
+`starlings serve` exposes the agent over HTTP in the OpenAI shapes: point any
+OpenAI client at `http://127.0.0.1:7790/v1` with the key it prints. See
+[API_SERVER.md](API_SERVER.md).
+
 ## Troubleshooting
 
 | You see | Meaning |

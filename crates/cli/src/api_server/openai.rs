@@ -352,7 +352,7 @@ enum Piece {
     /// Answer text.
     Text(String),
     /// Any other item.
-    Item(TurnItem),
+    Item(Box<TurnItem>),
     Heartbeat,
 }
 
@@ -402,7 +402,7 @@ impl Follower {
                             return Some(Piece::Text(piece));
                         }
                         TurnItem::AgentMessage { .. } => self.gap = true,
-                        other => return Some(Piece::Item(other)),
+                        other => return Some(Piece::Item(Box::new(other))),
                     }
                 }
                 _ = self.heartbeat.tick() => return Some(Piece::Heartbeat),
