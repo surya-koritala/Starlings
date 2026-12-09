@@ -172,7 +172,7 @@ fn install_delegation(kernel: &Arc<AgentKernelImpl>, config: &Config) -> Option<
                 .register_provider(Arc::new(provider))
                 .map_err(|error| error.to_string())?;
         }
-        kernel.set_subagent_provider(Some(id.into()));
+        kernel.set_subagent_provider(Some(id));
         Ok(())
     });
     Some(match registered {

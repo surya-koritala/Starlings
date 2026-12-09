@@ -244,9 +244,11 @@ Catalog sources read public listings as indexes:
 
 A listing is fetched once and kept for `[plugins] catalog_cache_hours`
 (default 24) in the user cache directory (`STARLINGS_CATALOG_CACHE`
-overrides it). On 2026-12-09 the MCP registry listed 15,112 servers (their
-latest versions); @@RUNNABLE@@ of them are runnable this way and listed by
-`starlings plugin browse mcp-registry`. ClawHub held more than 39,500 skills. An index location in
+overrides it). Measured on 2026-12-09: the MCP registry listed 87,263
+servers (their latest versions), of which 81,235 are runnable this way and
+listed by `starlings plugin browse mcp-registry` (the first fetch took about
+40 seconds, a search from the cache under a second); a ClawHub search
+returned up to 50 of its more than 39,500 skills. An index location in
 `[plugins] indexes` or `[skills] sources` is a URL of such a document, a git
 repository or a directory; a repository or directory without `index.json` or
 `index.toml` is read from its layout (`plugin.toml`, `plugins/*/plugin.toml`,

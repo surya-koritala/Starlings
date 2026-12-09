@@ -325,6 +325,9 @@ stores a disabled, untrusted proposal and is offered only with
 `[skills] offer_propose = true`. Loading a skill grants nothing and, for an
 untrusted skill, narrows the rest of the turn to read-only tools plus the
 tools the skill declared. See `docs/SKILLS.md`.
+`skill_manage { action, name, description?, body?, old?, new? }` creates a
+draft, or edits, patches or deletes a skill the same agent wrote; anything
+else is refused, and an edited skill stays untrusted (see `docs/SKILLS.md`).
 
 ## Earlier conversations
 

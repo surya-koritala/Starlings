@@ -260,7 +260,7 @@ mod tests {
         std::env::set_var(&variable, "team-secret");
         std::fs::write(
             &config,
-            format!("data_dir = \"/tmp/starlings-test\"\n[api_keys]\n[config_backend]\nurl = \"{}/team.toml\"\nbearer_token_env = \"{variable}\"\n", server.uri()),
+            format!("llm_provider = \"anthropic\"\ndata_dir = \"/tmp/starlings-test\"\n[api_keys]\n[config_backend]\nurl = \"{}/team.toml\"\nbearer_token_env = \"{variable}\"\n", server.uri()),
         )
         .unwrap();
         let (cache, _) = pull(&config).await.unwrap();

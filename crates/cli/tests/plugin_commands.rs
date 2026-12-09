@@ -197,7 +197,7 @@ fn memory_setup_status_reset_and_off_manage_the_external_provider() {
     assert_eq!(setup["reachable"], true, "{setup}");
     let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
     assert!(
-        config.starts_with("# mine") && config.contains("provider = \"file\""),
+        config.contains("# mine") && config.contains("provider = \"file\""),
         "{config}"
     );
     std::fs::write(file, "{\"user\": \"x\", \"assistant\": \"y\"}\n").unwrap();

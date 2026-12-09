@@ -1123,8 +1123,8 @@ fn program_found(program: &str) -> bool {
     })
 }
 
-fn selected<'a>(
-    arguments: &'a Arguments,
+fn selected(
+    arguments: &Arguments,
     store: &plugins::PluginStore,
 ) -> Result<Vec<plugins::store::InstalledPlugin>, String> {
     match arguments.positional.first() {
@@ -1172,10 +1172,11 @@ fn doctor(
                             plugins::manifest::PLUGIN_DIR_PLACEHOLDER,
                             &directory.to_string_lossy(),
                         );
-                        let command = if command.starts_with("./") {
-                            directory.join(&command[2..]).to_string_lossy().into_owned()
-                        } else {
-                            command
+                        let command = match command.strip_prefix("./") {
+                            Some(relative) => {
+                                directory.join(relative).to_string_lossy().into_owned()
+                            }
+                            None => command,
                         };
                         if !program_found(&command) {
                             problems.push(format!("program '{}' is not found", run.command));
