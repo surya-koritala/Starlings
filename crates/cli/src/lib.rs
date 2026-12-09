@@ -65,6 +65,8 @@ pub mod session;
 pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
+/// The rest of the slash commands, `!command`, and the work controls.
+pub mod slash;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///

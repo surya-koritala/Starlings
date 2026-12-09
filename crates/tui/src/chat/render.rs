@@ -327,23 +327,192 @@ impl Markdown {
     }
 }
 
-/// Colours of each tone. The default theme uses the 256-colour palette,
-/// and no colour at all when `NO_COLOR` is set.
+/// The SGR parameters of each [`Tone`], in the order the tones are declared.
+pub type Palette = [&'static str; 12];
+
+const DEFAULT_PALETTE: Palette = [
+    "",
+    "38;5;245",
+    "38;5;80",
+    "1",
+    "1;38;5;255",
+    "1;38;5;117",
+    "38;5;180",
+    "38;5;114",
+    "38;5;203",
+    "38;5;221",
+    "1;38;5;110",
+    "3;38;5;250",
+];
+
+/// The built-in skins: name, what it is for, palette.
+pub const SKINS: &[(&str, &str, Palette)] = &[
+    (
+        "default",
+        "cyan accents on a dark terminal",
+        DEFAULT_PALETTE,
+    ),
+    (
+        "light",
+        "darker colours for a light terminal",
+        [
+            "",
+            "38;5;242",
+            "38;5;25",
+            "1",
+            "1;38;5;232",
+            "1;38;5;19",
+            "38;5;94",
+            "38;5;28",
+            "38;5;124",
+            "38;5;130",
+            "1;38;5;54",
+            "3;38;5;240",
+        ],
+    ),
+    (
+        "mono",
+        "bold, dim and italic only",
+        ["", "2", "1", "1", "1", "1;4", "", "", "1", "1", "1", "3"],
+    ),
+    (
+        "ocean",
+        "blues and greens",
+        [
+            "",
+            "38;5;244",
+            "38;5;39",
+            "1",
+            "1;38;5;195",
+            "1;38;5;45",
+            "38;5;151",
+            "38;5;79",
+            "38;5;204",
+            "38;5;222",
+            "1;38;5;75",
+            "3;38;5;110",
+        ],
+    ),
+    (
+        "sunset",
+        "warm oranges and pinks",
+        [
+            "",
+            "38;5;245",
+            "38;5;209",
+            "1",
+            "1;38;5;230",
+            "1;38;5;216",
+            "38;5;222",
+            "38;5;150",
+            "38;5;197",
+            "38;5;220",
+            "1;38;5;175",
+            "3;38;5;181",
+        ],
+    ),
+    (
+        "contrast",
+        "the 16 basic colours at full strength",
+        [
+            "", "37", "1;96", "1", "1;97", "1;4;97", "93", "1;92", "1;91", "1;93", "1;95", "3;97",
+        ],
+    ),
+];
+
+impl Tone {
+    /// Every tone, in declaration order (the order of a [`Palette`]).
+    pub const ALL: [(Tone, &'static str); 12] = [
+        (Tone::Plain, "plain"),
+        (Tone::Dim, "dim"),
+        (Tone::Accent, "accent"),
+        (Tone::Strong, "strong"),
+        (Tone::User, "user"),
+        (Tone::Heading, "heading"),
+        (Tone::Code, "code"),
+        (Tone::Ok, "ok"),
+        (Tone::Error, "error"),
+        (Tone::Warn, "warn"),
+        (Tone::Tool, "tool"),
+        (Tone::Italic, "italic"),
+    ];
+
+    /// The tone a skin file calls `name`.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(_, known)| *known == name)
+            .map(|(tone, _)| *tone)
+    }
+}
+
+/// Colours of each tone: a skin. The default skin uses the 256-colour
+/// palette; no skin colours anything when `NO_COLOR` is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub color: bool,
+    palette: &'static Palette,
 }
 
 impl Default for Theme {
     fn default() -> Self {
         Self {
             color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            palette: &DEFAULT_PALETTE,
         }
     }
 }
 
 impl Theme {
-    pub const PLAIN: Self = Self { color: false };
+    pub const PLAIN: Self = Self {
+        color: false,
+        palette: &DEFAULT_PALETTE,
+    };
+
+    /// The built-in skin `name`, coloured unless `NO_COLOR` is set.
+    pub fn skin(name: &str) -> Option<Self> {
+        let (_, _, palette) = SKINS.iter().find(|(known, _, _)| *known == name)?;
+        Some(Self {
+            palette,
+            ..Self::default()
+        })
+    }
+
+    /// This skin with `tones` replaced: each is a tone name ([`Tone::ALL`])
+    /// and its SGR parameters (`1;38;5;80`). Parameters are digits and
+    /// semicolons only, so a skin can colour text and do nothing else.
+    pub fn with_tones<'a>(
+        self,
+        tones: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, String> {
+        let mut palette = *self.palette;
+        let mut changed = false;
+        for (name, sgr) in tones {
+            let tone = Tone::named(name).ok_or_else(|| {
+                format!(
+                    "unknown tone `{}`; the tones are {}",
+                    sanitize(name),
+                    Tone::ALL.map(|(_, name)| name).join(", ")
+                )
+            })?;
+            if sgr.len() > 32 || !sgr.chars().all(|c| c.is_ascii_digit() || c == ';') {
+                return Err(format!(
+                    "tone `{name}`: colour parameters are digits and semicolons, such as 1;38;5;80"
+                ));
+            }
+            // A few short strings per skin, kept for the life of the process.
+            palette[tone as usize] = Box::leak(sgr.to_string().into_boxed_str());
+            changed = true;
+        }
+        Ok(if changed {
+            Self {
+                palette: Box::leak(Box::new(palette)),
+                ..self
+            }
+        } else {
+            self
+        })
+    }
 
     /// The SGR parameters of `tone`, empty for plain text.
     pub fn sgr(&self, tone: Tone) -> &'static str {
@@ -355,20 +524,7 @@ impl Theme {
                 _ => "",
             };
         }
-        match tone {
-            Tone::Plain => "",
-            Tone::Dim => "38;5;245",
-            Tone::Accent => "38;5;80",
-            Tone::Strong => "1",
-            Tone::User => "1;38;5;255",
-            Tone::Heading => "1;38;5;117",
-            Tone::Code => "38;5;180",
-            Tone::Ok => "38;5;114",
-            Tone::Error => "38;5;203",
-            Tone::Warn => "38;5;221",
-            Tone::Tool => "1;38;5;110",
-            Tone::Italic => "3;38;5;250",
-        }
+        self.palette[tone as usize]
     }
 
     /// Write `line` with its styles (no line break).
@@ -529,6 +685,23 @@ impl Painter {
         out.flush()
     }
 
+    /// Write `bytes` above the live area as they are, followed by a line
+    /// break: an inline image in a terminal's own image protocol
+    /// ([`super::image`]). The caller builds the bytes; nothing from a model
+    /// or a tool goes through here.
+    pub fn commit_raw(&mut self, out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+        out.write_all(b"\r")?;
+        if self.cursor_row > 0 {
+            write!(out, "\x1b[{}A", self.cursor_row)?;
+        }
+        out.write_all(b"\x1b[J")?;
+        out.write_all(bytes)?;
+        out.write_all(b"\r\n")?;
+        self.drawn.clear();
+        self.cursor_row = 0;
+        out.flush()
+    }
+
     /// Clear the screen and start the live area at the top.
     pub fn clear_screen(&mut self, out: &mut impl Write) -> io::Result<()> {
         out.write_all(b"\x1b[2J\x1b[3J\x1b[H")?;
@@ -604,6 +777,20 @@ impl Screen {
                 '\r' => self.column = 0,
                 '\n' => self.line_feed(),
                 '\x1b' => {
+                    if matches!(characters.peek(), Some(']' | '_')) {
+                        // An OSC or APC string (title, clipboard, notification,
+                        // image): shown nowhere; ends at BEL or ESC \.
+                        while let Some(next) = characters.next() {
+                            if next == '\x07' {
+                                break;
+                            }
+                            if next == '\x1b' {
+                                characters.next();
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     if characters.peek() != Some(&'[') {
                         continue;
                     }
