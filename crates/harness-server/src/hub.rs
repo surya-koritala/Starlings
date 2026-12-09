@@ -79,7 +79,7 @@ impl Default for HubConfig {
 impl HubConfig {
     /// Settings taken from the kernel configuration.
     pub fn from_config(config: &kernel::config::Config) -> Result<Self, String> {
-        let mut harness = HarnessConfig::from_settings(&config.orchestrator)?;
+        let mut harness = HarnessConfig::from_config(config)?;
         // Triage goes to the smaller model when `[models] auxiliary` names
         // one; the provider registers it under this id.
         harness.auxiliary_provider = config
@@ -90,7 +90,7 @@ impl HubConfig {
             default_provider: config.llm_provider.clone(),
             default_profile: config.permission_profile.clone(),
             harness,
-            approvals: Arc::new(std::sync::RwLock::new(config.approvals.clone())),
+            approvals: Arc::new(std::sync::RwLock::new(config.effective_approvals())),
             ..Self::default()
         })
     }
@@ -249,7 +249,7 @@ impl ConversationHub {
             .approvals
             .write()
             .unwrap_or_else(|error| error.into_inner())
-            .mode = mode;
+            .mode = Some(mode);
     }
 
     /// Stop every turn and drop the per-thread state, including each

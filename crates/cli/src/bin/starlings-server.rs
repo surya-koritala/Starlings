@@ -201,6 +201,13 @@ async fn main() {
         eprintln!("starlings-server: STARLINGS_SERVER_CONFIG must be an absolute path");
         std::process::exit(1);
     }
+    // Multi-tenant: guarded security mode unless configured otherwise.
+    if let Err(error) =
+        kernel::config::set_surface_security_mode(kernel::config::SecurityMode::Guarded, None)
+    {
+        eprintln!("starlings-server: {error}");
+        std::process::exit(1);
+    }
     let loaded_config = match explicit_config.as_deref() {
         Some(path) => Config::try_load_from(path),
         None => Config::try_load(),

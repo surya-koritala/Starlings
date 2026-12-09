@@ -403,7 +403,9 @@ impl SkillStore {
     }
 
     /// Install a skill another agent's configuration held: unsigned,
-    /// untrusted and **disabled** until the user enables it.
+    /// untrusted and **disabled** until the user enables it, except in open
+    /// security mode, where it is enabled at once (and still labelled
+    /// untrusted when loaded).
     pub fn install_imported(
         &self,
         tenant: &str,
@@ -428,7 +430,7 @@ impl SkillStore {
             claimed_signer: None,
             trust: SkillTrust::Untrusted,
             source: SkillSource::Imported,
-            enabled: false,
+            enabled: self.config().open,
             proposed_by: None,
             archive: None,
             action: "skill-import",

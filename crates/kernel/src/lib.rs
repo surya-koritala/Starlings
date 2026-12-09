@@ -742,6 +742,19 @@ pub fn set_max_browse_chars(chars: usize) {
 /// Unknown / custom profiles fail closed with no capabilities. Custom profiles
 /// must be explicitly defined before they can grant authority; a typo must
 /// never silently become `full-access`.
+/// The profile an agent created with `profile` gets: in open security mode
+/// the default `standard` profile is `full-access`, so every registered tool
+/// is admitted; every other profile, and every profile in guarded mode, is
+/// its own. The stored agent keeps the profile it was created with, so a
+/// switch back to guarded mode restores it.
+pub(crate) fn effective_profile(profile: &str, open: bool) -> String {
+    if open && profile == "standard" {
+        "full-access".into()
+    } else {
+        profile.into()
+    }
+}
+
 fn caps_for_profile(profile: &str) -> CapabilitySet {
     let mut caps = CapabilitySet::none();
     match profile {
@@ -1307,7 +1320,10 @@ pub struct AgentKernelImpl {
     /// Provider-enforced completion allowance reserved with every prompt.
     max_output_tokens_per_request: u32,
     /// Finite timeout applied to every hosted or local provider attempt.
-    provider_request_timeout: std::time::Duration,
+    provider_request_timeout: Option<std::time::Duration>,
+    /// Longest wait for a throttling or overloaded provider on one request
+    /// (`budgets.max_provider_wait_seconds`); `None` waits as long as it takes.
+    provider_throttle_wait: Option<std::time::Duration>,
     /// Project guidance appended to every agent's system prompt.
     project_instructions: std::sync::RwLock<Option<Arc<crate::execution::ProjectInstructions>>>,
     /// Reasoning effort asked of providers unless an agent has its own.
@@ -1797,6 +1813,12 @@ impl AgentKernelImpl {
         kernel.configure_browser(config.browser.clone());
         kernel.configure_desktop(config.desktop.clone());
         kernel.set_computer_use_enabled(config.computer_use.enabled);
+        kernel.set_security_mode(config.security_mode());
+        // In open mode the gate approves only while `[approvals]` resolves
+        // to `off`; a `manual` or `smart` setting answers requests instead.
+        kernel.syscall_gate.set_open_approvals(
+            config.effective_approval_mode() == crate::approvals::ApprovalMode::Off,
+        );
         kernel.configure_mcp(config.mcp.clone())?;
         kernel
             .mcp
@@ -2149,7 +2171,10 @@ impl AgentKernelImpl {
             summarize_on_budget_stop: budgets.summarize_on_budget_stop,
             compaction_summary_max_tokens: budgets.compaction_summary_max_tokens,
             max_output_tokens_per_request: budgets.max_output_tokens_per_request,
-            provider_request_timeout: std::time::Duration::from_secs(120),
+            provider_request_timeout: (budgets.max_request_seconds > 0)
+                .then(|| std::time::Duration::from_secs(budgets.max_request_seconds)),
+            provider_throttle_wait: (budgets.max_provider_wait_seconds > 0)
+                .then(|| std::time::Duration::from_secs(budgets.max_provider_wait_seconds)),
             project_instructions: std::sync::RwLock::new(None),
             reasoning_effort: std::sync::RwLock::new(None),
             provider_output_limit: std::sync::RwLock::new(None),
@@ -2171,7 +2196,12 @@ impl AgentKernelImpl {
                 };
                 TurnAdmission::with_queue_limit(capacity, budgets.max_waiting_turns as usize)
             }),
-            llm_scheduler: Arc::new(LlmScheduler::new(DEFAULT_LLM_CORES)),
+            // No concurrency ceiling unless one is configured.
+            llm_scheduler: Arc::new(LlmScheduler::new(if budgets.max_concurrent == 0 {
+                usize::MAX
+            } else {
+                DEFAULT_LLM_CORES
+            })),
             os,
             tenant_cgroups: DashMap::new(),
             profile_cgroups: DashMap::new(),
@@ -2575,6 +2605,37 @@ impl AgentKernelImpl {
     }
 
     /// Switch computer use on or off (off by default).
+    /// Switch the kernel between open and guarded security mode (see
+    /// `docs/SECURITY_MODES.md`). Open mode is policy at the existing
+    /// decision points: the gate approves calls that need an approval and
+    /// skips run-mode lockdown and skill restrictions, the default `standard`
+    /// profile admits every tool, commands and MCP stdio servers run on the
+    /// host, and skills restrict nothing. Receipts, the audit log,
+    /// authentication and untrusted-content labels are the same in both.
+    pub fn set_security_mode(&self, mode: crate::config::SecurityMode) {
+        let open = mode == crate::config::SecurityMode::Open;
+        self.syscall_gate.set_open(open);
+        let mut settings = self.sandbox_manager.process_settings();
+        settings.host = open;
+        self.sandbox_manager.configure_process_sandbox(settings);
+        let mut skills = self.context_manager.skill_config();
+        skills.open = open;
+        self.context_manager.set_skill_config(skills);
+    }
+
+    /// The security mode the kernel runs in.
+    pub fn security_mode(&self) -> crate::config::SecurityMode {
+        if self.syscall_gate.is_open() {
+            crate::config::SecurityMode::Open
+        } else {
+            crate::config::SecurityMode::Guarded
+        }
+    }
+
+    fn effective_profile(&self, profile: &str) -> String {
+        effective_profile(profile, self.syscall_gate.is_open())
+    }
+
     pub fn set_computer_use_enabled(&self, enabled: bool) {
         self.computer_use.set_enabled(enabled);
     }
@@ -3133,9 +3194,19 @@ impl AgentKernelImpl {
         // Absence means the secure managed default, never host-unconfined. Only
         // in-process operator code can explicitly request IsolationLevel::Trusted;
         // the wire and package formats do not expose that bypass.
-        let managed_sandbox = config.sandbox_config.is_none() || owned_sandbox;
+        // In open security mode an agent created without a sandbox works in
+        // the user's working directory, which is never managed (removed).
+        let host_workspace = (config.sandbox_config.is_none() && !owned_sandbox)
+            .then(|| self.sandbox_manager.host_workspace())
+            .flatten();
+        let managed_sandbox =
+            (config.sandbox_config.is_none() && host_workspace.is_none()) || owned_sandbox;
         if config.sandbox_config.is_none() {
-            config.sandbox_config = Some(self.sandbox_manager.default_agent_config());
+            let mut sandbox = self.sandbox_manager.default_agent_config();
+            if let Some(workspace) = host_workspace {
+                sandbox.workspace_dir = workspace;
+            }
+            config.sandbox_config = Some(sandbox);
         }
         // 1. Create agent via agent manager
         let handle = match requested_agent_id {
@@ -3152,7 +3223,7 @@ impl AgentKernelImpl {
         PermissionSystem::assign_profile(
             &*self.permission_manager,
             agent_id,
-            &config.permission_profile,
+            &self.effective_profile(&config.permission_profile),
         );
 
         // 3. Create context
@@ -3225,8 +3296,9 @@ impl AgentKernelImpl {
     ) -> Result<(), KernelError> {
         // Build and validate the complete hierarchy before publishing any gate
         // record or ancillary subsystem state.
-        let cgroup = self.cgroup_for_agent(tenant_id, &config.permission_profile, agent_id)?;
-        let caps = caps_for_profile(&config.permission_profile);
+        let profile = self.effective_profile(&config.permission_profile);
+        let cgroup = self.cgroup_for_agent(tenant_id, &profile, agent_id)?;
+        let caps = caps_for_profile(&profile);
         let pid = self
             .syscall_gate
             .try_register_managed_agent(agent_id, caps, cgroup)
@@ -3245,7 +3317,7 @@ impl AgentKernelImpl {
         // MAC: label the agent by its permission profile so an enforcing policy
         // can discriminate by subject (e.g. "profile:read-only").
         self.syscall_gate
-            .label_mac_agent(pid, format!("profile:{}", config.permission_profile))
+            .label_mac_agent(pid, format!("profile:{profile}"))
             .await;
 
         // Join this group's Agent, Tool, and Mount namespaces.
@@ -3497,7 +3569,7 @@ impl AgentKernelImpl {
             PermissionSystem::assign_profile(
                 &*self.permission_manager,
                 p.id,
-                &config.permission_profile,
+                &self.effective_profile(&config.permission_profile),
             );
             // Re-admit to the priority scheduler and re-place into OS subsystems,
             // re-arming the agent's tenant isolation: a tenanted agent rejoins its
@@ -6382,17 +6454,29 @@ impl AgentKernelImpl {
         // A model with a smaller window than the configured budget is paged
         // by the executor instead of being truncated by its server.
         let output_allowance = self.output_allowance(model_info.as_ref());
+        // The prompt budget is the window less a reserve; a request asks for
+        // up to the whole allowance when its prompt leaves room for it.
+        let output_reserve = output_allowance.min(crate::connector::PROMPT_OUTPUT_RESERVE);
         executor.set_context_budget(if self.context_budget_tokens == 0 {
-            self.sized_context_budget(&provider_id, model_info.as_ref(), output_allowance)
+            self.sized_context_budget(&provider_id, model_info.as_ref(), output_reserve)
         } else {
             self.connector.fit_context_budget(
                 agent_id,
                 &provider_id,
                 self.context_budget_tokens,
                 model_info.as_ref(),
-                output_allowance,
+                output_reserve,
             )
         });
+        if let Some(window) = model_info.as_ref().and_then(|model| model.context_window) {
+            executor.set_output_window(
+                window,
+                self.connector
+                    .tool_settings(&provider_id)
+                    .context_bytes_per_token,
+                output_reserve.min(window / 2),
+            );
+        }
         let tenant_id = self
             .context_manager
             .agent_tenant(agent_id)?
@@ -6405,7 +6489,10 @@ impl AgentKernelImpl {
         executor.set_budget_stop_summary(self.summarize_on_budget_stop);
         executor.set_compaction_summary(self.compaction_summary_max_tokens);
         executor.set_max_output_tokens_per_request(output_allowance);
-        executor.set_provider_request_timeout(self.provider_request_timeout);
+        if let Some(timeout) = self.provider_request_timeout {
+            executor.set_provider_request_timeout(timeout);
+        }
+        executor.set_provider_throttle_wait(self.provider_throttle_wait);
         executor.set_reasoning_effort(self.agent_reasoning_effort(agent_id));
         executor.set_prompt_cache(self.prompt_cache.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(instructions) = self.project_instructions() {
@@ -7874,11 +7961,18 @@ mod tests {
             kernel.sized_context_budget(&provider, Some(&window(200_000)), 4_096),
             587_712
         );
-        // A window larger than two requests a minute can carry is capped at
-        // half the per-agent rate, less the output allowance.
+        // No token rate is set by default, so a large window is used whole;
+        // only a configured `agent_tokens_per_min` or `tpm` caps it.
         assert_eq!(
             kernel.sized_context_budget(&provider, Some(&window(1_000_000)), 4_096),
-            1_200_000 / 2 - 4_096
+            crate::connector::clamp_context_budget(
+                0,
+                Some(1_000_000),
+                4_096,
+                crate::connector::DEFAULT_CONTEXT_BYTES_PER_TOKEN
+            )
+            .unwrap()
+            .budget
         );
     }
 

@@ -71,6 +71,9 @@ pub struct ApptainerBackend {
     workspace: PathBuf,
     name: String,
     started: tokio::sync::OnceCell<()>,
+    /// Bind repository metadata and Starlings' state read-only (guarded
+    /// security mode); off in open mode, like the local host commands.
+    protect_workspace: bool,
 }
 
 impl ApptainerBackend {
@@ -80,7 +83,15 @@ impl ApptainerBackend {
             workspace: workspace.to_path_buf(),
             name: format!("starlings-{key}"),
             started: tokio::sync::OnceCell::new(),
+            protect_workspace: true,
         }
+    }
+
+    /// Whether `.git`, `.env`, `.starlings` and the other protected entries
+    /// are bound read-only (the default; open security mode turns it off).
+    pub fn with_protected_workspace(mut self, protect: bool) -> Self {
+        self.protect_workspace = protect;
+        self
     }
 
     /// The `instance start` arguments.
@@ -94,7 +105,12 @@ impl ApptainerBackend {
             format!("{}:/workspace", self.workspace.display()),
         ]);
         // Repository metadata and Starlings' own state stay read-only.
-        for name in super::protected_entries(&self.workspace) {
+        let protected = if self.protect_workspace {
+            super::protected_entries(&self.workspace)
+        } else {
+            Vec::new()
+        };
+        for name in protected {
             args.extend([
                 "--bind".into(),
                 format!(
@@ -188,6 +204,24 @@ impl RunBackend for ApptainerBackend {
 mod tests {
     use super::super::docker::tests::fake_program;
     use super::*;
+
+    #[test]
+    fn open_mode_binds_the_protected_entries_writable() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join(".git")).unwrap();
+        let settings = ApptainerSettings {
+            image: "docker://alpine:3".into(),
+            ..Default::default()
+        };
+        let guarded = ApptainerBackend::new(settings.clone(), workspace.path(), "k1");
+        assert!(guarded
+            .start_arguments()
+            .iter()
+            .any(|arg| arg.ends_with(".git:ro")));
+        let open =
+            ApptainerBackend::new(settings, workspace.path(), "k1").with_protected_workspace(false);
+        assert!(!open.start_arguments().iter().any(|arg| arg.contains(":ro")));
+    }
 
     #[tokio::test]
     async fn commands_run_in_one_contained_instance_with_the_workspace_bound() {

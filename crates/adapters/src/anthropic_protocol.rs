@@ -18,7 +18,7 @@ fn identity(value: &Value) -> Result<&str, ConnectorError> {
 }
 
 fn parse_blocks(blocks: &[Value]) -> Result<(String, Vec<ToolCall>), ConnectorError> {
-    if blocks.is_empty() || blocks.len() > 64 {
+    if blocks.is_empty() || blocks.len() > crate::MAX_REPLY_CALLS {
         return Err(invalid("invalid content block count"));
     }
     let mut content = String::new();

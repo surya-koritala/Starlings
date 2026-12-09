@@ -1187,9 +1187,8 @@ pub struct ProviderSettings {
     pub openrouter: OpenRouterRouting,
     /// Output-token limit for each model request, never above the model's
     /// known maximum. Unset, the limit is `[budgets]
-    /// max_output_tokens_per_request`, except that the built-in value of
-    /// that budget becomes 32,000 for a model whose maximum is known (see
-    /// [`crate::connector::output_allowance`]).
+    /// max_output_tokens_per_request`, which by default is the model's
+    /// documented maximum (see [`crate::connector::output_allowance`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     /// Thinking mode (`off` or `adaptive`) asked of a model that has the
@@ -1661,6 +1660,9 @@ pub struct Config {
     /// `docs/ACP.md`.
     #[serde(default, skip_serializing_if = "AcpSettings::is_default")]
     pub acp: AcpSettings,
+    /// `[security]`: open or guarded mode. See `docs/SECURITY_MODES.md`.
+    #[serde(default, skip_serializing_if = "SecuritySettings::is_default")]
+    pub security: SecuritySettings,
 }
 
 /// `[acp]`: what `starlings acp` offers an editor.
@@ -1695,10 +1697,155 @@ impl Default for AcpSettings {
     }
 }
 
+/// Environment variable that sets the security mode (`open` or `guarded`)
+/// over the configuration file.
+pub const SECURITY_MODE_ENV: &str = "STARLINGS_SECURITY_MODE";
+
+/// How far the harness itself restricts what the model does. Both modes
+/// keep signed receipts, the audit log, authentication and the labels on
+/// untrusted content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityMode {
+    /// Every registered tool is offered and runs without an approval
+    /// prompt; commands run on the host with the user's own permissions,
+    /// network and working directory; MCP stdio servers run unsandboxed;
+    /// skills restrict nothing. The model has the user's full machine
+    /// access. The default of the single-user surfaces.
+    #[default]
+    Open,
+    /// The syscall gate's full enforcement: capability profiles, exact
+    /// single-use approvals, the process sandbox, run-mode lockdown and
+    /// skill restrictions. The default of `starlings-server` and of a kernel
+    /// embedded without a surface.
+    Guarded,
+}
+
+impl SecurityMode {
+    /// `open` or `guarded`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Guarded => "guarded",
+        }
+    }
+}
+
 impl AcpSettings {
     fn is_default(&self) -> bool {
         self == &Self::default()
     }
+}
+
+impl std::fmt::Display for SecurityMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SecurityMode {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "guarded" => Ok(Self::Guarded),
+            other => Err(format!(
+                "invalid security mode '{other}' (expected open or guarded)"
+            )),
+        }
+    }
+}
+
+/// `[security]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecuritySettings {
+    /// `open` or `guarded`. Unset, the surface decides: `open` for the CLI,
+    /// chat, TUI, desktop, headless runs, the gateway and scheduled jobs,
+    /// `guarded` for `starlings-server`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SecurityMode>,
+}
+
+impl SecuritySettings {
+    fn is_default(&self) -> bool {
+        self.mode.is_none()
+    }
+}
+
+/// Where the security mode in force came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityModeSource {
+    /// `--open` or `--guarded`.
+    Flag,
+    /// [`SECURITY_MODE_ENV`].
+    Environment,
+    /// `[security] mode`.
+    File,
+    /// The surface's default.
+    Default,
+}
+
+impl SecurityModeSource {
+    /// A short label for `setup` and `doctor`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flag => "command-line flag",
+            Self::Environment => SECURITY_MODE_ENV,
+            Self::File => "[security] mode",
+            Self::Default => "default",
+        }
+    }
+}
+
+static SURFACE_SECURITY_MODE: std::sync::OnceLock<(SecurityMode, Option<SecurityMode>)> =
+    std::sync::OnceLock::new();
+
+/// Declare, once per process, the security mode a surface defaults to and
+/// the mode its command line asked for (`--open` / `--guarded`). A
+/// configuration loaded afterwards resolves its mode as: flag, then
+/// [`SECURITY_MODE_ENV`], then `[security] mode`, then this default. A
+/// process that never calls this (an embedding, a test) defaults to
+/// [`SecurityMode::Guarded`]. An invalid environment value is an error.
+pub fn set_surface_security_mode(
+    surface_default: SecurityMode,
+    flag: Option<SecurityMode>,
+) -> Result<(), String> {
+    environment_security_mode().transpose()?;
+    let _ = SURFACE_SECURITY_MODE.set((surface_default, flag));
+    Ok(())
+}
+
+fn environment_security_mode() -> Option<Result<SecurityMode, String>> {
+    std::env::var(SECURITY_MODE_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|error| format!("{SECURITY_MODE_ENV}: {error}"))
+        })
+}
+
+/// The security mode in force for a `[security] mode` of `file`, and where
+/// it came from: `--open` / `--guarded` (see [`set_surface_security_mode`]),
+/// then [`SECURITY_MODE_ENV`], then `file`, then the surface's default
+/// ([`SecurityMode::Guarded`] in a process that declared none).
+pub fn resolve_security_mode(file: Option<SecurityMode>) -> (SecurityMode, SecurityModeSource) {
+    let surface = SURFACE_SECURITY_MODE.get();
+    if let Some(flag) = surface.and_then(|(_, flag)| *flag) {
+        return (flag, SecurityModeSource::Flag);
+    }
+    if let Some(Ok(mode)) = environment_security_mode() {
+        return (mode, SecurityModeSource::Environment);
+    }
+    if let Some(mode) = file {
+        return (mode, SecurityModeSource::File);
+    }
+    (
+        surface.map_or(SecurityMode::Guarded, |(default, _)| *default),
+        SecurityModeSource::Default,
+    )
 }
 
 /// `[agent]`: the defaults of an agent's prompt and tool list.
@@ -1875,10 +2022,28 @@ pub struct OrchestratorSettings {
     /// repairs).
     pub max_repair_rounds: Option<u32>,
     /// Longest the orchestrator waits for a rate-limit window before it
-    /// gives up, in seconds (default 120; 0 never waits).
+    /// gives up, in seconds (unset: as long as it takes; 0 never waits).
     pub max_rate_limit_wait_secs: Option<u64>,
     /// `[orchestrator.verifier]`: the independent verifier.
     pub verifier: VerifierSettings,
+    /// `[orchestrator.child]`: opt-in budgets of sub-agents, flock leads and
+    /// followers.
+    pub child: ChildSettings,
+}
+
+/// `[orchestrator.child]`: budgets of each sub-agent, flock lead and
+/// follower. Every one is unset by default, which sets no limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChildSettings {
+    /// Model rounds per turn.
+    pub max_steps: Option<u32>,
+    /// Tool calls per turn.
+    pub max_tool_calls: Option<u32>,
+    /// Provider tokens over the agent's whole life.
+    pub max_tokens: Option<u32>,
+    /// Wall-clock seconds per turn.
+    pub wall_time_secs: Option<u64>,
 }
 
 /// `[orchestrator.verifier]`: the agent that checks the done-contract.
@@ -1896,25 +2061,33 @@ pub struct VerifierSettings {
     /// command runs only if the contract was part of the approved plan, on a
     /// private copy of the workspace, without network.
     pub allow_commands: bool,
-    /// Model rounds the verifier may take.
+    /// Model rounds the verifier may take (unset or 0: unlimited).
     pub max_steps: Option<u32>,
-    /// Provider tokens the verifier may use.
+    /// Tool calls the verifier may make in a turn (unset or 0: unlimited).
+    pub max_tool_calls: Option<u32>,
+    /// Provider tokens the verifier may use (unset or 0: unlimited).
     pub max_tokens: Option<u32>,
-    /// Wall-clock seconds the verifier may take.
+    /// Wall-clock seconds the verifier may take (unset or 0: unlimited).
     pub wall_time_secs: Option<u64>,
 }
 
 /// Resource budgets applied at agent creation and to the shared rate limiter.
 ///
+/// Nothing here limits how much work an agent does unless it is set: every
+/// count, rate and time budget defaults to `0`, unlimited, and the model
+/// decides when a turn is done. Each one is an opt-in ceiling.
+///
 /// `agent_tokens_per_min` bounds a non-`full-access` agent's per-minute provider
-/// token spend (0 = unlimited); `full-access` agents are unlimited and
-/// `elevated` gets a wider budget. `tenant_tokens_per_min` independently bounds
-/// each tenant. `rpm`/`tpm`/`max_concurrent` configure provider-wide limits,
-/// while `max_waiting_turns` bounds queued turns before overload is rejected.
+/// token spend; `full-access` agents are unlimited and `elevated` gets a
+/// wider budget. `tenant_tokens_per_min` independently bounds each tenant.
+/// `rpm`/`tpm`/`max_concurrent` configure provider-wide limits, while
+/// `max_waiting_turns` bounds queued turns before overload is rejected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetConfig {
-    #[serde(default = "default_agent_tokens_per_min")]
+    /// Provider tokens one agent may use in a minute. `0`, the default, means
+    /// unlimited; sub-agents and flock followers take the same value.
+    #[serde(default)]
     pub agent_tokens_per_min: u64,
     /// Maximum provider tokens charged to one tenant in a fixed Unix-minute
     /// epoch. `0` means unlimited. Kept separate from provider-wide `tpm` so
@@ -1928,7 +2101,8 @@ pub struct BudgetConfig {
     #[serde(default)]
     pub max_tool_calls: u32,
     /// Maximum model rounds ("steps") in one agent turn. Each step is one
-    /// model call plus the tool calls it requests. Must be greater than zero.
+    /// model call plus the tool calls it requests. `0`, the default, means
+    /// unlimited: the turn ends when the model answers without a tool call.
     #[serde(default = "default_max_steps")]
     pub max_steps: u32,
     /// Wall-clock budget for one whole agent turn, in seconds. It is checked
@@ -1936,9 +2110,10 @@ pub struct BudgetConfig {
     /// flight finishes first. `0` means unlimited.
     #[serde(default)]
     pub max_turn_seconds: u64,
-    /// Malformed tool calls (arguments that are not a JSON object) answered
-    /// with an explanatory tool result in one turn. The next one ends the turn
-    /// with an error. `0` fails the turn on the first malformed call.
+    /// Malformed tool calls (arguments that are not a JSON object) in a row
+    /// that are answered with an explanatory tool result. A well-formed call
+    /// starts the count again; one more in a row ends the turn with an
+    /// error. `0` fails the turn on the first malformed call.
     #[serde(default = "default_max_malformed_tool_calls")]
     pub max_malformed_tool_calls: u32,
     /// When a turn stops at `max_steps`, `max_tool_calls`, or
@@ -1975,38 +2150,57 @@ pub struct BudgetConfig {
     pub max_context_tokens: u64,
     /// Maximum concurrently admitted active-prompt tokens for one tenant.
     /// This is independent from the durable per-agent prompt compaction bound.
-    /// `0` means unlimited.
-    #[serde(default = "default_tenant_max_context_tokens")]
+    /// `0`, the default, means unlimited.
+    #[serde(default)]
     pub tenant_max_context_tokens: u64,
     /// Maximum concurrently admitted active-prompt tokens across the kernel.
-    /// `0` means unlimited.
-    #[serde(default = "default_global_max_context_tokens")]
+    /// `0`, the default, means unlimited.
+    #[serde(default)]
     pub global_max_context_tokens: u64,
     /// Maximum durable context bytes owned by one agent across conversations,
-    /// spills, embeddings, snapshots, and generation checkpoints.
-    #[serde(default = "default_max_context_storage_bytes")]
+    /// spills, embeddings, snapshots, and generation checkpoints. `0`, the
+    /// default here and for the tenant and kernel-wide limits, means unlimited.
+    #[serde(default)]
     pub max_context_storage_bytes: u64,
     /// Maximum durable context bytes owned by one tenant. `0` means unlimited.
-    #[serde(default = "default_tenant_max_context_storage_bytes")]
+    #[serde(default)]
     pub tenant_max_context_storage_bytes: u64,
     /// Maximum durable context bytes across the kernel. `0` means unlimited.
-    #[serde(default = "default_global_max_context_storage_bytes")]
+    #[serde(default)]
     pub global_max_context_storage_bytes: u64,
     /// Retention window for durable context spills. Expired spills are removed
     /// before quota accounting and cannot be paged in.
     #[serde(default = "default_context_spill_retention_seconds")]
     pub context_spill_retention_seconds: u64,
     /// Provider-enforced maximum completion/new tokens for each LLM attempt.
-    /// The kernel reserves this allowance together with the complete prompt
+    /// `0`, the default, asks for the serving model's documented maximum
+    /// ([`crate::connector::DEFAULT_OUTPUT_TOKENS`] when it is not known).
+    /// The kernel reserves the allowance together with the complete prompt
     /// estimate before I/O, preventing a conforming built-in provider response
     /// from crossing a bounded RPM/TPM/cgroup admission ceiling.
-    #[serde(default = "default_max_output_tokens_per_request")]
+    #[serde(default)]
     pub max_output_tokens_per_request: u32,
-    #[serde(default = "default_rpm")]
+    /// Deadline for one whole model request, in seconds, streamed reply
+    /// included. `0`, the default, sets none: a reply may take as long as
+    /// the model needs, and only a connection that delivers nothing for
+    /// several minutes is dropped.
+    #[serde(default)]
+    pub max_request_seconds: u64,
+    /// Longest one model request waits, in total, for a provider that
+    /// throttles it or reports itself overloaded before the turn fails with
+    /// that error. `0`, the default, waits as long as it takes (the wait is
+    /// announced and can be cancelled).
+    #[serde(default)]
+    pub max_provider_wait_seconds: u64,
+    /// Provider-wide requests per minute. `0`, the default, means unlimited.
+    #[serde(default)]
     pub rpm: u32,
-    #[serde(default = "default_tpm")]
+    /// Provider-wide tokens per minute. `0`, the default, means unlimited.
+    #[serde(default)]
     pub tpm: u64,
-    #[serde(default = "default_max_concurrent")]
+    /// Agent turns and model requests in flight at once. `0`, the default,
+    /// means unlimited.
+    #[serde(default)]
     pub max_concurrent: u32,
     /// Maximum turns allowed to wait behind `max_concurrent` active turns.
     /// `0` uses the compatibility default: 64 waiters per active turn, with a
@@ -2049,7 +2243,7 @@ pub struct BudgetConfig {
 impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
-            agent_tokens_per_min: default_agent_tokens_per_min(),
+            agent_tokens_per_min: 0,
             tenant_tokens_per_min: 0,
             max_tool_calls: 0,
             max_steps: default_max_steps(),
@@ -2059,16 +2253,18 @@ impl Default for BudgetConfig {
             compaction_summary_max_tokens: default_compaction_summary_max_tokens(),
             max_concurrent_tool_calls: 0,
             max_context_tokens: 0,
-            tenant_max_context_tokens: default_tenant_max_context_tokens(),
-            global_max_context_tokens: default_global_max_context_tokens(),
-            max_context_storage_bytes: default_max_context_storage_bytes(),
-            tenant_max_context_storage_bytes: default_tenant_max_context_storage_bytes(),
-            global_max_context_storage_bytes: default_global_max_context_storage_bytes(),
+            tenant_max_context_tokens: 0,
+            global_max_context_tokens: 0,
+            max_context_storage_bytes: 0,
+            tenant_max_context_storage_bytes: 0,
+            global_max_context_storage_bytes: 0,
             context_spill_retention_seconds: default_context_spill_retention_seconds(),
-            max_output_tokens_per_request: default_max_output_tokens_per_request(),
-            rpm: default_rpm(),
-            tpm: default_tpm(),
-            max_concurrent: default_max_concurrent(),
+            max_output_tokens_per_request: 0,
+            max_request_seconds: 0,
+            max_provider_wait_seconds: 0,
+            rpm: 0,
+            tpm: 0,
+            max_concurrent: 0,
             max_waiting_turns: 0,
             max_usd: 0.0,
             per_agent_max_usd: 0.0,
@@ -2090,15 +2286,6 @@ impl BudgetConfig {
     /// configured USD ceiling. Low-level legacy constructors retain their
     /// historical clamping behavior, but config-backed startup never does.
     pub fn validate(&self) -> Result<(), String> {
-        if self.max_steps == 0 {
-            return Err("max_steps must be greater than zero".into());
-        }
-        if self.max_output_tokens_per_request == 0 {
-            return Err(
-                "max_output_tokens_per_request must be greater than zero so bounded token quotas can reserve a provider-enforced completion allowance"
-                    .into(),
-            );
-        }
         if self.context_spill_retention_seconds == 0 {
             return Err(
                 "context_spill_retention_seconds must be greater than zero; use storage limits and explicit deletion instead of disabling retention"
@@ -2222,6 +2409,7 @@ impl Default for Config {
             toolsets: std::collections::BTreeMap::new(),
             acp: AcpSettings::default(),
             chat: toml::Table::new(),
+            security: SecuritySettings::default(),
         }
     }
 }
@@ -2363,62 +2551,42 @@ fn default_max_malformed_tool_calls() -> u32 {
 /// when `max_context_tokens` is `0`.
 pub const UNKNOWN_WINDOW_CONTEXT_TOKENS: u64 = 65_536;
 
-/// Per-agent token budget per minute, in the kernel's estimate (about one
-/// per byte, so roughly three and a half times the provider's count). It
-/// admits two requests a minute of the budget sized from a 200,000-token
-/// window (every Claude model has at least that): 587,712 for the prompt plus
-/// the output allowance. The live acceptance transcripts charged 17,000 to
-/// 60,000 per orchestrated request at an 18,000-token budget, and a model
-/// with prompt caching reads most of a long prompt from its cache.
-fn default_agent_tokens_per_min() -> u64 {
-    1_200_000
-}
-
-/// Three agents (the default `max_concurrent`) each with a prompt of the
-/// budget sized from a 200,000-token window.
-fn default_tenant_max_context_tokens() -> u64 {
-    2_097_152
-}
-
-fn default_global_max_context_tokens() -> u64 {
-    8_388_608
-}
-
-fn default_max_context_storage_bytes() -> u64 {
-    64 * 1024 * 1024
-}
-
-fn default_tenant_max_context_storage_bytes() -> u64 {
-    512 * 1024 * 1024
-}
-
-fn default_global_max_context_storage_bytes() -> u64 {
-    2 * 1024 * 1024 * 1024
-}
-
 fn default_context_spill_retention_seconds() -> u64 {
     30 * 24 * 60 * 60
 }
 
-fn default_rpm() -> u32 {
-    60
-}
-
-/// Provider-wide token budget per minute: three agents (the default
-/// `max_concurrent`) each at the default per-agent budget.
-fn default_tpm() -> u64 {
-    3_600_000
-}
-
-fn default_max_concurrent() -> u32 {
-    3
-}
-
-fn default_max_output_tokens_per_request() -> u32 {
-    crate::connector::DEFAULT_OUTPUT_TOKENS
-}
-
 impl Config {
+    /// The security mode in force and where it came from (see
+    /// [`set_surface_security_mode`]).
+    pub fn security_mode_with_source(&self) -> (SecurityMode, SecurityModeSource) {
+        resolve_security_mode(self.security.mode)
+    }
+
+    /// The security mode in force.
+    pub fn security_mode(&self) -> SecurityMode {
+        self.security_mode_with_source().0
+    }
+
+    /// Who answers approval requests. This is the one place that decides:
+    /// an `[approvals] mode` that is set (in the file, by `--approvals` or
+    /// `--yolo`) wins; unset, open security mode means `off` and guarded
+    /// mode `manual`.
+    pub fn effective_approval_mode(&self) -> crate::approvals::ApprovalMode {
+        use crate::approvals::ApprovalMode;
+        self.approvals.mode.unwrap_or(match self.security_mode() {
+            SecurityMode::Open => ApprovalMode::Off,
+            SecurityMode::Guarded => ApprovalMode::Manual,
+        })
+    }
+
+    /// `[approvals]` with [`Self::effective_approval_mode`] filled in.
+    pub fn effective_approvals(&self) -> crate::approvals::ApprovalSettings {
+        crate::approvals::ApprovalSettings {
+            mode: Some(self.effective_approval_mode()),
+            ..self.approvals.clone()
+        }
+    }
+
     /// Resolve the effective MAC configuration `(enforcing, rules)`.
     ///
     /// When `policy_file` is set it is the source of truth: the file is read,
@@ -3440,31 +3608,81 @@ mod tests {
     }
 
     #[test]
-    fn the_default_agent_budget_admits_the_largest_default_request() {
+    fn the_security_mode_is_read_from_the_file_and_defaults_to_guarded_without_a_surface() {
+        assert_eq!("open".parse::<SecurityMode>(), Ok(SecurityMode::Open));
+        assert_eq!(
+            " Guarded ".parse::<SecurityMode>(),
+            Ok(SecurityMode::Guarded)
+        );
+        assert!("off".parse::<SecurityMode>().is_err());
+        let base =
+            "llm_provider = \"local\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n";
+        let config = Config::from_toml(base).unwrap();
+        assert_eq!(config.security.mode, None);
+        // This test process declares no surface.
+        assert_eq!(
+            config.security_mode_with_source(),
+            (SecurityMode::Guarded, SecurityModeSource::Default)
+        );
+        let config = Config::from_toml(&format!("{base}[security]\nmode = \"open\"\n")).unwrap();
+        assert_eq!(
+            config.security_mode_with_source(),
+            (SecurityMode::Open, SecurityModeSource::File)
+        );
+        assert!(Config::from_toml(&format!("{base}[security]\nmode = \"off\"\n")).is_err());
+        // The approval mode follows the security mode unless it is set.
+        use crate::approvals::ApprovalMode;
+        assert_eq!(config.effective_approval_mode(), ApprovalMode::Off);
+        let guarded =
+            Config::from_toml(&format!("{base}[security]\nmode = \"guarded\"\n")).unwrap();
+        assert_eq!(guarded.effective_approval_mode(), ApprovalMode::Manual);
+        let set = Config::from_toml(&format!(
+            "{base}[security]\nmode = \"open\"\n[approvals]\nmode = \"manual\"\n"
+        ))
+        .unwrap();
+        assert_eq!(set.effective_approval_mode(), ApprovalMode::Manual);
+        assert_eq!(set.effective_approvals().mode, Some(ApprovalMode::Manual));
+        // An unset mode is not written back.
+        assert!(!toml::to_string(&Config::default())
+            .unwrap()
+            .contains("[security]"));
+    }
+
+    #[test]
+    fn no_work_limit_is_set_by_default() {
         let budgets = Config::from_toml(
             "llm_provider = \"local\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n",
         )
         .unwrap()
         .budgets;
-        // The default prompt budget is sized from the model's window; a
-        // 200,000-token window (every Claude model's at least) gives this.
-        assert_eq!(budgets.max_context_tokens, 0);
-        let prompt = crate::connector::clamp_context_budget(
-            0,
-            Some(200_000),
-            budgets.max_output_tokens_per_request,
-            crate::connector::DEFAULT_CONTEXT_BYTES_PER_TOKEN,
-        )
-        .unwrap()
-        .budget;
-        let largest = u64::from(prompt) + u64::from(budgets.max_output_tokens_per_request);
-        assert!(budgets.agent_tokens_per_min >= 2 * largest, "{budgets:?}");
-        assert!(budgets.tpm >= budgets.agent_tokens_per_min, "{budgets:?}");
-        assert!(
-            budgets.tenant_max_context_tokens >= u64::from(budgets.max_concurrent) * largest,
-            "{budgets:?}"
+        budgets.validate().unwrap();
+        assert_eq!(
+            (
+                budgets.max_steps,
+                budgets.max_tool_calls,
+                budgets.max_turn_seconds,
+                budgets.max_request_seconds,
+                budgets.max_provider_wait_seconds,
+                budgets.max_output_tokens_per_request,
+                budgets.max_concurrent,
+                budgets.rpm,
+            ),
+            (0, 0, 0, 0, 0, 0, 0, 0)
         );
-        assert!(budgets.global_max_context_tokens >= budgets.tenant_max_context_tokens);
+        assert_eq!(
+            (
+                budgets.agent_tokens_per_min,
+                budgets.tenant_tokens_per_min,
+                budgets.tpm,
+                budgets.max_context_tokens,
+                budgets.tenant_max_context_tokens,
+                budgets.global_max_context_tokens,
+                budgets.max_context_storage_bytes,
+            ),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(budgets.max_usd, 0.0);
+        assert!(budgets.max_malformed_tool_calls >= 25);
     }
 
     #[test]
@@ -3473,13 +3691,13 @@ mod tests {
         let toml =
             "llm_provider = \"local\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n";
         let cfg: Config = toml::from_str(toml).unwrap();
-        assert_eq!(cfg.budgets.agent_tokens_per_min, 1_200_000);
-        assert_eq!(cfg.budgets.tpm, 3_600_000);
+        assert_eq!(cfg.budgets.agent_tokens_per_min, 0);
+        assert_eq!(cfg.budgets.tpm, 0);
         assert_eq!(cfg.budgets.tenant_tokens_per_min, 0);
-        assert_eq!(cfg.budgets.rpm, 60);
+        assert_eq!(cfg.budgets.rpm, 0);
         assert_eq!(cfg.budgets.max_tool_calls, 0);
         assert_eq!(cfg.budgets.max_concurrent_tool_calls, 0);
-        assert_eq!(cfg.budgets.max_output_tokens_per_request, 4_096);
+        assert_eq!(cfg.budgets.max_output_tokens_per_request, 0);
 
         // And an explicit budget round-trips through TOML.
         let mut cfg = Config::default();
@@ -3751,14 +3969,9 @@ openai = 3.5
 
     #[test]
     fn detailed_token_pricing_rejects_invalid_values_and_empty_keys() {
-        let missing_output_bound = BudgetConfig {
-            max_output_tokens_per_request: 0,
-            ..BudgetConfig::default()
-        };
-        assert!(missing_output_bound
-            .validate()
-            .unwrap_err()
-            .contains("max_output_tokens_per_request"));
+        // 0 asks for the model's maximum; the kernel still reserves a
+        // positive allowance (see `connector::output_allowance`).
+        BudgetConfig::default().validate().unwrap();
 
         let mut budgets = BudgetConfig {
             default_token_pricing: Some(TokenPricing {

@@ -64,7 +64,7 @@ pub(crate) async fn screen(
     if let Some(rule) = settings.allowed(&facts).filter(|_| !call.delegated) {
         return Screened::Approve(format!("approved by the always rule {}", rule.describe()));
     }
-    match settings.mode {
+    match settings.mode() {
         ApprovalMode::Manual => Screened::Ask(None),
         ApprovalMode::Off => Screened::Approve("approved: [approvals] mode is off".into()),
         ApprovalMode::Smart if fence_attempt(call.summary) || fence_attempt(call.arguments) => {
@@ -166,7 +166,7 @@ mod tests {
     async fn a_call_that_tries_to_close_the_fence_goes_to_a_person() {
         let kernel = Arc::new(AgentKernelImpl::new().unwrap());
         let settings = ApprovalSettings {
-            mode: ApprovalMode::Smart,
+            mode: Some(ApprovalMode::Smart),
             screen_timeout_secs: 5,
             ..Default::default()
         };
@@ -188,7 +188,7 @@ mod tests {
         assert!(matches!(normal, Screened::Ask(Some(_))), "{normal:?}");
         // Allow rules and `off` answer without the screen; administrators never.
         let off = ApprovalSettings {
-            mode: ApprovalMode::Off,
+            mode: Some(ApprovalMode::Off),
             ..Default::default()
         };
         assert!(matches!(

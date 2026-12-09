@@ -10,20 +10,26 @@ not a process-memory OOM killer.
 
 | Resource | Agent | Tenant | Kernel |
 |---|---:|---:|---:|
-| Concurrent active prompt tokens | `max_context_tokens` (0: each agent's own budget, below) | `tenant_max_context_tokens` (2,097,152) | `global_max_context_tokens` (8,388,608) |
-| Durable context bytes | `max_context_storage_bytes` (64 MiB) | `tenant_max_context_storage_bytes` (512 MiB) | `global_max_context_storage_bytes` (2 GiB) |
+| Concurrent active prompt tokens | `max_context_tokens` (0: each agent's own budget, below) | `tenant_max_context_tokens` (0: unlimited) | `global_max_context_tokens` (0: unlimited) |
+| Durable context bytes | `max_context_storage_bytes` (0: unlimited) | `tenant_max_context_storage_bytes` (0: unlimited) | `global_max_context_storage_bytes` (0: unlimited) |
+
+Every one of these is an opt-in ceiling: the defaults set none.
 
 `max_context_tokens` is also each agent's prompt budget, beyond which older
-turns are paged out. Its default, 0, sizes the budget from the serving
-model's context window: the window less the output allowance, times
-`context_bytes_per_token` (3), so a 200,000-token window gives 587,712. When
-the window is unknown the budget is 65,536. A budget sized from a window is
-capped at half of what the per-agent and provider token rates
-(`agent_tokens_per_min`, `tpm`) admit a minute, less the output allowance,
-since a larger request could never be admitted; the cap never goes below
-65,536. A value set here is used as it is (clamped to a smaller window). The
-Anthropic adapter reports a 200,000-token window, the smallest of any Claude
-model; set `[provider.capabilities] context_window` for a larger one.
+turns are paged out. Its default, 0, gives the agent the serving model's whole
+context window: the window less an output reserve of 32,000 tokens (less for
+a model whose output maximum is smaller, and never more than half the
+window), times `context_bytes_per_token` (3), so a 200,000-token window gives
+504,000. A request still asks for the model's whole output maximum when its
+prompt leaves room for it, and for no less than the reserve when the prompt
+fills the budget. When the window is unknown the budget is 65,536.
+Nothing else lowers it by default. When a per-agent or provider token rate is
+set (`agent_tokens_per_min`, `tpm`), a budget sized from a window is capped at
+half of what that rate admits a minute, less the output allowance, since a
+larger request could never be admitted; the cap never goes below 65,536. A
+value set here is used as it is (clamped to a smaller window). The Anthropic
+adapter reports a 200,000-token window, the smallest of any Claude model; set
+`[provider.capabilities] context_window` for a larger one.
 
 Active-token estimates include the complete serialized messages and tool
 definitions submitted to the provider. Durable bytes include working contexts,

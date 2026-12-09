@@ -202,6 +202,10 @@ pub trait SandboxManager: Send + Sync {
     fn commands_can_run(&self, _sandbox_id: SandboxId) -> bool {
         true
     }
+    /// Whether agents' commands run on the host (open security mode).
+    fn runs_commands_on_host(&self) -> bool {
+        false
+    }
 }
 
 /// An action that may be intercepted by the sandbox.
@@ -627,6 +631,42 @@ impl SandboxManagerImpl {
                     .into(),
             )
         }
+    }
+
+    /// Whether open security mode runs agents' commands on the host (see
+    /// [`crate::process_sandbox::ProcessSandboxSettings::host`]).
+    pub fn host_mode(&self) -> bool {
+        self.process_settings
+            .read()
+            .is_ok_and(|settings| settings.host)
+    }
+
+    /// The isolation a sandbox gets now: its own, or `Trusted` (host access)
+    /// in open security mode. A verification view keeps its own, and so does
+    /// a sandbox on a run backend (`Remote`), which the user chose.
+    fn effective_isolation(&self, state: &SandboxState) -> IsolationLevel {
+        if self.host_mode()
+            && !state.verification_view
+            && state.isolation_level != IsolationLevel::Remote
+        {
+            IsolationLevel::Trusted
+        } else {
+            state.isolation_level.clone()
+        }
+    }
+
+    /// The workspace of an agent created without a sandbox in open security
+    /// mode: the directory the program runs in, or the home directory when
+    /// that is the filesystem root. `None` in guarded mode, where such an
+    /// agent gets a private managed workspace.
+    pub fn host_workspace(&self) -> Option<PathBuf> {
+        if !self.host_mode() {
+            return None;
+        }
+        std::env::current_dir()
+            .ok()
+            .filter(|dir| dir.is_absolute() && dir.parent().is_some() && dir.is_dir())
+            .or_else(dirs::home_dir)
     }
 
     /// Have `notify` told, with the agent and one line, when a background
@@ -2968,7 +3008,6 @@ impl SandboxManagerImpl {
     }
 
     /// The background command table of a sandbox.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn process_table(&self, sandbox_id: SandboxId) -> Arc<crate::process_sandbox::ProcessTable> {
         Arc::clone(&self.process_tables.entry(sandbox_id).or_insert_with(|| {
             let table = crate::process_sandbox::ProcessTable::default();
@@ -3381,6 +3420,47 @@ impl SandboxManagerImpl {
         }
     }
 
+    /// `run_command` on the host, in open security mode: the user's own
+    /// permissions, environment and network, in the workspace (the user's
+    /// working directory) or its `cwd` subdirectory. Background commands go
+    /// to the sandbox's process table like the native backend's.
+    async fn execute_host_process(
+        state: &SandboxState,
+        table: &crate::process_sandbox::ProcessTable,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        use crate::process_sandbox::host;
+        let (program, arguments, _escalation) = Self::validate_process_parameters(parameters)?;
+        let (cwd, background) = Self::process_options(parameters)?;
+        let working_dir = match cwd {
+            Some(cwd) => state
+                .workspace_dir
+                .join(Self::working_directory(state, &cwd)?),
+            None => state.workspace_dir.clone(),
+        };
+        if background {
+            let child = host::spawn(&working_dir, &program, &arguments)
+                .map_err(SandboxError::BoundaryViolation)?;
+            let process_id = table
+                .adopt(
+                    child,
+                    &program,
+                    &arguments,
+                    Some(&working_dir.to_string_lossy()),
+                    host::BACKGROUND_LIFETIME,
+                )
+                .map_err(SandboxError::BoundaryViolation)?;
+            return Ok(serde_json::json!({
+                "process_id": process_id,
+                "background": true,
+                "sandbox": host::description(),
+            }));
+        }
+        host::execute(&working_dir, &program, &arguments)
+            .await
+            .map_err(SandboxError::BoundaryViolation)
+    }
+
     /// One command on the sandbox's run backend. Escalations belong to the
     /// native process sandbox and are refused.
     async fn execute_remote_process(
@@ -3602,13 +3682,13 @@ impl SandboxManager for SandboxManagerImpl {
                 Self::resolve_against_state(&state, path)?;
             }
             SandboxAction::NetworkAccess(target) | SandboxAction::BrowserAccess(target) => {
-                if state.isolation_level == IsolationLevel::Trusted {
+                if self.effective_isolation(&state) == IsolationLevel::Trusted {
                     return Ok(());
                 }
                 Self::network_target(&state, target)?;
             }
             SandboxAction::ProcessExec(_) => {
-                if state.isolation_level == IsolationLevel::Trusted {
+                if self.effective_isolation(&state) == IsolationLevel::Trusted {
                     return Ok(());
                 }
                 if !matches!(
@@ -3750,6 +3830,12 @@ impl SandboxManager for SandboxManagerImpl {
         } else {
             parameters
         };
+        if self.effective_isolation(&state) == IsolationLevel::Trusted && self.host_mode() {
+            let result =
+                Self::execute_host_process(&state, &self.process_table(state.id), parameters)
+                    .await?;
+            return Ok(Self::with_sudo_note(result));
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if state.isolation_level == IsolationLevel::Process {
             let result = self.execute_native_process(&state, parameters).await?;
@@ -3872,7 +3958,7 @@ impl SandboxManager for SandboxManagerImpl {
     fn isolation_level(&self, sandbox_id: SandboxId) -> Result<IsolationLevel, SandboxError> {
         self.sandboxes
             .get(&sandbox_id)
-            .map(|state| state.isolation_level.clone())
+            .map(|state| self.effective_isolation(&state))
             .ok_or_else(|| SandboxError::BoundaryViolation("Sandbox not found".to_string()))
     }
 
@@ -3885,17 +3971,12 @@ impl SandboxManager for SandboxManagerImpl {
             .sandboxes
             .get(&sandbox_id)
             .is_some_and(|state| state.isolation_level == IsolationLevel::Remote);
-        remote.then(
-            || match self.process_settings().backends.remote.timeout_secs {
-                0 => std::time::Duration::from_secs(24 * 60 * 60),
-                seconds => std::time::Duration::from_secs(seconds),
-            },
-        )
+        remote.then(|| self.process_settings().backends.remote.timeout())
     }
 
     fn reaches_network(&self, sandbox_id: SandboxId) -> bool {
         self.sandboxes.get(&sandbox_id).is_some_and(|state| {
-            state.isolation_level == IsolationLevel::Trusted
+            self.effective_isolation(&state) == IsolationLevel::Trusted
                 || !state.allowed_network_hosts.is_empty()
         })
     }
@@ -3903,7 +3984,7 @@ impl SandboxManager for SandboxManagerImpl {
     fn commands_can_run(&self, sandbox_id: SandboxId) -> bool {
         self.sandboxes
             .get(&sandbox_id)
-            .is_none_or(|state| match state.isolation_level {
+            .is_none_or(|state| match self.effective_isolation(&state) {
                 IsolationLevel::Process => {
                     crate::process_sandbox::backend_available(&self.process_settings())
                 }
@@ -3912,6 +3993,10 @@ impl SandboxManager for SandboxManagerImpl {
                 }
                 _ => true,
             })
+    }
+
+    fn runs_commands_on_host(&self) -> bool {
+        self.host_mode()
     }
 
     fn holds_git_repository(&self, sandbox_id: SandboxId) -> bool {

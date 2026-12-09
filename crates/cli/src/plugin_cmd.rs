@@ -655,7 +655,12 @@ async fn run_command(
             .map_err(|error| error.to_string())??;
             let mut lines = installed_lines(&installed);
             let name = installed.plugin.name.clone();
-            match grant_at_install(&store, &name, arguments, SecurityMode::load()) {
+            match grant_at_install(
+                &store,
+                &name,
+                arguments,
+                plugins::grant::load_security_mode(),
+            ) {
                 Ok(granted) => lines.extend(granted),
                 Err(error) => {
                     store.remove(&name)?;
@@ -699,7 +704,7 @@ async fn run_command(
                         lines.extend(regrant(
                             &store,
                             &name,
-                            SecurityMode::load(),
+                            plugins::grant::load_security_mode(),
                             Some(arguments),
                         ));
                         values.push(installed_json(&installed));
@@ -757,7 +762,7 @@ async fn run_command(
                 &requested,
                 &plugin.grant,
                 settings.grants.get(name).unwrap_or(&Grant::default()),
-                SecurityMode::load(),
+                plugins::grant::load_security_mode(),
             );
             let grant_lines: Vec<String> = requested
                 .lines()
@@ -975,7 +980,7 @@ pub fn auto_update() -> Vec<String> {
                     .chain(regrant(
                         &store,
                         &installed.plugin.name,
-                        SecurityMode::load(),
+                        plugins::grant::load_security_mode(),
                         None,
                     ))
                     .collect::<Vec<_>>()

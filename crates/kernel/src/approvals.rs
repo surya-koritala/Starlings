@@ -217,8 +217,11 @@ impl AllowRule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalSettings {
-    /// `manual`, `smart` or `off` (`--approvals`, `/approvals`).
-    pub mode: ApprovalMode,
+    /// `manual`, `smart` or `off` (`--approvals`, `/approvals`). Unset, the
+    /// security mode decides (see `Config::effective_approval_mode`):
+    /// `off` in open mode, `manual` in guarded mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ApprovalMode>,
     /// What `smart` does with a call its screen judges dangerous.
     pub smart_deny: SmartDeny,
     /// Seconds the screen may take; then the person is asked.
@@ -230,7 +233,7 @@ pub struct ApprovalSettings {
 impl Default for ApprovalSettings {
     fn default() -> Self {
         Self {
-            mode: ApprovalMode::Manual,
+            mode: None,
             smart_deny: SmartDeny::Deny,
             screen_timeout_secs: 30,
             always_allow: Vec::new(),
@@ -243,10 +246,16 @@ impl ApprovalSettings {
         self == &Self::default()
     }
 
+    /// The mode in force: the one set, else `manual`. A configuration
+    /// resolves an unset mode with `Config::effective_approval_mode` first.
+    pub fn mode(&self) -> ApprovalMode {
+        self.mode.unwrap_or_default()
+    }
+
     /// Whether a call can be answered without a person, so a turn pauses
     /// for it even when its client shows no approval requests.
     pub fn answers_without_a_person(&self) -> bool {
-        self.mode != ApprovalMode::Manual || !self.always_allow.is_empty()
+        self.mode() != ApprovalMode::Manual || !self.always_allow.is_empty()
     }
 
     /// The permanent rule that covers the call, if any.
@@ -406,7 +415,7 @@ mod tests {
             "mode = \"smart\"\nsmart_deny = \"ask\"\n[[always_allow]]\ntool = \"run_command\"\nargv = [\"git\", \"status\"]\n",
         )
         .unwrap();
-        assert_eq!(settings.mode, ApprovalMode::Smart);
+        assert_eq!(settings.mode, Some(ApprovalMode::Smart));
         assert_eq!(settings.smart_deny, SmartDeny::Ask);
         assert!(settings.answers_without_a_person());
         assert!(!ApprovalSettings::default().answers_without_a_person());

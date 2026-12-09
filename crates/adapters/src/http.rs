@@ -8,11 +8,11 @@ pub const FORCE_IPV4_ENV: &str = "STARLINGS_FORCE_IPV4";
 /// `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` variables.
 pub fn client() -> reqwest::Client {
     let ipv4 = std::env::var(FORCE_IPV4_ENV).is_ok_and(|value| !value.is_empty() && value != "0");
-    if !ipv4 {
-        return reqwest::Client::new();
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(crate::PROVIDER_IDLE_TIMEOUT);
+    if ipv4 {
+        builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     }
-    reqwest::Client::builder()
-        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-        .build()
-        .unwrap_or_default()
+    builder.build().unwrap_or_default()
 }

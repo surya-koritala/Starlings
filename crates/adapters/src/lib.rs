@@ -119,6 +119,17 @@ pub(crate) async fn provider_http_error(
     http_status_error(provider, status, Some(&detail), id, retry_after)
 }
 
+/// Tool calls (and content blocks or parts) accepted in one reply. The
+/// executor runs `kernel::execution::MAX_TOOL_CALLS_PER_REPLY` of them and
+/// answers the rest; this only keeps a broken reply finite.
+pub(crate) const MAX_REPLY_CALLS: usize = 16 * kernel::execution::MAX_TOOL_CALLS_PER_REPLY;
+
+/// Longest a provider connection may deliver nothing before it is dropped.
+/// It is an idle limit, not a deadline: a reply that keeps arriving, however
+/// slowly and however long, is never cut.
+pub(crate) const PROVIDER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+
 pub(crate) fn http_status_error(
     provider: &str,
     status: reqwest::StatusCode,

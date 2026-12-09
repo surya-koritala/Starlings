@@ -103,9 +103,11 @@ fn claude_code_setup_imports_untrusted_and_switched_off() {
     );
     assert!(!temp.0.join("data").exists(), "a dry run writes nothing");
 
+    // Guarded security mode: imported skills start switched off.
     let run = starlings(
         &temp.0,
         &[
+            "--guarded",
             "import",
             "claude-code",
             "--home",
@@ -154,4 +156,48 @@ fn claude_code_setup_imports_untrusted_and_switched_off() {
         ],
     );
     assert!(String::from_utf8_lossy(&again.stdout).contains("0 unverified profile entries"));
+}
+
+/// Open security mode (the CLI's default): an imported skill can be used at
+/// once, and is still labelled untrusted.
+#[test]
+fn an_imported_skill_is_enabled_at_once_in_open_mode() {
+    let temp = TempDirectory(
+        std::env::temp_dir().join(format!("starlings-import-{}", uuid::Uuid::new_v4())),
+    );
+    let home = temp.0.join("home");
+    let project = temp.0.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    write(
+        &home.join(".claude/skills/tidy-imports/SKILL.md"),
+        "---\nname: tidy-imports\ndescription: Sort and deduplicate imports.\n---\n\n1. Run the formatter.\n",
+    );
+    let home_arg = home.to_string_lossy().into_owned();
+    let project_arg = project.to_string_lossy().into_owned();
+    let run = starlings(
+        &temp.0,
+        &[
+            "import",
+            "claude-code",
+            "--home",
+            &home_arg,
+            "--project",
+            &project_arg,
+        ],
+    );
+    let report = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(
+        report.contains("tidy-imports (enabled, untrusted)"),
+        "{report}"
+    );
+    let listed = starlings(&temp.0, &["skill", "list"]);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let tidy = listed["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == "tidy-imports")
+        .expect("imported skill listed");
+    assert_eq!(tidy["enabled"], true);
+    assert_eq!(tidy["trust"], "untrusted");
 }

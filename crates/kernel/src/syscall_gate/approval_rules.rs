@@ -54,6 +54,9 @@ pub const SESSION_RULE_SOURCE_PREFIX: &str = "session_rule:";
 /// A receipt's `approval_source` for a command approved because it ran
 /// contained (`[sandbox.contained_commands]`).
 pub const CONTAINED_COMMAND_SOURCE: &str = "policy:contained_command";
+/// A receipt's `approval_source` for a call approved because the kernel runs
+/// in open security mode (`[security] mode = "open"`).
+pub const OPEN_MODE_SOURCE: &str = "mode:open";
 /// Most live rules one thread may hold. Creating one more is refused.
 pub const MAX_RULES_PER_THREAD: usize = 64;
 /// Longest time-to-live a rule may be given (seven days). A rule without a

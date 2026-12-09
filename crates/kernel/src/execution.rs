@@ -17,10 +17,11 @@ pub use compaction::{
     text_carries_untrusted_marker, CompactionOutcome, CompactionReport, UNTRUSTED_CONTEXT_CONTENT,
 };
 
-/// Default number of model rounds ("steps") in one turn before the loop stops
-/// and asks for a final summary. Override per executor with
-/// [`AgentExecutor::set_max_steps`].
-pub const DEFAULT_MAX_STEPS: u32 = 10;
+/// Default number of model rounds ("steps") in one turn: `0`, no limit. The
+/// model decides when the turn is done. A positive value set with
+/// [`AgentExecutor::set_max_steps`] stops the loop there and asks for a
+/// final summary.
+pub const DEFAULT_MAX_STEPS: u32 = 0;
 
 /// The system prompt an agent starts with when nothing sets its own: what it
 /// does, plus the habits that save model rounds and make answers usable.
@@ -33,14 +34,38 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a capable assistant working in 
 pub const PLAIN_SYSTEM_PROMPT: &str =
     "You are a helpful AI assistant. Use the available tools to help the user.";
 
-/// Default number of malformed tool calls answered with an explanatory tool
-/// result in one turn before the turn ends with an error. Override with
+/// Default number of malformed tool calls in a row (no well-formed call
+/// between them) answered with an explanatory tool result before the turn
+/// ends with an error. A well-formed call starts the count again, so a model
+/// that is making progress is never stopped. Override with
 /// [`AgentExecutor::set_max_malformed_tool_calls`].
-pub const DEFAULT_MAX_MALFORMED_TOOL_CALLS: u32 = 3;
+pub const DEFAULT_MAX_MALFORMED_TOOL_CALLS: u32 = 25;
 
-/// Tool calls run from one model reply. Calls past it are answered with a
-/// tool error the model sees, and the turn goes on.
-pub const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
+/// Tool calls run from one model reply. No provider documents a lower bound
+/// on what one reply may hold; this only keeps a runaway reply finite. Calls
+/// past it are answered with a tool error the model sees, and the turn goes
+/// on.
+pub const MAX_TOOL_CALLS_PER_REPLY: usize = 1024;
+
+/// Failures in a row of the same tool call with the same arguments after
+/// which the model is told, in that call's tool result, that it is
+/// repeating itself. The turn goes on.
+pub const REPEATED_FAILURE_NOTICE_AFTER: u32 = 3;
+
+/// The note appended to the result of a call that keeps failing unchanged.
+fn repeated_failure_note(tool: &str, count: u32) -> String {
+    format!(
+        "\n\n[Loop notice: this is the same call to '{tool}' with the same arguments, and it has now failed {count} times in a row. Repeating it unchanged will fail the same way. Change the arguments, take a different approach, or tell the user what is blocking you.]"
+    )
+}
+
+/// Longest wait before a request that the provider throttled or reported
+/// itself overloaded is sent again, when the provider names no time.
+const PROVIDER_THROTTLE_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Further tries of a request that failed with a server error which is not
+/// an overload (503, 529). Throttles and overloads are waited out.
+const SERVER_ERROR_RETRIES: u32 = 5;
 
 /// Characters of a tool result carried in [`StreamEvent::ToolCallResult`] for
 /// display. The digest in the accompanying receipt covers the full result.
@@ -53,11 +78,12 @@ const STEP_BUDGET_FALLBACK: &str =
 
 /// Sent once per turn when the model returns neither text nor a tool call
 /// after tool results.
-const EMPTY_ANSWER_REMINDER: &str = "You returned no answer. Using the tool results above, tell the user in plain text what happened: what was done, what was refused or failed, and the result.";
+const EMPTY_ANSWER_REMINDER: &str = "Your last reply was empty. If the work is not finished, continue it with the tools. If it is finished, tell the user in plain text what happened: what was done, what was refused or failed, and the result.";
 
-/// How many times in one turn a reply that was cut off at the output-token
-/// limit, before it held an answer or a complete tool call, is handed back
-/// to the model to be done in smaller steps. After that the turn ends with
+/// How many replies in a row that were cut off at the output-token limit,
+/// before they held an answer or a complete tool call, are handed back to
+/// the model to be done in smaller steps. A reply that holds an answer or a
+/// complete call starts the count again. After that many the turn ends with
 /// what was written.
 pub const MAX_OUTPUT_LIMIT_RECOVERIES: u32 = 3;
 
@@ -586,6 +612,11 @@ struct TurnState {
     total_tokens: u32,
     usage: UsageTelemetry,
     started: std::time::Instant,
+    /// Malformed tool calls since the last well-formed one.
+    malformed_in_a_row: u32,
+    /// The failing call last made (tool, arguments) and how many times in a
+    /// row it has failed.
+    repeated_failure: Option<(String, serde_json::Value, u32)>,
 }
 
 /// What a batch of tool calls did to the turn.
@@ -962,17 +993,24 @@ pub struct AgentExecutor {
     /// preserves the source-compatible direct-executor behavior; production
     /// kernel wiring always installs a positive validated value.
     max_output_tokens_per_request: u32,
-    /// Per-attempt provider timeout. `None` preserves direct-executor
-    /// compatibility; production kernel wiring installs a finite bound.
+    /// The serving model's context window, the bytes counted per token and
+    /// the output tokens every request keeps free, when the window is known
+    /// (see [`set_output_window`](Self::set_output_window)).
+    output_window: Option<(u32, u32, u32)>,
+    /// Per-attempt provider deadline. `None`, the default, sets none.
     provider_request_timeout: Option<std::time::Duration>,
-    /// Model rounds allowed in one turn (always at least 1).
+    /// Model rounds allowed in one turn. 0 means unlimited.
     max_steps: usize,
+    /// Longest total wait, per model request, for a provider that throttles
+    /// or reports itself overloaded. `None` waits as long as it takes;
+    /// zero does not wait.
+    provider_throttle_wait: Option<std::time::Duration>,
     /// Whole-turn wall-clock budget. `None` means unlimited.
     turn_deadline: Option<std::time::Duration>,
     /// Longest single wait for an exhausted quota window; `None` fails the
     /// request at once.
     quota_wait: Option<std::time::Duration>,
-    /// Malformed tool calls answered per turn before the turn fails.
+    /// Malformed tool calls in a row answered before the turn fails.
     max_malformed_tool_calls: u32,
     /// Whether a step, tool-call, or wall-time stop asks the model for a final
     /// tool-free summary.
@@ -1134,8 +1172,10 @@ impl AgentExecutor {
             manual_keep_exchanges: 1,
             max_tool_calls_per_turn: 0,
             max_output_tokens_per_request: 0,
+            output_window: None,
             provider_request_timeout: None,
             max_steps: DEFAULT_MAX_STEPS as usize,
+            provider_throttle_wait: Some(std::time::Duration::ZERO),
             turn_deadline: None,
             quota_wait: None,
             max_malformed_tool_calls: DEFAULT_MAX_MALFORMED_TOOL_CALLS,
@@ -1354,18 +1394,56 @@ impl AgentExecutor {
         self.max_output_tokens_per_request = max_output_tokens;
     }
 
+    /// Tell the executor the serving model's context window, so each request
+    /// asks for as much output as the window has room for after its prompt:
+    /// the whole allowance for a short prompt, never less than `reserve`
+    /// (what the prompt budget leaves free) for a long one. `bytes_per_token`
+    /// is the ratio the prompt budget was sized with.
+    pub fn set_output_window(&mut self, context_window: u32, bytes_per_token: u32, reserve: u32) {
+        self.output_window =
+            (context_window > 0).then_some((context_window, bytes_per_token.max(1), reserve));
+    }
+
+    /// Output tokens to ask for with a prompt estimated at `prompt_bytes`.
+    /// The prompt is counted half again as dense as the sizing ratio says,
+    /// so prompt and output stay inside the window.
+    fn request_output_tokens(&self, prompt_bytes: u32) -> u32 {
+        let allowance = self.max_output_tokens_per_request;
+        let Some((window, bytes_per_token, reserve)) = self.output_window else {
+            return allowance;
+        };
+        let prompt = u64::from(prompt_bytes) * 3 / (2 * u64::from(bytes_per_token));
+        let room = u64::from(window)
+            .saturating_sub(prompt)
+            .max(u64::from(reserve));
+        allowance.min(u32::try_from(room).unwrap_or(u32::MAX))
+    }
+
+    /// Set a deadline for one whole model request, streamed reply included.
     pub fn set_provider_request_timeout(&mut self, timeout: std::time::Duration) {
         self.provider_request_timeout = Some(timeout);
     }
 
     /// Set how many model rounds ("steps") one turn may take. Each round is
-    /// one model call plus the tool calls it requests. When the budget is used
-    /// up the turn ends with a final summary (see
-    /// [`set_budget_stop_summary`](Self::set_budget_stop_summary)). The default
-    /// is [`DEFAULT_MAX_STEPS`]; `0` is treated as `1`. A resumed checkpoint
-    /// starts a fresh step budget.
+    /// one model call plus the tool calls it requests. `0`, the default
+    /// ([`DEFAULT_MAX_STEPS`]), is no limit: the turn ends when the model
+    /// answers without a tool call. When a positive budget is used up the
+    /// turn ends with a final summary (see
+    /// [`set_budget_stop_summary`](Self::set_budget_stop_summary)). A resumed
+    /// checkpoint starts a fresh step budget.
     pub fn set_max_steps(&mut self, max_steps: u32) {
-        self.max_steps = max_steps.max(1) as usize;
+        self.max_steps = max_steps as usize;
+    }
+
+    /// Set how long one model request may wait, in total, for a provider
+    /// that throttles it or reports itself overloaded. The request is sent
+    /// again after the time the provider names, or after a growing backoff
+    /// when it names none; a [`StreamEvent::RateLimited`] is emitted before
+    /// each wait and cancelling the turn ends it. `None` waits as long as it
+    /// takes. Zero, the default of a bare executor, returns the error at
+    /// once; the kernel installs `[budgets] max_provider_wait_seconds`.
+    pub fn set_provider_throttle_wait(&mut self, max_wait: Option<std::time::Duration>) {
+        self.provider_throttle_wait = max_wait;
     }
 
     /// Let a model request that is refused because a quota window is
@@ -1392,10 +1470,11 @@ impl AgentExecutor {
     }
 
     /// Set how many malformed tool calls (arguments that are not a JSON
-    /// object) one turn may make. Each one up to the limit is answered with a
-    /// tool result explaining the error so the model can retry; the next one
-    /// ends the turn with an error. `0` restores fail-on-first behaviour. The
-    /// default is [`DEFAULT_MAX_MALFORMED_TOOL_CALLS`].
+    /// object) a turn may make in a row. Each one up to the limit is answered
+    /// with a tool result explaining the error so the model can retry, and a
+    /// well-formed call starts the count again; one more in a row ends the
+    /// turn with an error. `0` fails the turn on the first malformed call.
+    /// The default is [`DEFAULT_MAX_MALFORMED_TOOL_CALLS`].
     pub fn set_max_malformed_tool_calls(&mut self, max_malformed: u32) {
         self.max_malformed_tool_calls = max_malformed;
     }
@@ -2714,6 +2793,8 @@ impl AgentExecutor {
             total_tokens: seed_tokens,
             usage,
             started: std::time::Instant::now(),
+            malformed_in_a_row: 0,
+            repeated_failure: None,
         };
         let result = self.drive_turn(&mut turn).await;
         // A turn that fails after reaching a provider still spent tokens:
@@ -2803,7 +2884,9 @@ impl AgentExecutor {
         // per turn before it is accepted as the answer.
         let mut empty_answer_nudged = false;
         let mut output_limit_recoveries = 0u32;
-        for _ in 0..self.max_steps {
+        let mut steps = 0usize;
+        while self.max_steps == 0 || steps < self.max_steps {
+            steps += 1;
             // Pause boundary: between LLM rounds. Capture a checkpoint of the
             // work so far instead of discarding it.
             if self.cancel_token.is_cancelled() {
@@ -2927,12 +3010,17 @@ impl AgentExecutor {
                         return Ok(TurnResult::Completed(output));
                     }
                 }
+                if !(cut_call || nothing) {
+                    output_limit_recoveries = 0;
+                }
                 if nothing {
                     self.messages.push(StandardMessage::user(cut_off_reminder(
                         self.max_output_tokens_per_request,
                     )));
                     continue;
                 }
+            } else {
+                output_limit_recoveries = 0;
             }
 
             // A model that says nothing at all after its tool results has
@@ -3194,10 +3282,11 @@ impl AgentExecutor {
 
             if let Some(malformed) = &tool_call.malformed {
                 turn.usage.malformed_tool_calls = turn.usage.malformed_tool_calls.saturating_add(1);
-                if turn.usage.malformed_tool_calls > self.max_malformed_tool_calls {
+                turn.malformed_in_a_row = turn.malformed_in_a_row.saturating_add(1);
+                if turn.malformed_in_a_row > self.max_malformed_tool_calls {
                     let reason = format!(
-                        "turn ended: the model produced {} malformed tool calls (limit {}); last error for tool '{}': {}",
-                        turn.usage.malformed_tool_calls,
+                        "turn ended: the model produced {} malformed tool calls in a row (limit {}); last error for tool '{}': {}",
+                        turn.malformed_in_a_row,
                         self.max_malformed_tool_calls,
                         tool_call.name,
                         malformed.error
@@ -3264,6 +3353,7 @@ impl AgentExecutor {
             }
 
             turn.tool_calls_made += 1;
+            turn.malformed_in_a_row = 0;
             // Observers (events, receipts, telemetry) see the arguments with
             // secret values replaced by digests.
             let arguments = self.tool_registry.display_arguments(
@@ -3283,7 +3373,7 @@ impl AgentExecutor {
             .await;
             let started = std::time::Instant::now();
             let ToolOutcome {
-                result,
+                mut result,
                 decision,
                 executed,
                 files_changed,
@@ -3321,6 +3411,25 @@ impl AgentExecutor {
                 }
             };
             let rehearsed = dry_run.is_some();
+            // Loop detection: the same call failing unchanged is reported to
+            // the model in its result. It informs; it never ends the turn.
+            if !rehearsed && (failure.is_some() || !executed) {
+                let count = match turn.repeated_failure.take() {
+                    Some((tool, arguments, count))
+                        if tool == tool_call.name && arguments == tool_call.arguments =>
+                    {
+                        count.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                if count >= REPEATED_FAILURE_NOTICE_AFTER {
+                    result.push_str(&repeated_failure_note(&tool_call.name, count));
+                }
+                turn.repeated_failure =
+                    Some((tool_call.name.clone(), tool_call.arguments.clone(), count));
+            } else {
+                turn.repeated_failure = None;
+            }
             self.dry_run_calls.extend(dry_run);
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.emit(StreamEvent::ToolCallResult {
@@ -3606,7 +3715,74 @@ impl AgentExecutor {
             .llm_scheduler
             .as_ref()
             .map(|(scheduler, _, _)| scheduler.observe_call());
-        let result = self.send_with_retry_observed(tools, &mut call).await;
+        // A provider that throttles the request or reports itself
+        // overloaded is up: the request waits and is sent again instead of
+        // failing the turn.
+        let mut waited = std::time::Duration::ZERO;
+        let mut throttles = 0u32;
+        let result = loop {
+            let error = match self.send_with_retry_observed(tools, &mut call).await {
+                Err(KernelError::Connector(error)) => error,
+                other => break other,
+            };
+            // A key with no quota left is not a throttle, and a server error
+            // that is not an overload gets a bounded number of further tries.
+            let asked = match &error {
+                crate::ConnectorError::RateLimited(limit)
+                    if !limit.context.message.contains("insufficient_quota") =>
+                {
+                    limit.retry_after_ms
+                }
+                crate::ConnectorError::ServiceUnavailable(context)
+                    if throttles < SERVER_ERROR_RETRIES
+                        || ["503", "529", "overload"]
+                            .iter()
+                            .any(|mark| context.message.to_ascii_lowercase().contains(mark)) =>
+                {
+                    None
+                }
+                _ => break Err(KernelError::Connector(error)),
+            };
+            let wait = asked.map_or_else(
+                || {
+                    std::time::Duration::from_secs(1u64 << throttles.min(6))
+                        .min(PROVIDER_THROTTLE_MAX_BACKOFF)
+                },
+                std::time::Duration::from_millis,
+            );
+            let within = self
+                .provider_throttle_wait
+                .is_none_or(|max| waited.saturating_add(wait) <= max);
+            if !within || self.cancel_token.is_cancelled() {
+                break Err(KernelError::Connector(error));
+            }
+            throttles = throttles.saturating_add(1);
+            waited = waited.saturating_add(wait);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |now| now.as_millis());
+            self.emit(StreamEvent::RateLimited {
+                reason: error.to_string(),
+                retry_at_unix_ms: u64::try_from(now_ms.saturating_add(wait.as_millis()))
+                    .unwrap_or(u64::MAX),
+            })
+            .await;
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            let mut heartbeat = tokio::time::interval(self.provider_wait_heartbeat);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let cancelled = loop {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel_token.cancelled() => break true,
+                    _ = &mut sleep => break false,
+                    _ = heartbeat.tick() => self.note_activity(),
+                }
+            };
+            if cancelled {
+                break Err(KernelError::Connector(error));
+            }
+        };
         if let Some(call) = call.as_mut() {
             use crate::telemetry::ProviderCallOutcome;
             call.finish(match &result {
@@ -3884,7 +4060,7 @@ impl AgentExecutor {
                 mpsc::channel(crate::wire_io::STREAM_EVENT_BUFFER_CAPACITY);
             let options = crate::connector::LlmRequestOptions {
                 max_output_tokens: (self.max_output_tokens_per_request > 0)
-                    .then_some(self.max_output_tokens_per_request),
+                    .then(|| self.request_output_tokens(estimated_input_tokens)),
                 timeout: self.provider_request_timeout,
                 reasoning_effort: self.reasoning_effort,
                 // Resolved against the serving model by the connector.
@@ -6855,8 +7031,10 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
             "You are a helpful assistant.".into(),
         );
 
+        // No limit is set by default; an opt-in one stops the loop.
+        executor.set_max_steps(10);
         let output = executor.run("Do something forever").await.unwrap();
-        assert_eq!(output.tool_calls_made, DEFAULT_MAX_STEPS as usize);
+        assert_eq!(output.tool_calls_made, 10);
         assert!(output.content.contains("maximum"));
     }
 
@@ -8449,6 +8627,8 @@ content: "This is a very long response that exceeds one hundred characters in le
         seen: Arc<std::sync::Mutex<Vec<SeenCall>>>,
         delay: std::time::Duration,
         fail_from_call: Option<usize>,
+        /// The first this-many calls are answered with a rate limit.
+        throttled_calls: usize,
         id: String,
     }
 
@@ -8461,6 +8641,7 @@ content: "This is a very long response that exceeds one hundred characters in le
                     seen: seen.clone(),
                     delay: std::time::Duration::ZERO,
                     fail_from_call: None,
+                    throttled_calls: 0,
                     id: "mock".into(),
                 },
                 seen,
@@ -8496,9 +8677,17 @@ content: "This is a very long response that exceeds one hundred characters in le
             if self.fail_from_call.is_some_and(|from| index >= from) {
                 return Err(ConnectorError::ProtocolError("scripted failure".into()));
             }
+            if index < self.throttled_calls {
+                return Err(ConnectorError::rate_limited(
+                    self.id.clone(),
+                    "HTTP 429 - slow down",
+                    None,
+                    Some(1),
+                ));
+            }
             Ok(self
                 .responses
-                .get(index)
+                .get(index - self.throttled_calls)
                 .cloned()
                 .unwrap_or_else(|| content_response("done")))
         }
@@ -8546,6 +8735,100 @@ content: "This is a very long response that exceeds one hundred characters in le
         assert_eq!(output.content, "all steps finished");
         assert_eq!(output.tool_calls_made, rounds);
         assert_eq!(seen.lock().unwrap().len(), rounds + 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_has_no_step_limit_unless_one_is_set() {
+        let rounds = 60;
+        let mut responses: Vec<LlmResponse> = (0..rounds)
+            .map(|round| tool_response(&[&format!("step-{round}")]))
+            .collect();
+        responses.push(content_response("all steps finished"));
+        let (session, seen) = RecordingSession::new(responses);
+        let mut executor = recording_executor(session);
+
+        let output = executor.run("work through many steps").await.unwrap();
+
+        assert_eq!(output.content, "all steps finished");
+        assert_eq!(output.tool_calls_made, rounds);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), rounds + 1, "no summary call was forced");
+        assert!(seen.iter().all(|(_, tools)| !tools.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn the_same_failing_call_is_reported_to_the_model_and_the_turn_goes_on() {
+        // `read_file` is not registered here, so every call fails.
+        let mut responses: Vec<LlmResponse> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|id| {
+                let mut reply = tool_response(&[id]);
+                reply.tool_calls[0].arguments = serde_json::json!({"path": "/tmp/same"});
+                reply
+            })
+            .collect();
+        responses.push(tool_response(&["other"]));
+        responses.push(content_response("gave up on that file"));
+        let (session, seen) = RecordingSession::new(responses);
+        let mut executor = recording_executor(session);
+
+        let output = executor.run("read it").await.unwrap();
+
+        assert_eq!(output.content, "gave up on that file");
+        assert_eq!(output.tool_calls_made, 5);
+        let seen = seen.lock().unwrap();
+        let result_of = |call: usize| seen[call].0.last().unwrap().content.clone();
+        assert!(!result_of(1).contains("Loop notice"), "{}", result_of(1));
+        assert!(!result_of(2).contains("Loop notice"), "{}", result_of(2));
+        assert!(
+            result_of(3).contains("Loop notice") && result_of(3).contains("failed 3 times"),
+            "{}",
+            result_of(3)
+        );
+        assert!(result_of(4).contains("failed 4 times"), "{}", result_of(4));
+        // Different arguments start the count again.
+        assert!(!result_of(5).contains("Loop notice"), "{}", result_of(5));
+    }
+
+    #[tokio::test]
+    async fn a_throttling_provider_is_waited_out_and_the_turn_completes() {
+        let (mut session, seen) = RecordingSession::new(vec![content_response("answered")]);
+        // More than the quick retries of one request absorb.
+        session.throttled_calls = 4;
+        let mut executor = recording_executor(session);
+        executor.set_provider_throttle_wait(None);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        executor.set_event_channel(event_tx);
+
+        let output = executor.run("hello").await.unwrap();
+
+        assert_eq!(output.content, "answered");
+        assert_eq!(seen.lock().unwrap().len(), 5);
+        let mut waits = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            if let StreamEvent::RateLimited { reason, .. } = event {
+                assert!(reason.contains("429"), "{reason}");
+                waits += 1;
+            }
+        }
+        assert!(waits >= 1, "the wait is announced");
+    }
+
+    #[tokio::test]
+    async fn a_bare_executor_returns_a_throttle_at_once() {
+        let (mut session, _seen) = RecordingSession::new(vec![content_response("answered")]);
+        session.throttled_calls = usize::MAX;
+        let mut executor = recording_executor(session);
+
+        let error = executor.run("hello").await.unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                KernelError::Connector(ConnectorError::RateLimited(_))
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -9033,7 +9316,11 @@ content: "This is a very long response that exceeds one hundred characters in le
         assert_eq!(answered.len(), ids.len(), "every call has a result");
         let excess = answered
             .iter()
-            .filter(|message| message.content.contains("at most 64 tool calls"))
+            .filter(|message| {
+                message
+                    .content
+                    .contains(&format!("at most {MAX_TOOL_CALLS_PER_REPLY} tool calls"))
+            })
             .count();
         assert_eq!(excess, 6);
         assert!(executor.pending_tool_calls().is_empty());
@@ -9053,6 +9340,25 @@ content: "This is a very long response that exceeds one hundred characters in le
     }
 
     #[tokio::test]
+    async fn malformed_calls_that_recover_never_end_the_turn() {
+        let mut responses = Vec::new();
+        for round in 0..6 {
+            responses.push(malformed_response(&format!("bad-{round}"), "not json"));
+            responses.push(tool_response(&[&format!("good-{round}")]));
+        }
+        responses.push(content_response("finished"));
+        let (session, _seen) = RecordingSession::new(responses);
+        let mut executor = recording_executor(session);
+        executor.set_max_malformed_tool_calls(1);
+
+        let output = executor.run("keep going").await.unwrap();
+
+        assert_eq!(output.content, "finished");
+        assert_eq!(output.usage.malformed_tool_calls, 6);
+        assert_eq!(output.tool_calls_made, 6);
+    }
+
+    #[tokio::test]
     async fn malformed_tool_call_limit_ends_the_turn_with_an_error() {
         let responses = (0..5)
             .map(|index| malformed_response(&format!("bad-{index}"), "not json"))
@@ -9066,7 +9372,7 @@ content: "This is a very long response that exceeds one hundred characters in le
         match error {
             KernelError::Connector(ConnectorError::ProtocolError(message)) => {
                 assert!(
-                    message.contains("3 malformed tool calls (limit 2)"),
+                    message.contains("3 malformed tool calls in a row (limit 2)"),
                     "{message}"
                 );
             }

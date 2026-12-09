@@ -611,8 +611,11 @@ mod tests {
             .await
             .unwrap();
         for parts in [
-            serde_json::json!(vec![serde_json::json!({"text": "x"}); 65]),
-            serde_json::json!([{"text": "x", "thoughtSignature": "x".repeat(256*1024)}]),
+            serde_json::json!(vec![
+                serde_json::json!({"text": "x"});
+                crate::MAX_REPLY_CALLS + 1
+            ]),
+            serde_json::json!([{"text": "x", "thoughtSignature": "x".repeat(kernel::connector::ProviderMessageMetadata::MAX_BYTES + 1)}]),
             serde_json::json!([]),
         ] {
             server.reset().await;

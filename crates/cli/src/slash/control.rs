@@ -508,8 +508,8 @@ pub fn approvals(chat: &mut Chat, words: &[&str]) -> Outcome {
             let settings = chat.hub.approvals();
             let mut shown = vec![format!(
                 "Approvals: {} ({}).",
-                settings.mode,
-                approvals_explained(settings.mode)
+                settings.mode(),
+                approvals_explained(settings.mode())
             )];
             for rule in &settings.always_allow {
                 shown.push(format!("  always: {}", rule.describe()));
@@ -545,7 +545,7 @@ pub fn approvals(chat: &mut Chat, words: &[&str]) -> Outcome {
 
 /// `/yolo`: approvals off, or back to manual.
 pub fn yolo(chat: &mut Chat) -> Outcome {
-    let next = if chat.hub.approvals().mode == ApprovalMode::Off {
+    let next = if chat.hub.approvals().mode() == ApprovalMode::Off {
         ApprovalMode::Manual
     } else {
         ApprovalMode::Off

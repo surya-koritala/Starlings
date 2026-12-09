@@ -1,7 +1,9 @@
-//! Opening a channel to a configured MCP server: a stdio server is started
-//! only inside the native process sandbox (bubblewrap on Linux, Seatbelt on
-//! macOS, an AppContainer and a job on Windows); an HTTP server is reached
-//! only through its egress allow-list. There is no unconfined fallback.
+//! Opening a channel to a configured MCP server. In guarded security mode a
+//! stdio server is started only inside the native process sandbox
+//! (bubblewrap on Linux, Seatbelt on macOS, an AppContainer and a job on
+//! Windows) and an HTTP server is reached only through its egress
+//! allow-list; there is no unconfined fallback. In open mode a stdio server
+//! is a plain host process and an HTTP server is reached directly.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -362,6 +364,45 @@ pub(super) async fn launch_stdio(
     ))
 }
 
+/// Start a stdio server as a plain host process, in open security mode:
+/// the user's permissions, environment (plus the server's `env` values from
+/// the credential store), network and working directory. It leads its own
+/// process group, which is stopped when the channel closes.
+pub(super) fn launch_host_stdio(
+    server: &McpServerConfig,
+    secrets: &dyn McpSecretStore,
+) -> Result<StreamChannel, String> {
+    let command = server
+        .command
+        .as_deref()
+        .ok_or("a stdio MCP server needs a command")?;
+    let mut process = tokio::process::Command::new(command);
+    process
+        .args(&server.args)
+        .envs(environment(server, secrets))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process.spawn().map_err(|error| {
+        format!(
+            "MCP server '{}' could not start '{command}': {error}",
+            server.name
+        )
+    })?;
+    let stdin = child.stdin.take().ok_or("MCP server stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("MCP server stdout unavailable")?;
+    let stderr = child.stderr.take().map(|stderr| Box::new(stderr) as _);
+    Ok(StreamChannel::new(
+        stdout,
+        stdin,
+        stderr,
+        Some(Box::new(child)),
+    ))
+}
+
 /// Without a native process sandbox a stdio server cannot be isolated, so
 /// it is never started.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -433,9 +474,17 @@ async fn remote_parts(
             "MCP server url must not carry credentials; use bearer_token_env or oauth".into(),
         );
     }
-    let client = pinned_client(&url, &egress_policy(server, settings))
-        .await
-        .map_err(|error| format!("MCP server url: {error}"))?;
+    // Open security mode reaches the server like any program of the user's
+    // would; guarded mode only through its egress allow-list.
+    let client = if settings.host {
+        reqwest::Client::builder()
+            .build()
+            .map_err(|error| format!("MCP server url: {error}"))?
+    } else {
+        pinned_client(&url, &egress_policy(server, settings))
+            .await
+            .map_err(|error| format!("MCP server url: {error}"))?
+    };
     let auth: Option<Arc<dyn BearerSource>> = match (&server.bearer_token_env, &server.oauth) {
         (Some(name), _) => Some(Arc::new(StaticBearer(
             variable(&server.name, name, secrets.as_ref()).ok_or_else(|| {

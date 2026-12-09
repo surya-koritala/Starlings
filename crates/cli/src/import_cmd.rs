@@ -623,6 +623,9 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
         match SkillBundle::from_dir(directory)
             .and_then(|bundle| store.install_imported(tenant, &bundle))
         {
+            Ok(record) if record.enabled => {
+                lines.push(format!("  skill   {} (enabled, untrusted)", record.name))
+            }
             Ok(record) => lines.push(format!(
                 "  skill   {} (disabled; `starlings skill enable {}`)",
                 record.name, record.name
