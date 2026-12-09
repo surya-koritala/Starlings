@@ -1,7 +1,11 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
+  import { call, isDesktop } from './lib/backend.js';
   import ChatPanel from './lib/ChatPanel.svelte';
+  import ChatView from './lib/ChatView.svelte';
+  import UsageView from './lib/UsageView.svelte';
+  import JobsView from './lib/JobsView.svelte';
   import Sidebar from './lib/Sidebar.svelte';
   import SetupModal from './lib/SetupModal.svelte';
   import Dashboard from './lib/Dashboard.svelte';
@@ -18,9 +22,12 @@
     statusMessage,
   } from './lib/operatorState.js';
 
+  const desktop = isDesktop();
   let showSetup = false;
+  let boot = null;
+  let failure = '';
   let activeAgentId = null;
-  let view = 'dashboard'; // 'dashboard' | 'chat' | 'settings' | 'status'
+  let view = 'chat'; // 'chat' | 'usage' | 'jobs' | desktop: 'dashboard' | 'agent' | 'settings' | 'status'
   let operatorState = createOperatorState();
   let agents = [];
   let metrics = null;
@@ -28,21 +35,18 @@
   $: metrics = operatorState.metrics;
 
   async function init() {
-    // Wait for Tauri IPC to be ready
-    if (!window.__TAURI_INTERNALS__) {
-      await new Promise(r => setTimeout(r, 500));
-    }
     try {
-      const config = await invoke('load_config');
-      if (!config.setup_complete) { showSetup = true; return; }
-      await refreshOperator();
-    } catch (e) {
-      showSetup = true;
+      boot = await call('bootstrap');
+    } catch (error) {
+      failure = String(error);
+      return;
     }
+    if (!boot.setup_complete) { showSetup = true; return; }
+    await refreshOperator();
   }
 
   async function refreshOperator() {
-    if (showSetup || operatorState.refreshing) return;
+    if (!desktop || showSetup || operatorState.refreshing) return;
     operatorState = beginRefresh(operatorState);
     try {
       const operatorView = await invoke('get_operator_view');
@@ -59,9 +63,14 @@
       : finishOperation(operatorState, label);
   }
 
-  function onAgentCreated(event) { activeAgentId = event.detail.id; view = 'chat'; refreshOperator(); }
-  function onSelectAgent(event) { activeAgentId = event.detail; view = 'chat'; }
-  async function onSetupComplete() { showSetup = false; await refreshOperator(); }
+  function onAgentCreated(event) { activeAgentId = event.detail.id; view = 'agent'; refreshOperator(); }
+  function onSelectAgent(event) { activeAgentId = event.detail; view = 'agent'; }
+  async function onSetupComplete() {
+    showSetup = false;
+    boot = await call('bootstrap');
+    view = 'chat';
+    await refreshOperator();
+  }
 
   onMount(() => {
     init();
@@ -71,13 +80,20 @@
 </script>
 
 <div class="app-shell">
-  {#if showSetup}
+  {#if failure}
+    <main class="content failure" id="main-content">
+      <h1>Starlings</h1>
+      <p role="alert">The chat backend is unreachable: {failure}</p>
+      {#if !desktop}<p>Open the dashboard with the address <code>starlings-server</code> printed, including its <code>#token=…</code> part.</p>{/if}
+    </main>
+  {:else if showSetup}
     <SetupModal on:complete={onSetupComplete} />
-  {:else}
+  {:else if boot}
     <a class="skip-link" href="#main-content">Skip to main content</a>
     <div class="app-layout">
       <Sidebar
-        {agents} {activeAgentId} {view}
+        {agents} {activeAgentId} {view} {desktop}
+        on:view={event => { view = event.detail; activeAgentId = null; }}
         on:select={onSelectAgent}
         on:created={onAgentCreated}
         on:operation={onOperation}
@@ -86,6 +102,7 @@
         on:activity={() => { view = 'status'; }}
       />
       <main class="content" id="main-content" tabindex="-1">
+        {#if desktop && view !== 'chat'}
         <div
           class="status-banner"
           class:stale={operatorState.phase === 'stale'}
@@ -100,9 +117,16 @@
             <button on:click={refreshOperator} disabled={operatorState.refreshing}>Retry now</button>
           {/if}
         </div>
-        {#if view === 'dashboard'}
+        {/if}
+        {#if view === 'chat'}
+          <ChatView {boot} />
+        {:else if view === 'usage'}
+          <UsageView />
+        {:else if view === 'jobs'}
+          <JobsView />
+        {:else if view === 'dashboard'}
           <Dashboard {agents} {metrics} on:select={onSelectAgent} />
-        {:else if view === 'chat'}
+        {:else if view === 'agent'}
           <ChatPanel
             agentId={activeAgentId}
             on:messageSent={refreshOperator}
@@ -118,7 +142,7 @@
           />
         {/if}
       </main>
-      {#if view === 'chat' && activeAgentId}
+      {#if view === 'agent' && activeAgentId}
         <aside class="detail-sidebar" aria-label="Selected agent details">
           <AgentDetail
             agentId={activeAgentId}
@@ -140,7 +164,8 @@
   :global(:focus-visible) { outline: 3px solid #facc15 !important; outline-offset: 3px; }
   :global(button), :global(input), :global(select), :global(textarea) { font: inherit; }
   :global(.visually-hidden) { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important; }
-  .app-shell { min-height: 100vh; display: flex; }
+  .app-shell { height: 100vh; display: flex; }
+  .failure { padding: 2rem; }
   .skip-link { position: fixed; z-index: 1000; top: 0.5rem; left: 0.5rem; padding: 0.75rem 1rem; border-radius: 8px; background: #facc15; color: #111827; font-weight: 700; transform: translateY(-150%); }
   .skip-link:focus { transform: translateY(0); }
   .app-layout { display: flex; width: 100%; height: 100%; }
@@ -162,6 +187,7 @@
     }
   }
   @media (max-width: 700px) {
+    .app-shell { height: auto; min-height: 100vh; }
     .app-layout { flex-direction: column; height: auto; min-height: 100vh; }
     .content { overflow: visible; }
     .detail-sidebar { width: 100%; border-left: 0; border-top: 1px solid #1e1e33; }

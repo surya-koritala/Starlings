@@ -35,24 +35,47 @@ fn main() {
     let _runtime = kernel.start_runtime();
     // Serve the conversation layer (threads, turns, server requests and the
     // orchestrator) from this kernel, as `starlings-server` does.
-    match harness_server::HubConfig::from_config(&config) {
-        Ok(hub_config) => {
-            harness_server::ConversationHub::install(&kernel, hub_config);
-        }
+    let hub = match harness_server::HubConfig::from_config(&config) {
+        Ok(hub_config) => harness_server::ConversationHub::install(&kernel, hub_config),
         Err(error) => {
             eprintln!("Invalid [orchestrator] configuration: {error}");
             std::process::exit(1);
         }
-    }
-    let client =
-        tauri::async_runtime::block_on(DesktopClient::connect_embedded(Arc::clone(&kernel)))
-            .expect("Failed to start authenticated desktop kernel client");
+    };
+    // MCP servers from `[mcp]`, as the CLI and the server start them.
+    kernel
+        .mcp()
+        .set_secret_store(starlings_cli::mcp::secret_store(&config.data_dir));
+    let mcp_kernel = Arc::clone(&kernel);
+    tauri::async_runtime::spawn(async move {
+        mcp_kernel.connect_mcp_servers().await;
+    });
+    // The chat window's backend serves the kernel on an authenticated
+    // loopback port; the operator views connect to the same service.
+    let (backend, client) = tauri::async_runtime::block_on(async {
+        let backend = starlings_cli::app::App::start(
+            Arc::clone(&kernel),
+            hub,
+            config.clone(),
+            kernel::config::config_file_path(),
+            starlings_cli::app::Surface::Desktop,
+        )
+        .await?;
+        let wire = backend.wire().clone();
+        let client = DesktopClient::connect(&wire.address, Some(&wire.token))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>((backend, client))
+    })
+    .expect("Failed to start the desktop chat backend");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState { client })
+        .manage(commands::ChatBackend(backend))
         .manage(DesktopUpdateState::default())
         .invoke_handler(tauri::generate_handler![
+            commands::app_call,
             commands::create_agent,
             commands::send_message,
             commands::stream_message,

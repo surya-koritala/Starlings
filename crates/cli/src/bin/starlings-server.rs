@@ -22,6 +22,9 @@
 //!   STARLINGS_SERVER_ALLOW_INSECURE_REMOTE=1 # explicit development-only override
 //!   STARLINGS_SERVER_CONFIG=/etc/starlings/config.toml
 //!                                       # explicit absolute operator config
+//!   STARLINGS_SERVER_WEB=1              # the web dashboard on 127.0.0.1:7780 (or ADDR);
+//!                                       # its token URL is printed (STARLINGS_SERVER_WEB_TOKEN
+//!                                       # to fix one; STARLINGS_WEB_UI_DIR to serve a built UI)
 //!   STARLINGS_SERVER_QUALIFICATION_PROBES=1
 //!                                       # accept `qualification_probe` (SLO
 //!                                       # qualification deployments only)
@@ -332,7 +335,7 @@ async fn main() {
     // served by a user-space host: it runs each thread's turns, including
     // the orchestrator, on this kernel. Without it those operations answer
     // "unavailable"; everything else on the wire is unaffected.
-    match harness_server::HubConfig::from_config(&config) {
+    let hub = match harness_server::HubConfig::from_config(&config) {
         Ok(hub_config) => {
             let hub = harness_server::ConversationHub::install(&kernel, hub_config);
             // Turns that were waiting for a client when the server stopped
@@ -342,12 +345,83 @@ async fn main() {
                 Ok(count) => tracing::info!(count, "conversation turns recovered after restart"),
                 Err(error) => tracing::warn!(%error, "conversation turns could not be recovered"),
             }
+            hub
         }
         Err(error) => {
             eprintln!("starlings-server: invalid [orchestrator] configuration: {error}");
             std::process::exit(1);
         }
+    };
+
+    // The web dashboard, when asked for: the desktop's chat UI on a
+    // loopback port, every API call authenticated with a token.
+    if let Some(web) = kernel::config::legacy_env::var("STARLINGS_SERVER_WEB")
+        .ok()
+        .filter(|value| !value.is_empty() && !matches!(value.as_str(), "0" | "false" | "no"))
+    {
+        let web_addr = if matches!(web.as_str(), "1" | "true" | "yes") {
+            "127.0.0.1:7780".to_string()
+        } else {
+            web
+        };
+        if !is_loopback_bind(&web_addr) && !allow_insecure_remote {
+            eprintln!(
+                "starlings-server: refusing non-loopback web bind {web_addr}; set \
+                 STARLINGS_SERVER_ALLOW_INSECURE_REMOTE=1 only behind a trusted network boundary"
+            );
+            std::process::exit(1);
+        }
+        let token = kernel::config::legacy_env::var("STARLINGS_SERVER_WEB_TOKEN")
+            .ok()
+            .filter(|token| token.len() >= 16)
+            .unwrap_or_else(starlings_cli::app::web::new_token);
+        let config_path = explicit_config
+            .clone()
+            .unwrap_or_else(kernel::config::config_file_path);
+        let app = match starlings_cli::app::App::start(
+            Arc::clone(&kernel),
+            hub.clone(),
+            config.clone(),
+            config_path,
+            starlings_cli::app::Surface::Web,
+        )
+        .await
+        {
+            Ok(app) => app,
+            Err(error) => {
+                eprintln!("starlings-server: web dashboard unavailable: {error}");
+                std::process::exit(1);
+            }
+        };
+        let listener = match TcpListener::bind(&web_addr).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("starlings-server: failed to bind web {web_addr}: {error}");
+                std::process::exit(1);
+            }
+        };
+        let bound = listener
+            .local_addr()
+            .map(|addr| addr.to_string())
+            .unwrap_or(web_addr);
+        let ui_dir = kernel::config::legacy_env::var_os("STARLINGS_WEB_UI_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from);
+        if ui_dir.is_none() && !starlings_cli::app::web::ui_embedded() {
+            eprintln!("starlings-server: this build has no web UI; set STARLINGS_WEB_UI_DIR to a built crates/tauri-app/ui/dist");
+        }
+        eprintln!("starlings-server: web dashboard at http://{bound}/#token={token}");
+        tokio::spawn(starlings_cli::app::web::serve(
+            listener,
+            app,
+            starlings_cli::app::web::WebOptions {
+                token,
+                allow_remote: allow_insecure_remote,
+                ui_dir,
+            },
+        ));
     }
+    let _hub = hub;
 
     if kernel::config::legacy_env::var("STARLINGS_SERVER_QUALIFICATION_PROBES")
         .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))

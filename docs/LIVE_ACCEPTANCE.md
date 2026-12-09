@@ -429,3 +429,23 @@ the model.
 
 Results: `/home/user/accept-results/compact/` (turn transcripts, receipts
 summary, latest summary audit record).
+
+## Web dashboard (2026-12-08)
+
+`starlings-server` with `STARLINGS_SERVER_WEB` and a fresh home, driven in
+Chromium by `crates/tauri-app/ui/tests/web/live.spec.js` against
+`claude-haiku-5-5`:
+
+- First run opened the setup dialog; it ran `starlings setup`'s steps with the
+  key typed into the form, made the test call (0.5 s) and stored the key in the
+  owner-only key file.
+- Three one-word turns streamed; the first text was on screen 1.34 s, 0.83 s
+  and 0.83 s after Enter. The same model answered a bare streaming request
+  (no system prompt or tools) in 0.44-0.48 s to the first delta; the backend
+  and web server add 0.4-0.6 ms (`first_token_overhead_against_the_bare_stream`
+  in `crates/cli/tests/app.rs`), so the rest is the model reading Starlings'
+  larger prompt.
+- A `list_directory` call showed as a tool card with its result; `/cost`
+  reported 4 turns, 28,930 input tokens (80 % read from the prompt cache) and
+  ≈$0.0009; the skills panel listed 20 skills.
+- The server's resident memory was 62 MB idle and 82 MB after the run.
