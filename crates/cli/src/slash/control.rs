@@ -849,6 +849,7 @@ pub async fn reload(chat: &mut Chat, words: &[&str]) -> Outcome {
                                 chat.config.project_instructions.enabled,
                                 chat.workspace.as_deref(),
                                 &chat.config.project_instructions,
+                                crate::run_flags::prompt_notes(&chat.config, "cli", None),
                             )
                             .await,
                         );

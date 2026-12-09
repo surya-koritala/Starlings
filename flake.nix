@@ -62,5 +62,10 @@
           default = starlings;
         }
       );
+
+      # `programs.starlings` and `services.starlings-server` for NixOS, and
+      # `programs.starlings` for Home Manager (docs/INSTALL.md).
+      nixosModules.default = import ./nix/nixos.nix self;
+      homeManagerModules.default = import ./nix/home-manager.nix self;
     };
 }

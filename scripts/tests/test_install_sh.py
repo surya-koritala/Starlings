@@ -346,10 +346,6 @@ class InstallScriptTests(unittest.TestCase):
             ({"STARLINGS_INSTALL_TEST_ARCH": "riscv64"}, "CPU architecture 'riscv64'"),
             ({"STARLINGS_INSTALL_TEST_OS": "FreeBSD"}, "no prebuilt archive for FreeBSD"),
             ({"STARLINGS_INSTALL_TEST_OS": "MINGW64_NT-10.0"}, "install.ps1 | iex"),
-            ({"STARLINGS_INSTALL_TEST_OS": "Android"}, "Termux"),
-            ({"TERMUX_VERSION": "0.118"}, "Termux"),
-            ({"STARLINGS_INSTALL_TEST_LIBC": "musl"}, "musl C library"),
-            ({"STARLINGS_INSTALL_TEST_LIBC": "glibc-2.31"}, "need glibc 2.35 or newer"),
             ({"STARLINGS_INSTALL_TEST_OS": "Darwin", "STARLINGS_INSTALL_TEST_MACOS": "12.7"}, "need macOS 13"),
         ]
         for env, message in refused:
@@ -358,6 +354,28 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.installed(), [])
+
+    def test_platforms_without_an_archive_build_the_release_from_source(self):
+        built = [
+            ({"STARLINGS_INSTALL_TEST_OS": "Android", "STARLINGS_INSTALL_TEST_ARCH": "aarch64"}, "Android (Termux)"),
+            ({"TERMUX_VERSION": "0.118"}, "Android (Termux)"),
+            ({"STARLINGS_INSTALL_TEST_LIBC": "musl"}, "musl C library"),
+            ({"STARLINGS_INSTALL_TEST_LIBC": "glibc-2.31"}, "need glibc 2.35 or newer"),
+        ]
+        for env, reason in built:
+            with self.subTest(reason):
+                result = self.run_installer("--dry-run", env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(reason, result.stdout)
+                self.assertIn(f"cargo install --locked --git https://github.com/surya-koritala/Starlings --tag {TAG}", result.stdout)
+                self.assertNotIn(".zip", result.stdout)
+                self.assertEqual(self.installed(), [])
+        # Without the build tools nothing is built or recorded, and the tools are named.
+        result = self.run_installer(env={"STARLINGS_INSTALL_TEST_LIBC": "musl", "PATH": str(self.root / "empty-bin") + ":/usr/bin:/bin"})
+        if "cargo" in result.stderr:
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("build tools are missing", result.stderr)
+            self.assertEqual(self.installed(), [])
 
     def test_unsafe_sources_and_arguments_are_rejected_before_any_download(self):
         cases = [

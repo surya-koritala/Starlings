@@ -31,10 +31,14 @@ points it at a model.
 The installer needs no administrator rights. It:
 
 1. detects the operating system and CPU (x86_64 or arm64; an x86_64 shell under
-   Rosetta gets the native Apple Silicon build) and stops with a reason on a
-   platform that has no published build: musl Linux (Alpine), glibc older than
-   2.35, macOS older than 13, Android/Termux, 32-bit systems (Windows on ARM64
-   gets the x64 build under emulation, with a warning that this is not tested);
+   Rosetta gets the native Apple Silicon build). Where no build is published but
+   the release can be compiled (Android in Termux, musl Linux such as Alpine,
+   glibc older than 2.35) it builds that release tag with `cargo install` instead,
+   installing the build tools with `pkg` in Termux and naming the `apk` packages on
+   Alpine, and records the result so `starlings update` and `starlings uninstall`
+   work on it. It stops with a reason on macOS older than 13 and 32-bit systems
+   (Windows on ARM64 gets the x64 build under emulation, with a warning that this
+   is not tested);
 2. finds the newest release on the chosen [channel](#channels);
 3. downloads `starlings-<tag>-<target>.zip` and `SHA256SUMS` from the GitHub release;
 4. **refuses to install unless the archive's SHA-256 is the one listed**;
@@ -211,6 +215,26 @@ The flake builds the five programs from source with the toolchain pinned in
 x86_64 and aarch64 Linux and macOS; it has been built and run on x86_64 Linux
 only. Pin a release with `github:surya-koritala/Starlings/<tag>`.
 
+The flake also has modules (not yet built in CI):
+
+```nix
+# NixOS: the programs for every user, and the server as a system service
+imports = [ inputs.starlings.nixosModules.default ];
+programs.starlings.enable = true;
+services.starlings-server = {
+  enable = true;
+  settings = { llm_provider = "anthropic"; default_model = "claude-haiku-5-5"; };
+  environmentFile = "/run/secrets/starlings.env";   # keys and the server token
+};
+
+# Home Manager: the programs and your configuration file
+imports = [ inputs.starlings.homeManagerModules.default ];
+programs.starlings = { enable = true; settings = { display.interface = "plain"; }; };
+```
+
+`settings` is written as the configuration file ([CONFIG_REFERENCE.md](CONFIG_REFERENCE.md));
+keep keys in the environment file or the keychain, not in the Nix store.
+
 ## From source
 
 Needs Rust 1.97 or newer, a C compiler, `make` and `perl` (SQLCipher and its
@@ -222,9 +246,9 @@ cargo install --locked --git https://github.com/surya-koritala/Starlings starlin
 
 That installs `starlings`, `starlings-server` and `starlingsctl` into
 `~/.cargo/bin`. From a checkout, `sh scripts/install.sh --from-source` does the
-same into `~/.local/bin` and records it for `--uninstall`. This is also the way
-onto platforms without a published build, such as Alpine (musl) or Termux on
-Android; neither is tested.
+same into `~/.local/bin` and records it for `--uninstall`. The one-line installer
+takes this route by itself on Alpine (musl), older glibc and Termux on Android;
+those source builds are not tested in CI.
 
 ## Size and speed
 

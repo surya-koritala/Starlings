@@ -303,6 +303,7 @@ async fn main() {
         config.project_instructions.enabled,
         Some(workspace.as_path()),
         &config.project_instructions,
+        starlings_cli::run_flags::prompt_notes(&config, "server", None),
     )
     .await
     {

@@ -26,12 +26,18 @@ pub mod chat;
 pub mod cluster;
 /// Slash commands shared by the chat and the line REPL.
 pub mod commands;
+/// `starlings config`: get, set, list, edit and check the configuration file.
+pub mod config_cmd;
+/// Every configuration key, read off the configuration structs.
+pub mod config_schema;
 /// Where provider keys entered in setup are kept.
 pub mod credentials;
 /// `starlings device serve`: run a hosted agent's commands on this computer.
 pub mod device_cmd;
 /// `starlings doctor`: checks with a fix for each problem.
 pub mod doctor;
+/// `starlings doctor --fix` and `--ack`.
+pub mod doctor_fix;
 /// Plugins, external memory, the persona and skill directories a run loads.
 pub mod extensions;
 /// First-run guidance when no model provider is configured.
@@ -48,6 +54,8 @@ pub mod installation;
 pub mod journey;
 /// `starlings local`: model files on this machine.
 pub mod local_cmd;
+/// `starlings lsp`: diagnostics from installed language servers.
+pub mod lsp_cmd;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
@@ -82,8 +90,12 @@ pub mod profile_cmd;
 pub mod providers;
 /// Rendering and answering `ask_user` questions in the interactive session.
 pub mod questions;
+/// `starlings logs`, `dump`, `status`, `prompt-size` and `debug`.
+pub mod report_cmd;
 /// The interactive session's `/checkpoints`, `/rewind` and `/undo` commands.
 pub mod rewind;
+/// The per-run options of `starlings` (`-m`, `--continue`, `-t`, `--image`, ...).
+pub mod run_flags;
 /// `[secrets]`: keys from 1Password or Bitwarden.
 pub mod secret_store;
 /// `starlings security audit`: settings that weaken security, with fixes.
@@ -93,6 +105,8 @@ pub mod serve_cmd;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;
+/// `starlings sessions` and the lookup behind `--continue` / `--resume`.
+pub mod sessions_cmd;
 /// `starlings setup` and `starlings model`.
 pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
@@ -103,6 +117,13 @@ pub mod skill_hub;
 pub mod slash;
 /// `starlings usage`: rate limits and account credit of the provider.
 pub mod usage_cmd;
+
+/// Dispatch of the subcommands in this library; completion and console.
+pub mod subcommands;
+/// `starlings project`, `verify`, `clipboard`, `checkpoints` and `tools`.
+pub mod workspace_cmd;
+/// `-w/--worktree` and `starlings worktree`.
+pub mod worktree_cmd;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///

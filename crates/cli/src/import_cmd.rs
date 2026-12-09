@@ -23,7 +23,9 @@ use serde_json::Value;
 
 const USAGE: &str = "\
 Usage:
-  starlings import <claude-code|codex|openclaw|cursor> [--dry-run] [--home DIR] [--project DIR]
+  starlings import                       Say which agents have something to import
+  starlings import <claude-code|codex|openclaw|cursor> [--dry-run] [--secrets] [--sessions]
+                   [--home DIR] [--project DIR]
 
 Reads the agent's skills, memory, user-level instruction files and MCP
 servers, and converts them. Nothing imported is trusted or switched on until
@@ -32,6 +34,11 @@ entries are unverified (`/memory pin ID`), and MCP servers are written to a
 separate file for you to review and add to config.toml.
 
   --dry-run      Show what would be imported; change nothing
+  --secrets      Also keep the provider keys found in the agent's settings and
+                 environment files, where `starlings setup` keeps keys (their
+                 values are never shown)
+  --sessions     Also bring its conversations (claude-code, codex), newest 20;
+                 `starlings sessions import` takes --limit
   --home DIR     The home directory to read from (default: yours)
   --project DIR  The project whose memory and settings to read (default: the
                  current directory)";
@@ -476,19 +483,23 @@ pub fn mcp_toml(source: Source, servers: &[McpServer]) -> String {
 struct Options {
     source: Source,
     dry_run: bool,
+    secrets: bool,
+    sessions: bool,
     home: PathBuf,
     project: PathBuf,
 }
 
 fn parse(arguments: &[String]) -> Result<Options, String> {
     let mut source = None;
-    let mut dry_run = false;
+    let (mut dry_run, mut secrets, mut sessions) = (false, false, false);
     let mut home = dirs::home_dir();
     let mut project = std::env::current_dir().ok();
     let mut iterator = arguments.iter();
     while let Some(argument) = iterator.next() {
         match argument.as_str() {
             "--dry-run" => dry_run = true,
+            "--secrets" | "--migrate-secrets" => secrets = true,
+            "--sessions" => sessions = true,
             "--home" => home = iterator.next().map(PathBuf::from),
             "--project" => project = iterator.next().map(PathBuf::from),
             name if source.is_none() && !name.starts_with('-') => {
@@ -500,6 +511,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     Ok(Options {
         source: source.ok_or("name the agent to import from")?,
         dry_run,
+        secrets,
+        sessions,
         home: home.ok_or("no home directory")?,
         project: project.ok_or("no current directory")?,
     })
@@ -518,6 +531,16 @@ pub async fn run(arguments: &[String]) -> i32 {
         println!("{USAGE}");
         return 0;
     }
+    if arguments.is_empty() {
+        // No agent named: say where there is something to import.
+        let project = std::env::current_dir().unwrap_or_default();
+        if let Some(home) = dirs::home_dir() {
+            for line in found_agents(&home, &project) {
+                println!("{line}");
+            }
+            return 0;
+        }
+    }
     let options = match parse(arguments) {
         Ok(options) => options,
         Err(message) => {
@@ -525,7 +548,14 @@ pub async fn run(arguments: &[String]) -> i32 {
             return 2;
         }
     };
-    match import(&options).await {
+    let imported = match import(&options).await {
+        Ok(mut lines) if options.sessions => import_sessions(&options).await.map(|more| {
+            lines.extend(more);
+            lines
+        }),
+        other => other,
+    };
+    match imported {
         Ok(lines) => {
             for line in lines {
                 println!("{line}");
@@ -570,6 +600,11 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
                 .iter()
                 .map(|reason| format!("  skipped {reason}")),
         );
+        if options.secrets {
+            for (provider, variable, _) in secrets(options.source, &options.home) {
+                lines.push(format!("  key     {variable} (for {provider})"));
+            }
+        }
         return Ok(lines);
     }
 
@@ -676,7 +711,177 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
             .iter()
             .map(|reason| format!("  skipped {reason}")),
     );
+    if options.secrets {
+        for (provider, variable, key) in secrets(options.source, &options.home) {
+            match crate::credentials::store(provider, &key) {
+                Ok(location) => lines.push(format!(
+                    "  key     {variable} kept for {provider} in {location}"
+                )),
+                Err(error) => lines.push(format!("  key     {variable} was not kept: {error}")),
+            }
+        }
+    }
     Ok(lines)
+}
+
+/// `--sessions`: the agent's conversations as saved conversations here.
+async fn import_sessions(options: &Options) -> Result<Vec<String>, String> {
+    let label = options.source.label();
+    if !matches!(options.source, Source::ClaudeCode | Source::Codex) {
+        return Ok(vec![format!(
+            "  skipped conversations: {label} has no transcript files this can read"
+        )]);
+    }
+    let mut lines = vec!["  conversations:".to_string()];
+    let files = crate::sessions_cmd::transcript_files(label, &options.home)?;
+    let store = if options.dry_run {
+        None
+    } else {
+        Some(crate::sessions_cmd::Store::open()?)
+    };
+    for path in files.into_iter().take(20) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let (messages, directory) = crate::sessions_cmd::transcript(&text);
+        let Some(first) = messages.iter().find(|message| message.role == "user") else {
+            continue;
+        };
+        let title: String = first
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect();
+        match &store {
+            Some(store) => {
+                let thread = store
+                    .import(
+                        &title,
+                        label,
+                        &options.project,
+                        directory.as_deref(),
+                        &messages,
+                    )
+                    .await?;
+                lines.push(format!(
+                    "    {}  {} messages  {title}",
+                    &thread.to_string()[..8],
+                    messages.len()
+                ));
+            }
+            None => lines.push(format!("    {} messages  {title}", messages.len())),
+        }
+    }
+    Ok(lines)
+}
+
+/// The files of `source` that may hold provider keys: settings with an
+/// `env` table and `KEY=value` environment files.
+fn secret_files(source: Source, home: &Path) -> Vec<PathBuf> {
+    match source {
+        Source::ClaudeCode => vec![
+            home.join(".claude/settings.json"),
+            home.join(".claude/settings.local.json"),
+        ],
+        Source::Codex => vec![home.join(".codex/auth.json"), home.join(".codex/.env")],
+        Source::OpenClaw => vec![
+            home.join(".openclaw/.env"),
+            home.join(".openclaw/openclaw.json"),
+        ],
+        Source::Cursor => vec![home.join(".cursor/.env")],
+    }
+}
+
+/// Provider keys in `source`'s settings: (provider, variable name, key),
+/// one per provider, for the variables the provider catalog knows.
+pub fn secrets(source: Source, home: &Path) -> Vec<(&'static str, &'static str, String)> {
+    let mut found: Vec<(&'static str, &'static str, String)> = Vec::new();
+    for path in secret_files(source, home) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) => {
+                for table in [&value, &value["env"]] {
+                    for (name, value) in table.as_object().into_iter().flatten() {
+                        if let Some(value) = value.as_str() {
+                            pairs.push((name.clone(), value.to_string()));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for line in text.lines() {
+                    let line = line.trim().trim_start_matches("export ");
+                    if let Some((name, value)) = line.split_once('=') {
+                        pairs.push((
+                            name.trim().to_string(),
+                            value.trim().trim_matches(['"', '\'']).to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        for known in crate::providers::KNOWN_PROVIDERS.iter() {
+            if found.iter().any(|(provider, _, _)| *provider == known.id) {
+                continue;
+            }
+            if let Some((variable, key)) = known.key_env.iter().find_map(|variable| {
+                pairs
+                    .iter()
+                    .find(|(name, value)| name == variable && value.len() >= 8)
+                    .map(|(_, value)| (*variable, value.clone()))
+            }) {
+                found.push((known.id, variable, key));
+            }
+        }
+    }
+    found
+}
+
+/// One line per agent that has something to import.
+pub fn found_agents(home: &Path, project: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    for source in [
+        Source::ClaudeCode,
+        Source::Codex,
+        Source::OpenClaw,
+        Source::Cursor,
+    ] {
+        let plan = plan(source, home, project);
+        let keys = secrets(source, home).len();
+        let conversations = crate::sessions_cmd::transcript_files(source.label(), home)
+            .map_or(0, |files| files.len());
+        if plan.skills.is_empty()
+            && plan.memory.is_empty()
+            && plan.mcp.is_empty()
+            && keys == 0
+            && conversations == 0
+        {
+            continue;
+        }
+        lines.push(format!(
+            "{:<12} {} skill(s), {} memory file(s), {} MCP server(s), {keys} key(s), {conversations} conversation(s)",
+            source.label(),
+            plan.skills.len(),
+            plan.memory.len(),
+            plan.mcp.len()
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(
+            "No other agent's files were found (claude-code, codex, openclaw, cursor).".into(),
+        );
+    } else {
+        lines.push(
+            "Import one with: starlings import <AGENT> [--dry-run] [--secrets] [--sessions]".into(),
+        );
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -758,6 +963,39 @@ mod tests {
         let parsed: toml::Table = toml.parse().unwrap();
         let servers = parsed["mcp"]["servers"].as_array().unwrap();
         assert_eq!(servers.len(), 2);
+    }
+
+    #[test]
+    fn keys_are_found_in_settings_and_environment_files_by_their_variable_names() {
+        let home = tempfile::tempdir().unwrap();
+        write(
+            &home.path().join(".claude/settings.json"),
+            r#"{"env": {"ANTHROPIC_API_KEY": "sk-ant-fixture-key", "EDITOR": "vi"}}"#,
+        );
+        write(
+            &home.path().join(".codex/.env"),
+            "export OPENAI_API_KEY=\"sk-fixture-openai\"\nOTHER=1\n",
+        );
+        let found = secrets(Source::ClaudeCode, home.path());
+        assert_eq!(
+            found,
+            [(
+                "anthropic",
+                "ANTHROPIC_API_KEY",
+                "sk-ant-fixture-key".to_string()
+            )]
+        );
+        let found = secrets(Source::Codex, home.path());
+        assert_eq!(found[0].0, "openai");
+        assert_eq!(found[0].2, "sk-fixture-openai");
+        assert!(secrets(Source::Cursor, home.path()).is_empty());
+        let lines = found_agents(home.path(), home.path());
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("claude-code") && line.contains("1 key(s)")),
+            "{lines:?}"
+        );
     }
 
     #[test]
