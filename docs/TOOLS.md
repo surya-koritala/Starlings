@@ -326,9 +326,10 @@ tools the skill declared. See `docs/SKILLS.md`.
 
 ## Earlier conversations
 
-`session_search { query?, conversation?, offset? }` searches the full text of
-the user's earlier conversations (the agent's tenant, never another's) and
-reads one of them by id. It is read-only, offered once such a conversation
+`session_search { query?, conversation?, offset?, summarize? }` searches the
+full text of the user's earlier conversations (the agent's tenant, never
+another's), with a short summary quoted from each hit unless `summarize` is
+false, and reads one of them by id. It is read-only, offered once such a conversation
 exists, and its results are labelled untrusted. See `docs/MEMORY.md`.
 
 ## Loading more tools

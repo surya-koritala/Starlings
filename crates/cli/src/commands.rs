@@ -53,7 +53,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/plugins", "installed plugins and their commands"),
     (
-        "/personality [NAME|off]",
+        "/personality [NAME|none]",
         "how the agent speaks (SOUL.md and named personalities)",
     ),
     ("/journey [graph]", "what Starlings has learned over time"),
