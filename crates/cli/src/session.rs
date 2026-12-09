@@ -47,7 +47,9 @@ pub fn headless_prompt(args: &[String], piped: Option<&str>) -> Option<String> {
                 command = args.get(index + 1).cloned();
                 index += 1;
             }
-            "--conversation" | "--output" | "--reasoning-effort" => index += 1,
+            "--conversation" | "--output" | "--reasoning-effort" | "-t" | "--toolsets" => {
+                index += 1
+            }
             "--" => {
                 if positional.is_none() {
                     positional = args.get(index + 1).cloned();

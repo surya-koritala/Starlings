@@ -30,6 +30,8 @@ pub mod gateway_cmd;
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// `starlings kanban` and `/kanban`: the task board.
+pub mod kanban_cmd;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
@@ -65,6 +67,9 @@ pub mod session;
 pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
+
+/// `-t/--toolsets`, `starlings toolsets`, `starlings tools`, `/toolsets`, `/tools`.
+pub mod toolsets_cmd;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///

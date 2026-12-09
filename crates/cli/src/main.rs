@@ -77,6 +77,11 @@ USAGE:
                                      Scheduled prompts, run by the gateway (starlings jobs --help)
   starlings profile list|create|use|delete
                                      Separate configurations, data and keys
+  starlings toolsets [show|enable|disable NAME]
+                                     Named groups of tools a model is offered; `starlings tools`
+                                     lists every tool (docs/TOOLSETS.md)
+  starlings kanban list|show|create|move|comment|done
+                                     The task board agents and you share (docs/KANBAN.md)
 
 OPTIONS:
   -c <COMMAND>                   Run one command and exit
@@ -93,6 +98,8 @@ OPTIONS:
   --reasoning-effort <LEVEL>     Ask the model for low, medium or high reasoning effort
                                  where it supports a setting (default: [provider]
                                  reasoning_effort, else the provider's own)
+  -t, --toolsets <A,B>           Offer the tools of these toolsets for this run instead of
+                                 `[agent] toolsets` (starlings toolsets lists them)
   --no-project-instructions      Do not add AGENTS.md / CLAUDE.md files to the prompt
   --plain                        Use the line REPL instead of the full-screen chat
   --profile <NAME>               Use profile NAME (also STARLINGS_PROFILE)
@@ -107,8 +114,10 @@ operator client for an already-running kernel.";
 /// Options `starlings` understands. Anything else beginning with `-` is a usage
 /// error: without this the argument fell through and was treated as a prompt,
 /// so a typo booted the kernel and persisted an agent row.
-const KNOWN_FLAGS: [&str; 12] = [
+const KNOWN_FLAGS: [&str; 14] = [
     "-c",
+    "-t",
+    "--toolsets",
     "--plain",
     "--conversation",
     "--output",
@@ -131,13 +140,17 @@ fn unrecognized_flag(argv: &[String]) -> Option<&str> {
         if argument == "--" {
             return None;
         }
-        if argument.starts_with('-') && argument != "-" && !argument.starts_with("--output=") {
+        if argument.starts_with('-')
+            && argument != "-"
+            && !argument.starts_with("--output=")
+            && !argument.starts_with("--toolsets=")
+        {
             if !KNOWN_FLAGS.contains(&argument) {
                 return Some(argument);
             }
             if matches!(
                 argument,
-                "-c" | "--conversation" | "--output" | "--reasoning-effort"
+                "-c" | "-t" | "--toolsets" | "--conversation" | "--output" | "--reasoning-effort"
             ) {
                 index += 1;
             }
@@ -221,6 +234,9 @@ async fn run(argv: Vec<String>) {
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
+        Some("toolsets") => std::process::exit(starlings_cli::toolsets_cmd::run(&argv[2..])),
+        Some("tools") => std::process::exit(starlings_cli::toolsets_cmd::run_tools(&argv[2..])),
+        Some("kanban") => std::process::exit(starlings_cli::kanban_cmd::run(&argv[2..]).await),
         Some("jobs") => std::process::exit(starlings_cli::gateway_cmd::run_jobs(&argv[2..]).await),
         Some("gateway") => {
             logging::init_logging_to_stderr();
@@ -249,6 +265,10 @@ async fn run(argv: Vec<String>) {
         std::process::exit(2);
     }
     let output = output_format(&argv).unwrap_or_else(|error| {
+        eprintln!("starlings: {error}\n\n{USAGE}");
+        std::process::exit(2);
+    });
+    let run_toolsets = starlings_cli::toolsets_cmd::flag(&argv).unwrap_or_else(|error| {
         eprintln!("starlings: {error}\n\n{USAGE}");
         std::process::exit(2);
     });
@@ -340,6 +360,14 @@ async fn run(argv: Vec<String>) {
     // `current_agent`. Fixed-epoch provider/cgroup quotas are durable and need
     // no background reset task. Held for the process lifetime.
     let _runtime = kernel.start_runtime();
+    // `-t/--toolsets`: this run's offering instead of `[agent] toolsets`.
+    if let Some(names) = &run_toolsets {
+        if let Err(error) =
+            starlings_cli::toolsets_cmd::apply_for_run(names, &config, &kernel.tool_registry)
+        {
+            fail(error);
+        }
+    }
     // MCP servers from `[mcp]`: stdio servers start only in the process
     // sandbox. One that cannot start is reported and its tools are absent.
     // Servers with a cached tool list start at their first call.

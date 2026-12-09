@@ -57,6 +57,18 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/status", "model, context, workspace and settings"),
     (
+        crate::toolsets_cmd::SLASH_USAGE,
+        "toolsets offered to the model; switch for this session",
+    ),
+    (
+        "/tools",
+        "every tool, its toolsets and whether it is offered",
+    ),
+    (
+        crate::kanban_cmd::SLASH_USAGE,
+        "the task board shared with the agents",
+    ),
+    (
         "/dry-run [on|off]",
         "judge changing tool calls instead of running them",
     ),
@@ -403,6 +415,13 @@ impl Chat {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
             "/mcp" => self.mcp().await,
+            "/toolsets" => Outcome::text(crate::toolsets_cmd::slash_toolsets(
+                &self.kernel,
+                &self.config,
+                argument,
+            )),
+            "/tools" => Outcome::text(crate::toolsets_cmd::slash_tools(&self.kernel, &self.config)),
+            "/kanban" => Outcome::text(crate::kanban_cmd::slash(&self.kernel, argument).await),
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
                     [] => !self.dry_run,
