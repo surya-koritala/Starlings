@@ -9,10 +9,13 @@
 //! through a shell. The keyless `edge` provider speaks over a WebSocket; for
 //! an agent's call its host is first asked through the sandbox transport.
 //!
+//! A provider named `plugin:NAME` is served by a voice plugin's program,
+//! registered with [`register_external`] by the client that loaded it.
+//!
 //! The agent tools are `text_to_speech` and `transcribe_audio`. User-space
-//! callers (the chat client's voice mode, the messaging gateway's voice
-//! messages) use [`speak`], [`speak_stream`] and [`transcribe`] with
-//! [`super::DirectHttp`].
+//! callers use [`speak`], [`speak_stream`], [`transcribe`] and
+//! [`transcribe_live`] with [`super::DirectHttp`]: the chat client's voice
+//! mode directly, the messaging gateway through [`SpeechService`].
 
 use super::{
     optional_str, required_str, DriverClass, DriverContext, DriverHttp, DriverSettings, DriverTool,
@@ -25,15 +28,23 @@ use std::time::Duration;
 pub mod audio;
 pub mod command;
 mod edge;
+mod realtime;
+mod service;
 pub mod settings;
 pub mod stt;
 pub mod text;
 pub mod tts;
 pub mod wake;
+mod ws;
 
 pub use audio::Audio;
-pub use settings::{ProviderSettings, SttSettings, TtsSettings, VoiceSettings, WakeWordSettings};
-pub use stt::{Segment, SttProvider, SttRequest, Transcript};
+pub use service::SpeechService;
+pub use settings::{
+    ProviderSettings, Streaming, SttSettings, TtsSettings, VoiceSettings, WakeWordSettings,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+pub use stt::{PcmStream, Segment, SttProvider, SttRequest, Transcript, PCM_RATE};
 pub use tts::{TtsProvider, TtsRequest};
 
 /// Built-in text-to-speech providers.
@@ -54,7 +65,7 @@ pub const TTS_PROVIDERS: [&str; 13] = [
 ];
 
 /// Built-in speech-to-text providers.
-pub const STT_PROVIDERS: [&str; 10] = [
+pub const STT_PROVIDERS: [&str; 11] = [
     "whisper",
     "whisper_cpp",
     "command",
@@ -65,6 +76,7 @@ pub const STT_PROVIDERS: [&str; 10] = [
     "elevenlabs",
     "deepinfra",
     "openai-compatible",
+    "deepgram",
 ];
 
 /// Tried in this order when no text-to-speech provider is named: services
@@ -85,7 +97,7 @@ const TTS_AUTO: [&str; 9] = [
 /// Tried in this order when no speech-to-text provider is named: local
 /// engines first (nothing leaves the machine), then services whose key is
 /// set.
-const STT_AUTO: [&str; 8] = [
+const STT_AUTO: [&str; 9] = [
     "whisper_cpp",
     "whisper",
     "groq",
@@ -94,7 +106,51 @@ const STT_AUTO: [&str; 8] = [
     "xai",
     "elevenlabs",
     "deepinfra",
+    "deepgram",
 ];
+
+/// Prefix of a provider name served by a voice plugin.
+pub const PLUGIN_PREFIX: &str = "plugin:";
+
+type External = (Option<Arc<dyn TtsProvider>>, Option<Arc<dyn SttProvider>>);
+
+fn externals() -> &'static RwLock<BTreeMap<String, External>> {
+    static EXTERNALS: std::sync::OnceLock<RwLock<BTreeMap<String, External>>> =
+        std::sync::OnceLock::new();
+    EXTERNALS.get_or_init(Default::default)
+}
+
+/// Make providers served outside the kernel (a voice plugin's program)
+/// selectable as `plugin:<name>`. Registering a name again replaces it.
+pub fn register_external(
+    name: &str,
+    tts: Option<Arc<dyn TtsProvider>>,
+    stt: Option<Arc<dyn SttProvider>>,
+) {
+    externals()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(name.to_string(), (tts, stt));
+}
+
+fn external(name: &str) -> Option<External> {
+    let plugin = name.strip_prefix(PLUGIN_PREFIX)?;
+    Some(
+        externals()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(plugin)
+            .cloned()
+            .unwrap_or_default(),
+    )
+}
+
+fn not_served(name: &str, what: &str) -> String {
+    format!(
+        "voice plugin '{}' does not serve {what} (installed and enabled, with a [voice] section?)",
+        name.trim_start_matches(PLUGIN_PREFIX)
+    )
+}
 
 /// The `text_to_speech` tool.
 pub const TTS_TOOL: &str = "text_to_speech";
@@ -121,6 +177,11 @@ pub fn tts_provider(
     name: &str,
     preflight: bool,
 ) -> Result<Box<dyn TtsProvider>, String> {
+    if let Some((tts, _)) = external(name) {
+        return tts
+            .map(|provider| Box::new(provider) as Box<dyn TtsProvider>)
+            .ok_or_else(|| not_served(name, "text to speech"));
+    }
     let settings = voice.provider(name);
     if !settings.enabled {
         return Err(format!(
@@ -160,6 +221,11 @@ pub fn tts_provider(
 /// Speech-to-text provider `name` (a built-in or a `[voice.providers]`
 /// table).
 pub fn stt_provider(voice: &VoiceSettings, name: &str) -> Result<Box<dyn SttProvider>, String> {
+    if let Some((_, stt)) = external(name) {
+        return stt
+            .map(|provider| Box::new(provider) as Box<dyn SttProvider>)
+            .ok_or_else(|| not_served(name, "speech to text"));
+    }
     let settings = voice.provider(name);
     if !settings.enabled {
         return Err(format!(
@@ -176,6 +242,11 @@ pub fn stt_provider(voice: &VoiceSettings, name: &str) -> Result<Box<dyn SttProv
         }));
     }
     match kind.as_str() {
+        "deepgram" => Ok(Box::new(realtime::Deepgram {
+            name: name.to_string(),
+            settings,
+            timeout: request_timeout(voice),
+        })),
         "whisper" | "whisper_cpp" | "command" => Ok(Box::new(stt::CommandStt {
             name: name.to_string(),
             kind,
@@ -344,7 +415,9 @@ pub async fn speak(
 
 /// Speak `text` piece by piece (the first sentence alone, so sound starts
 /// early), handing each piece's audio to `sink` as soon as it is ready.
-/// Returns the provider's name.
+/// With `[voice.tts] streaming = "realtime"` and a provider that streams,
+/// the audio is handed over as the service sends it. Returns the
+/// provider's name.
 pub async fn speak_stream(
     voice: &VoiceSettings,
     http: &dyn DriverHttp,
@@ -354,6 +427,18 @@ pub async fn speak_stream(
     sink: &mut (dyn FnMut(Audio) + Send),
 ) -> Result<String, String> {
     let (spoken, provider, request) = prepare(voice, text, options, preflight)?;
+    // The streaming sockets are not the driver transport: an agent's call
+    // (`preflight`) speaks sentence by sentence through the transport.
+    if voice.tts.streaming == Streaming::Realtime && provider.streams() && !preflight {
+        for piece in text::chunks(&spoken, provider.max_chars().max(1)) {
+            let request = TtsRequest {
+                text: piece,
+                ..request.clone()
+            };
+            provider.synthesize_stream(http, &request, sink).await?;
+        }
+        return Ok(provider.name().to_string());
+    }
     let limit = voice
         .tts
         .stream_chunk_chars
@@ -399,25 +484,9 @@ pub async fn transcribe(
         return Err("the audio is empty".into());
     }
     let provider = select_stt(voice, options.provider.as_deref())?;
-    let table = voice.provider(provider.name());
-    let request = SttRequest {
-        audio: Vec::new(),
-        file_name: file_name.to_string(),
-        mime: audio::mime_for_name(file_name).to_string(),
-        model: options
-            .model
-            .clone()
-            .or_else(|| voice.stt.model.clone())
-            .or_else(|| table.stt_model.clone()),
-        language: options
-            .language
-            .clone()
-            .or_else(|| voice.stt.language.clone())
-            .or_else(|| table.language.clone()),
-        prompt: options.prompt.clone().or_else(|| voice.stt.prompt.clone()),
-    };
+    let request = stt_request(voice, provider.name(), options, file_name);
     let pieces = match audio::Wav::parse(bytes) {
-        Some(wav) if voice.stt.streaming => wav.split(voice.stt.segment_seconds),
+        Some(wav) if voice.stt.streaming.on() => wav.split(voice.stt.segment_seconds),
         _ => vec![bytes.to_vec()],
     };
     if pieces.len() == 1 {
@@ -462,6 +531,55 @@ pub async fn transcribe(
     Ok(whole)
 }
 
+/// The request of a transcription by provider `name`, without audio.
+fn stt_request(
+    voice: &VoiceSettings,
+    name: &str,
+    options: &TranscribeOptions,
+    file_name: &str,
+) -> SttRequest {
+    let table = voice.provider(name);
+    SttRequest {
+        audio: Vec::new(),
+        file_name: file_name.to_string(),
+        mime: audio::mime_for_name(file_name).to_string(),
+        model: options
+            .model
+            .clone()
+            .or_else(|| voice.stt.model.clone())
+            .or_else(|| table.stt_model.clone()),
+        language: options
+            .language
+            .clone()
+            .or_else(|| voice.stt.language.clone())
+            .or_else(|| table.language.clone()),
+        prompt: options.prompt.clone().or_else(|| voice.stt.prompt.clone()),
+    }
+}
+
+/// Whether the speech-to-text provider for a call reports words while audio
+/// is still arriving (the microphone is then streamed to it).
+pub fn transcribes_live(voice: &VoiceSettings, options: &TranscribeOptions) -> bool {
+    voice.stt.streaming == Streaming::Realtime
+        && select_stt(voice, options.provider.as_deref()).is_ok_and(|provider| provider.streams())
+}
+
+/// Transcribe live audio (raw [`PCM_RATE`] 16-bit mono PCM, ended when its
+/// sender is dropped), telling `partial` the text so far as it is heard.
+pub async fn transcribe_live(
+    voice: &VoiceSettings,
+    http: &dyn DriverHttp,
+    audio: PcmStream,
+    options: &TranscribeOptions,
+    partial: &mut (dyn FnMut(&str) + Send),
+) -> Result<Transcript, String> {
+    let provider = select_stt(voice, options.provider.as_deref())?;
+    let request = stt_request(voice, provider.name(), options, "audio.wav");
+    provider
+        .transcribe_stream(http, &request, audio, partial)
+        .await
+}
+
 /// Whether a file called `name` is audio (a voice note, a recording).
 pub fn is_audio_name(name: &str) -> bool {
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
@@ -501,7 +619,7 @@ fn tools() -> Vec<DriverTool> {
                 "properties": {
                     "text": {"type": "string"},
                     "voice": {"type": "string", "description": "Voice name or id of the provider"},
-                    "provider": {"type": "string", "description": "edge, elevenlabs, openai, gemini, xai, mistral, minimax, deepinfra, piper, kittentts, neutts or a configured one"},
+                    "provider": {"type": "string", "description": "edge, elevenlabs, openai, gemini, xai, mistral, minimax, deepinfra, piper, kittentts, neutts, plugin:<name> or a configured one"},
                     "model": {"type": "string"},
                     "format": {"type": "string", "enum": ["mp3", "wav", "opus", "flac", "aac", "pcm"]},
                     "output_path": {"type": "string", "description": "Workspace path to write; default a new file in the media directory"}
@@ -520,7 +638,7 @@ fn tools() -> Vec<DriverTool> {
                 "properties": {
                     "path": {"type": "string"},
                     "language": {"type": "string", "description": "Language code such as en; default detected"},
-                    "provider": {"type": "string", "description": "whisper, whisper_cpp, groq, openai, mistral, xai, elevenlabs, deepinfra or a configured one"},
+                    "provider": {"type": "string", "description": "whisper, whisper_cpp, groq, openai, mistral, xai, elevenlabs, deepinfra, deepgram, plugin:<name> or a configured one"},
                     "model": {"type": "string"},
                     "prompt": {"type": "string", "description": "Names or terms that help the transcription"}
                 },

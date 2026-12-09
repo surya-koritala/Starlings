@@ -50,6 +50,17 @@ pub struct Transcript {
     pub provider: String,
 }
 
+/// Sample rate of realtime audio: raw 16-bit mono PCM at 16 kHz.
+pub const PCM_RATE: u32 = 16_000;
+
+/// Realtime audio: pieces of raw PCM ([`PCM_RATE`], 16-bit, mono); the
+/// recording ends when the sender is dropped.
+pub type PcmStream = tokio::sync::mpsc::Receiver<Vec<u8>>;
+
+/// Hears the text so far of a realtime transcription, partial words
+/// included.
+pub type PartialSink<'a> = &'a mut (dyn FnMut(&str) + Send);
+
 /// A speech-to-text provider.
 #[async_trait::async_trait]
 pub trait SttProvider: Send + Sync {
@@ -63,6 +74,31 @@ pub trait SttProvider: Send + Sync {
         http: &dyn DriverHttp,
         request: &SttRequest,
     ) -> Result<Transcript, String>;
+    /// Whether [`Self::transcribe_stream`] reports words while audio is
+    /// still arriving.
+    fn streams(&self) -> bool {
+        false
+    }
+    /// Transcribe `audio` as it arrives (`request` without audio), telling
+    /// `partial` the text so far. Providers without a streaming interface
+    /// wait for the whole recording and transcribe it at once.
+    async fn transcribe_stream(
+        &self,
+        http: &dyn DriverHttp,
+        request: &SttRequest,
+        audio: PcmStream,
+        partial: PartialSink<'_>,
+    ) -> Result<Transcript, String> {
+        let request = SttRequest {
+            audio: super::realtime::collect_wav(audio).await,
+            file_name: "audio.wav".into(),
+            mime: "audio/wav".into(),
+            ..request.clone()
+        };
+        let transcript = self.transcribe(http, &request).await?;
+        partial(&transcript.text);
+        Ok(transcript)
+    }
 }
 
 fn millis(seconds: &Value) -> Option<u64> {
@@ -75,7 +111,7 @@ fn millis(seconds: &Value) -> Option<u64> {
 /// Read a transcription reply: OpenAI-style (`text`, `language`, `duration`,
 /// `segments`), whisper.cpp (`transcription`, offsets in milliseconds) or a
 /// word list (`words`, `language_code`).
-pub(super) fn parse_transcript(reply: &Value, provider: &str) -> Result<Transcript, String> {
+pub fn parse_transcript(reply: &Value, provider: &str) -> Result<Transcript, String> {
     let mut segments: Vec<Segment> = reply["segments"]
         .as_array()
         .into_iter()
@@ -376,7 +412,10 @@ impl SttProvider for CommandStt {
     }
 
     fn ready(&self) -> Result<(), String> {
-        let template = self.template();
+        let mut template = self.template();
+        if template.is_empty() {
+            template.clone_from(&self.settings.stt_stream_command);
+        }
         let program = template
             .first()
             .ok_or_else(|| format!("[voice.providers.{}] has no stt_command", self.name))?;
@@ -394,6 +433,106 @@ impl SttProvider for CommandStt {
             }
         }
         Ok(())
+    }
+
+    fn streams(&self) -> bool {
+        !self.settings.stt_stream_command.is_empty()
+    }
+
+    async fn transcribe_stream(
+        &self,
+        http: &dyn DriverHttp,
+        request: &SttRequest,
+        mut audio: PcmStream,
+        partial: PartialSink<'_>,
+    ) -> Result<Transcript, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        if !self.streams() {
+            let request = SttRequest {
+                audio: super::realtime::collect_wav(audio).await,
+                file_name: "audio.wav".into(),
+                mime: "audio/wav".into(),
+                ..request.clone()
+            };
+            let transcript = self.transcribe(http, &request).await?;
+            partial(&transcript.text);
+            return Ok(transcript);
+        }
+        let model = request
+            .model
+            .clone()
+            .or_else(|| self.settings.model_path.clone())
+            .or_else(|| self.settings.stt_model.clone())
+            .unwrap_or_default();
+        let argv = command::expand(
+            &self.settings.stt_stream_command,
+            &[
+                ("model", &model),
+                ("language", request.language.as_deref().unwrap_or_default()),
+            ],
+        )?;
+        let mut child = tokio::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| format!("cannot run {}: {error}", argv[0]))?;
+        let mut stdin = child.stdin.take().ok_or("the engine has no input")?;
+        let stdout = child.stdout.take().ok_or("the engine has no output")?;
+        let feed = async move {
+            while let Some(piece) = audio.recv().await {
+                if stdin.write_all(&piece).await.is_err() {
+                    return;
+                }
+            }
+            let _ = stdin.shutdown().await;
+        };
+        let listen = async {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            let mut finals: Vec<String> = Vec::new();
+            while let Some(line) = lines
+                .next_line()
+                .await
+                .map_err(|error| format!("{}: {error}", argv[0]))?
+            {
+                let line = line.trim();
+                let mut shown = finals.clone();
+                match line.strip_prefix("partial:") {
+                    Some(words) if !words.trim().is_empty() => shown.push(words.trim().into()),
+                    Some(_) => continue,
+                    None if line.is_empty() => continue,
+                    None => {
+                        finals.push(line.to_string());
+                        shown = finals.clone();
+                    }
+                }
+                partial(&shown.join(" "));
+            }
+            Ok::<_, String>(finals.join(" "))
+        };
+        let run = async {
+            let (_, text) = tokio::join!(feed, listen);
+            let text = text?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|error| format!("{}: {error}", argv[0]))?;
+            if !status.success() && text.is_empty() {
+                return Err(format!("{} failed ({status})", argv[0]));
+            }
+            Ok(text)
+        };
+        let text = tokio::time::timeout(self.timeout, run)
+            .await
+            .map_err(|_| format!("{} timed out", argv[0]))??;
+        Ok(Transcript {
+            text,
+            language: request.language.clone(),
+            provider: self.name.clone(),
+            ..Transcript::default()
+        })
     }
 
     async fn transcribe(
@@ -472,5 +611,41 @@ impl SttProvider for CommandStt {
                 ..Transcript::default()
             }),
         }
+    }
+}
+
+/// A shared provider (a voice plugin's) is a provider.
+#[async_trait::async_trait]
+impl SttProvider for std::sync::Arc<dyn SttProvider> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        (**self).ready()
+    }
+
+    fn streams(&self) -> bool {
+        (**self).streams()
+    }
+
+    async fn transcribe(
+        &self,
+        http: &dyn DriverHttp,
+        request: &SttRequest,
+    ) -> Result<Transcript, String> {
+        (**self).transcribe(http, request).await
+    }
+
+    async fn transcribe_stream(
+        &self,
+        http: &dyn DriverHttp,
+        request: &SttRequest,
+        audio: PcmStream,
+        partial: PartialSink<'_>,
+    ) -> Result<Transcript, String> {
+        (**self)
+            .transcribe_stream(http, request, audio, partial)
+            .await
     }
 }

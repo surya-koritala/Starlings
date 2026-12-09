@@ -23,8 +23,9 @@ pub struct TtsRequest {
     pub speed_percent: u32,
 }
 
-/// Receives pieces of audio as a provider produces them.
-pub type AudioSink<'a> = &'a mut (dyn FnMut(Vec<u8>) + Send);
+/// Receives pieces of audio as a provider produces them. Pieces of one
+/// call share a format; joined in order they are the whole audio.
+pub type AudioSink<'a> = &'a mut (dyn FnMut(Audio) + Send);
 
 /// A text-to-speech provider.
 #[async_trait::async_trait]
@@ -43,6 +44,11 @@ pub trait TtsProvider: Send + Sync {
         http: &dyn DriverHttp,
         request: &TtsRequest,
     ) -> Result<Audio, String>;
+    /// Whether [`Self::synthesize_stream`] hands over audio while the
+    /// service is still making it (`[voice.tts] streaming = "realtime"`).
+    fn streams(&self) -> bool {
+        false
+    }
     /// Speak `request`, handing audio to `sink` as it arrives. Returns the
     /// format of the pieces. Providers without incremental output hand over
     /// the whole audio at once.
@@ -53,8 +59,9 @@ pub trait TtsProvider: Send + Sync {
         sink: AudioSink<'_>,
     ) -> Result<String, String> {
         let audio = self.synthesize(http, request).await?;
-        sink(audio.bytes);
-        Ok(audio.format)
+        let format = audio.format.clone();
+        sink(audio);
+        Ok(format)
     }
 }
 
@@ -180,6 +187,29 @@ pub(super) struct CloudTts {
 }
 
 impl CloudTts {
+    /// The `/audio/speech` request of the OpenAI-shaped services.
+    fn speech_request(&self, request: &TtsRequest, wanted: &str) -> Result<HttpRequest, String> {
+        let (endpoint, _, model, voice) = self.cloud.defaults();
+        let endpoint = self.settings.endpoint_or(endpoint);
+        let mut body = json!({
+            "model": request.model.as_deref().unwrap_or(model),
+            "input": request.text,
+            "voice": request.voice.as_deref().unwrap_or(voice),
+            "response_format": wanted,
+        });
+        if let Some(speed) = speed(request.speed_percent) {
+            body["speed"] = json!(speed);
+        }
+        let mut outgoing = self.post(
+            format!("{endpoint}/audio/speech"),
+            with_options(body, &self.settings, &[]),
+        );
+        if let Some(key) = self.key()? {
+            outgoing = outgoing.bearer(&key);
+        }
+        Ok(outgoing)
+    }
+
     /// The key, or `None` for a compatible endpoint that needs none.
     fn key(&self) -> Result<Option<String>, String> {
         let defaults = self.cloud.defaults().1;
@@ -210,6 +240,72 @@ impl TtsProvider for CloudTts {
         self.key().map(|_| ())
     }
 
+    fn streams(&self) -> bool {
+        matches!(
+            self.cloud,
+            Cloud::OpenAi | Cloud::DeepInfra | Cloud::Compatible | Cloud::ElevenLabs
+        )
+    }
+
+    async fn synthesize_stream(
+        &self,
+        http: &dyn DriverHttp,
+        request: &TtsRequest,
+        sink: AudioSink<'_>,
+    ) -> Result<String, String> {
+        match self.cloud {
+            Cloud::OpenAi | Cloud::DeepInfra | Cloud::Compatible => {
+                // The service sends the audio as it is made (chunked). A
+                // WAV header needs the length first, and raw pcm carries no
+                // rate a player could read, so both are asked for as mp3.
+                let wanted =
+                    match normalize_format(request.format.as_deref().unwrap_or("mp3")).as_str() {
+                        "wav" | "pcm" => "mp3".to_string(),
+                        other => other.to_string(),
+                    };
+                let outgoing = self.speech_request(request, &wanted)?;
+                let redactor = outgoing.clone();
+                let mut heard = false;
+                let response = http
+                    .send_streaming(outgoing, &mut |piece| {
+                        if !piece.is_empty() {
+                            heard = true;
+                            sink(Audio::new(piece.to_vec(), &wanted));
+                        }
+                    })
+                    .await
+                    .map_err(|error| redactor.redact(&error))?;
+                response
+                    .success()
+                    .map_err(|error| redactor.redact(&error))?;
+                if !heard {
+                    return Err("the service returned no audio".into());
+                }
+                Ok(normalize_format(&wanted))
+            }
+            Cloud::ElevenLabs => {
+                let (endpoint, _, model, voice) = self.cloud.defaults();
+                let key = self.key()?.unwrap_or_default();
+                super::realtime::elevenlabs_stream(
+                    &self.settings,
+                    &self.settings.endpoint_or(endpoint),
+                    &key,
+                    request,
+                    (model, voice),
+                    self.timeout,
+                    sink,
+                )
+                .await
+            }
+            _ => {
+                let audio = self.synthesize(http, request).await?;
+                let format = audio.format.clone();
+                sink(audio);
+                Ok(format)
+            }
+        }
+    }
+
     async fn synthesize(
         &self,
         http: &dyn DriverHttp,
@@ -224,19 +320,7 @@ impl TtsProvider for CloudTts {
         let settings = &self.settings;
         match self.cloud {
             Cloud::OpenAi | Cloud::DeepInfra | Cloud::Compatible => {
-                let mut body = json!({
-                    "model": model, "input": request.text, "voice": voice, "response_format": wanted,
-                });
-                if let Some(speed) = speed(request.speed_percent) {
-                    body["speed"] = json!(speed);
-                }
-                let mut outgoing = self.post(
-                    format!("{endpoint}/audio/speech"),
-                    with_options(body, settings, &[]),
-                );
-                if let Some(key) = &key {
-                    outgoing = outgoing.bearer(key);
-                }
+                let outgoing = self.speech_request(request, &wanted)?;
                 Ok(Audio::new(send(http, outgoing).await?.body, &wanted))
             }
             Cloud::ElevenLabs => {
@@ -556,5 +640,42 @@ impl TtsProvider for CommandTts {
             _ => return Err(format!("{} wrote no audio", argv[0])),
         };
         Ok(Audio::new(bytes, &format))
+    }
+}
+
+/// A shared provider (a voice plugin's) is a provider.
+#[async_trait::async_trait]
+impl TtsProvider for std::sync::Arc<dyn TtsProvider> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        (**self).ready()
+    }
+
+    fn max_chars(&self) -> usize {
+        (**self).max_chars()
+    }
+
+    fn streams(&self) -> bool {
+        (**self).streams()
+    }
+
+    async fn synthesize(
+        &self,
+        http: &dyn DriverHttp,
+        request: &TtsRequest,
+    ) -> Result<Audio, String> {
+        (**self).synthesize(http, request).await
+    }
+
+    async fn synthesize_stream(
+        &self,
+        http: &dyn DriverHttp,
+        request: &TtsRequest,
+        sink: AudioSink<'_>,
+    ) -> Result<String, String> {
+        (**self).synthesize_stream(http, request, sink).await
     }
 }
