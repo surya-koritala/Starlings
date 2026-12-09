@@ -18,6 +18,107 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 - Browser: the `camofox` backend is driven (REST driver; element actions need approval), and iframes are in snapshots and drivable, with a `frame` argument for `browser_read`, `browser_exec` and `browser_cdp` and the domain policy applied to each frame's host.
 - `execute_code`: a Python script that calls tools through the gate, with persistent sessions; `process_wait`, `close` for `process_input`, and `shell` and `stdin` on `run_command`.
 - Tools: built-in named toolsets (`/toolsets` lists them), the task board (`kanban_*` tools, `starlings board`), `discord` and `discord_admin`, and the `[tools]` guards (repeat detector, read de-duplication, stale-write guard, fuzzy matching, checks after a write).
+- Web dashboard and desktop pages for sessions, analytics (with
+  achievements and a map of learned skills and memories), jobs (add, edit,
+  run now, last result), models, every configuration key, provider keys,
+  channels, plugins, skills, MCP, profiles, files, logs, a terminal and
+  preview pane, system checks and documentation, and preferences (themes,
+  fonts, text size, voice input and read-aloud, another server as backend).
+- Translations: the dashboard, the desktop app and the terminal clients in
+  17 languages (machine drafts other than English, awaiting native review);
+  top-level `language` key, `starlings --language CODE`, `STARLINGS_LANGUAGE`.
+- Security: the web dashboard trusts a reverse proxy only with a shared
+  secret (`X-Starlings-Proxy-Secret`), keeps the host allow-list for proxied
+  requests, and accepts a proxied user only for the `public_url` host.
+- Release archives carry the web dashboard in `starlings-server`; CI runs it
+  end to end in Chromium.
+- MCP client (`docs/MCP.md`): servers may ask the model for completions
+  (sampling, per-server `sampling`, `sampling_provider`,
+  `sampling_max_tokens`) and the user for values (elicitation, shown as
+  questions in the conversation); the older HTTP+SSE transport (`transport =
+  "sse"`, tried automatically when a server refuses Streamable HTTP); a
+  standalone event stream on Streamable HTTP, so list changes apply between
+  calls; per-server `tools` / `exclude_tools` and `starlings mcp configure`;
+  `starlings mcp presets` and `mcp add --preset`; `[mcp] auto_reload`,
+  `/reload mcp` and `/mcp enable|disable|restart|tools`; server
+  notifications delivered to a signed webhook (`[mcp.events]`); `starlings
+  mcp scan` with tool pinning; `starlings mcp login --paste` and `--device`.
+- HTTP API server: `starlings serve` (also inside `starlings gateway` with
+  `[api_server] enabled = true`, and `starlings-server` with
+  `STARLINGS_SERVER_API=1`) serves the OpenAI shapes, `/v1/chat/completions`
+  and `/v1/responses` with streaming, stored responses and
+  `previous_response_id`, `/v1/models`, plus `/v1/capabilities`, `/v1/skills`,
+  `/v1/toolsets`, a sessions REST API (`/api/sessions`: create, list, chat,
+  stream, fork, rename, delete, model, steer, interrupt, answer a question or
+  an approval) and a jobs API (`/api/jobs`, `/api/cron/fire`). A request is a
+  turn on the conversation hub with the agent's own tools; requests carry a
+  bearer key (`STARLINGS_API_KEY`, or one generated on first start). Every
+  behaviour is a key of `[api_server]` (`docs/API_SERVER.md`).
+- `starlings acp`: `session/list`, `session/resume` and `session/fork`;
+  session modes (`direct`, `auto`, `orchestrate`, `dry-run`) and a model
+  switch from the editor (`session/set_mode`, `session/set_model`,
+  `session/set_config_option`); authentication methods (`authenticate`,
+  with `starlings setup` as a terminal method, so the agent starts without a
+  provider); images in prompts; the agent's questions as an
+  `elicitation/create` form or a permission card; the chat's slash commands
+  (`/model`, `/compress`, `/status`, `/retry`, ...); `starlings acp --check`
+  and `starlings acp --setup` for Zed and JetBrains IDEs; `[acp]`
+  configuration table (`docs/ACP.md`).
+- Hooks: 48 events instead of 4 (tool, model call, provider request, stream,
+  turn, session, context compaction, approvals and questions, sub-agents,
+  skills, memory, the messaging gateway and scheduled jobs), `url` hooks that
+  receive the event as an HTTP `POST`, `blocking` and `fail_closed` per hook,
+  `user_prompt_submit` and `pre_gateway_dispatch` hooks that can refuse, and
+  `starlings hooks list|events|test|doctor` with `/hooks` in the chat. Only
+  `pre_tool_use` sits on the gate; no hook reply approves anything
+  (`docs/HOOKS.md`).
+- Security modes: `[security] mode = "open" | "guarded"`, also `--open` /
+  `--guarded` and `STARLINGS_SECURITY_MODE`. Open is the default of the CLI,
+  chat, desktop app, headless runs, the gateway, scheduled jobs and flocks;
+  guarded is the default of `starlings-server`. In open mode every registered
+  tool is offered, calls that need an approval are approved by the mode
+  (receipt `approval_source = "mode:open"`), orchestrator plans are approved
+  automatically, research-mode lockdown and skill restrictions are off, the
+  `standard` profile admits every tool, imported skills are enabled at once,
+  commands run on the host with the user's permissions, environment, network
+  and working directory (600 s by default, up to a day), and MCP stdio servers
+  run unsandboxed. An unset `[approvals] mode` resolves to `off` in open mode
+  and `manual` in guarded mode (`Config::effective_approval_mode`); a mode
+  that is set wins. Docker and Apptainer bind `.git`, `.env` and `.starlings`
+  read-only only in guarded mode. A run backend's command time limit
+  (`[sandbox.remote] timeout_secs`) defaults to none.
+  Open mode gives the model the user's full machine access.
+  Receipts, the audit log, authentication and untrusted-content labels are
+  kept in both modes; guarded mode is the previous behaviour. `starlings
+  setup` and `starlings doctor` show the mode. See `docs/SECURITY_MODES.md`.
+- No default work limits. The harness no longer limits how much work an
+  agent does: the model decides when a turn is done. Changed defaults, all in
+  `[budgets]` unless noted, each still available as an opt-in setting:
+  `max_steps` 10 to 0 (unlimited), for the main agent, sub-agents, the
+  verifier, flock leads and followers, gateway chats and scheduled jobs;
+  output tokens per request from 4,096 / 32,000 to the model's documented
+  maximum (`max_output_tokens_per_request = 0`); `agent_tokens_per_min`
+  (1,200,000), `tpm` (3,600,000), `rpm` (60) and `max_concurrent` (3) to 0
+  (unlimited), which also lifts sub-agent and follower token quotas and the
+  cap on the prompt budget, so the prompt budget is the model's context
+  window; tenant and kernel prompt-token and context-storage ceilings to 0;
+  the 120-second deadline on a model request removed (`max_request_seconds`
+  sets one; a connection that delivers nothing for ten minutes is dropped);
+  sub-agent budgets (20 rounds, 200,000 tokens, 600 s) and verifier budgets
+  (12 rounds, 40 tool calls, 100,000 tokens, 300 s) removed
+  (`[orchestrator.child]`, `[orchestrator.verifier]`); the orchestrator's
+  rate-limit wait from 120 s to as long as it takes; tool calls per reply
+  from 64 to 1,024, and a reply's wire, event and replay ceilings raised to
+  hold a maximum-length reply. `max_malformed_tool_calls` now counts
+  malformed calls in a row (default 25, was 3 per turn), so a model that
+  recovers is not stopped. A provider's rate limit or overload is waited out
+  and retried instead of failing the turn (`max_provider_wait_seconds`
+  bounds the wait). New: loop detection tells the model, in the tool result,
+  when the same call with the same arguments has failed three times in a
+  row; it never ends the turn. `[mcp] call_timeout_secs` 60 to 600. A
+  configuration that set
+  `max_output_tokens_per_request = 4096` explicitly now gets 4,096 for every
+  model; remove the line for the model's maximum.
 
 - Plugins: programs that speak JSON-RPC on standard input and output (MCP
   plus `starlings/` methods) and add tools, slash commands, hooks, a model

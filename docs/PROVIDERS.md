@@ -544,8 +544,8 @@ budget, conversion ratio and source. An unknown window changes nothing.
 The clamped budget is computed in two steps:
 
 1. Prompt tokens = window minus the completion allowance
-   (see "Output limit" below; 4096 or 32,000 by default, at most half the
-   window).
+   (32,000, or the model's output maximum when that is smaller; at most
+   half the window).
 2. Budget = prompt tokens x `context_bytes_per_token` (default 3).
 
 The second step exists because the executor does not tokenize. It measures a
@@ -699,23 +699,29 @@ reasoning_effort = "medium"  # low | medium | high; omit for the provider defaul
 **Output limit.** The output-token allowance of one request is, in order:
 
 1. `[provider] max_output_tokens`, when set;
-2. 32,000 for a model whose output maximum is known (the documented maximum
-   of a Claude model, a discovered value, or `[provider.capabilities]
-   max_output_tokens`), when `[budgets] max_output_tokens_per_request` is
-   left at its built-in 4096;
-3. `[budgets] max_output_tokens_per_request` otherwise (4096 for a model
-   whose maximum is not known).
+2. `[budgets] max_output_tokens_per_request`, when set (its default, 0, sets
+   none);
+3. the model's output maximum, when it is known (the documented maximum of a
+   Claude model, a discovered value, or `[provider.capabilities]
+   max_output_tokens`);
+4. 4096 for a model whose maximum is not known. Set one of the keys above,
+   or the capability, to give such a model more.
 
-It is never above a known model maximum (128,000 for Claude Opus 4.6 and
+A request asks for the whole allowance when its prompt leaves room for it
+in the context window, and for less (never under 32,000, or the allowance
+when that is smaller) as the prompt grows. It is never above a known model maximum (128,000 for Claude Opus 4.6 and
 later, Sonnet 4.6 and later, Haiku 5.5, Fable and Mythos; 64,000 for Haiku
 4.5, Sonnet 4.5 and Opus 4.5; 4096 for older Claude models). The kernel
 reserves this allowance for every request, and thinking counts toward it.
 A reply longer than 16,000 tokens outlives common HTTP timeouts unless it is
 streamed: turns are streamed, and the Anthropic adapter streams any other
 request above 16,000. Claude on Amazon Bedrock is not streamed, so its known
-maximum is 16,000. To keep the earlier limit, set `max_output_tokens = 4096`.
-One reply is held to 256 KiB for replay, so a limit near the maximum can end
-in "stream exceeds the replay byte limit" on a very long reply.
+maximum is 16,000. To keep an earlier limit, set `max_output_tokens = 4096`
+(or `32000`). One reply is held to 8 MiB for replay, which a reply of a
+model's maximum length stays inside. A request has no deadline of its own
+(`[budgets] max_request_seconds` sets one): a reply that keeps arriving is
+never cut, and a connection that delivers nothing for ten minutes is dropped
+and retried.
 
 **A reply cut off at the output limit** (finish reason `max_tokens` or
 `length`) is a normal end of a reply, for every provider:
@@ -800,9 +806,11 @@ Azure OpenAI, OpenAI, Groq, DeepSeek, vLLM and Hugging Face chat mode use one SS
 UTF-8 across HTTP chunks, accepts SSE line endings and comments, reassembles
 parallel function arguments by index, and preserves final prompt, completion
 and cached usage (including DeepSeek cache-hit fields). The entire response,
-including comments and incomplete events, is capped at 8 MiB. Tool-call count
-and identities are bounded; malformed arguments, sparse indexes and duplicate
-identities fail before any tool execution. A truncated stream is an error.
+including comments and incomplete events, is capped at 128 MiB, a memory
+bound that a reply of a model's maximum length stays well inside. Tool-call
+identities are bounded and calls past 16,384 in one reply are dropped;
+malformed arguments, sparse indexes and duplicate identities fail before any
+tool execution. A truncated stream is an error.
 
 The reusable fixture checks all nine network adapters and both Hugging Face modes
 independently of their capability flags: nine native modes publish multiple text
@@ -830,7 +838,7 @@ parts and terminal native calls are limited to 64. Schema/min-reader 12 prevents
 older adapters from flattening even short signed histories. Usage includes
 thought tokens; a blocking final finish reason returns a typed filter error.
 
-Both protocols share the 8 MiB wire ceiling and enforce a 1 MiB event ceiling.
+Both protocols share the 128 MiB wire ceiling and enforce a 16 MiB event ceiling.
 Clean EOF after complete text events can return that text with no finish reason.
 EOF within a wire event, unfinished tool calls, transport failures, malformed
 JSON and oversized replay state fail. Visible failures retain retry/failover

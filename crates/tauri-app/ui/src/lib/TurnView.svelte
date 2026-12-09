@@ -3,6 +3,7 @@
   // with the decision buttons of a request that is still pending.
   import { createEventDispatcher } from 'svelte';
   import { offersSessionRule, reportText } from './turnState.js';
+  import { t } from './i18n.js';
 
   export let turn;
   export let answering = false;
@@ -21,7 +22,7 @@
 <div class="message user">
   <div class="avatar" aria-hidden="true">👤</div>
   <div class="bubble">
-    <span class="visually-hidden">You:</span>
+    <span class="visually-hidden">{$t('You:')}</span>
     <div class="content">{turn.input}</div>
     {#if turn.reactions?.length}
       <div class="reactions" aria-label="Reactions from Starlings">{turn.reactions.join(' ')}</div>
@@ -29,17 +30,17 @@
     {#if turn.images?.length}
       <div class="thumbs">
         {#each turn.images as image, index}
-          <img src={image.url} alt={`Attached image ${index + 1}`} />
+          <img src={image.url} alt={$t('Attached image {number}', { number: index + 1 })} />
         {/each}
       </div>
     {/if}
-    {#if turn.mode !== 'direct'}<div class="meta">mode: {turn.mode}</div>{/if}
+    {#if turn.mode !== 'direct'}<div class="meta">{$t('mode: {mode}', { mode: turn.mode })}</div>{/if}
   </div>
 </div>
 <div class="message assistant">
   <div class="avatar" aria-hidden="true">🤖</div>
   <div class="bubble">
-    <span class="visually-hidden">Agent:</span>
+    <span class="visually-hidden">{$t('Agent:')}</span>
     {#each turn.entries as entry}
       {#if entry.kind === 'agent'}
         <div class="content">{entry.text}</div>
@@ -50,12 +51,12 @@
         </div>
       {:else if entry.kind === 'subagent'}
         <div class="subagent">
-          Sub-agent {entry.role} on step {entry.stepId}{entry.readOnly ? ' (read-only)' : ''}:
-          {entry.status ?? 'running'}{entry.summary ? ` · ${entry.summary}` : ''}
+          {entry.readOnly ? $t('Sub-agent {role} on step {step} (read-only):', { role: entry.role, step: entry.stepId }) : $t('Sub-agent {role} on step {step}:', { role: entry.role, step: entry.stepId })}
+          {entry.status ?? $t('running')}{entry.summary ? ` · ${entry.summary}` : ''}
         </div>
       {:else if entry.kind === 'report'}
         <details class="report">
-          <summary>Report, plan version {entry.report.plan_version}</summary>
+          <summary>{$t('Report, plan version {version}', { version: entry.report.plan_version })}</summary>
           <pre>{reportText(entry.report)}</pre>
         </details>
       {:else if entry.kind === 'error'}
@@ -66,11 +67,11 @@
         <div class="request" role="group" aria-labelledby={`request-${request.request_id}`}>
           <h4 id={`request-${request.request_id}`}>
             {#if body.kind === 'tool_approval'}
-              Approve {body.tool}?{body.origin ? ` Asked by the ${body.origin.role} sub-agent on step ${body.origin.step_id}.` : ''}
+              {$t('Approve {tool}?', { tool: body.tool })}{body.origin ? ` ${$t('Asked by the {role} sub-agent on step {step}.', { role: body.origin.role, step: body.origin.step_id })}` : ''}
             {:else if body.kind === 'plan_approval'}
-              Plan version {body.plan_version} needs a decision
+              {$t('Plan version {version} needs a decision', { version: body.plan_version })}
             {:else}
-              The agent asks
+              {$t('The agent asks')}
             {/if}
           </h4>
           {#if body.kind === 'tool_approval'}
@@ -82,23 +83,23 @@
             <p>{body.question}</p>
           {/if}
           {#if entry.resolution}
-            <p class="meta">Resolved: {entry.resolution}</p>
+            <p class="meta">{$t('Resolved: {resolution}', { resolution: entry.resolution })}</p>
           {:else if turn.pending?.request_id === request.request_id}
             {#if body.kind === 'tool_approval'}
               <div class="actions">
-                <button on:click={() => answer(request, 'approve')} disabled={answering}>Allow once</button>
+                <button on:click={() => answer(request, 'approve')} disabled={answering}>{$t('Allow once')}</button>
                 {#if offersSessionRule(request)}
-                  <button on:click={() => answer(request, 'approve_session')} disabled={answering}>Allow for this session</button>
+                  <button on:click={() => answer(request, 'approve_session')} disabled={answering}>{$t('Allow for this session')}</button>
                 {/if}
-                <button class="danger" on:click={() => answer(request, 'deny')} disabled={answering}>Deny</button>
+                <button class="danger" on:click={() => answer(request, 'deny')} disabled={answering}>{$t('Deny')}</button>
               </div>
             {:else if body.kind === 'plan_approval'}
-              <label for={`feedback-${request.request_id}`}>What to change (for "Request changes")</label>
+              <label for={`feedback-${request.request_id}`}>{$t('What to change (for "Request changes")')}</label>
               <textarea id={`feedback-${request.request_id}`} bind:value={feedback} rows="2"></textarea>
               <div class="actions">
-                <button on:click={() => answer(request, 'approve')} disabled={answering}>Approve plan</button>
-                <button on:click={() => answer(request, 'request_changes', feedback.trim())} disabled={answering || !feedback.trim()}>Request changes</button>
-                <button class="danger" on:click={() => answer(request, 'reject')} disabled={answering}>Reject plan</button>
+                <button on:click={() => answer(request, 'approve')} disabled={answering}>{$t('Approve plan')}</button>
+                <button on:click={() => answer(request, 'request_changes', feedback.trim())} disabled={answering || !feedback.trim()}>{$t('Request changes')}</button>
+                <button class="danger" on:click={() => answer(request, 'reject')} disabled={answering}>{$t('Reject plan')}</button>
               </div>
             {:else}
               {#if body.choices?.length}
@@ -108,10 +109,10 @@
                   {/each}
                 </div>
               {/if}
-              <label for={`answer-${request.request_id}`}>Your answer</label>
+              <label for={`answer-${request.request_id}`}>{$t('Your answer')}</label>
               <input id={`answer-${request.request_id}`} bind:value={answerText} />
               <div class="actions">
-                <button on:click={() => answer(request, 'answer', answerText.trim())} disabled={answering || !answerText.trim()}>Send answer</button>
+                <button on:click={() => answer(request, 'answer', answerText.trim())} disabled={answering || !answerText.trim()}>{$t('Send answer')}</button>
               </div>
             {/if}
           {/if}
@@ -125,9 +126,9 @@
     {#if turn.streaming}<div class="content">{turn.streaming}</div>{/if}
     {#if !turn.running && turn.stopReason !== 'earlier' && turn.stopReason !== 'command'}
       <div class="meta">
-        <span>turn {turn.stopReason}</span>
-        {#if turn.usage}<span>· {turn.usage.tool_calls} tool call{turn.usage.tool_calls === 1 ? '' : 's'} · {turn.usage.total_tokens} tokens</span>{/if}
-        {#if turn.receiptId}<span>· receipt <code>{turn.receiptId}</code></span>{/if}
+        <span>{$t('turn {reason}', { reason: turn.stopReason })}</span>
+        {#if turn.usage}<span>· {turn.usage.tool_calls === 1 ? $t('{count} tool call', { count: 1 }) : $t('{count} tool calls', { count: turn.usage.tool_calls })} · {$t('{count} tokens', { count: turn.usage.total_tokens })}</span>{/if}
+        {#if turn.receiptId}<span>· {$t('receipt')} <code>{turn.receiptId}</code></span>{/if}
       </div>
     {/if}
   </div>

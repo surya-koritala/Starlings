@@ -78,6 +78,9 @@ pub(crate) trait Channel: Send + Sync {
     /// Whether the server announced `notifications/tools/list_changed` since
     /// the last call; reading clears the flag.
     fn take_tools_changed(&self) -> bool;
+    /// Install what answers the server's own requests (sampling,
+    /// elicitation) and receives its notifications. Set before `initialize`.
+    fn set_inbound(&self, _inbound: Arc<dyn Inbound>) {}
     /// Close the connection and stop the server process, if any.
     async fn close(&self);
     /// The last lines the server wrote to standard error (or stray lines on
@@ -112,15 +115,74 @@ impl Diagnostics {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpError>>>>>;
 
+/// The client side of a session: what answers a server's requests
+/// (`sampling/createMessage`, `elicitation/create`) and receives its
+/// notifications.
+#[async_trait::async_trait]
+pub(crate) trait Inbound: Send + Sync {
+    /// Answer `method`; the error is a JSON-RPC code and message.
+    async fn request(&self, method: &str, params: Value) -> Result<Value, (i64, String)>;
+    /// A notification arrived.
+    fn notification(&self, method: &str, params: &Value);
+}
+
+/// Where a channel keeps its [`Inbound`] and its change flags.
+#[derive(Clone, Default)]
+pub(crate) struct ClientSide {
+    inbound: Arc<std::sync::OnceLock<Arc<dyn Inbound>>>,
+    tools_changed: Arc<AtomicBool>,
+}
+
+impl ClientSide {
+    pub(crate) fn set(&self, inbound: Arc<dyn Inbound>) {
+        let _ = self.inbound.set(inbound);
+    }
+
+    pub(crate) fn take_tools_changed(&self) -> bool {
+        self.tools_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Record a notification and pass it on.
+    pub(crate) fn notified(&self, message: &Value, method: &str) {
+        if method == "notifications/tools/list_changed" {
+            self.tools_changed.store(true, Ordering::Release);
+        }
+        if let Some(inbound) = self.inbound.get() {
+            inbound.notification(method, message.get("params").unwrap_or(&Value::Null));
+        }
+    }
+
+    /// The answer to a request from the server: `ping` always, the rest
+    /// through the installed [`Inbound`], refused without one.
+    pub(crate) async fn answer(&self, id: Value, method: &str, message: &Value) -> Value {
+        let outcome = match (method, self.inbound.get()) {
+            ("ping", _) => Ok(json!({})),
+            (_, Some(inbound)) => {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                inbound.request(method, params).await
+            }
+            (_, None) => Err((-32601, "method not supported by this client".to_string())),
+        };
+        match outcome {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": code, "message": message}
+            }),
+        }
+    }
+}
+
 /// What a message from the server is, after classification.
-enum Incoming {
+pub(crate) enum Incoming {
     Response(u64, Result<Value, McpError>),
     Request(Value, String),
     Notification(String),
     Ignored,
 }
 
-fn classify(message: &Value) -> Incoming {
+pub(crate) fn classify(message: &Value) -> Incoming {
     let method = message.get("method").and_then(Value::as_str);
     let id = message.get("id");
     match (method, id) {
@@ -146,20 +208,6 @@ fn classify(message: &Value) -> Incoming {
             Incoming::Response(id, outcome)
         }
         (None, None) => Incoming::Ignored,
-    }
-}
-
-/// The answer this client gives to a request from the server. Only `ping`
-/// is supported; sampling, roots and elicitation are refused.
-fn answer_server_request(id: Value, method: &str) -> Value {
-    if method == "ping" {
-        json!({"jsonrpc": "2.0", "id": id, "result": {}})
-    } else {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32601, "message": "method not supported by this client"}
-        })
     }
 }
 
@@ -198,7 +246,7 @@ pub(crate) struct StreamChannel {
     pending: Pending,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
-    tools_changed: Arc<AtomicBool>,
+    side: ClientSide,
     reader: tokio::task::JoinHandle<()>,
     stderr: Option<tokio::task::JoinHandle<()>>,
     diagnostics: Diagnostics,
@@ -239,13 +287,13 @@ impl StreamChannel {
             Arc::new(tokio::sync::Mutex::new(Box::new(writer)));
         let pending: Pending = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
-        let tools_changed = Arc::new(AtomicBool::new(false));
+        let side = ClientSide::default();
         let task = {
-            let (writer, pending, alive, tools_changed, diagnostics) = (
+            let (writer, pending, alive, side, diagnostics) = (
                 writer.clone(),
                 pending.clone(),
                 alive.clone(),
-                tools_changed.clone(),
+                side.clone(),
                 diagnostics.clone(),
             );
             tokio::spawn(async move {
@@ -281,18 +329,23 @@ impl StreamChannel {
                                 }
                             }
                             Incoming::Request(id, method) => {
-                                let mut answer = answer_server_request(id, &method).to_string();
-                                answer.push('\n');
-                                let mut writer = writer.lock().await;
-                                let _ =
-                                    crate::wire_io::write_frame(&mut *writer, answer.as_bytes())
-                                        .await;
+                                // Answered off the reading task: a question
+                                // to the user can take a while, and the
+                                // server may keep talking meanwhile.
+                                let (writer, side) = (writer.clone(), side.clone());
+                                tokio::spawn(async move {
+                                    let mut answer =
+                                        side.answer(id, &method, &message).await.to_string();
+                                    answer.push('\n');
+                                    let mut writer = writer.lock().await;
+                                    let _ = crate::wire_io::write_frame(
+                                        &mut *writer,
+                                        answer.as_bytes(),
+                                    )
+                                    .await;
+                                });
                             }
-                            Incoming::Notification(method) => {
-                                if method == "notifications/tools/list_changed" {
-                                    tools_changed.store(true, Ordering::Release);
-                                }
-                            }
+                            Incoming::Notification(method) => side.notified(&message, &method),
                             Incoming::Ignored => {}
                         }
                     }
@@ -312,7 +365,7 @@ impl StreamChannel {
             pending,
             next_id: AtomicU64::new(1),
             alive,
-            tools_changed,
+            side,
             reader: task,
             stderr,
             diagnostics,
@@ -376,7 +429,11 @@ impl Channel for StreamChannel {
     }
 
     fn take_tools_changed(&self) -> bool {
-        self.tools_changed.swap(false, Ordering::AcqRel)
+        self.side.take_tools_changed()
+    }
+
+    fn set_inbound(&self, inbound: Arc<dyn Inbound>) {
+        self.side.set(inbound);
     }
 
     async fn close(&self) {
@@ -441,8 +498,17 @@ impl BearerSource for StaticBearer {
 }
 
 /// A Streamable HTTP channel: every message is one POST to the server's
-/// endpoint; the answer is a JSON body or a server-sent event stream.
+/// endpoint; the answer is a JSON body or a server-sent event stream. After
+/// `initialize` a standalone GET stream, where the server offers one,
+/// carries its notifications and its own requests.
 pub(crate) struct HttpChannel {
+    inner: Arc<HttpInner>,
+    /// Open the standalone stream after `initialize`.
+    listen: bool,
+    listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+struct HttpInner {
     client: reqwest::Client,
     url: reqwest::Url,
     auth: Option<Arc<dyn BearerSource>>,
@@ -450,11 +516,11 @@ pub(crate) struct HttpChannel {
     protocol: Mutex<Option<String>>,
     next_id: AtomicU64,
     alive: AtomicBool,
-    tools_changed: AtomicBool,
+    side: ClientSide,
 }
 
 /// Why the server refused the credentials, from its 401 or 403 answer.
-fn refusal(response: &reqwest::Response) -> String {
+pub(crate) fn refusal(response: &reqwest::Response) -> String {
     let status = response.status();
     let detail = response
         .headers()
@@ -483,35 +549,49 @@ fn refusal(response: &reqwest::Response) -> String {
     }
 }
 
-impl HttpChannel {
-    /// A channel through `client`, which must already be pinned to the
-    /// admitted addresses and refuse redirects and ambient proxies.
-    pub(crate) fn new(
-        client: reqwest::Client,
-        url: reqwest::Url,
-        auth: Option<Arc<dyn BearerSource>>,
-    ) -> Self {
-        Self {
-            client,
-            url,
-            auth,
-            session: Mutex::new(None),
-            protocol: Mutex::new(None),
-            next_id: AtomicU64::new(1),
-            alive: AtomicBool::new(true),
-            tools_changed: AtomicBool::new(false),
+/// Send what `build` makes with the current token. A 401 is answered once
+/// with a refreshed token, when the credential source has one: the server
+/// rejected the request before acting on it, so sending it again is safe.
+pub(crate) async fn send_authorized(
+    auth: Option<&Arc<dyn BearerSource>>,
+    build: impl Fn(Option<&str>) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, McpError> {
+    let mut token = match auth {
+        Some(auth) => Some(auth.token().await.map_err(McpError::Auth)?),
+        None => None,
+    };
+    let mut refreshed = false;
+    loop {
+        let response = build(token.as_ref().map(|token| token.as_str()))
+            .send()
+            .await
+            .map_err(|error| McpError::Transport(error.without_url().to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+            if let (Some(auth), Some(rejected)) = (auth, &token) {
+                if let Some(newer) = auth.refresh(rejected).await.map_err(McpError::Auth)? {
+                    token = Some(newer);
+                    refreshed = true;
+                    continue;
+                }
+            }
         }
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            return Err(McpError::Auth(refusal(&response)));
+        }
+        return Ok(response);
     }
+}
 
-    fn post(&self, body: &Value, token: Option<&str>) -> reqwest::RequestBuilder {
-        let mut request = self
-            .client
-            .post(self.url.clone())
-            .header(
-                reqwest::header::ACCEPT,
-                "application/json, text/event-stream",
-            )
-            .json(body);
+impl HttpInner {
+    fn headers(
+        &self,
+        mut request: reqwest::RequestBuilder,
+        token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -524,77 +604,81 @@ impl HttpChannel {
         request
     }
 
-    async fn body(mut response: reqwest::Response) -> Result<Vec<u8>, McpError> {
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| McpError::Transport(error.without_url().to_string()))?
-        {
-            body.extend_from_slice(&chunk);
-            if body.len() > MAX_MESSAGE_BYTES {
-                return Err(McpError::Protocol("response exceeds the size limit".into()));
-            }
-        }
-        Ok(body)
-    }
-
-    /// Messages in a `text/event-stream` body: each event's `data` lines.
-    fn events(body: &str) -> Vec<Value> {
-        let mut messages = Vec::new();
-        let mut data = String::new();
-        for line in body.lines().chain(std::iter::once("")) {
-            if line.is_empty() {
-                if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                    messages.push(value);
-                }
-                data.clear();
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                if !data.is_empty() {
-                    data.push('\n');
-                }
-                data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            }
-        }
-        messages
-    }
-
-    /// POST `body`. A 401 is answered once with a refreshed token, when the
-    /// credential source has one: the server rejected the request before
-    /// acting on it, so sending it again is safe.
     async fn send(&self, body: &Value) -> Result<reqwest::Response, McpError> {
-        let mut token = match &self.auth {
-            Some(auth) => Some(auth.token().await.map_err(McpError::Auth)?),
-            None => None,
-        };
-        let mut refreshed = false;
+        send_authorized(self.auth.as_ref(), |token| {
+            self.headers(
+                self.client
+                    .post(self.url.clone())
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/json, text/event-stream",
+                    )
+                    .json(body),
+                token,
+            )
+        })
+        .await
+    }
+
+    fn alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Act on one message from the server. The answer to request `want`
+    /// is returned; the server's own requests are answered with a POST of
+    /// their own; notifications are recorded.
+    async fn dispatch(&self, message: Value, want: Option<u64>) -> Option<Result<Value, McpError>> {
+        match classify(&message) {
+            Incoming::Response(id, outcome) if Some(id) == want => return Some(outcome),
+            Incoming::Request(id, method) => {
+                let answer = self.side.answer(id, &method, &message).await;
+                if let Err(error) = self.send(&answer).await {
+                    tracing::debug!("MCP answer to `{method}` was not delivered: {error}");
+                }
+            }
+            Incoming::Notification(method) => self.side.notified(&message, &method),
+            _ => {}
+        }
+        None
+    }
+
+    /// Read a server-sent event stream message by message, until the answer
+    /// to `want` arrives or the stream ends.
+    async fn read_stream(
+        &self,
+        mut response: reqwest::Response,
+        want: Option<u64>,
+    ) -> Result<Option<Result<Value, McpError>>, McpError> {
+        let mut parser = super::sse::SseParser::default();
         loop {
-            let response = self
-                .post(body, token.as_ref().map(|token| token.as_str()))
-                .send()
+            let chunk = response
+                .chunk()
                 .await
                 .map_err(|error| McpError::Transport(error.without_url().to_string()))?;
-            let status = response.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
-                if let (Some(auth), Some(rejected)) = (&self.auth, &token) {
-                    if let Some(newer) = auth.refresh(rejected).await.map_err(McpError::Auth)? {
-                        token = Some(newer);
-                        refreshed = true;
-                        continue;
-                    }
+            let events = match &chunk {
+                Some(chunk) => parser.feed(chunk)?,
+                None => parser.finish().into_iter().collect(),
+            };
+            for event in events {
+                let Ok(message) = serde_json::from_str::<Value>(&event.data) else {
+                    continue;
+                };
+                if let Some(answer) = self.dispatch(message, want).await {
+                    return Ok(Some(answer));
                 }
             }
-            if matches!(
-                status,
-                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-            ) {
-                return Err(McpError::Auth(refusal(&response)));
+            if chunk.is_none() {
+                return Ok(None);
             }
-            return Ok(response);
         }
     }
 
-    async fn exchange(&self, body: &Value) -> Result<Vec<Value>, McpError> {
+    /// POST `body`; the answer to request `want`, if the server gave one.
+    async fn exchange(
+        &self,
+        body: &Value,
+        want: Option<u64>,
+    ) -> Result<Option<Result<Value, McpError>>, McpError> {
         if !self.alive() {
             return Err(McpError::Transport("the HTTP session has ended".into()));
         }
@@ -608,7 +692,7 @@ impl HttpChannel {
         if !status.is_success() {
             return Err(McpError::Protocol(match status.as_u16() {
                 404 => "HTTP 404 Not Found: there is no MCP endpoint at this URL".into(),
-                405 => "HTTP 405 Method Not Allowed: the URL does not take MCP requests by POST (servers that speak only the older HTTP+SSE transport are not supported)".into(),
+                405 => "HTTP 405 Method Not Allowed: the URL does not take MCP requests by POST (for a server that speaks only the older HTTP+SSE transport set transport = \"sse\")".into(),
                 _ => format!("HTTP status {status}"),
             }));
         }
@@ -627,21 +711,110 @@ impl HttpChannel {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
-        let body = Self::body(response).await?;
-        if body.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Vec::new());
+        if event_stream {
+            return self.read_stream(response, want).await;
         }
-        let messages = if event_stream {
-            Self::events(&String::from_utf8_lossy(&body))
-        } else {
-            match serde_json::from_slice::<Value>(&body).map_err(|_| {
-                McpError::Protocol("the response body is not JSON: is this an MCP endpoint?".into())
-            })? {
-                Value::Array(batch) => batch,
-                single => vec![single],
-            }
+        let body = body_bytes(response).await?;
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(None);
+        }
+        let messages = match serde_json::from_slice::<Value>(&body).map_err(|_| {
+            McpError::Protocol("the response body is not JSON: is this an MCP endpoint?".into())
+        })? {
+            Value::Array(batch) => batch,
+            single => vec![single],
         };
-        Ok(messages)
+        let mut answer = None;
+        for message in messages {
+            if let Some(found) = self.dispatch(message, want).await {
+                answer = Some(found);
+            }
+        }
+        Ok(answer)
+    }
+
+    /// The standalone stream: a GET the server holds open for its
+    /// notifications and requests. A server without one answers 405.
+    async fn listen(self: Arc<Self>) {
+        let mut failures = 0_u32;
+        while self.alive() && failures < 5 {
+            let opened = send_authorized(self.auth.as_ref(), |token| {
+                self.headers(
+                    self.client
+                        .get(self.url.clone())
+                        .header(reqwest::header::ACCEPT, "text/event-stream"),
+                    token,
+                )
+            })
+            .await;
+            match opened {
+                Ok(response) if response.status().is_success() => {
+                    failures = 0;
+                    if self.read_stream(response, None).await.is_err() {
+                        failures += 1;
+                    }
+                }
+                // No standalone stream here (405), or the session is gone.
+                Ok(_) | Err(McpError::Auth(_)) => return,
+                Err(_) => failures += 1,
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+/// The whole body of `response`, up to the message size limit.
+pub(crate) async fn body_bytes(mut response: reqwest::Response) -> Result<Vec<u8>, McpError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| McpError::Transport(error.without_url().to_string()))?
+    {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_MESSAGE_BYTES {
+            return Err(McpError::Protocol("response exceeds the size limit".into()));
+        }
+    }
+    Ok(body)
+}
+
+impl HttpChannel {
+    /// A channel through `client`, which must already be pinned to the
+    /// admitted addresses and refuse redirects and ambient proxies.
+    /// `listen` opens the standalone stream after `initialize`.
+    pub(crate) fn new(
+        client: reqwest::Client,
+        url: reqwest::Url,
+        auth: Option<Arc<dyn BearerSource>>,
+        listen: bool,
+    ) -> Self {
+        Self {
+            inner: Arc::new(HttpInner {
+                client,
+                url,
+                auth,
+                session: Mutex::new(None),
+                protocol: Mutex::new(None),
+                next_id: AtomicU64::new(1),
+                alive: AtomicBool::new(true),
+                side: ClientSide::default(),
+            }),
+            listen,
+            listener: Mutex::new(None),
+        }
+    }
+
+    /// Messages in a `text/event-stream` body: each event's `data` lines.
+    #[cfg(test)]
+    fn events(body: &str) -> Vec<Value> {
+        let mut parser = super::sse::SseParser::default();
+        let mut events = parser.feed(body.as_bytes()).unwrap_or_default();
+        events.extend(parser.finish());
+        events
+            .iter()
+            .filter_map(|event| serde_json::from_str(&event.data).ok())
+            .collect()
     }
 }
 
@@ -653,23 +826,13 @@ impl Channel for HttpChannel {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, McpError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let inner = &self.inner;
+        let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let messages = tokio::time::timeout(timeout, self.exchange(&body))
+        let result = tokio::time::timeout(timeout, inner.exchange(&body, Some(id)))
             .await
-            .map_err(|_| McpError::Timeout)??;
-        let mut answer = None;
-        for message in &messages {
-            match classify(message) {
-                Incoming::Response(answered, outcome) if answered == id => answer = Some(outcome),
-                Incoming::Notification(method) if method == "notifications/tools/list_changed" => {
-                    self.tools_changed.store(true, Ordering::Release);
-                }
-                _ => {}
-            }
-        }
-        let result =
-            answer.ok_or_else(|| McpError::Protocol("no response to the request".into()))?;
+            .map_err(|_| McpError::Timeout)??
+            .ok_or_else(|| McpError::Protocol("no response to the request".into()))?;
         if method == "initialize" {
             if let Some(version) = result
                 .as_ref()
@@ -677,7 +840,7 @@ impl Channel for HttpChannel {
                 .and_then(|value| value.get("protocolVersion"))
                 .and_then(Value::as_str)
             {
-                if let Ok(mut protocol) = self.protocol.lock() {
+                if let Ok(mut protocol) = inner.protocol.lock() {
                     *protocol = Some(version.chars().take(32).collect());
                 }
             }
@@ -693,38 +856,52 @@ impl Channel for HttpChannel {
             return Err(McpError::Transport("the HTTP session has ended".into()));
         }
         let body = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        let response = tokio::time::timeout(NOTIFY_TIMEOUT, self.send(&body))
+        let response = tokio::time::timeout(NOTIFY_TIMEOUT, self.inner.send(&body))
             .await
             .map_err(|_| McpError::Timeout)??;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(McpError::Protocol(format!(
+        if !response.status().is_success() {
+            return Err(McpError::Protocol(format!(
                 "HTTP status {} for {method}",
                 response.status()
-            )))
+            )));
         }
+        if method == "notifications/initialized" && self.listen {
+            if let Ok(mut listener) = self.listener.lock() {
+                if listener.is_none() {
+                    *listener = Some(tokio::spawn(self.inner.clone().listen()));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.inner.alive()
     }
 
     fn take_tools_changed(&self) -> bool {
-        self.tools_changed.swap(false, Ordering::AcqRel)
+        self.inner.side.take_tools_changed()
+    }
+
+    fn set_inbound(&self, inbound: Arc<dyn Inbound>) {
+        self.inner.side.set(inbound);
     }
 
     async fn close(&self) {
-        if !self.alive.swap(false, Ordering::AcqRel) {
+        let inner = &self.inner;
+        if !inner.alive.swap(false, Ordering::AcqRel) {
             return;
         }
-        let session = self.session.lock().ok().and_then(|s| s.clone());
+        if let Some(listener) = self.listener.lock().ok().and_then(|mut l| l.take()) {
+            listener.abort();
+        }
+        let session = inner.session.lock().ok().and_then(|s| s.clone());
         if let Some(session) = session {
-            let mut request = self
+            let mut request = inner
                 .client
-                .delete(self.url.clone())
+                .delete(inner.url.clone())
                 .header("Mcp-Session-Id", session);
-            if let Some(auth) = &self.auth {
+            if let Some(auth) = &inner.auth {
                 if let Ok(Ok(token)) =
                     tokio::time::timeout(Duration::from_secs(2), auth.token()).await
                 {
@@ -732,6 +909,14 @@ impl Channel for HttpChannel {
                 }
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), request.send()).await;
+        }
+    }
+}
+
+impl Drop for HttpChannel {
+    fn drop(&mut self) {
+        if let Some(listener) = self.listener.lock().ok().and_then(|mut l| l.take()) {
+            listener.abort();
         }
     }
 }
@@ -754,13 +939,14 @@ pub(crate) struct ServerInfo {
 pub(crate) async fn initialize(
     channel: &dyn Channel,
     timeout: Duration,
+    capabilities: Value,
 ) -> Result<ServerInfo, McpError> {
     let result = channel
         .request(
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
+                "capabilities": capabilities,
                 "clientInfo": {"name": "starlings", "version": env!("CARGO_PKG_VERSION")},
             }),
             timeout,
@@ -901,20 +1087,21 @@ pub(crate) struct CallOutcome {
     pub structured: Option<Value>,
 }
 
-/// Call one tool by its server-side name.
+/// Call one tool by its server-side name. `token`, when given, is sent as
+/// the call's progress token, so a request the server makes while serving
+/// the call can name the call it belongs to.
 pub(crate) async fn call_tool(
     channel: &dyn Channel,
     name: &str,
     arguments: Value,
+    token: Option<&str>,
     timeout: Duration,
 ) -> Result<CallOutcome, McpError> {
-    let result = channel
-        .request(
-            "tools/call",
-            json!({"name": name, "arguments": arguments}),
-            timeout,
-        )
-        .await?;
+    let mut params = json!({"name": name, "arguments": arguments});
+    if let Some(token) = token {
+        params["_meta"] = json!({"progressToken": token});
+    }
+    let result = channel.request("tools/call", params, timeout).await?;
     let mut parts = Vec::new();
     for item in result
         .get("content")
@@ -1138,7 +1325,7 @@ mod tests {
     async fn stream_channel_speaks_the_client_protocol() {
         let channel = scripted_server();
         let timeout = Duration::from_secs(5);
-        let info = initialize(&channel, timeout).await.unwrap();
+        let info = initialize(&channel, timeout, json!({})).await.unwrap();
         assert_eq!(info.name, "scripted");
         assert_eq!(info.protocol_version, "2025-03-26");
         let tools = list_tools(&channel, timeout).await.unwrap();
@@ -1148,7 +1335,9 @@ mod tests {
         );
         assert_eq!(tools[1].read_only_hint, Some(true));
         assert!(!channel.take_tools_changed());
-        let outcome = call_tool(&channel, "a", json!({}), timeout).await.unwrap();
+        let outcome = call_tool(&channel, "a", json!({}), None, timeout)
+            .await
+            .unwrap();
         assert_eq!(outcome.text, "echo\n[image content omitted]");
         assert!(!outcome.is_error);
         // The list-change notification arrived before the response.

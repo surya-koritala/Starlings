@@ -10,6 +10,7 @@ use kernel::config::Config;
 use kernel::connector::AgentConnector;
 use kernel::file_checkpoints::RewindOptions;
 use kernel::{AgentConfig, AgentId, AgentKernelImpl, Priority};
+use starlings_i18n::t;
 
 use crate::rewind::{
     latest_turn_start, parse as parse_rewind, render_checkpoints, render_report, RewindCommand,
@@ -61,9 +62,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         crate::memory_cmd::MEMORY_USAGE,
         "what Starlings remembers about you and this project",
     ),
+    ("/hooks", "the configured hooks (see `starlings hooks`)"),
     (
-        "/mcp",
-        "MCP servers and their tools (manage with `starlings mcp`)",
+        crate::mcp_chat::MCP_USAGE,
+        "MCP servers and their tools; enable, disable, restart, reload",
     ),
     (
         "/cost",
@@ -211,17 +213,23 @@ pub async fn new_conversation(
             )),
         })
         .await
-        .map_err(|error| format!("failed to create agent: {error}"))?;
+        .map_err(|error| t!("failed to create agent: {error}", error = error))?;
     hub.start_thread(Some(handle.id), Some("cli-agent".into()))
         .await
-        .map_err(|error| format!("failed to start the conversation: {error}"))?;
+        .map_err(|error| t!("failed to start the conversation: {error}", error = error))?;
     // Conversations started in the same repository share project memory.
     if let Err(error) = kernel.adopt_workspace_project(handle.id) {
         tracing::warn!(%error, "project memory is off for this conversation");
     }
     AgentConnector::connect(&*kernel.connector, handle.id, &provider.to_string())
         .await
-        .map_err(|error| format!("failed to connect to LLM provider '{provider}': {error}"))?;
+        .map_err(|error| {
+            t!(
+                "failed to connect to LLM provider '{provider}': {error}",
+                provider = provider,
+                error = error
+            )
+        })?;
     Ok(handle.id)
 }
 
@@ -264,6 +272,10 @@ pub fn sessions(
     found
         .into_iter()
         .map(|(mut session, conversation)| {
+            if let Some(title) = crate::sessions_cmd::title_of(kernel, session.thread) {
+                session.title = title;
+                return session;
+            }
             session.title = kernel
                 .context_manager
                 .load_conversation(&conversation)
@@ -280,7 +292,7 @@ pub fn sessions(
                                 .join(" ")
                         })
                 })
-                .unwrap_or_else(|| "(no messages yet)".into());
+                .unwrap_or_else(|| t!("(no messages yet)").into());
             if let Some(title) = crate::slash::title_of(kernel, session.thread) {
                 session.title = title;
             }
@@ -294,11 +306,11 @@ pub fn when(rfc3339: &str) -> String {
     let Ok(time) = chrono::DateTime::parse_from_rfc3339(rfc3339) else {
         return rfc3339.to_string();
     };
-    let local = time.with_timezone(&chrono::Local);
-    let today = chrono::Local::now().date_naive();
+    let local = crate::sessions_cmd::in_zone(time);
+    let today = crate::sessions_cmd::in_zone(chrono::Utc::now()).date_naive();
     match (today - local.date_naive()).num_days() {
-        0 => local.format("today %H:%M").to_string(),
-        1 => local.format("yesterday %H:%M").to_string(),
+        0 => t!("today {time}", time = local.format("%H:%M")),
+        1 => t!("yesterday {time}", time = local.format("%H:%M")),
         _ => local.format("%Y-%m-%d").to_string(),
     }
 }
@@ -395,7 +407,11 @@ impl Chat {
                 let mut lines: Vec<String> = COMMANDS
                     .iter()
                     .map(|(usage, description)| {
-                        format!("{}{description}", starlings_tui::chat::column(usage, 30))
+                        format!(
+                            "{}{}",
+                            starlings_tui::chat::column(usage, 30),
+                            starlings_i18n::tr(description)
+                        )
                     })
                     .collect();
                 lines.extend(crate::extensions::help_lines(&skills));
@@ -417,9 +433,9 @@ impl Chat {
                 lines: Vec::new(),
                 effect: Effect::Turn(String::new()),
             },
-            "/continue" => {
-                Outcome::text("Only an orchestrated run (--orchestrate) can be continued.")
-            }
+            "/continue" => Outcome::text(t!(
+                "Only an orchestrated run (--orchestrate) can be continued."
+            )),
             "/skills" if !rest.is_empty() => {
                 let data_dir = self.config.data_dir.clone();
                 match crate::skill_hub::chat_command(&self.kernel, &data_dir, &rest).await {
@@ -432,10 +448,12 @@ impl Chat {
             }
             "/skills" => match self.hub.thread_skills(self.thread).await {
                 Ok(skills) if skills.is_empty() => {
-                    Outcome::text("No skills apply to this conversation.")
+                    Outcome::text(t!("No skills apply to this conversation."))
                 }
                 Ok(skills) => Outcome::lines(skills.iter().map(skill_line).collect()),
-                Err(error) => Outcome::text(format!("Skills unavailable: {}", error.message)),
+                Err(error) => {
+                    Outcome::text(t!("Skills unavailable: {error}", error = error.message))
+                }
             },
             "/skill" => match rest.as_slice() {
                 [action @ ("enable" | "disable"), name, scope @ ..] if scope.len() <= 1 => {
@@ -450,15 +468,19 @@ impl Chat {
                         .await
                     {
                         Ok(skill) => Outcome::text(skill_line(&skill)),
-                        Err(error) => Outcome::text(format!("Refused: {}", error.message)),
+                        Err(error) => Outcome::text(t!("Refused: {error}", error = error.message)),
                     }
                 }
-                _ => Outcome::text("Use: /skill enable|disable NAME [SCOPE]"),
+                _ => Outcome::text(t!("Use: /skill enable|disable NAME [SCOPE]")),
             },
             "/memory" => {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
-            "/mcp" => self.mcp().await,
+            "/hooks" => Outcome::lines(crate::hooks_cmd::list_lines(&self.config)),
+            "/mcp" => Outcome::lines(
+                crate::mcp_chat::run(&self.kernel, &kernel::config::config_file_path(), &rest)
+                    .await,
+            ),
             "/moa" => match crate::moa::parse(&self.config, argument) {
                 crate::moa::Request::List => Outcome::lines(crate::moa::list_lines(&self.config)),
                 crate::moa::Request::Run { preset, prompt } => {
@@ -476,13 +498,13 @@ impl Chat {
                     [] => !self.dry_run,
                     ["on"] => true,
                     ["off"] => false,
-                    _ => return Some(Outcome::text("Use: /dry-run [on|off]")),
+                    _ => return Some(Outcome::text(t!("Use: /dry-run [on|off]"))),
                 };
                 self.kernel.set_dry_run(self.thread, self.dry_run);
                 Outcome::text(if self.dry_run {
-                    "Dry run on: changing tool calls are judged, not executed."
+                    t!("Dry run on: changing tool calls are judged, not executed.")
                 } else {
-                    "Dry run off."
+                    t!("Dry run off.")
                 })
             }
             "/receipt" => Outcome::text(crate::session::receipt_report(
@@ -495,18 +517,18 @@ impl Chat {
                     self.kernel
                         .desktop_stop("operator command /desktop stop")
                         .await;
-                    "Desktop control stopped. /desktop resume re-enables it.".to_string()
+                    t!("Desktop control stopped. /desktop resume re-enables it.").to_string()
                 }
                 Some(&"resume") => {
                     self.kernel.desktop_resume();
-                    "Desktop control resumed.".to_string()
+                    t!("Desktop control resumed.").to_string()
                 }
                 _ => {
                     let state = match self.kernel.desktop().availability() {
-                        Ok(()) => "available".to_string(),
+                        Ok(()) => t!("available").to_string(),
                         Err(reason) => reason,
                     };
-                    format!("{state}\nUse: /desktop stop | /desktop resume")
+                    format!("{state}\n{}", t!("Use: /desktop stop | /desktop resume"))
                 }
             }),
             "/peripheral" => Outcome::text(
@@ -514,7 +536,7 @@ impl Chat {
             ),
             _ => match crate::extensions::dynamic(self, name, argument).await {
                 Some(outcome) => outcome,
-                None => Outcome::text(format!("Unknown command {name}. /help lists them.")),
+                None => Outcome::text(t!("Unknown command {name}. /help lists them.", name = name)),
             },
         })
     }
@@ -524,45 +546,62 @@ impl Chat {
         let (tokens, cost) = self.usage();
         let mut lines = vec![
             format!(
-                "  model         {} (provider {})",
-                self.model, self.provider
+                "  {}",
+                t!(
+                    "model         {model} (provider {provider})",
+                    model = self.model,
+                    provider = self.provider
+                )
             ),
-            format!("  conversation  {}", self.thread),
+            format!("  {}", t!("conversation  {id}", id = self.thread)),
         ];
         if let Some(workspace) = &self.workspace {
-            lines.push(format!("  workspace     {}", workspace.display()));
+            lines.push(format!(
+                "  {}",
+                t!("workspace     {path}", path = workspace.display())
+            ));
         }
         lines.push(format!(
-            "  mode          {}{}",
-            if self.orchestrated {
-                "orchestrated (plan first; changes wait for approval)"
-            } else {
-                "direct"
-            },
-            if self.dry_run { ", dry run" } else { "" }
+            "  {}",
+            t!(
+                "mode          {mode}{dry_run}",
+                mode = if self.orchestrated {
+                    t!("orchestrated (plan first; changes wait for approval)")
+                } else {
+                    t!("direct")
+                },
+                dry_run = if self.dry_run { t!(", dry run") } else { "" }
+            )
         ));
         lines.push(match self.kernel.context_usage(self.thread) {
             Some(usage) if usage.prompt_tokens > 0 => format!(
-                "  context       {} prompt tokens{}{}",
-                usage.prompt_tokens,
-                usage
-                    .context_window
-                    .map(|window| format!(" of a {window}-token window"))
-                    .unwrap_or_default(),
-                if usage.budget_tokens > 0 {
-                    format!(
-                        "; older messages are paged out past an estimated {}",
-                        usage.budget_tokens
-                    )
-                } else {
-                    String::new()
-                }
+                "  {}",
+                t!(
+                    "context       {tokens} prompt tokens{window}{budget}",
+                    tokens = usage.prompt_tokens,
+                    window = usage
+                        .context_window
+                        .map(|window| t!(" of a {window}-token window", window = window))
+                        .unwrap_or_default(),
+                    budget = if usage.budget_tokens > 0 {
+                        t!(
+                            "; older messages are paged out past an estimated {tokens}",
+                            tokens = usage.budget_tokens
+                        )
+                    } else {
+                        String::new()
+                    }
+                )
             ),
-            _ => "  context       no request yet in this session".to_string(),
+            _ => format!("  {}", t!("context       no request yet in this session")),
         });
         lines.push(format!(
-            "  usage         {tokens} tokens{}",
-            cost_text(cost)
+            "  {}",
+            t!(
+                "usage         {tokens} tokens{cost}",
+                tokens = tokens,
+                cost = cost_text(cost)
+            )
         ));
         Outcome::lines(lines)
     }
@@ -573,37 +612,56 @@ impl Chat {
             .context_manager
             .agent_usage_by_model(self.thread);
         if rows.is_empty() {
-            return Outcome::text("No usage in this conversation yet.");
+            return Outcome::text(t!("No usage in this conversation yet."));
         }
         let mut lines = Vec::new();
         for row in &rows {
             lines.push(format!(
-                "  {:<28} {:>4} turn(s)  {:>9} in ({} cached)  {:>8} out{}",
-                if row.model.is_empty() {
-                    row.provider.as_str()
-                } else {
-                    row.model.as_str()
-                },
-                row.turns,
-                row.input_tokens,
-                row.cached_tokens,
-                row.output_tokens,
-                cost_text(crate::pricing::cost(std::slice::from_ref(row)))
+                "  {}",
+                t!(
+                    "{model} {turns} turn(s)  {input} in ({cached} cached)  {output} out{cost}",
+                    model = format!(
+                        "{:<28}",
+                        if row.model.is_empty() {
+                            row.provider.as_str()
+                        } else {
+                            row.model.as_str()
+                        }
+                    ),
+                    turns = format!("{:>4}", row.turns),
+                    input = format!("{:>9}", row.input_tokens),
+                    cached = row.cached_tokens,
+                    output = format!("{:>8}", row.output_tokens),
+                    cost = cost_text(crate::pricing::cost(std::slice::from_ref(row)))
+                )
             ));
         }
         let (tokens, cost) = self.usage();
-        lines.push(format!("  total {tokens} tokens{}", cost_text(cost)));
+        lines.push(format!(
+            "  {}",
+            t!(
+                "total {tokens} tokens{cost}",
+                tokens = tokens,
+                cost = cost_text(cost)
+            )
+        ));
         if cost.is_some_and(|(_, estimated)| estimated) {
-            lines.push("  ≈ is an estimate from list prices; configure [budgets] pricing for exact charges".into());
+            lines.push(format!(
+                "  {}",
+                t!("≈ is an estimate from list prices; configure [budgets] pricing for exact charges")
+            ));
         }
         let cache = self.kernel.prompt_cache_totals();
         if cache.input_tokens > 0 {
             lines.push(format!(
-                "  prompt cache this session: {} read, {} written of {} input tokens ({:.0}% read)",
-                cache.cache_read_tokens,
-                cache.cache_write_tokens,
-                cache.input_tokens,
-                cache.hit_ratio() * 100.0
+                "  {}",
+                t!(
+                    "prompt cache this session: {read} read, {written} written of {input} input tokens ({percent}% read)",
+                    read = cache.cache_read_tokens,
+                    written = cache.cache_write_tokens,
+                    input = cache.input_tokens,
+                    percent = format!("{:.0}", cache.hit_ratio() * 100.0)
+                )
             ));
         }
         Outcome::lines(lines)
@@ -633,7 +691,7 @@ impl Chat {
     async fn retry(&mut self) -> Outcome {
         let conversation = match self.kernel.agent_conversation_id(self.thread).await {
             Ok(conversation) => conversation,
-            Err(error) => return Outcome::text(format!("Retry failed: {error}")),
+            Err(error) => return Outcome::text(t!("Retry failed: {error}", error = error)),
         };
         match self
             .kernel
@@ -641,25 +699,25 @@ impl Chat {
             .await
         {
             Ok((_, input)) => Outcome {
-                lines: vec!["Took back the last exchange; asking again.".into()],
+                lines: vec![t!("Took back the last exchange; asking again.").into()],
                 effect: Effect::Turn(input),
             },
             Err(kernel::file_checkpoints::CheckpointError::NotFound) => {
-                Outcome::text("Nothing to retry yet.")
+                Outcome::text(t!("Nothing to retry yet."))
             }
-            Err(error) => Outcome::text(format!("Retry failed: {error}")),
+            Err(error) => Outcome::text(t!("Retry failed: {error}", error = error)),
         }
     }
 
     async fn rewind(&mut self, line: &str) -> Outcome {
         let command = match parse_rewind(line) {
             Ok(Some(command)) => command,
-            Ok(None) => return Outcome::text("Unknown command."),
+            Ok(None) => return Outcome::text(t!("Unknown command.")),
             Err(usage) => return Outcome::text(usage),
         };
         let conversation = match self.kernel.agent_conversation_id(self.thread).await {
             Ok(conversation) => conversation,
-            Err(error) => return Outcome::text(format!("Rewind failed: {error}")),
+            Err(error) => return Outcome::text(t!("Rewind failed: {error}", error = error)),
         };
         let checkpoints = self
             .kernel
@@ -677,7 +735,7 @@ impl Chat {
             }
             RewindCommand::Rewind { to, scope, force } => {
                 let Some(to) = to.or_else(|| latest_turn_start(&checkpoints)) else {
-                    return Outcome::text("No checkpoints in this conversation.");
+                    return Outcome::text(t!("No checkpoints in this conversation."));
                 };
                 self.kernel
                     .rewind(self.thread, &conversation, to, scope, options(force))
@@ -686,7 +744,7 @@ impl Chat {
         };
         Outcome::text(match result {
             Ok(report) => render_report(&report),
-            Err(error) => format!("Rewind failed: {error}"),
+            Err(error) => t!("Rewind failed: {error}", error = error),
         })
     }
 
@@ -702,10 +760,17 @@ impl Chat {
         {
             Ok(thread) => {
                 self.kernel.set_dry_run(thread, self.dry_run);
-                self.thread = thread;
+                let previous = std::mem::replace(&mut self.thread, thread);
+                self.kernel
+                    .emit_hook(
+                        previous,
+                        kernel::hooks::HookEvent::SessionReset,
+                        || serde_json::json!({ "new_thread_id": thread.to_string() }),
+                    )
+                    .await;
                 crate::slash::entered(self).await;
                 Outcome {
-                    lines: vec![format!("New conversation {thread}.")],
+                    lines: vec![t!("New conversation {thread}.", thread = thread)],
                     effect: Effect::Switched {
                         history: Vec::new(),
                         new: true,
@@ -746,8 +811,9 @@ impl Chat {
             .or_else(|| argument.parse::<AgentId>().ok());
         match chosen {
             Some(thread) => self.switch_to(thread).await,
-            None => Outcome::text(format!(
-                "No conversation matches {argument}; /resume lists them."
+            None => Outcome::text(t!(
+                "No conversation matches {argument}; /resume lists them.",
+                argument = argument
             )),
         }
     }
@@ -755,10 +821,14 @@ impl Chat {
     /// Continue `thread` from here.
     pub async fn switch_to(&mut self, thread: AgentId) -> Outcome {
         if thread == self.thread {
-            return Outcome::text("Already in that conversation.");
+            return Outcome::text(t!("Already in that conversation."));
         }
         if let Err(error) = self.hub.start_thread(Some(thread), None).await {
-            return Outcome::text(format!("Could not resume {thread}: {}", error.message));
+            return Outcome::text(t!(
+                "Could not resume {thread}: {error}",
+                thread = thread,
+                error = error.message
+            ));
         }
         let provider = self
             .kernel
@@ -768,7 +838,11 @@ impl Chat {
         if let Err(error) =
             AgentConnector::connect(&*self.kernel.connector, thread, &provider).await
         {
-            return Outcome::text(format!("Could not resume {thread}: {error}"));
+            return Outcome::text(t!(
+                "Could not resume {thread}: {error}",
+                thread = thread,
+                error = error
+            ));
         }
         self.thread = thread;
         self.provider = provider;
@@ -777,45 +851,12 @@ impl Chat {
         self.refresh_model();
         let history = recent_history(&self.kernel, thread, 12).await;
         Outcome {
-            lines: vec![format!("Resumed {thread}.")],
+            lines: vec![t!("Resumed {thread}.", thread = thread)],
             effect: Effect::Switched {
                 history,
                 new: false,
             },
         }
-    }
-
-    /// `/mcp`: each configured server's state and tool count.
-    async fn mcp(&self) -> Outcome {
-        let statuses = self.kernel.mcp().status().await;
-        if statuses.is_empty() {
-            return Outcome::text(
-                "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).",
-            );
-        }
-        Outcome::lines(
-            statuses
-                .into_iter()
-                .map(|status| {
-                    let state = if status.running {
-                        "running"
-                    } else if status.on_demand {
-                        "starts on first call"
-                    } else {
-                        "stopped"
-                    };
-                    format!(
-                        "  {}  {state}  {} tools{}",
-                        status.name,
-                        status.tools.len(),
-                        status
-                            .last_error
-                            .map(|error| format!("  error: {}", kernel::mcp::printable(&error)))
-                            .unwrap_or_default()
-                    )
-                })
-                .collect(),
-        )
     }
 }
 
@@ -833,17 +874,21 @@ fn skill_line(skill: &kernel::conversation::ThreadSkill) -> String {
         skill.name,
         skill.version,
         skill.scope,
-        if skill.enabled { "enabled" } else { "disabled" },
+        if skill.enabled {
+            t!("enabled")
+        } else {
+            t!("disabled")
+        },
         if skill.enabled && !skill.visible {
-            " (shadowed)"
+            t!(" (shadowed)")
         } else {
             ""
         },
         match skill.source {
             SkillSource::Installed => "",
-            SkillSource::AgentAuthored => " · agent-written",
-            SkillSource::Bundled => " · starter",
-            SkillSource::Imported => " · imported",
+            SkillSource::AgentAuthored => t!(" · agent-written"),
+            SkillSource::Bundled => t!(" · starter"),
+            SkillSource::Imported => t!(" · imported"),
         },
         skill.description
     )

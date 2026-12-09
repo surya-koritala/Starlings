@@ -464,6 +464,10 @@ impl PluginManifest {
                     name: Some(format!("plugin.{}.{index}", self.name)),
                     event: hook.event,
                     tool: hook.tool.clone(),
+                    url: None,
+                    headers: Default::default(),
+                    blocking: None,
+                    fail_closed: false,
                     command,
                     timeout_ms: hook
                         .timeout_ms

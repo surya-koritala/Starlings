@@ -4,7 +4,10 @@
 //! (the JSON-RPC 2.0 schema published at agentclientprotocol.com, method
 //! names as of that schema: `initialize`, `session/new`, `session/load`,
 //! `session/prompt`, `session/cancel`, `session/update`,
-//! `session/request_permission`).
+//! `session/request_permission`, `authenticate`, `session/set_mode`,
+//! `session/set_config_option`), with the additions later schema releases
+//! made behind capabilities: `session/list`, `session/resume`,
+//! `session/fork`, `session/set_model` and `elicitation/create`.
 //!
 //! Every ACP type the agent reads or writes is defined in this one module so
 //! that a schema change is a change here and nowhere else. The types were
@@ -39,6 +42,22 @@ pub mod method {
     pub const SESSION_UPDATE: &str = "session/update";
     /// Agent → client request: ask the user to permit a tool call.
     pub const SESSION_REQUEST_PERMISSION: &str = "session/request_permission";
+    /// Client → agent: the user chose an authentication method.
+    pub const AUTHENTICATE: &str = "authenticate";
+    /// Client → agent: the stored sessions.
+    pub const SESSION_LIST: &str = "session/list";
+    /// Client → agent: attach to a stored session without a replay.
+    pub const SESSION_RESUME: &str = "session/resume";
+    /// Client → agent: copy a session into a new one.
+    pub const SESSION_FORK: &str = "session/fork";
+    /// Client → agent: change the session's mode.
+    pub const SESSION_SET_MODE: &str = "session/set_mode";
+    /// Client → agent: change the session's model.
+    pub const SESSION_SET_MODEL: &str = "session/set_model";
+    /// Client → agent: change one session option (mode or model).
+    pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
+    /// Agent → client request: ask the user a question as a form.
+    pub const ELICITATION_CREATE: &str = "elicitation/create";
 }
 
 /// JSON-RPC error codes used by the agent.
@@ -53,6 +72,8 @@ pub mod error_code {
     pub const INVALID_PARAMS: i64 = -32602;
     /// The agent failed.
     pub const INTERNAL_ERROR: i64 = -32603;
+    /// No model provider is set up; authenticate first.
+    pub const AUTH_REQUIRED: i64 = -32000;
 }
 
 /// A JSON-RPC message as read from the client: a request (id and method), a
@@ -194,9 +215,51 @@ pub struct InitializeResult {
     pub protocol_version: u64,
     /// What the agent can do.
     pub agent_capabilities: AgentCapabilities,
-    /// Authentication methods; none, the agent uses the kernel's
-    /// configuration.
-    pub auth_methods: Vec<Value>,
+    /// Who the agent is.
+    pub agent_info: AgentInfo,
+    /// How a model provider can be set up from the client.
+    pub auth_methods: Vec<AuthMethod>,
+}
+
+/// Name and version of the agent.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentInfo {
+    /// Program name.
+    pub name: &'static str,
+    /// Display name.
+    pub title: &'static str,
+    /// Version.
+    pub version: &'static str,
+}
+
+/// One way to set up the model provider.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthMethod {
+    /// Id sent back in `authenticate`.
+    pub id: &'static str,
+    /// Label.
+    pub name: String,
+    /// What choosing it does.
+    pub description: String,
+    /// `terminal` for a method the client runs in a terminal; absent for
+    /// one the agent handles itself.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// Arguments the client adds to the agent's own command to run a
+    /// terminal method.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// The same terminal command for clients that read it from metadata.
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// Parameters of `authenticate`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticateParams {
+    /// The chosen method.
+    pub method_id: String,
 }
 
 /// Capabilities the agent declares.
@@ -207,7 +270,25 @@ pub struct AgentCapabilities {
     pub load_session: bool,
     /// Content the agent accepts in a prompt.
     pub prompt_capabilities: PromptCapabilities,
+    /// Session methods beyond new, load and prompt.
+    pub session_capabilities: SessionCapabilities,
 }
+
+/// The optional session methods the agent serves; a method is supported
+/// when its key is present.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SessionCapabilities {
+    /// `session/list`.
+    pub list: Empty,
+    /// `session/resume`.
+    pub resume: Empty,
+    /// `session/fork`.
+    pub fork: Empty,
+}
+
+/// `{}`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Empty {}
 
 /// Prompt content the agent accepts beyond text and resource links.
 #[derive(Debug, Clone, Serialize)]
@@ -239,6 +320,164 @@ pub struct NewSessionParams {
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionResult {
     /// The session id (the Starlings thread id).
+    pub session_id: String,
+    /// Modes, models and options of the session.
+    #[serde(flatten)]
+    pub state: SessionState,
+}
+
+/// What the editor can switch in a session. Sent with every session the
+/// client opens (`session/new`, `session/load`, `session/resume`,
+/// `session/fork`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionState {
+    /// The modes and the current one.
+    pub modes: SessionModeState,
+    /// The models and the current one, when a model is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<SessionModelState>,
+    /// Mode and model again as select options, for clients that use
+    /// `session/set_config_option`.
+    pub config_options: Vec<ConfigOption>,
+}
+
+/// The modes of a session.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModeState {
+    /// The mode prompts run in now.
+    pub current_mode_id: String,
+    /// Every mode.
+    pub available_modes: Vec<SessionMode>,
+}
+
+/// One mode.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SessionMode {
+    /// Id.
+    pub id: &'static str,
+    /// Label.
+    pub name: &'static str,
+    /// What prompts do in it.
+    pub description: &'static str,
+}
+
+/// The models of a session.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModelState {
+    /// The model in use.
+    pub current_model_id: String,
+    /// The models the provider reports, the current one included.
+    pub available_models: Vec<ModelChoice>,
+}
+
+/// One model.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoice {
+    /// The provider's id for it.
+    pub model_id: String,
+    /// Label.
+    pub name: String,
+}
+
+/// A select option of a session (`mode` or `model`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigOption {
+    /// `mode` or `model`.
+    pub id: &'static str,
+    /// Label.
+    pub name: &'static str,
+    /// `mode` or `model`.
+    pub category: &'static str,
+    /// Always `select`.
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// The chosen value.
+    pub current_value: String,
+    /// The values to choose from.
+    pub options: Vec<ConfigOptionValue>,
+}
+
+/// One value of a [`ConfigOption`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConfigOptionValue {
+    /// Value sent back in `session/set_config_option`.
+    pub value: String,
+    /// Label.
+    pub name: String,
+}
+
+/// Parameters of `session/set_mode`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetModeParams {
+    /// The session.
+    pub session_id: String,
+    /// The mode to switch to.
+    pub mode_id: String,
+}
+
+/// Parameters of `session/set_model`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetModelParams {
+    /// The session.
+    pub session_id: String,
+    /// The model to switch to (`MODEL` or `PROVIDER:MODEL`).
+    pub model_id: String,
+}
+
+/// Parameters of `session/set_config_option`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetConfigOptionParams {
+    /// The session.
+    pub session_id: String,
+    /// `mode` or `model`.
+    pub config_id: String,
+    /// The value to set.
+    pub value: String,
+}
+
+/// Parameters of `session/list`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsParams {
+    /// Only sessions of this working directory.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// Result of `session/list`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListSessionsResult {
+    /// The stored sessions, newest first.
+    pub sessions: Vec<SessionInfo>,
+}
+
+/// One stored session.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    /// The session id.
+    pub session_id: String,
+    /// Its working directory.
+    pub cwd: String,
+    /// Its first message.
+    pub title: String,
+    /// When it last changed (RFC 3339).
+    pub updated_at: String,
+}
+
+/// Parameters of `session/resume` and `session/fork`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRefParams {
+    /// The stored session.
     pub session_id: String,
 }
 
@@ -322,11 +561,14 @@ pub enum ContentBlock {
         /// The resource.
         resource: EmbeddedResource,
     },
-    /// An image. Not accepted (`promptCapabilities.image` is false).
+    /// An image: PNG, JPEG, WebP or GIF, base64 in `data`.
     Image {
         /// MIME type.
         #[serde(default, rename = "mimeType")]
         mime_type: String,
+        /// The bytes, base64.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        data: String,
     },
     /// Audio. Not accepted (`promptCapabilities.audio` is false).
     Audio {
@@ -351,6 +593,12 @@ pub struct EmbeddedResource {
     /// Its text, for a text resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Its bytes in base64, for a binary resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    /// MIME type.
+    #[serde(default, rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 // ─── session/update ──────────────────────────────────────────────────────────
@@ -420,6 +668,18 @@ pub enum SessionUpdate {
     AvailableCommandsUpdate {
         /// The commands.
         available_commands: Vec<AvailableCommand>,
+    },
+    /// The session's mode changed.
+    #[serde(rename_all = "camelCase")]
+    CurrentModeUpdate {
+        /// The mode prompts run in now.
+        current_mode_id: String,
+    },
+    /// The session's options changed (mode or model).
+    #[serde(rename_all = "camelCase")]
+    ConfigOptionUpdate {
+        /// Every option, with its current value.
+        config_options: Vec<ConfigOption>,
     },
 }
 
@@ -541,9 +801,9 @@ pub struct PermissionToolCall {
 #[serde(rename_all = "camelCase")]
 pub struct PermissionOption {
     /// Id returned by the client when chosen.
-    pub option_id: &'static str,
+    pub option_id: String,
     /// Label.
-    pub name: &'static str,
+    pub name: String,
     /// What choosing it means.
     pub kind: PermissionOptionKind,
 }
@@ -585,9 +845,38 @@ pub enum PermissionOutcome {
     },
 }
 
+/// Parameters of `elicitation/create` (agent → client): one question with
+/// one `answer` field.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationParams {
+    /// The session.
+    pub session_id: String,
+    /// Always `form`.
+    pub mode: &'static str,
+    /// The question.
+    pub message: String,
+    /// JSON Schema of the answer.
+    pub requested_schema: Value,
+}
+
+/// Result of `elicitation/create`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ElicitationResult {
+    /// `accept`, `decline` or `cancel`.
+    pub action: String,
+    /// The form's values on `accept`.
+    #[serde(default)]
+    pub content: Value,
+}
+
 /// Option id: allow this one call.
 pub const OPTION_ALLOW: &str = "allow";
 /// Option id: refuse this one call.
 pub const OPTION_REJECT: &str = "reject";
 /// Option id: allow the call and install the session rule the server offers.
 pub const OPTION_ALLOW_SESSION: &str = "allow_session";
+/// Option id: leave a question unanswered.
+pub const OPTION_SKIP: &str = "skip";
+/// Prefix of the option id of a question's choice (`choice-0`, ...).
+pub const OPTION_CHOICE: &str = "choice-";

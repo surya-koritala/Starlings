@@ -34,6 +34,9 @@ mod sync;
 
 /// Bytes kept of each output stream of one command.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// The time limit of a command when none is set: long enough never to be
+/// reached, short enough to add to an `Instant`.
+pub const NO_TIME_LIMIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 /// Bytes of each stream a background listing shows; one job shows more.
 const LISTED_TAIL_BYTES: usize = 2 * 1024;
 const JOB_TAIL_BYTES: usize = 64 * 1024;
@@ -115,7 +118,7 @@ pub struct RemoteOptions {
     pub env_passthrough: Vec<String>,
     /// Variables set for every command.
     pub env: BTreeMap<String, String>,
-    /// Seconds one command may take; 0 means a day.
+    /// Seconds one command may take; 0, the default, sets no limit.
     pub timeout_secs: u64,
     /// Tell the agent when a background command ends.
     pub notify_on_exit: bool,
@@ -132,16 +135,17 @@ impl Default for RemoteOptions {
             sync_modes: false,
             env_passthrough: Vec::new(),
             env: BTreeMap::new(),
-            timeout_secs: 600,
+            timeout_secs: 0,
             notify_on_exit: true,
         }
     }
 }
 
 impl RemoteOptions {
-    fn timeout(&self) -> Duration {
+    /// The command time limit: `timeout_secs`, or [`NO_TIME_LIMIT`].
+    pub fn timeout(&self) -> Duration {
         match self.timeout_secs {
-            0 => Duration::from_secs(24 * 60 * 60),
+            0 => NO_TIME_LIMIT,
             seconds => Duration::from_secs(seconds),
         }
     }
@@ -373,18 +377,18 @@ pub fn build(
             settings.ssh.clone().unwrap_or_default(),
             key,
         )),
-        DefaultIsolation::Docker => Arc::new(docker::DockerBackend::new(
-            backends.docker.clone().unwrap_or_default(),
-            workspace,
-            key,
-        )),
-        DefaultIsolation::Apptainer | DefaultIsolation::Singularity => {
-            Arc::new(apptainer::ApptainerBackend::new(
+        DefaultIsolation::Docker => Arc::new(
+            docker::DockerBackend::new(backends.docker.clone().unwrap_or_default(), workspace, key)
+                .with_protected_workspace(!settings.host),
+        ),
+        DefaultIsolation::Apptainer | DefaultIsolation::Singularity => Arc::new(
+            apptainer::ApptainerBackend::new(
                 backends.apptainer.clone().unwrap_or_default(),
                 workspace,
                 key,
-            ))
-        }
+            )
+            .with_protected_workspace(!settings.host),
+        ),
         DefaultIsolation::Modal => Arc::new(plugin::PluginBackend::modal(
             backends.modal.clone().unwrap_or_default(),
         )),

@@ -323,7 +323,7 @@ impl OpenAiCompatibleAdapter {
             name: "OpenAI-compatible".into(),
             endpoint: Endpoint {
                 provider_id: "openai-compatible".into(),
-                client: reqwest::Client::new(),
+                client: crate::http::client(),
                 api_key: String::new(),
                 base_url: base_url.into(),
                 model: model.into(),

@@ -26,7 +26,13 @@ starlings auth refresh NAME
 - **Device flow** (RFC 8628, `--device`): a code is typed on another device;
   useful on a server without a browser.
 - **Key exchange**: a PKCE sign-in whose result is an API key (OpenRouter).
-  The key is stored as the provider's key.
+  The key is stored as the provider's key. Its callback address carries a
+  random nonce in place of the `state` parameter.
+
+The loopback listener accepts only a return to its own path that carries the
+sign-in's `state` (or nonce). Any other request gets a 404 and the sign-in
+keeps waiting, so another page or program on the machine can neither end it
+nor substitute its own code.
 
 An access token is refreshed with its refresh token `[auth]
 refresh_margin_secs` (300) before it expires, when a session starts, and

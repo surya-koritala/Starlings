@@ -807,7 +807,7 @@ impl IndependentVerifier {
         let mut out_of_steps = false;
         for turn in &turns {
             info.tokens = info.tokens.saturating_add(turn.tokens);
-            out_of_steps |= turn.llm_requests > budget.max_steps;
+            out_of_steps |= budget.max_steps > 0 && turn.llm_requests > budget.max_steps;
             for event in &turn.tool_events {
                 if let Some(reason) = &event.denial {
                     denied.push(format!("{}: {reason}", event.name));
@@ -815,7 +815,7 @@ impl IndependentVerifier {
             }
         }
         let observed = Self::observed(request, verifier, &turns, info);
-        if info.tokens > budget.max_tokens {
+        if budget.max_tokens > 0 && info.tokens > budget.max_tokens {
             return all(format!(
                 "the verifier used {} tokens, more than its budget of {}; its verdicts are not used",
                 info.tokens, budget.max_tokens

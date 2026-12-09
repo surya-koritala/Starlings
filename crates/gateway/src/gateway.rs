@@ -20,6 +20,7 @@ use kernel::conversation::{
     ClientCapabilities, ConversationCaller, ConversationHost, ConversationRequest, ServerRequest,
     ServerRequestAnswer, ServerRequestBody, StopReason, TurnItem, TurnMode, TurnOpen,
 };
+use kernel::hooks::HookEvent;
 use kernel::{AgentConfig, AgentId, AgentKernelImpl, Priority};
 use tokio::sync::mpsc;
 
@@ -134,6 +135,13 @@ impl Gateway {
     /// Receive from every platform and handle what arrives, until the
     /// process ends. A platform whose connection drops is reconnected.
     pub async fn run(self: &Arc<Self>) {
+        self.kernel
+            .emit_hook(
+                AgentId::nil(),
+                HookEvent::GatewayStartup,
+                || serde_json::json!({ "platforms": self.platforms.keys().collect::<Vec<_>>() }),
+            )
+            .await;
         let (sender, mut receiver) = mpsc::channel::<(&'static str, Inbound)>(256);
         for (name, platform) in &self.platforms {
             let (name, platform, sender) = (*name, Arc::clone(platform), sender.clone());
@@ -178,6 +186,15 @@ impl Gateway {
                 tracing::warn!(platform = platform.name(), %error, "send failed");
             }
         }
+        self.kernel
+            .emit_hook(AgentId::nil(), HookEvent::GatewayMessageSent, || {
+                serde_json::json!({
+                    "platform": platform.name(),
+                    "chat": chat,
+                    "text": text.chars().take(2000).collect::<String>(),
+                })
+            })
+            .await;
     }
 
     /// Handle one event from `platform`.
@@ -207,6 +224,23 @@ impl Gateway {
         let name = platform.name();
         let key = format!("{name}:{chat}");
         let text = text.trim().to_string();
+        // An operator hook may drop a message before anything looks at it.
+        let verdict = self
+            .kernel
+            .decide_hook(AgentId::nil(), HookEvent::PreGatewayDispatch, || {
+                serde_json::json!({
+                    "platform": name,
+                    "chat": chat,
+                    "user": user,
+                    "text": text.chars().take(2000).collect::<String>(),
+                    "attachments": attachments.len(),
+                })
+            })
+            .await;
+        if let Some(denial) = verdict.denial {
+            tracing::info!(platform = name, hook = %denial.hook, "message dropped by a hook");
+            return;
+        }
         // `/command@botname argument` in group chats.
         let command = text
             .split_whitespace()
@@ -252,6 +286,17 @@ impl Gateway {
             }
             return;
         }
+        self.kernel
+            .emit_hook(AgentId::nil(), HookEvent::PostGatewayAdmission, || {
+                serde_json::json!({
+                    "platform": name,
+                    "chat": chat,
+                    "user": user,
+                    "owner": owner == user,
+                    "command": command,
+                })
+            })
+            .await;
         match command.as_deref().unwrap_or_default() {
             "/help" | "/start" => return self.say(&*platform, &chat, HELP).await,
             "/stop" => {

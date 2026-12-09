@@ -51,12 +51,17 @@ assume_yes=0
 workdir=""
 target=""
 os=""
+# Set where no archive is published (Termux, musl, an older glibc): what the release is
+# built from source for.
+source_build=""
 
 usage() {
     cat <<EOF
 Usage: $PROGRAM [OPTIONS]
 
-Install the prebuilt Starlings command-line binaries for Linux or macOS.
+Install the prebuilt Starlings command-line binaries for Linux or macOS. Where no
+archive is published (Android in Termux, musl Linux such as Alpine, glibc older than
+$MIN_GLIBC), the same release is built from source with cargo.
 
 OPTIONS:
   --channel <NAME>      stable (default): the newest release;
@@ -189,10 +194,9 @@ receipt_value() { receipt_values "$1" | sed -n 1p; }
 detect_target() {
     os="${STARLINGS_INSTALL_TEST_OS:-$(uname -s)}"
     machine="${STARLINGS_INSTALL_TEST_ARCH:-$(uname -m)}"
+    termux=0
     if [ -n "${TERMUX_VERSION:-}" ] || [ "${STARLINGS_INSTALL_TEST_OS:-$(uname -o 2>/dev/null || true)}" = Android ]; then
-        die "no prebuilt archive for Android (Termux): Android is not a published platform.
-  A source build in Termux is not tested: pkg install rust clang make perl git, then
-  cargo install --locked --git https://github.com/$STARLINGS_REPO starlings-cli"
+        termux=1
     fi
     case "$machine" in
         x86_64 | amd64) arch="x86_64" ;;
@@ -200,6 +204,11 @@ detect_target() {
         *) die "no prebuilt archive for CPU architecture '$machine' (published: x86_64, aarch64).
   $(source_hint)" ;;
     esac
+    if [ "$termux" -eq 1 ]; then
+        source_build="Android (Termux)"
+        target="${arch}-linux-android"
+        return 0
+    fi
     case "$os" in
         Linux) detect_linux ;;
         Darwin) detect_macos ;;
@@ -216,11 +225,13 @@ detect_linux() {
     case "$libc" in
         glibc-*)
             version_at_least "${libc#glibc-}" "$MIN_GLIBC" ||
-                die "this system has glibc ${libc#glibc-}; the prebuilt binaries need glibc $MIN_GLIBC or newer
-  (they are built on Ubuntu 22.04). $(source_hint)"
+                source_build="glibc ${libc#glibc-} (the prebuilt binaries need glibc $MIN_GLIBC or newer)"
             ;;
-        musl) die "this system uses the musl C library (for example Alpine); the prebuilt
-  binaries are linked against glibc and will not run here. $(source_hint)" ;;
+        musl)
+            source_build="the musl C library (for example Alpine)"
+            target="${arch}-unknown-linux-musl"
+            return 0
+            ;;
         *) warn "could not determine the C library; continuing on the assumption of glibc >= $MIN_GLIBC" ;;
     esac
     target="${arch}-unknown-linux-gnu"
@@ -604,6 +615,10 @@ install_release() {
         say "Update available: $installed -> $version ($channel channel). Run: starlings update"
         return 0
     fi
+    if [ -n "$source_build" ]; then
+        install_from_git
+        return 0
+    fi
     archive_name="starlings-${version}-${target}.zip"
     if [ -n "$base_url" ]; then
         release_url="${base_url%/}/$version"
@@ -651,6 +666,63 @@ install_release() {
         die "the archive for $version reports '$reported'; refusing to install"
     kept_rc="$(receipt_values path_rc)"
     place_files "$workdir/unpacked"
+    changed_rc=""
+    [ "$action" != install ] || changed_rc="$(add_to_path)"
+    write_manifest "$version" "$(printf '%s\n%s\n' "$kept_rc" "$changed_rc" | sed '/^$/d' | sort -u)"
+    after_install
+}
+
+# The build tools a source build needs that are not installed, space separated.
+missing_build_tools() {
+    missing=""
+    for tool in cargo cc git make perl; do
+        have "$tool" || missing="$missing $tool"
+    done
+    say "${missing# }"
+}
+
+# Install the build tools where that needs no administrator (Termux); elsewhere say how.
+ensure_build_tools() {
+    missing="$(missing_build_tools)"
+    [ -n "$missing" ] || return 0
+    if [ "$termux" -eq 1 ] && have pkg; then
+        say "Installing build tools with pkg: rust clang make perl git binutils"
+        pkg install -y rust clang make perl git binutils ||
+            die "pkg could not install the build tools; install them and run this again"
+    elif have apk; then
+        die "these build tools are missing: $missing. Install them and run this again:
+  apk add cargo rust build-base perl git linux-headers"
+    else
+        die "these build tools are missing: $missing. Install the Rust toolchain (https://rustup.rs),
+  a C compiler, make, perl and git, then run this again."
+    fi
+}
+
+# install_from_git: build release $version with cargo, for platforms with no archive.
+# The source is the release tag of the publishing repository, fetched by cargo over
+# HTTPS; the build is recorded like an archive install, so 'starlings update' and
+# 'starlings uninstall' work on it.
+install_from_git() {
+    say "There is no prebuilt archive for $source_build: Starlings $version is built from source."
+    if [ "$dry_run" -eq 1 ]; then
+        say "Dry run: nothing will be built or written."
+        missing="$(missing_build_tools)"
+        [ -z "$missing" ] || say "would need these build tools first: $missing"
+        say "would run: cargo install --locked --git https://github.com/$STARLINGS_REPO --tag $version starlings-cli --root $prefix"
+        say "would record the installation in $manifest"
+        return 0
+    fi
+    ensure_build_tools
+    say "Building (this takes several minutes) ..."
+    cargo install --locked --git "https://github.com/$STARLINGS_REPO" --tag "$version" starlings-cli --root "$prefix" ||
+        die "the source build failed; the installation was not changed"
+    reported="$("$bin_dir/starlings" --version 2>&1)" ||
+        die "the built binary does not run on this system:
+  $reported"
+    [ "$reported" = "starlings ${version#v}" ] ||
+        die "the build of $version reports '$reported'; the installation was not recorded"
+    mkdir -p -- "$manifest_dir"
+    kept_rc="$(receipt_values path_rc)"
     changed_rc=""
     [ "$action" != install ] || changed_rc="$(add_to_path)"
     write_manifest "$version" "$(printf '%s\n%s\n' "$kept_rc" "$changed_rc" | sed '/^$/d' | sort -u)"

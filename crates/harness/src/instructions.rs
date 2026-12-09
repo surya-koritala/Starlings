@@ -245,6 +245,16 @@ fn read_source(base: &Path, path: &Path) -> Option<ProjectInstructionSource> {
 /// Project guidance for an agent working in `working_dir`, bounded to
 /// `max_bytes` of file text; `None` when no instruction file was found.
 pub fn load(working_dir: &Path, max_bytes: usize) -> Option<ProjectInstructions> {
+    load_with(working_dir, max_bytes, Vec::new())
+}
+
+/// [`load`], with `extra` sources after the files (lines the client adds,
+/// such as where its answer is shown); they are cut last.
+pub fn load_with(
+    working_dir: &Path,
+    max_bytes: usize,
+    extra: Vec<ProjectInstructionSource>,
+) -> Option<ProjectInstructions> {
     let root = workspace_root(working_dir);
     // The list goes first: the files themselves, nearest last, keep their
     // order and are the last to be cut.
@@ -253,6 +263,7 @@ pub fn load(working_dir: &Path, max_bytes: usize) -> Option<ProjectInstructions>
         sources.extend(subdirectory_hint(&subdirectory_files(working_dir)));
     }
     sources.extend(discover(&root, working_dir));
+    sources.extend(extra);
     ProjectInstructions::from_sources(sources, max_bytes)
 }
 

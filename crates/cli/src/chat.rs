@@ -16,6 +16,7 @@ use harness_server::{ConversationHub, LocalEvent};
 use kernel::conversation::{ClientCapabilities, TurnImage, TurnMode};
 use kernel::drivers::sound::VoiceSettings;
 use kernel::AgentId;
+use starlings_i18n::t;
 use starlings_sdk::{ServerRequestAnswer, StopReason, TurnEvent, TurnItem};
 use starlings_tui::chat::image::Protocol;
 use starlings_tui::chat::{
@@ -110,14 +111,20 @@ fn start_turn(
             }
             let event = match event {
                 LocalEvent::Item(item) => TurnEvent::Item(item),
-                LocalEvent::Request(request) => TurnEvent::Request(request),
+                LocalEvent::Request(request) => match crate::session::auto_answer(&hub, &request) {
+                    Some(answer) => {
+                        let _ = hub.answer(thread, request.request_id.clone(), answer).await;
+                        continue;
+                    }
+                    None => TurnEvent::Request(request),
+                },
             };
             let _ = updates.send(ChatUpdate::Turn(Box::new(event)));
         }
         let error = turn
             .outcome()
             .is_none()
-            .then(|| "the turn ended without a result".to_string());
+            .then(|| t!("the turn ended without a result").to_string());
         let _ = updates.send(ChatUpdate::TurnEnded { error, cost: None });
         voice.0.reply(&voice.1, &answer);
     });
@@ -379,9 +386,9 @@ impl<W: Write> Loop<'_, W> {
                 // The editor had the screen: the live area starts again.
                 self.painter.commit_raw(&mut *self.out, b"")?;
                 match written {
-                    Ok(written) if written.is_empty() => {
-                        self.view.notice("the message was empty; nothing was sent")
-                    }
+                    Ok(written) if written.is_empty() => self
+                        .view
+                        .notice(t!("the message was empty; nothing was sent")),
                     Ok(written) if self.view.in_turn() => {
                         let _ = self.view.apply(ChatUpdate::Draft(written), Instant::now());
                     }
@@ -478,7 +485,7 @@ impl<W: Write> Loop<'_, W> {
                     vec![
                         StyledLine::new(),
                         StyledLine::toned(
-                            format!("── new conversation {} ──", &thread[..8]),
+                            t!("── new conversation {id} ──", id = &thread[..8]),
                             Tone::Dim,
                         ),
                     ]
@@ -514,12 +521,18 @@ impl<W: Write> Loop<'_, W> {
                 let images = match kernel::conversation::turn_images(&images) {
                     Ok(images) => images,
                     Err(error) => {
-                        notes.push(format!("  images were not sent: {}", error.message));
+                        notes.push(format!(
+                            "  {}",
+                            t!("images were not sent: {error}", error = error.message)
+                        ));
                         Vec::new()
                     }
                 };
                 if !images.is_empty() {
-                    notes.push(format!("  with {} image(s)", images.len()));
+                    notes.push(format!(
+                        "  {}",
+                        t!("with {count} image(s)", count = images.len())
+                    ));
                 }
                 if !notes.is_empty() {
                     let _ = self
@@ -571,8 +584,9 @@ impl<W: Write> Loop<'_, W> {
                 let name = line.split_whitespace().next().unwrap_or("").to_string();
                 let name = starlings_tui::chat::truncate(&name, 24);
                 if self.view.in_turn() && commands::needs_idle(&name) {
-                    self.view.notice(format!(
-                        "{name} waits until the turn ends (Esc interrupts it)"
+                    self.view.notice(t!(
+                        "{name} waits until the turn ends (Esc interrupts it)",
+                        name = name
                     ));
                     return Ok(false);
                 }
@@ -716,7 +730,7 @@ pub async fn run_with<W: Write>(
                 _ => path.display().to_string(),
             }
         })
-        .unwrap_or_else(|| "managed".into());
+        .unwrap_or_else(|| t!("managed").into());
     for line in banner(
         options.version,
         &chat.model,

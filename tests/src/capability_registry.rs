@@ -2057,7 +2057,7 @@ fn desktop_release_foundation_is_versioned_and_fail_closed() {
 
     let settings = read_workspace_file("crates/tauri-app/ui/src/lib/Settings.svelte");
     for contract in [
-        "Confirm update {availableUpdate.version}",
+        "Confirm update {version}', { version: availableUpdate.version }",
         "invoke('install_update', { expectedVersion })",
         "Automatic downgrade is not available",
     ] {

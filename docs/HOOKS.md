@@ -12,12 +12,95 @@ sandbox.
 
 ## Events
 
-| Event | When it runs | What the reply can do |
-|---|---|---|
-| `pre_tool_use` | Before an admitted tool call is executed, and before approval is asked for. | Deny the call with a reason, or raise no objection. |
-| `post_tool_use` | After an admitted tool call ran (not for denied calls or dry-run rehearsals). | Add a bounded note to the result, marked as hook output. |
-| `turn_end` | When a turn finishes, normally or with an error. Not when it pauses. | Nothing. Observe only. |
-| `session_start` | Before the first turn of a conversation. | Nothing. Observe only. |
+There are 48 events. `starlings hooks events` prints this table from the
+code. Every event also carries `event`, `hook`, `agent_id` and `thread_id`.
+Text fields are cut at 16 KiB. A "-" in the last column means the event is
+observe-only: its reply is recorded and otherwise ignored.
+
+| Event | Family | When it runs | Event fields | What the reply can do |
+|---|---|---|---|---|
+| `pre_tool_use` | tool | After the gate's earlier stages admitted a tool call, before approval is asked for. | `tool`, `arguments`, `call_id` | Deny (fails closed) |
+| `tool_start` | tool | A tool call the model asked for is starting, before the gate decides. | `tool`, `call_id`, `arguments` | - |
+| `post_tool_use` | tool | After an admitted tool call ran (not for denied calls or dry-run rehearsals). | `tool`, `arguments`, `call_id`, `result`, `failure` | Add a note |
+| `tool_error` | tool | A tool call was refused or failed. | `tool`, `call_id`, `executed`, `failure`, `result` | - |
+| `pre_llm_call` | model | Before the model is asked for the next step of a turn. | `provider`, `model`, `messages`, `tools` (counts) | - |
+| `post_llm_call` | model | The model answered a step. | `provider`, `model`, `input_tokens`, `output_tokens`, `cached_tokens`, `tool_calls`, `attempts`, `latency_ms`, `content` | - |
+| `llm_error` | model | A model call failed after its retries. | `provider`, `model`, `error` | - |
+| `pre_provider_request` | model | Before each request to a provider, retries included. | `provider`, `model`, `messages`, `tools`, `estimated_input_tokens` | - |
+| `post_provider_request` | model | A provider answered a request. | `provider`, `model`, `latency_ms`, `input_tokens`, `output_tokens`, `tool_calls` | - |
+| `provider_request_error` | model | A request to a provider failed. | `provider`, `model`, `latency_ms`, `error`, `transient` | - |
+| `pre_auxiliary_call` | model | Before a summary call (context compaction, the closing summary at a work limit). | as `pre_llm_call` | - |
+| `post_auxiliary_call` | model | A summary call answered or failed. | as `post_llm_call`, or `error` | - |
+| `rate_limited` | model | A turn is waiting for its token window. | `reason`, `retry_at_unix_ms` | - |
+| `stream_start` | stream | The first text of a reply arrived. | `model` | - |
+| `stream_delta` | stream | A piece of reply text arrived. One run per piece: prefer a `url` hook. | `text` | - |
+| `stream_end` | stream | A streamed reply ended. | `characters`, `ok` | - |
+| `user_prompt_submit` | turn | A user message was submitted, before the turn starts. | `prompt` | Deny, or add context |
+| `turn_start` | turn | A turn starts. | `images` | - |
+| `turn_end` | turn | A turn finished, normally or with an error (not when it pauses). | `outcome`, `tool_calls` | - |
+| `turn_paused` | turn | A turn paused for an answer or an approval. | `tool_calls` | - |
+| `turn_resumed` | turn | A paused turn continues. | `tool_calls` | - |
+| `turn_interrupted` | turn | A turn was cancelled. | `tool_calls` | - |
+| `steering_applied` | turn | A message sent during a turn reached the model. | `message` | - |
+| `session_start` | session | Before the first turn of a conversation. | - | - |
+| `session_open` | session | A client created or opened a conversation. | `created`, `title` | - |
+| `session_end` | session | A conversation's agent was stopped. | `how` | - |
+| `session_reset` | session | `/new` (or `/clear`) replaced the conversation with a new one. | `new_thread_id` | - |
+| `session_fork` | session | A conversation was forked. | `child_id` | - |
+| `session_delete` | session | A conversation's agent was killed. | `how` | - |
+| `pre_compact` | context | The conversation is over its budget (or `/compress` was used) and is about to be compacted. | `active_tokens`, `budget_tokens`, `messages`, `manual` | - |
+| `post_compact` | context | Messages were moved out of the active conversation. | `active_tokens`, `budget_tokens`, `evicted_messages`, `spill_key` | - |
+| `approval_requested` | approval | A tool call is waiting for an approval. | `tool`, `call_id`, `arguments` | - |
+| `approval_resolved` | approval | An approval was answered. | `call_id`, `approved` | - |
+| `question_asked` | approval | The agent asked the user a question. | `question_id`, `question`, `choices` | - |
+| `question_answered` | approval | A question was answered. | `question_id`, `answer` | - |
+| `subagent_start` | subagent | A sub-agent or verifier was started (`agent_id` is the parent). | `child_id`, `name`, `read_only`, `verifier` | - |
+| `subagent_stop` | subagent | A sub-agent was stopped or killed (`agent_id` is the parent). | `child_id`, `how` | - |
+| `skill_loaded` | skill | A skill was loaded into a turn. | `skill`, `restricted` | - |
+| `memory_write` | memory | A memory entry was stored, updated or deleted by the agent. | `tool`, `call_id`, `result` | - |
+| `gateway_startup` | gateway | `starlings gateway` started. | `platforms` | - |
+| `pre_gateway_dispatch` | gateway | A message arrived from a chat platform, before pairing, the allow-list and dispatch. | `platform`, `chat`, `user`, `text`, `attachments` | Deny (the message is dropped) |
+| `post_gateway_admission` | gateway | A gateway message passed pairing and the allow-list. | `platform`, `chat`, `user`, `owner`, `command` | - |
+| `gateway_message_sent` | gateway | The gateway sent a text reply. | `platform`, `chat`, `text` | - |
+| `job_run` | gateway | A scheduled job ran. | `job_id`, `prompt`, `status`, `result` | - |
+| `task_claimed` | task | A board task was claimed. | - | - |
+| `task_completed` | task | A board task was completed. | - | - |
+| `task_blocked` | task | A board task was blocked. | - | - |
+| `pre_transcription` | voice | Before an audio file is transcribed. | - | - |
+
+`task_claimed`, `task_completed`, `task_blocked` and `pre_transcription` are
+accepted in configuration, but this release has no task board and no
+transcription step, so nothing fires them yet.
+
+Gateway events and `job_run` belong to no agent: `agent_id` is the nil id and
+a command hook gets an empty scratch workspace.
+
+### Which hooks a turn waits for
+
+A turn waits for the hooks whose reply is used (`pre_tool_use`,
+`post_tool_use`, `user_prompt_submit`, `pre_gateway_dispatch`) and, by
+default, for `turn_end` and `session_start`. Every other event's hooks run in
+the background, in order, so a slow observer does not slow a turn. Set
+`blocking = true` on a hook to make the turn wait for it (its run is then
+listed in the run receipt), or `blocking = false` on a `turn_end` or
+`session_start` hook to stop waiting. `approval_resolved`,
+`question_answered` and `skill_loaded` always run in the background.
+
+With no hook configured for an event, firing it costs one lock read and one
+bit test; the event's fields are not built.
+
+### Events that can refuse
+
+`pre_tool_use` is the only event on the gate and the only one that fails
+closed. `user_prompt_submit` and `pre_gateway_dispatch` can refuse with
+`{"decision":"deny","reason":"..."}`: the turn is not started (the caller
+gets the reason) or the message is dropped. A failed hook on these two
+events is ignored unless the hook sets `fail_closed = true`. A
+`user_prompt_submit` hook may also reply `{"context":"..."}` (at most 1 KiB),
+which is appended to the user's message as
+`[hook note from '<name>'; added by an operator hook, not written by the user]`.
+No reply to any event approves a tool call, grants a capability or skips a
+gate stage.
 
 ## Where `pre_tool_use` sits in the gate
 
@@ -64,9 +147,52 @@ read_only_paths = ["/etc/starlings/policy"]   # optional extra read-only binds
 event = "turn_end"
 command = ["logger-hook"]           # a bare name is looked up on the sandbox PATH
 
+[[hooks]]
+event = "post_llm_call"
+url = "https://hooks.example.com/starlings"   # instead of command: POST the event as JSON
+headers = { Authorization = "Bearer ..." }    # optional
+blocking = false                    # optional; see "Which hooks a turn waits for"
+
+[[hooks]]
+event = "user_prompt_submit"
+command = ["/usr/local/libexec/prompt-policy"]
+fail_closed = true                  # optional, for the two refusing events
+
 # Also honour hooks declared by the agent's workspace. Off by default.
 allow_workspace_hooks = false
 ```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `event` | One of the events above. | required |
+| `name` | Name in receipts, the audit log and denial messages. | `operator-<index>` |
+| `tool` | Tool-name matcher for `pre_tool_use`, `tool_start`, `post_tool_use`, `tool_error`, `approval_requested`. | every tool |
+| `command` | Program and arguments, run by argv in the process sandbox. | one of `command`, `url` |
+| `url` | `http://` or `https://` address; the event is sent as a JSON `POST` and the reply body is read like a program's output (an empty body or a 204 is "nothing to say"; any non-2xx status is a failure). Sent by the kernel itself, so it works on every platform. Operator hooks only. | - |
+| `headers` | Extra request headers of a `url` hook. | none |
+| `timeout_ms` | Time limit, 1 to 30000. | 5000 |
+| `blocking` | Whether the turn waits for the hook. | per event |
+| `fail_closed` | For `user_prompt_submit` and `pre_gateway_dispatch`: a failed hook refuses. | false |
+| `read_only_paths` | Extra read-only host paths for a `command`. | none |
+
+At most 256 hooks may be configured.
+
+## Commands
+
+```
+starlings hooks list            # the configured hooks (--json)
+starlings hooks events          # every event, its family and what a reply can do
+starlings hooks test EVENT [--tool NAME] [--payload JSON]
+                                # run the hooks of EVENT now and show each reply
+starlings hooks doctor          # check that every hook is valid and can run
+```
+
+`test` runs the hooks against a scratch data directory with the
+configuration's sandbox settings and waits for each, whatever its `blocking`
+setting; nothing is decided from the replies. It exits 1 when a hook failed.
+`/hooks` in the chat lists the configured hooks. Hooks are configuration:
+there is nothing to consent to or revoke at run time; removing a `[[hooks]]`
+table removes the hook.
 
 An operator hook's program is an absolute path (bound read-only into the
 sandbox) or a bare name found on the sandbox `PATH` (`/usr/bin`, `/bin`, …).
@@ -113,7 +239,9 @@ The reply is one JSON object on standard output:
 |---|---|
 | `pre_tool_use` | `{"decision":"allow"}` or `{"decision":"deny","reason":"..."}` (reason at most 512 bytes) |
 | `post_tool_use` | `{}` or `{"note":"..."}` (note at most 1 KiB) |
-| `turn_end`, `session_start` | any JSON object |
+| `user_prompt_submit` | `{}`, `{"context":"..."}` or `{"decision":"deny","reason":"..."}` |
+| `pre_gateway_dispatch` | `{}` or `{"decision":"deny","reason":"..."}` |
+| every other event | any JSON object, or nothing |
 
 A note is appended to the tool result as
 `[hook note from '<name>'; added by an operator hook, not part of the tool output]`
@@ -126,6 +254,8 @@ followed by the note.
 | Timeout | Call denied | Recorded, ignored |
 | Non-zero exit or killed | Call denied | Recorded, ignored |
 | Output not one JSON object | Call denied | Recorded, ignored |
+| No output at all | Call denied (no decision) | Treated as `{}` |
+| `url` hook: unreachable, timed out or a non-2xx status | Call denied | Recorded, ignored |
 | `decision` missing or not `allow`/`deny` (for example `approve`) | Call denied | n/a |
 | Sandbox unavailable (no bubblewrap, macOS, Windows) | Call denied | Recorded, ignored |
 
@@ -140,10 +270,14 @@ environment, a private `/tmp`, output capped at 64 KiB per stream, files at
 - there is **no network**; per-hook network access is not implemented;
 - the timeout is the hook's own `timeout_ms`.
 
+A `url` hook runs no program: the kernel sends the request itself, with the
+hook's timeout, and reads at most 64 KiB of reply. Workspace hooks cannot
+name a `url`.
+
 This backend is used whatever isolation level the agent itself has. On a host
 without it (macOS, Windows, Linux without usable bubblewrap) no hook can run,
-so every call a `pre_tool_use` hook matches is denied. Configure hooks only
-where the process sandbox works.
+so every call a `pre_tool_use` command hook matches is denied. Use `url`
+hooks there; `starlings hooks doctor` says which hooks cannot run.
 
 ## Records
 
@@ -160,6 +294,13 @@ stream event's receipt (`ToolCallReceipt::hooks`) carries the same runs.
 - `crates/kernel/src/hooks.rs` unit tests: matcher, deny, fail-closed on
   malformed, failed, timed-out and widening replies, bounded notes, workspace
   hooks off by default.
+- `crates/kernel/src/hooks.rs` also covers the event table, background and
+  waiting observers, refusing events, and `url` hooks against a local server.
+- `crates/cli/tests/hooks_commands.rs`: `starlings hooks list`, `events`,
+  `test` and `doctor`.
+- `tests/src/hooks.rs` also drives a turn with the scripted provider and
+  checks the model-call, provider-request, prompt, tool and lifecycle events
+  and their payloads.
 - `tests/src/hooks.rs`: through the live executor and gate: a denied call is
   never executed and never prompts; allow does not skip approval; earlier
   stages run first; receipts and the audit log list hook runs; real hook

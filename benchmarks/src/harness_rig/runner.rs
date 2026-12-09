@@ -450,9 +450,11 @@ pub(super) fn task_sandbox(task: &Task, options: &RunOptions, workspace: &Path) 
 pub(super) fn rig_budgets(max_steps: u32) -> kernel::config::BudgetConfig {
     let mut budgets = kernel::config::Config::default().budgets;
     budgets.max_tool_calls = max_steps;
-    budgets.agent_tokens_per_min = budgets.agent_tokens_per_min.max(5_000_000);
-    budgets.tpm = budgets.tpm.max(20_000_000);
-    budgets.rpm = budgets.rpm.max(600);
+    // 0 is unlimited; only a configured limit is raised.
+    let raise = |limit: u64, floor: u64| if limit == 0 { 0 } else { limit.max(floor) };
+    budgets.agent_tokens_per_min = raise(budgets.agent_tokens_per_min, 5_000_000);
+    budgets.tpm = raise(budgets.tpm, 20_000_000);
+    budgets.rpm = u32::try_from(raise(u64::from(budgets.rpm), 600)).unwrap_or(u32::MAX);
     // Room for a reasoning model to think and still finish a plan; a reply
     // that hits the limit anyway is reported as truncated, not parsed.
     budgets.max_output_tokens_per_request = budgets.max_output_tokens_per_request.max(8_192);

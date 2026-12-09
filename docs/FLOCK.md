@@ -51,7 +51,10 @@ task ──▶ route ──┬── family has a usable skill ──▶ followe
    writes the skill, which cites the entries it rests on.
 3. **Followers.** Each is a sub-agent with a private copy of the root
    agent's workspace, on the follower provider, running the plain agent loop
-   with the skill loaded into every turn (below). Up to `max_parallel` run at
+   with the skill loaded into every turn (below). A lead and a follower
+   have no step, token or time budget of their own by default; they work
+   until the model says the task is done (`[orchestrator.child]` in
+   `docs/HARNESS.md` sets opt-in ceilings). Up to `max_parallel` run at
    once. The lead's own model runs the first task after it writes a skill. A
    follower that cannot follow a step reports a deviation; questions it asks
    are answered with a refusal, and calls that need an approval are refused

@@ -47,6 +47,13 @@ async fn main() {
         setup_complete: true,
         ..kernel::config::Config::default()
     };
+    // The pages edit this file and reload it; it starts as the running
+    // configuration, so an edit does not lose the provider.
+    std::fs::write(
+        rig.data_dir.join("config.toml"),
+        toml::to_string(&config).expect("configuration as TOML"),
+    )
+    .expect("write the configuration");
     let app = App::start(
         Arc::clone(&rig.kernel),
         rig.hub.clone(),
@@ -65,8 +72,8 @@ async fn main() {
         app,
         WebOptions {
             token,
-            allow_remote: false,
             ui_dir: std::env::var_os("STARLINGS_WEB_UI_DIR").map(Into::into),
+            ..WebOptions::default()
         },
     )
     .await;

@@ -2830,7 +2830,7 @@ impl ToolRegistry {
                     "shell": {"type": "boolean", "description": "command is a shell command line; no args"},
                     "pty": {"type": "boolean", "description": "run on a pseudo-terminal"},
                     "stdin": {"type": "boolean", "description": "background only: keep standard input open"},
-                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "description": "at most 30 in a sandbox; on the host 600 by default"},
                     "escalation": crate::process_sandbox::escalation_parameter_schema()
                 },
                 "required": ["command"]

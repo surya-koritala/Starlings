@@ -13,7 +13,10 @@ pub fn render_question(question: &UserQuestion) -> String {
         text.push_str(&format!("  {}) {}\n", index + 1, choice));
     }
     if !question.choices.is_empty() {
-        text.push_str("  (enter a number, or type your own answer)\n");
+        text.push_str(&format!(
+            "  {}\n",
+            starlings_i18n::t!("(enter a number, or type your own answer)")
+        ));
     }
     text
 }

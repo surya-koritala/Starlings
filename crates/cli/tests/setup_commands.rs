@@ -82,6 +82,7 @@ impl Home {
             for key in KEY_VARIABLES.iter().chain(&[
                 "STARLINGS_PROVIDER",
                 "STARLINGS_MODEL",
+                "STARLINGS_SECURITY_MODE",
                 "OPENROUTER_BASE_URL",
                 "OPENAI_COMPATIBLE_BASE_URL",
                 "AZURE_OPENAI_ENDPOINT",
@@ -427,4 +428,45 @@ async fn doctor_without_configuration_names_setup_as_the_fix() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(entries, ["project"], "doctor creates nothing");
+}
+
+#[tokio::test]
+async fn doctor_names_the_security_mode_and_where_it_came_from() {
+    let home = Home::new();
+    let mode_line = |output: &Output| {
+        text(output)
+            .0
+            .lines()
+            .find(|line| line.contains("security mode"))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let output = home.run(&["doctor"], &[], "").await;
+    let line = mode_line(&output);
+    assert!(
+        line.contains("info  security mode   open (default)"),
+        "{line}"
+    );
+    let output = home.run(&["--guarded", "doctor"], &[], "").await;
+    assert!(
+        mode_line(&output).contains("guarded (command-line flag)"),
+        "{}",
+        mode_line(&output)
+    );
+    let env = [("STARLINGS_SECURITY_MODE", "guarded".to_string())];
+    let output = home.run(&["doctor"], &env, "").await;
+    assert!(
+        mode_line(&output).contains("guarded (STARLINGS_SECURITY_MODE)"),
+        "{}",
+        mode_line(&output)
+    );
+    // The flag wins over the environment.
+    let output = home.run(&["doctor", "--open"], &env, "").await;
+    assert!(mode_line(&output).contains("open (command-line flag)"));
+    let env = [("STARLINGS_SECURITY_MODE", "loose".to_string())];
+    let output = home.run(&["doctor"], &env, "").await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output).1.contains("invalid security mode"));
+    let output = home.run(&["--open", "--guarded", "doctor"], &[], "").await;
+    assert_eq!(output.status.code(), Some(2));
 }

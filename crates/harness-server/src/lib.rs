@@ -22,6 +22,7 @@
 //! turn is interrupted.
 
 mod approval_screen;
+mod elicit;
 mod hub;
 mod journal;
 mod local;

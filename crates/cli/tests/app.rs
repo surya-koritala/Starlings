@@ -560,8 +560,7 @@ async fn web(rig: &Rig) -> (String, &'static str) {
         app,
         WebOptions {
             token: TOKEN.into(),
-            allow_remote: false,
-            ui_dir: None,
+            ..WebOptions::default()
         },
     ));
     (address, TOKEN)
@@ -729,16 +728,21 @@ async fn first_token_overhead_against_the_bare_stream() {
 
 /// The `desktop_ui` tools: offered while a window runs the conversation's
 /// turn, carried to that window as `ui_action` items and answered with
-/// `ui_answer`; `desktop_project` open only takes a folder of the workspace.
+/// `ui_answer`. In guarded mode `desktop_project` open asks for the exact
+/// folder, and the file-system root is refused even when approved.
 #[tokio::test]
 async fn desktop_ui_tools_reach_the_window_running_the_turn() {
     let rig = Rig::new(|call| match call.tool_results.len() {
         0 => Reply::Tool("focus_pane", json!({"pane": "terminal"})),
-        1 => Reply::Tool("desktop_project", json!({"action": "open", "path": ".."})),
+        1 => Reply::Tool("desktop_project", json!({"action": "open", "path": "/"})),
         2 => Reply::Tool("desktop_project", json!({"action": "open", "path": "site"})),
         _ => Reply::Text(call.tool_results.join("\n")),
     })
     .await;
+    assert_eq!(
+        rig.kernel.security_mode(),
+        kernel::config::SecurityMode::Guarded
+    );
     rig.kernel.resource_broker.drivers().attach(&rig.kernel);
     std::fs::create_dir(rig.workspace.join("site")).unwrap();
     let offered = |names: Vec<String>| names.iter().any(|name| name == "focus_pane");
@@ -773,7 +777,24 @@ async fn desktop_ui_tools_reach_the_window_running_the_turn() {
     )
     .await;
     assert_eq!(answered, true);
-    // `..` leaves the workspace and never reaches the window; `site` does.
+    let approve = |request: Value| {
+        let app = &app;
+        let thread = thread(&rig);
+        async move {
+            let request = &request["request"];
+            assert_eq!(request["body"]["kind"], "tool_approval");
+            call(
+                app,
+                "answer",
+                json!({"thread": thread, "request_id": request["request_id"], "answer": {"decision": "approve"}}),
+            )
+            .await
+        }
+    };
+    // `/` is asked for and, though approved, never reaches the window.
+    approve(next_kind(&mut items, "server_request").await).await;
+    // A workspace folder is asked for, then opened.
+    approve(next_kind(&mut items, "server_request").await).await;
     let open = next_kind(&mut items, "ui_action").await;
     assert_eq!(open["tool"], "desktop_project");
     let folder = std::fs::canonicalize(rig.workspace.join("site")).unwrap();
@@ -787,10 +808,7 @@ async fn desktop_ui_tools_reach_the_window_running_the_turn() {
     let result = turn.await.unwrap().unwrap();
     let content = result["content"].as_str().unwrap();
     assert!(content.contains("focused"), "{content}");
-    assert!(
-        content.contains("denied") || content.contains("outside"),
-        "{content}"
-    );
+    assert!(content.contains("cannot be a project folder"), "{content}");
     assert!(content.contains("opening"), "{content}");
     // The turn is over: the window is detached again.
     assert!(!offered(
@@ -799,4 +817,203 @@ async fn desktop_ui_tools_reach_the_window_running_the_turn() {
             .await
             .unwrap()
     ));
+}
+
+/// In open mode `desktop_project` open takes any folder without asking; the
+/// mode's approval is what the receipt records.
+#[tokio::test]
+async fn in_open_mode_a_project_folder_outside_the_workspace_opens_without_asking() {
+    let rig = Rig::new(|call| match call.tool_results.len() {
+        0 => Reply::Tool("desktop_project", json!({"action": "open", "path": ".."})),
+        _ => Reply::Text(call.tool_results.join("\n")),
+    })
+    .await;
+    rig.kernel
+        .set_security_mode(kernel::config::SecurityMode::Open);
+    rig.kernel.resource_broker.drivers().attach(&rig.kernel);
+    let app = app_for(&rig).await;
+    let (turn, mut items) = start_turn(&app, json!({"thread": thread(&rig), "input": "switch"}));
+    let open = loop {
+        let item = next_any(&mut items).await;
+        assert_ne!(item["item"], "server_request", "open mode asked: {item}");
+        if item["item"] == "ui_action" {
+            break item;
+        }
+    };
+    let parent = std::fs::canonicalize(rig.workspace.join("..")).unwrap();
+    assert_eq!(open["arguments"]["path"], parent.display().to_string());
+    call(
+        &app,
+        "ui_answer",
+        json!({"id": open["id"], "result": {"opening": true}}),
+    )
+    .await;
+    let result = turn.await.unwrap().unwrap();
+    assert!(result["content"].as_str().unwrap().contains("opening"));
+}
+
+async fn next_any(items: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), items.recv())
+        .await
+        .expect("the turn stalled")
+        .expect("the turn ended first")
+}
+
+/// A dashboard behind a reverse proxy at this machine's loopback address.
+async fn proxied_web(rig: &Rig) -> (String, &'static str) {
+    const SECRET: &str = "proxy-secret-0123456789abcdefgh";
+    let app = app_for(rig).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(
+        listener,
+        app,
+        WebOptions {
+            token: "test-token-0123456789abcdef".into(),
+            public_url: Some("https://agent.example.com".into()),
+            trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+            proxy_secret: Some(SECRET.into()),
+            proxy_user_header: Some("x-forwarded-user".into()),
+            proxy_users: vec!["ada".into()],
+            ..WebOptions::default()
+        },
+    ));
+    (address, SECRET)
+}
+
+fn proxied(host: &str, headers: &[(&str, &str)]) -> String {
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    post("", host, None, &json!({"command": "bootstrap", "args": {}}))
+        .replace("Content-Type", &format!("{extra}Content-Type"))
+}
+
+#[tokio::test]
+async fn a_proxied_sign_in_needs_the_proxy_secret_and_the_public_host() {
+    let rig = Rig::new(|_| Reply::Text("ok".into())).await;
+    let (address, secret) = proxied_web(&rig).await;
+    let public = "agent.example.com";
+    let status = |head: String| head.lines().next().unwrap_or_default().to_string();
+
+    // A local process (or a rebinding page) at the proxy's own address,
+    // naming a user without the secret.
+    let (head, _) = http(&address, proxied(public, &[("X-Forwarded-User", "ada")])).await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "forged user header: {}",
+        status(head)
+    );
+    let (head, _) = http(&address, proxied(&address, &[("X-Forwarded-User", "ada")])).await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "forged user header on loopback: {}",
+        status(head)
+    );
+
+    let (head, _) = http(
+        &address,
+        proxied(
+            public,
+            &[
+                (
+                    "X-Starlings-Proxy-Secret",
+                    "wrong-secret-0123456789abcdefgh",
+                ),
+                ("X-Forwarded-User", "ada"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "wrong secret: {}",
+        status(head)
+    );
+
+    // A rebinding-style host is refused before anything else, with or
+    // without the secret.
+    for headers in [
+        vec![("X-Forwarded-User", "ada")],
+        vec![
+            ("X-Starlings-Proxy-Secret", secret),
+            ("X-Forwarded-User", "ada"),
+        ],
+    ] {
+        let (head, _) = http(&address, proxied("rebind.evil.example", &headers)).await;
+        assert!(
+            head.starts_with("HTTP/1.1 421"),
+            "foreign host: {}",
+            status(head)
+        );
+    }
+
+    // The right secret on a host that is not the public one signs nobody in.
+    let (head, _) = http(
+        &address,
+        proxied(
+            &address,
+            &[
+                ("X-Starlings-Proxy-Secret", secret),
+                ("X-Forwarded-User", "ada"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "secret with the wrong host: {}",
+        status(head)
+    );
+
+    // A user the proxy may not name, and a foreign origin.
+    let (head, _) = http(
+        &address,
+        proxied(
+            public,
+            &[
+                ("X-Starlings-Proxy-Secret", secret),
+                ("X-Forwarded-User", "mallory"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "unlisted user: {}",
+        status(head)
+    );
+    let (head, _) = http(
+        &address,
+        proxied(
+            public,
+            &[
+                ("X-Starlings-Proxy-Secret", secret),
+                ("X-Forwarded-User", "ada"),
+                ("Origin", "https://evil.example"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 403"),
+        "foreign origin: {}",
+        status(head)
+    );
+
+    let (head, body) = http(
+        &address,
+        proxied(
+            public,
+            &[
+                ("X-Starlings-Proxy-Secret", secret),
+                ("X-Forwarded-User", "ada"),
+                ("Origin", "https://agent.example.com"),
+            ],
+        ),
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{}", status(head));
+    assert!(body.contains("\"surface\":\"web\""), "{body}");
 }

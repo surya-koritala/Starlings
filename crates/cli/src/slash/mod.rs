@@ -132,7 +132,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "repeat a prompt; /loop status|pause|resume|stop",
     ),
     (
-        "/mcp [add|remove|enable|disable|login|test] …",
+        "/mcp [add|remove|login|logout|test|presets|configure|scan] …",
         "manage MCP servers",
     ),
     ("/mute [DURATION]", "silence the gateway in this chat"),
@@ -241,7 +241,7 @@ pub fn catalog() -> &'static [(&'static str, &'static str)] {
         let (quit, mut all): (Vec<_>, Vec<_>) = crate::commands::COMMANDS
             .iter()
             .chain(COMMANDS)
-            .copied()
+            .map(|(usage, description)| (*usage, starlings_i18n::tr(description)))
             .partition(|(usage, _)| usage.starts_with("/quit"));
         all.sort_by_key(|(usage, _)| usage.trim_start_matches(['/', '!']).to_lowercase());
         all.extend(quit);
@@ -780,7 +780,16 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         // ---- features with a command line of their own, or built elsewhere ----
         // The skills hub is built in: `commands.rs` runs it.
         "/skills" if !words.is_empty() => return None,
-        "/mcp" if !words.is_empty() => fronts::mcp(chat, &words).await,
+        // Listing and changes to the running servers are built in:
+        // `commands.rs` runs them.
+        "/mcp"
+            if !matches!(
+                words.first(),
+                None | Some(&("list" | "tools" | "enable" | "disable" | "restart" | "reload"))
+            ) =>
+        {
+            fronts::mcp(chat, &words).await
+        }
         "/cron" | "/jobs" => fronts::cron(chat, &words).await,
         "/backup" => fronts::backup(chat, &words).await,
         "/profile" => fronts::profile(chat, &words).await,

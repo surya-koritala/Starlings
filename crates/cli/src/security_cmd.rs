@@ -119,7 +119,7 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
             ));
         }
     }
-    if config.approvals.mode == ApprovalMode::Off {
+    if config.effective_approval_mode() == ApprovalMode::Off {
         found.push(finding(
             Medium,
             "approvals",
@@ -350,7 +350,7 @@ pub fn approval_outcome(
             rule.describe()
         );
     }
-    match settings.mode {
+    match settings.mode() {
         ApprovalMode::Manual => "put to you (mode manual)".into(),
         ApprovalMode::Smart => {
             "screened by the approval model; uncertain calls are put to you".into()
@@ -378,7 +378,10 @@ pub fn run_approvals(args: &[String]) -> i32 {
     };
     match Config::try_load() {
         Ok(config) => {
-            println!("{}", approval_outcome(&config.approvals, tool, &arguments));
+            println!(
+                "{}",
+                approval_outcome(&config.effective_approvals(), tool, &arguments)
+            );
             0
         }
         Err(error) => {
@@ -419,7 +422,7 @@ mod tests {
     #[test]
     fn weakening_settings_are_found_with_a_fix_and_sorted_by_severity() {
         let mut config = Config::default();
-        config.approvals.mode = ApprovalMode::Off;
+        config.approvals.mode = Some(ApprovalMode::Off);
         config
             .approvals
             .always_allow

@@ -10,13 +10,13 @@ test('desktop shell retains keyboard, focus, and reduced-motion contracts', () =
   const app = source('../App.svelte');
   const entrypoint = source('../main.js');
 
-  assert.match(app, /href="#main-content">Skip to main content/);
+  assert.match(app, /href="#main-content">\{\$t\('Skip to main content'\)\}/);
   assert.match(app, /id="main-content" tabindex="-1"/);
   assert.match(app, /:global\(:focus-visible\)/);
   assert.match(app, /@media \(prefers-reduced-motion: reduce\)/);
   assert.match(app, /role="status"/);
   assert.match(entrypoint, /import \{ mount \} from 'svelte'/);
-  assert.match(entrypoint, /mount\(App,/);
+  assert.match(entrypoint, /mount\(windows\[shell\] \?\? App,/);
   assert.doesNotMatch(entrypoint, /new App\(/);
 });
 
@@ -40,7 +40,7 @@ test('setup and chat controls retain names and modal keyboard containment', () =
     'aria-live="polite"',
     'for="chat-message"',
     'id="chat-message"',
-    'aria-label="Send message"',
+    "aria-label={$t('Send message')}",
   ]) {
     assert.ok(chat.includes(contract), `chat panel lost ${contract}`);
   }
@@ -51,7 +51,7 @@ test('primary navigation exposes current state and no fabricated activity', () =
   const dashboard = source('Dashboard.svelte');
   const status = source('AgentStatus.svelte');
 
-  assert.match(sidebar, /<nav aria-label="Primary">/);
+  assert.match(sidebar, /<nav aria-label=\{\$t\('Primary'\)\}>/);
   assert.match(sidebar, /aria-current=/);
   assert.match(sidebar, /aria-label=\{showNewAgent/);
   assert.match(dashboard, /dispatch\('select', agent\.id\)/);
@@ -112,9 +112,9 @@ test('software update requires review and exact-version confirmation', () => {
   for (const contract of [
     "invoke('check_for_update')",
     "invoke('install_update', { expectedVersion })",
-    'Review install {availableUpdate.version}',
-    'Confirm update {availableUpdate.version}',
-    '`Confirm install ${availableUpdate.version}`',
+    "Review install {version}', { version: availableUpdate.version }",
+    "Confirm update {version}', { version: availableUpdate.version }",
+    "Confirm install {version}', { version: availableUpdate.version }",
     'must match the updater signature built into this app',
   ]) {
     assert.ok(settings.includes(contract), `software updater lost ${contract}`);
@@ -140,7 +140,7 @@ test('system audit remains explicit, bounded, non-atomic, and accessible', () =>
 
   assert.match(status, /invoke\('get_system_audit', \{ limit: 50 \}\)/);
   assert.match(status, /aria-labelledby="system-audit-heading"/);
-  assert.match(status, /\{systemAudit === null \? 'Load system audit' : 'Refresh system audit'\}<\/button>/);
+  assert.match(status, /\{systemAudit === null \? \$t\('Load system audit'\) : \$t\('Refresh system audit'\)\}<\/button>/);
   assert.match(status, /bounded sequential public-API reads, not an atomic cross-ledger/);
   assert.match(status, /Node-control history/);
   assert.match(status, /Cluster-membership history/);

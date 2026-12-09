@@ -316,7 +316,7 @@ pub async fn compress(chat: &mut Chat, words: &[&str]) -> Outcome {
 /// toolsets ([`kernel::toolsets`]) and one per MCP server.
 async fn toolset_list(chat: &Chat) -> Vec<(String, Vec<String>)> {
     let mut sets: Vec<(String, Vec<String>)> =
-        kernel::toolsets::list(&Default::default(), &chat.kernel.tool_registry)
+        kernel::toolsets::list(&chat.config.toolsets, &chat.kernel.tool_registry)
             .into_iter()
             .map(|set| (set.name, set.tools))
             .collect();
@@ -494,8 +494,8 @@ pub fn approvals(chat: &mut Chat, words: &[&str]) -> Outcome {
             let settings = chat.hub.approvals();
             let mut shown = vec![format!(
                 "Approvals: {} ({}).",
-                settings.mode,
-                approvals_explained(settings.mode)
+                settings.mode(),
+                approvals_explained(settings.mode())
             )];
             for rule in &settings.always_allow {
                 shown.push(format!("  always: {}", rule.describe()));
@@ -531,7 +531,7 @@ pub fn approvals(chat: &mut Chat, words: &[&str]) -> Outcome {
 
 /// `/yolo`: approvals off, or back to manual.
 pub fn yolo(chat: &mut Chat) -> Outcome {
-    let next = if chat.hub.approvals().mode == ApprovalMode::Off {
+    let next = if chat.hub.approvals().mode() == ApprovalMode::Off {
         ApprovalMode::Manual
     } else {
         ApprovalMode::Off
@@ -835,6 +835,7 @@ pub async fn reload(chat: &mut Chat, words: &[&str]) -> Outcome {
                                 chat.config.project_instructions.enabled,
                                 chat.workspace.as_deref(),
                                 &chat.config.project_instructions,
+                                crate::run_flags::prompt_notes(&chat.config, "cli", None),
                             )
                             .await,
                         );
@@ -842,21 +843,13 @@ pub async fn reload(chat: &mut Chat, words: &[&str]) -> Outcome {
                     Err(error) => shown.push(format!("config: not reloaded: {error}")),
                 }
             }
-            "mcp" => {
-                if let Err(error) = chat.kernel.configure_mcp(chat.config.mcp.clone()) {
-                    shown.push(format!("mcp: {error}"));
-                    continue;
-                }
-                let servers = chat.kernel.connect_mcp_servers().await;
-                shown.push(format!(
-                    "mcp: {} server(s), {} tool(s)",
-                    servers.len(),
-                    servers
-                        .iter()
-                        .map(|server| server.tools.len())
-                        .sum::<usize>()
-                ));
-            }
+            // Unchanged servers keep their connections.
+            "mcp" => shown.push(
+                match chat.kernel.reload_mcp(chat.config.mcp.clone()).await {
+                    Ok(report) => format!("mcp: {}", crate::mcp_chat::reloaded(Some(report))),
+                    Err(error) => format!("mcp: {error}"),
+                },
+            ),
             _ => {
                 chat.kernel
                     .context_manager

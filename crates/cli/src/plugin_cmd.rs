@@ -48,6 +48,8 @@ struct Arguments {
     yes: bool,
     grant_paths: Vec<std::path::PathBuf>,
     grant_env: Vec<String>,
+    /// Never ask on the terminal (the app pages pass `yes` instead).
+    no_prompt: bool,
 }
 
 fn parse(arguments: &[String]) -> Result<Arguments, String> {
@@ -63,6 +65,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
         yes: false,
         grant_paths: Vec::new(),
         grant_env: Vec::new(),
+        no_prompt: false,
     };
     let mut iterator = arguments.iter();
     while let Some(argument) = iterator.next() {
@@ -258,7 +261,7 @@ fn grant_at_install(
         lines.push(format!("{name} asks for:"));
         lines.extend(indented(requested.lines()));
         if mode == SecurityMode::Guarded && !arguments.yes {
-            if !ask(&lines, name) {
+            if arguments.no_prompt || !ask(&lines, name) {
                 return Err(format!(
                     "{}\n[security] mode is guarded and this was not granted: nothing was installed. Run again with --yes to grant it.",
                     lines.join("\n")
@@ -365,7 +368,7 @@ fn regrant(
         mode,
         &explicit(arguments, &plugin.grant),
         |lines| match arguments {
-            Some(arguments) => arguments.yes || ask(lines, name),
+            Some(arguments) => arguments.yes || (!arguments.no_prompt && ask(lines, name)),
             None => false,
         },
     );
@@ -655,7 +658,12 @@ async fn run_command(
             .map_err(|error| error.to_string())??;
             let mut lines = installed_lines(&installed);
             let name = installed.plugin.name.clone();
-            match grant_at_install(&store, &name, arguments, SecurityMode::load()) {
+            match grant_at_install(
+                &store,
+                &name,
+                arguments,
+                plugins::grant::load_security_mode(),
+            ) {
                 Ok(granted) => lines.extend(granted),
                 Err(error) => {
                     store.remove(&name)?;
@@ -699,7 +707,7 @@ async fn run_command(
                         lines.extend(regrant(
                             &store,
                             &name,
-                            SecurityMode::load(),
+                            plugins::grant::load_security_mode(),
                             Some(arguments),
                         ));
                         values.push(installed_json(&installed));
@@ -757,7 +765,7 @@ async fn run_command(
                 &requested,
                 &plugin.grant,
                 settings.grants.get(name).unwrap_or(&Grant::default()),
-                SecurityMode::load(),
+                plugins::grant::load_security_mode(),
             );
             let grant_lines: Vec<String> = requested
                 .lines()
@@ -961,6 +969,19 @@ pub async fn run(arguments: &[String]) -> i32 {
     }
 }
 
+/// One plugin command for the desktop app and the web dashboard
+/// (`list`, `search`, `show`, `install`, …): what `--json` prints, and the
+/// lines the terminal shows. It never asks on the server's terminal: a
+/// grant in guarded mode needs `--yes` from the page.
+pub async fn call(arguments: &[String]) -> Result<Value, String> {
+    let (command, rest) = arguments.split_first().ok_or("no plugin command given")?;
+    let mut parsed = parse(rest)?;
+    parsed.no_prompt = true;
+    let settings = PluginSettings::load()?;
+    let (value, lines) = run_command(command, &parsed, &settings).await?;
+    Ok(json!({ "value": value, "lines": lines }))
+}
+
 /// Fetch every installed plugin again when `[plugins] auto_update` is on.
 /// Returns one line per plugin that changed or failed.
 pub fn auto_update() -> Vec<String> {
@@ -986,7 +1007,7 @@ pub fn auto_update() -> Vec<String> {
                     .chain(regrant(
                         &store,
                         &installed.plugin.name,
-                        SecurityMode::load(),
+                        plugins::grant::load_security_mode(),
                         None,
                     ))
                     .collect::<Vec<_>>()

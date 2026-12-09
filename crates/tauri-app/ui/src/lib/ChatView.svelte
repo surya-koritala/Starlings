@@ -8,6 +8,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { call, isDesktop } from './backend.js';
   import UiOverlay from './UiOverlay.svelte';
+  import { appearance } from './theme.js';
   import { askFrame } from './previewAgent.js';
   import { preview, previewFrame, terminals, tip, tourState } from './workbench.js';
   import {
@@ -36,6 +37,9 @@
     isCommand,
     paletteInsert,
   } from './chatLogic.js';
+  import { locale, t } from './i18n.js';
+  import { currentThread, openRequest } from './shared.js';
+  import { canListen, listen, speak, voicePrefs } from './voice.js';
 
   export let boot;
 
@@ -63,6 +67,31 @@
   let afterTurn = null;
   const THEME_KEY = 'starlings-theme';
   let theme = loadTheme();
+  let stopListening = null;
+  let requested = false;
+
+  $: currentThread.set(thread);
+  $: if ($openRequest) {
+    const request = $openRequest;
+    openRequest.set(null);
+    requested = true;
+    if (request.fresh) newSession(); else openSession(request.thread);
+  }
+
+  function toggleVoice() {
+    if (stopListening) { stopListening(); stopListening = null; return; }
+    const before = input ? `${input} ` : '';
+    stopListening = listen($locale, text => { input = before + text; }, failure => {
+      stopListening = null;
+      if (failure && failure !== 'no-speech' && failure !== 'aborted') status = $t('Voice input failed: {error}', { error: failure });
+      composer?.focus();
+    });
+  }
+
+  function readAloud(outcome) {
+    if (!$voicePrefs.readAloud || !outcome?.content) return;
+    speak(outcome.content, { language: $locale, rate: $voicePrefs.rate, voice: $voicePrefs.voice });
+  }
 
   $: current = active ? turns.find(turn => turn.turnId === active.turnId) : null;
   $: steering = Boolean(current && current.mode === 'direct' && !current.pending);
@@ -71,7 +100,7 @@
 
   onMount(async () => {
     await loadSessions();
-    if (sessions.length) await openSession(sessions[0].thread);
+    if (sessions.length && !requested) await openSession(sessions[0].thread);
     const keys = event => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
@@ -86,7 +115,7 @@
     try {
       sessions = await call('sessions', { current: thread });
     } catch (error) {
-      status = `Conversations unavailable: ${error}`;
+      status = $t('Conversations unavailable: {error}', { error });
     }
   }
 
@@ -121,7 +150,7 @@
       await loadSessions();
       composer?.focus();
     } catch (error) {
-      status = `Could not start a conversation: ${error}`;
+      status = $t('Could not start a conversation: {error}', { error });
     }
   }
 
@@ -186,6 +215,7 @@
       batcher.flush();
       updateTurn(turnId, turn => (turn.running ? applyItem(turn, { item: 'turn_completed', ...outcome }) : turn));
       header = outcome.header ?? header;
+      readAloud(outcome);
     } catch (error) {
       batcher.flush();
       updateTurn(turnId, turn => ({
@@ -281,6 +311,7 @@
     show_tip: args => { tip.set(args); return { shown: true }; },
     set_theme: args => {
       theme = changeTheme(theme, args);
+      if (args.mode) appearance.update(value => ({ ...value, theme: args.mode }));
       try { localStorage.setItem(THEME_KEY, JSON.stringify(theme)); } catch {}
       return { theme };
     },
@@ -304,7 +335,7 @@
   async function runCommand(line) {
     const name = line.split(/\s/)[0];
     if (active && !DURING_TURN.has(name)) {
-      status = `${name} waits until the turn ends.`;
+      status = $t('{command} waits until the turn ends.', { command: name });
       return;
     }
     if (!(await ensureThread())) return;
@@ -325,12 +356,12 @@
       } else {
         turns = [...turns, shown];
       }
-      if (effect?.kind === 'pick') status = 'Pick a conversation from the list.';
+      if (effect?.kind === 'pick') status = $t('Pick a conversation from the list.');
       await refreshHeader();
       scrollDown();
       if (effect?.kind === 'turn') await startTurn(effect.input || 'Continue.');
     } catch (error) {
-      status = `${name} failed: ${error}`;
+      status = $t('{command} failed: {error}', { command: name, error });
     }
   }
 
@@ -339,9 +370,9 @@
     input = '';
     try {
       const queued = await call('steer', { thread: target.threadId, turn_id: target.turnId, text });
-      status = queued ? 'Message queued for the running turn' : 'The turn no longer takes messages';
+      status = queued ? $t('Message queued for the running turn') : $t('The turn no longer takes messages');
     } catch (error) {
-      status = `Steering failed: ${error}`;
+      status = $t('Steering failed: {error}', { error });
     }
   }
 
@@ -349,12 +380,12 @@
     if (!active || interruptPending) return;
     const target = active;
     interruptPending = true;
-    status = 'Stopping…';
+    status = $t('Stopping…');
     try {
       const accepted = await call('interrupt', { thread: target.threadId, turn_id: target.turnId });
-      status = accepted ? 'Stop accepted; the turn is ending…' : 'The turn already ended.';
+      status = accepted ? $t('Stop accepted; the turn is ending…') : $t('The turn already ended.');
     } catch (error) {
-      status = `Stop failed: ${error}`;
+      status = $t('Stop failed: {error}', { error });
       interruptPending = false;
     }
   }
@@ -368,9 +399,9 @@
         request_id: request.request_id,
         answer: answerFor(request, choice, text),
       });
-      status = `Request ${resolution}`;
+      status = $t('Request {resolution}', { resolution });
     } catch (error) {
-      status = `Answer failed: ${error}`;
+      status = $t('Answer failed: {error}', { error });
     } finally {
       answering = false;
     }
@@ -407,7 +438,7 @@
         media_type: file.type,
         data: String(reader.result).split(',', 2)[1],
         url: URL.createObjectURL(file),
-        name: file.name || 'pasted image',
+        name: file.name || $t('pasted image'),
       });
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(file);
@@ -434,13 +465,13 @@
   }
 </script>
 
-<h1 class="visually-hidden">Chat</h1>
+<h1 class="visually-hidden">{$t('Chat')}</h1>
 <UiOverlay {theme} />
 <div class="chat-window" class:with-panels={panelsOpen}>
   <aside class="sessions" aria-labelledby="sessions-heading">
     <div class="sessions-head">
-      <h2 id="sessions-heading">Conversations</h2>
-      <button class="primary" on:click={newSession} disabled={Boolean(active)}>New</button>
+      <h2 id="sessions-heading">{$t('Conversations')}</h2>
+      <button class="primary" on:click={newSession} disabled={Boolean(active)}>{$t('New')}</button>
     </div>
     <ul>
       {#each sessions as session (session.thread)}
@@ -452,60 +483,60 @@
             disabled={Boolean(active)}
             on:click={() => openSession(session.thread)}
           >
-            <span class="title"><span class="visually-hidden">Open conversation: </span>{session.title}</span>
+            <span class="title"><span class="visually-hidden">{$t('Open conversation:')} </span>{session.title}</span>
             <span class="when">{session.when}</span>
           </button>
         </li>
       {:else}
-        <li class="muted">No conversations yet.</li>
+        <li class="muted">{$t('No conversations yet.')}</li>
       {/each}
     </ul>
   </aside>
 
-  <section class="conversation" aria-label="Conversation">
+  <section class="conversation" aria-label={$t('Conversation')}>
     <header class="chat-header">
-      <div class="facts" aria-label="Model, context and cost">
-        <span class="model" title={header?.provider ?? boot.provider}>{header?.model || boot.model || 'no model'}</span>
-        <span>context {contextText(header)}</span>
-        <span>{header?.tokens ?? 0} tokens{header?.cost_usd != null ? ` · ${dollars(header.cost_usd, header.cost_estimated)}` : ''}</span>
-        {#if header?.dry_run}<span class="badge">dry run</span>{/if}
+      <div class="facts" aria-label={$t('Model, context and cost')}>
+        <span class="model" title={header?.provider ?? boot.provider}>{header?.model || boot.model || $t('no model')}</span>
+        <span>{$t('context {value}', { value: contextText(header) })}</span>
+        <span>{$t('{count} tokens', { count: header?.tokens ?? 0 })}{header?.cost_usd != null ? ` · ${dollars(header.cost_usd, header.cost_estimated)}` : ''}</span>
+        {#if header?.dry_run}<span class="badge">{$t('dry run')}</span>{/if}
       </div>
       <div class="tools">
-        <button class="secondary" on:click={() => (paletteOpen = true)} aria-keyshortcuts="Control+K Meta+K">Commands</button>
-        <button class="secondary" aria-pressed={panelsOpen} on:click={() => (panelsOpen = !panelsOpen)}>Panels</button>
+        <button class="secondary" on:click={() => (paletteOpen = true)} aria-keyshortcuts="Control+K Meta+K">{$t('Commands')}</button>
+        <button class="secondary" aria-pressed={panelsOpen} on:click={() => (panelsOpen = !panelsOpen)}>{$t('Panels')}</button>
       </div>
     </header>
 
     <!-- A scrollable log must be reachable from the keyboard. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <div class="messages" bind:this={messagesEl} tabindex="0" aria-label="Messages" role="log" aria-live="polite" aria-relevant="additions text">
+    <div class="messages" bind:this={messagesEl} tabindex="0" aria-label={$t('Messages')} role="log" aria-live="polite" aria-relevant="additions text">
       {#if turns.length === 0}
         <div class="empty">
-          <p>Ask anything. Type <kbd>/</kbd> for commands or press <kbd>Ctrl</kbd>+<kbd>K</kbd>.</p>
+          <p>{$t('Ask anything.')} {$t('Type')} <kbd>/</kbd> {$t('for commands or press')} <kbd>Ctrl</kbd>+<kbd>K</kbd>.</p>
         </div>
       {/if}
       {#each turns as turn (turn.turnId)}
         <TurnView {turn} {answering} on:answer={event => answer(event.detail)} />
       {/each}
       {#if current && !current.pending && !current.streaming}
-        <p class="working" role="status"><span class="dot-pulse" aria-hidden="true"></span> {status || 'Working…'}</p>
+        <p class="working" role="status"><span class="dot-pulse" aria-hidden="true"></span> {status || $t('Working…')}</p>
       {:else if status}
         <p class="status-line" role="status">{status}</p>
       {/if}
     </div>
 
     {#if images.length}
-      <ul class="attachments" aria-label="Attached images">
+      <ul class="attachments" aria-label={$t('Attached images')}>
         {#each images as image, index}
           <li>
             <img src={image.url} alt={image.name} />
-            <button aria-label={`Remove ${image.name}`} on:click={() => removeImage(index)}><span aria-hidden="true">×</span></button>
+            <button aria-label={$t('Remove {name}', { name: image.name })} on:click={() => removeImage(index)}><span aria-hidden="true">×</span></button>
           </li>
         {/each}
       </ul>
     {/if}
     {#if suggestions.length && !active}
-      <ul class="suggestions" role="listbox" aria-label="Matching commands">
+      <ul class="suggestions" role="listbox" aria-label={$t('Matching commands')}>
         {#each suggestions as command, index (command.usage)}
           <li role="option" aria-selected={index === suggestion} class:selected={index === suggestion} on:click={() => choosePalette(command)} on:keydown={() => {}}>
             <code>{command.usage}</code> <span>{command.description}</span>
@@ -514,7 +545,7 @@
       </ul>
     {/if}
     <div class="composer">
-      <label class="visually-hidden" for="chat-mode">Turn mode</label>
+      <label class="visually-hidden" for="chat-mode">{$t('Turn mode')}</label>
       <select id="chat-mode" bind:value={mode} disabled={Boolean(active)}>
         {#each TURN_MODES as option}
           <option value={option.value}>{option.label}</option>
@@ -530,8 +561,11 @@
         tabindex="-1"
         aria-hidden="true"
       />
-      <button class="secondary attach" on:click={() => fileInput.click()} disabled={Boolean(active)} aria-label="Attach images"><span aria-hidden="true">📎</span></button>
-      <label class="visually-hidden" for="chat-input">Message</label>
+      <button class="secondary attach" on:click={() => fileInput.click()} disabled={Boolean(active)} aria-label={$t('Attach images')}><span aria-hidden="true">📎</span></button>
+      {#if canListen()}
+        <button class="secondary attach" class:listening={Boolean(stopListening)} on:click={toggleVoice} disabled={Boolean(active) && !steering} aria-pressed={Boolean(stopListening)} aria-label={stopListening ? $t('Stop voice input') : $t('Speak a message')}><span aria-hidden="true">🎤</span></button>
+      {/if}
+      <label class="visually-hidden" for="chat-input">{$t('Message')}</label>
       <textarea
         id="chat-input"
         bind:this={composer}
@@ -539,22 +573,22 @@
         on:keydown={keydown}
         on:paste={paste}
         rows="1"
-        placeholder={active ? (steering ? 'Steer the running turn… (Enter to send, Esc to stop)' : 'Answer the request above') : 'Message, or / for commands'}
+        placeholder={active ? (steering ? $t('Steer the running turn… (Enter to send, Esc to stop)') : $t('Answer the request above')) : $t('Message, or / for commands')}
         disabled={Boolean(active) && !steering}
       ></textarea>
       {#if active}
         {#if steering}
-          <button class="send" aria-label="Steer the running turn" on:click={send} disabled={!input.trim()}><span aria-hidden="true">↪</span></button>
+          <button class="send" aria-label={$t('Steer the running turn')} on:click={send} disabled={!input.trim()}><span aria-hidden="true">↪</span></button>
         {/if}
-        <button class="stop" on:click={interrupt} disabled={interruptPending}>{interruptPending ? 'Stopping…' : 'Stop'}</button>
+        <button class="stop" on:click={interrupt} disabled={interruptPending}>{interruptPending ? $t('Stopping…') : $t('Stop')}</button>
       {:else}
-        <button class="send" aria-label="Send message" on:click={send} disabled={!input.trim()}><span aria-hidden="true">↑</span></button>
+        <button class="send" aria-label={$t('Send message')} on:click={send} disabled={!input.trim()}><span aria-hidden="true">↑</span></button>
       {/if}
     </div>
   </section>
 
   {#if panelsOpen}
-    <aside class="side" aria-label="Memory, skills, MCP, terminal and preview">
+    <aside class="side" aria-label={$t('Memory, skills, MCP, terminal and preview')}>
       <SidePanels {thread} bind:tab={panelTab} />
     </aside>
   {/if}
@@ -598,6 +632,7 @@
   .suggestions li.selected { background: #1e2a44; }
   .suggestions code { color: #9dccff; }
   .suggestions span { color: #c7c7d2; }
+  .listening { border-color: #f87171 !important; color: #f87171 !important; }
   .composer { display: flex; gap: 0.5rem; padding: 0.75rem 1rem; border-top: 1px solid #1e1e33; background: #12121f; align-items: flex-end; }
   .composer select { min-height: 44px; border-radius: 10px; border: 1px solid #66667a; background: #1a1a2e; color: #eee; padding: 0 0.5rem; }
   textarea { flex: 1; min-height: 44px; max-height: 30vh; resize: vertical; padding: 0.65rem 1rem; border-radius: 10px; border: 1px solid #66667a; background: #1a1a2e; color: #eee; font-size: 0.9rem; line-height: 1.4; }

@@ -1,25 +1,23 @@
 <script>
-  // Tips, the tour and the theme the agent sets (`show_tip`, `gui_tour`,
-  // `set_theme`). The theme is kept for this browser or app window.
+  // Tips, the tour and the accent and density the agent sets (`show_tip`,
+  // `gui_tour`, `set_theme`); its colour mode goes to the appearance store.
   import { onMount } from 'svelte';
-  import { ACCENT_COLOURS, DEFAULT_THEME, resolveSelector, shownMode } from './uiActions.js';
+  import { ACCENT_COLOURS, DEFAULT_THEME, resolveSelector } from './uiActions.js';
   import { tip, tourState } from './workbench.js';
 
   export let theme = DEFAULT_THEME;
 
   let box = null;
-  let prefersLight = false;
   let timer;
 
   $: step = $tourState.at == null ? null : $tourState.steps[$tourState.at];
   $: bubble = step ?? $tip;
   $: place(bubble);
-  $: apply(theme, prefersLight);
+  $: apply(theme);
 
-  function apply(current, light) {
+  function apply(current) {
     if (typeof document === 'undefined') return;
     const root = document.documentElement;
-    root.dataset.theme = shownMode(current, light);
     root.dataset.density = current.density;
     root.style.setProperty('--accent', ACCENT_COLOURS[current.accent] ?? ACCENT_COLOURS.default);
   }
@@ -48,13 +46,7 @@
     });
   }
 
-  onMount(() => {
-    const query = window.matchMedia?.('(prefers-color-scheme: light)');
-    prefersLight = Boolean(query?.matches);
-    const changed = event => { prefersLight = event.matches; };
-    query?.addEventListener?.('change', changed);
-    return () => { query?.removeEventListener?.('change', changed); clearTimeout(timer); };
-  });
+  onMount(() => () => clearTimeout(timer));
 </script>
 
 {#if bubble && box}
@@ -75,8 +67,6 @@
 {/if}
 
 <style>
-  :global(html[data-theme='light'] body) { filter: invert(1) hue-rotate(180deg); background: #f0f0e5; }
-  :global(html[data-theme='light'] img), :global(html[data-theme='light'] iframe), :global(html[data-theme='light'] video) { filter: invert(1) hue-rotate(180deg); }
   :global(html[data-density='compact'] body) { font-size: 13px; }
   :global(html[data-density='compact'] .messages) { gap: 0.4rem; }
   :global(:root) { --accent: #4a90d9; }

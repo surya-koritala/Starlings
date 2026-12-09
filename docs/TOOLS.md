@@ -513,7 +513,11 @@ with loads them with `tool_search`.
 
 `run_command` runs a program without a shell in the native process sandbox
 (bubblewrap, Linux) or the container sandbox. `timeout_secs` shortens the
-30-second limit; it cannot extend it.
+30-second limit; it cannot extend it. In open security mode
+([SECURITY_MODES.md](SECURITY_MODES.md)) the program runs on the host as the
+user, in the working directory, with the user's environment and network; it
+gets 600 seconds unless `timeout_secs` asks for up to a day, and the result's
+`sandbox.backend` is `host`.
 
 - `cwd` starts the program in a workspace subdirectory, given relative to the
   workspace (`src/app`). It must be an existing directory whose real path is
@@ -685,7 +689,7 @@ The `desktop_ui` toolset holds all of them.
 | `gui_tour` | Lists the parts of the window it can point at, shows one step, runs a tour (its own steps or the built-in one) and moves through it | write |
 | `show_tip` | Shows a one-sentence tip bubble, pointing at a part of the window or centred | write |
 | `set_theme` | Changes the colour mode (light, dark, system), the accent colour and the density; kept for that window | write |
-| `desktop_project` | Lists the project folder of new conversations and the recent conversations; `open` makes a folder inside the conversation's workspace (never the file-system root or the home folder) the project of new conversations and opens a new conversation there when the turn ends; `switch` opens another conversation when the turn ends | write |
+| `desktop_project` | Lists the project folder of new conversations and the recent conversations; `open` makes a folder (relative to the workspace, or absolute) the project of new conversations and opens a new conversation there when the turn ends: it needs an approval of the exact call in guarded mode, where a workspace folder must also pass the gate's path check and the file-system root and the home folder are refused; in open mode any folder opens, approved by the mode and recorded in the receipt, and the window says the project folder changed; `switch` opens another conversation when the turn ends | write |
 
 None needs an approval by default. The preview frame of a file runs
 without the window's origin, so a page can reach nothing outside its frame;

@@ -243,19 +243,16 @@ async fn configured_step_budget_ends_with_a_tool_free_summary() {
     }
 }
 
-/// The default budget configuration keeps the historical ten-step ceiling.
+/// The default budget configuration sets no work limit.
 #[test]
-fn default_loop_budgets_are_unchanged() {
+fn default_loop_budgets_set_no_limit() {
     let budgets = BudgetConfig::default();
-    assert_eq!(budgets.max_steps, 10);
+    assert_eq!(budgets.max_steps, 0);
+    assert_eq!(budgets.max_tool_calls, 0);
     assert_eq!(budgets.max_turn_seconds, 0);
-    assert_eq!(budgets.max_malformed_tool_calls, 3);
+    assert_eq!(budgets.max_malformed_tool_calls, 25);
     assert!(budgets.summarize_on_budget_stop);
-    let zero_steps = BudgetConfig {
-        max_steps: 0,
-        ..Default::default()
-    };
-    assert!(zero_steps.validate().is_err());
+    budgets.validate().unwrap();
 }
 
 /// A message pushed through `steer_request` while a turn runs is seen by the

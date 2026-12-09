@@ -85,11 +85,11 @@ pub struct VerifierSpec {
     pub provider: Option<String>,
     /// Model the provider must serve; `None` accepts whatever it serves.
     pub model: Option<String>,
-    /// Model rounds allowed per turn.
+    /// Model rounds allowed per turn (0 keeps the kernel default).
     pub max_steps: u32,
     /// Tool calls allowed per turn (0 keeps the kernel default).
     pub max_tool_calls: u32,
-    /// Wall-clock budget per turn.
+    /// Wall-clock budget per turn (zero sets none).
     pub turn_deadline: Duration,
     /// Tools offered to the verifier's model.
     pub tools: Vec<String>,
@@ -251,11 +251,11 @@ pub struct ChildSpec {
     pub task: String,
     /// Read-only permission profile.
     pub read_only: bool,
-    /// Model rounds allowed per turn.
+    /// Model rounds allowed per turn (0 keeps the kernel default).
     pub max_steps: u32,
     /// Tool calls allowed per turn (0 keeps the kernel default).
     pub max_tool_calls: u32,
-    /// Wall-clock budget per turn.
+    /// Wall-clock budget per turn (zero sets none).
     pub turn_deadline: Duration,
     /// Tools offered to the sub-agent's model; `None` offers everything the
     /// gate could admit. This trims the prompt only.
@@ -430,9 +430,9 @@ pub trait KernelPort: Send + Sync {
                 name: "auxiliary".into(),
                 provider: Some(provider.to_string()),
                 model: None,
-                max_steps: 2,
+                max_steps: 0,
                 max_tool_calls: 0,
-                turn_deadline: Duration::from_secs(120),
+                turn_deadline: Duration::ZERO,
                 tools: Vec::new(),
             },
         )
@@ -911,7 +911,7 @@ impl KernelPort for InProcessKernel {
             .await
             .map_err(PortError::from_display)?;
         let limits = TurnLimits {
-            max_steps: Some(spec.max_steps.max(1)),
+            max_steps: (spec.max_steps > 0).then_some(spec.max_steps),
             max_tool_calls: (spec.max_tool_calls > 0).then_some(spec.max_tool_calls),
             deadline: (!spec.turn_deadline.is_zero()).then_some(spec.turn_deadline),
         };
@@ -1338,7 +1338,7 @@ impl KernelPort for InProcessKernel {
             .await
             .map_err(PortError::from_display)?;
         let limits = TurnLimits {
-            max_steps: Some(spec.max_steps.max(1)),
+            max_steps: (spec.max_steps > 0).then_some(spec.max_steps),
             max_tool_calls: (spec.max_tool_calls > 0).then_some(spec.max_tool_calls),
             deadline: (!spec.turn_deadline.is_zero()).then_some(spec.turn_deadline),
         };

@@ -1,5 +1,6 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
+  import { t } from './i18n.js';
 
   let config = {};
   let provider = 'azure-openai';
@@ -44,10 +45,10 @@
         azureDeployment,
         localEndpoint,
       });
-      message = '✓ Saved successfully';
+      message = `✓ ${$t('Saved successfully')}`;
       await loadSettings();
     } catch (e) {
-      message = `✗ Error: ${e}`;
+      message = `✗ ${$t('Error: {error}', { error: e })}`;
     }
     saving = false;
   }
@@ -59,11 +60,11 @@
     try {
       const removed = await invoke('delete_provider_credential', { provider });
       message = removed
-        ? '✓ Stored credential removed'
-        : '✓ No stored credential was present';
+        ? `✓ ${$t('Stored credential removed')}`
+        : `✓ ${$t('No stored credential was present')}`;
       await loadSettings();
     } catch (e) {
-      message = `✗ Error: ${e}`;
+      message = `✗ ${$t('Error: {error}', { error: e })}`;
     }
     saving = false;
   }
@@ -77,12 +78,12 @@
     try {
       availableUpdate = await invoke('check_for_update');
       updateMessage = availableUpdate
-        ? `Signed update ${availableUpdate.version} is available. Review it before installing.`
-        : 'This installation is up to date.';
+        ? $t('Signed update {version} is available. Review it before installing.', { version: availableUpdate.version })
+        : $t('This installation is up to date.');
     } catch (e) {
       availableUpdate = null;
       updateError = true;
-      updateMessage = `Update check failed: ${e}`;
+      updateMessage = $t('Update check failed: {error}', { error: e });
     }
     checkingUpdate = false;
   }
@@ -93,13 +94,13 @@
     installingUpdate = true;
     confirmingUpdate = false;
     updateError = false;
-    updateMessage = `Verifying and installing signed update ${expectedVersion}…`;
+    updateMessage = $t('Verifying and installing signed update {version}…', { version: expectedVersion });
     try {
       await invoke('install_update', { expectedVersion });
-      updateMessage = `Signed update ${expectedVersion} installed. Restarting…`;
+      updateMessage = $t('Signed update {version} installed. Restarting…', { version: expectedVersion });
     } catch (e) {
       updateError = true;
-      updateMessage = `Update ${expectedVersion} was not installed: ${e}`;
+      updateMessage = $t('Update {version} was not installed: {error}', { version: expectedVersion, error: e });
       installingUpdate = false;
     }
   }
@@ -108,51 +109,51 @@
 </script>
 
 <div class="settings">
-  <h2>Settings</h2>
+  <h2>{$t('Settings')}</h2>
 
   <section>
-    <h3>LLM Provider</h3>
+    <h3>{$t('LLM Provider')}</h3>
     <label>
-      Provider
+      {$t('Provider')}
       <select bind:value={provider}>
         <option value="azure-openai">Azure OpenAI</option>
         <option value="openai">OpenAI</option>
         <option value="anthropic">Anthropic</option>
-        <option value="local">Local (Ollama)</option>
+        <option value="local">{$t('Local (Ollama)')}</option>
       </select>
     </label>
 
     {#if provider === 'azure-openai'}
-      <label>Endpoint <input bind:value={azureEndpoint} placeholder="https://your-resource.openai.azure.com" /></label>
-      <label>Deployment <input bind:value={azureDeployment} placeholder="gpt-4o" /></label>
+      <label>{$t('Endpoint')} <input bind:value={azureEndpoint} placeholder="https://your-resource.openai.azure.com" /></label>
+      <label>{$t('Deployment')} <input bind:value={azureDeployment} placeholder="gpt-4o" /></label>
     {/if}
 
     {#if provider === 'local'}
-      <label>Ollama URL <input bind:value={localEndpoint} placeholder="http://localhost:11434" /></label>
+      <label>{$t('Ollama URL')} <input bind:value={localEndpoint} placeholder="http://localhost:11434" /></label>
     {:else}
       <label>
-        Provider credential
+        {$t('Provider credential')}
         <input
           type="password"
           bind:value={providerCredential}
           autocomplete="new-password"
-          placeholder={configuredProviders.includes(provider) ? 'Leave blank to keep the current source' : 'Enter a credential'}
+          placeholder={configuredProviders.includes(provider) ? $t('Leave blank to keep the current source') : $t('Enter a credential')}
           disabled={!credentialStoreAvailable}
         />
       </label>
       <p class="credential-status">
-        Credentials are sent only to the native app and are never returned to this screen.
+        {$t('Credentials are sent only to the native app and are never returned to this screen.')}
         {#if configuredProviders.includes(provider)}
-          The selected provider is configured. Enter a new value to rotate its stored credential.
+          {$t('The selected provider is configured. Enter a new value to rotate its stored credential.')}
         {:else if !credentialStoreAvailable}
-          The platform credential store is unavailable. Set {provider === 'azure-openai' ? 'AZURE_OPENAI_API_KEY' : provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY'} before starting the app.
+          {$t('The platform credential store is unavailable. Set {variable} before starting the app.', { variable: provider === 'azure-openai' ? 'AZURE_OPENAI_API_KEY' : provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY' })}
         {:else}
-          The credential will be stored by the operating system, not in the Starlings config file.
+          {$t('The credential will be stored by the operating system, not in the Starlings config file.')}
         {/if}
       </p>
       {#if configuredProviders.includes(provider) && credentialStoreAvailable}
         <button class="secondary" on:click={removeStoredCredential} disabled={saving}>
-          Remove stored credential
+          {$t('Remove stored credential')}
         </button>
       {/if}
     {/if}
@@ -166,56 +167,56 @@
     {/if}
 
     <button on:click={save} disabled={saving || (provider !== 'local' && !configuredProviders.includes(provider) && !providerCredential.trim())}>
-      {saving ? 'Saving...' : 'Save Settings'}
+      {saving ? $t('Saving...') : $t('Save Settings')}
     </button>
   </section>
 
   <section>
-    <h3>Data</h3>
-    <p class="hint">Database: {config.data_dir || '~/.local/share/starlings'}/starlings.db</p>
-    <p class="hint">Config: ~/.config/starlings/config.toml</p>
+    <h3>{$t('Data')}</h3>
+    <p class="hint">{$t('Database: {path}', { path: `${config.data_dir || '~/.local/share/starlings'}/starlings.db` })}</p>
+    <p class="hint">{$t('Config: {path}', { path: '~/.config/starlings/config.toml' })}</p>
   </section>
 
   <section aria-labelledby="software-update-heading">
-    <h3 id="software-update-heading">Software update</h3>
+    <h3 id="software-update-heading">{$t('Software update')}</h3>
     <p class="hint">
-      Updates are downloaded over HTTPS and must match the updater signature built into this app.
+      {$t('Updates are downloaded over HTTPS and must match the updater signature built into this app.')}
     </p>
     <button class="secondary neutral" on:click={checkForUpdate} disabled={checkingUpdate || installingUpdate}>
-      {checkingUpdate ? 'Checking for updates…' : 'Check for updates'}
+      {checkingUpdate ? $t('Checking for updates…') : $t('Check for updates')}
     </button>
 
     {#if availableUpdate}
       <div class="update-card">
         <dl>
-          <div><dt>Installed</dt><dd>{availableUpdate.current_version}</dd></div>
-          <div><dt>Available</dt><dd>{availableUpdate.version}</dd></div>
-          <div><dt>Target</dt><dd>{availableUpdate.target}</dd></div>
+          <div><dt>{$t('Installed')}</dt><dd>{availableUpdate.current_version}</dd></div>
+          <div><dt>{$t('Available')}</dt><dd>{availableUpdate.version}</dd></div>
+          <div><dt>{$t('Target')}</dt><dd>{availableUpdate.target}</dd></div>
         </dl>
         {#if availableUpdate.published_at}
-          <p class="hint">Published {availableUpdate.published_at}</p>
+          <p class="hint">{$t('Published {date}', { date: availableUpdate.published_at })}</p>
         {/if}
         {#if availableUpdate.notes}
           <p class="update-notes">{availableUpdate.notes}</p>
         {/if}
         {#if !confirmingUpdate}
           <button on:click={() => { confirmingUpdate = true; }}>
-            Review install {availableUpdate.version}
+            {$t('Review install {version}', { version: availableUpdate.version })}
           </button>
         {:else}
           <div class="update-confirmation" aria-labelledby="update-confirmation-heading">
-            <h4 id="update-confirmation-heading">Confirm update {availableUpdate.version}</h4>
+            <h4 id="update-confirmation-heading">{$t('Confirm update {version}', { version: availableUpdate.version })}</h4>
             <p>
-              This replaces the installed desktop application and restarts it.
-              Keep the current version available for operator-led rollback.
-              Automatic downgrade is not available.
+              {$t('This replaces the installed desktop application and restarts it.')}
+              {$t('Keep the current version available for operator-led rollback.')}
+              {$t('Automatic downgrade is not available.')}
             </p>
             <div class="confirmation-actions">
               <button class="secondary neutral" on:click={() => { confirmingUpdate = false; }} disabled={installingUpdate}>
-                Cancel
+                {$t('Cancel')}
               </button>
               <button on:click={installUpdate} disabled={installingUpdate}>
-                {installingUpdate ? 'Installing…' : `Confirm install ${availableUpdate.version}`}
+                {installingUpdate ? $t('Installing…') : $t('Confirm install {version}', { version: availableUpdate.version })}
               </button>
             </div>
           </div>

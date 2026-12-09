@@ -97,7 +97,7 @@ impl RateLimitWaiter {
             let wait = asked + MARGIN;
             // The margin is ours, not the provider's: a retry-after of
             // exactly the configured maximum is within it.
-            if waited + asked > self.max_wait {
+            if waited.saturating_add(asked) > self.max_wait {
                 return Err(PortError::new(format!(
                     "{}. The limit resets in {:.0} s, which is more than the orchestrator may wait ({} s configured, {:.0} s already waited). Raise [budgets] agent_tokens_per_min / tpm, or [orchestrator] max_rate_limit_wait_secs, then resume.",
                     error.message,

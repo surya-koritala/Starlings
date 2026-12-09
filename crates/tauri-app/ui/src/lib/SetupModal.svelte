@@ -3,6 +3,7 @@
   // test call, then the configuration file), run by the backend.
   import { createEventDispatcher, onMount, tick } from 'svelte';
   import { call } from './backend.js';
+  import { t } from './i18n.js';
 
   const dispatch = createEventDispatcher();
 
@@ -50,7 +51,7 @@
       provider = providers.some(item => item.id === catalog.provider) ? catalog.provider : providers[0]?.id ?? provider;
       model = catalog.model || '';
     } catch (error) {
-      failure = `Setup is unavailable: ${error}`;
+      failure = $t('Setup is unavailable: {error}', { error });
     }
   }
 
@@ -107,12 +108,12 @@
     on:keydown={trapFocus}
   >
     {#if step === 1}
-      <div class="step-indicator">Step 1 of 2</div>
-      <h1 id="setup-title">Welcome to Starlings</h1>
-      <p id="setup-description">Choose a model provider. Starlings checks it with one short call before saving, as <code>starlings setup</code> does.</p>
+      <div class="step-indicator">{$t('Step 1 of 2')}</div>
+      <h1 id="setup-title">{$t('Welcome to Starlings')}</h1>
+      <p id="setup-description">{$t('Choose a model provider. Starlings checks it with one short call before saving, as')} <code>starlings setup</code> {$t('does.')}</p>
 
       <label>
-        Provider
+        {$t('Provider')}
         <select bind:this={firstControl} bind:value={provider} on:change={changedProvider}>
           {#each providers as item (item.id)}
             <option value={item.id}>{item.name}</option>
@@ -122,31 +123,31 @@
 
       {#if chosen?.key_optional || provider === 'openai-compatible'}
         <label>
-          Server address
+          {$t('Server address')}
           <input bind:value={baseUrl} placeholder={chosen?.local_url ?? 'http://127.0.0.1:8000/v1'} />
         </label>
       {/if}
 
       {#if chosen?.takes_key}
         <label>
-          API key
+          {$t('API key')}
           <input
             type="password"
             bind:value={apiKey}
             autocomplete="new-password"
-            placeholder={chosen.has_key ? 'Leave blank to keep the key already found' : 'Paste the key'}
+            placeholder={chosen.has_key ? $t('Leave blank to keep the key already found') : $t('Paste the key')}
           />
         </label>
-        <p class="credential-note">The key goes to the operating system's credential store (or Starlings' owner-only key file), never into the configuration file, and is never shown again.</p>
+        <p class="credential-note">{$t("The key goes to the operating system's credential store (or Starlings' owner-only key file), never into the configuration file, and is never shown again.")}</p>
       {/if}
 
       <label>
-        Model
-        <input bind:value={model} placeholder={chosen?.default_model || 'the first model the server lists'} />
+        {$t('Model')}
+        <input bind:value={model} placeholder={chosen?.default_model || $t('the first model the server lists')} />
       </label>
       <label class="check">
         <input type="checkbox" bind:checked={test} />
-        Make one test call before saving
+        {$t('Make one test call before saving')}
       </label>
 
       {#if failure}
@@ -158,15 +159,15 @@
         on:click={save}
         disabled={saving || !chosen || (chosen.needs_key && !chosen.has_key && !apiKey.trim())}
       >
-        {saving ? 'Checking…' : 'Save & Continue →'}
+        {saving ? $t('Checking…') : $t('Save & Continue →')}
       </button>
 
     {:else}
-      <div class="step-indicator">Step 2 of 2</div>
+      <div class="step-indicator">{$t('Step 2 of 2')}</div>
       <div class="success-icon" aria-hidden="true">✓</div>
-      <h1 id="setup-title">You're all set!</h1>
-      <p id="setup-description">{chosen?.name ?? saved.provider} with {saved.model}{saved.tested_ms != null ? `, answered in ${(saved.tested_ms / 1000).toFixed(1)} s` : ''}.{saved.key_stored ? ` The key is kept in ${saved.key_stored}.` : ''}</p>
-      <button class="primary" bind:this={firstControl} on:click={complete}>Start chatting →</button>
+      <h1 id="setup-title">{$t("You're all set!")}</h1>
+      <p id="setup-description">{saved.tested_ms != null ? $t('{provider} with {model}, answered in {seconds} s.', { provider: chosen?.name ?? saved.provider, model: saved.model, seconds: (saved.tested_ms / 1000).toFixed(1) }) : $t('{provider} with {model}.', { provider: chosen?.name ?? saved.provider, model: saved.model })}{saved.key_stored ? ` ${$t('The key is kept in {store}.', { store: saved.key_stored })}` : ''}</p>
+      <button class="primary" bind:this={firstControl} on:click={complete}>{$t('Start chatting →')}</button>
     {/if}
   </div>
 </div>

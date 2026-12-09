@@ -869,6 +869,19 @@ fn restriction_follows_trust_and_configuration() {
         ..SkillConfig::default()
     });
     assert_eq!(rig.store.turn_restriction(agent, "release-notes"), None);
+    // Open security mode: an untrusted skill restricts nothing, unless
+    // restrict_to_declared = true asks for it.
+    rig.context.set_skill_config(SkillConfig {
+        open: true,
+        ..SkillConfig::default()
+    });
+    assert_eq!(rig.store.turn_restriction(agent, "release-notes"), None);
+    rig.context.set_skill_config(SkillConfig {
+        open: true,
+        restrict_to_declared: Some(true),
+        ..SkillConfig::default()
+    });
+    assert!(rig.store.turn_restriction(agent, "release-notes").is_some());
     // Skills switched off: nothing is listed or loadable.
     rig.context.set_skill_config(SkillConfig {
         enabled: false,

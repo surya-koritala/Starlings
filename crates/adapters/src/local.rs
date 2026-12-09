@@ -18,7 +18,7 @@ impl LocalLlmAdapter {
     pub fn new(base_url: String, model: String) -> Self {
         Self {
             id: "local".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
             base_url,
             model,
             overrides: CapabilityOverrides::default(),

@@ -637,7 +637,9 @@ impl AgentExecutor {
             .compaction_session
             .take()
             .map(|session| std::mem::replace(&mut self.session, session));
+        self.auxiliary_call = true;
         let call = self.observed_send(&[]).await;
+        self.auxiliary_call = false;
         if let Some(primary) = primary {
             self.compaction_session = Some(std::mem::replace(&mut self.session, primary));
         }
@@ -660,6 +662,8 @@ impl AgentExecutor {
                     usage: UsageTelemetry::default(),
                     started: std::time::Instant::now(),
                     loop_guard: Default::default(),
+                    malformed_in_a_row: 0,
+                    repeated_failure: None,
                 };
                 self.account_provider_call(call, &mut scratch)
             }

@@ -1,5 +1,9 @@
 # Command sandbox
 
+> This page describes guarded security mode. In open mode, the default of the
+> CLI, desktop app, gateway and jobs, commands run on the host without this
+> sandbox; see [SECURITY_MODES.md](SECURITY_MODES.md).
+
 How Starlings confines the commands an agent runs (`run_command` and the
 command-template tools), per platform, and what is and is not enforced. The
 qualified isolation contract for untrusted agents remains
@@ -178,7 +182,7 @@ sync_max_bytes = 268435456       # per direction per command; the rest waits
 sync_modes = false               # take the backend's executable bit for fetched files
 env_passthrough = []             # variables of this process passed to commands
 env = {}                         # variables set for commands
-timeout_secs = 600               # per command; 0 = a day
+timeout_secs = 0                 # per command; 0 = no limit
 notify_on_exit = true            # tell the agent when a background command ends
 
 [sandbox.sudo]

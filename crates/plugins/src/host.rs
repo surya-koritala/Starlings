@@ -74,7 +74,7 @@ impl Loaded {
         }
         let (plugins, problems) = settings
             .store()
-            .enabled(&settings.grants, crate::grant::SecurityMode::load());
+            .enabled(&settings.grants, crate::grant::load_security_mode());
         Self { plugins, problems }
     }
 

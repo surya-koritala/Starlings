@@ -22,6 +22,7 @@
 //!   STARLINGS_SERVER_ALLOW_INSECURE_REMOTE=1 # explicit development-only override
 //!   STARLINGS_SERVER_CONFIG=/etc/starlings/config.toml
 //!                                       # explicit absolute operator config
+//!   STARLINGS_SERVER_API=1|ADDR         # the HTTP API (docs/API_SERVER.md) on 127.0.0.1:7790 (or ADDR)
 //!   STARLINGS_SERVER_WEB=1              # the web dashboard on 127.0.0.1:7780 (or ADDR);
 //!                                       # its token URL is printed (STARLINGS_SERVER_WEB_TOKEN
 //!                                       # to fix one; STARLINGS_WEB_UI_DIR to serve a built UI)
@@ -200,6 +201,13 @@ async fn main() {
         eprintln!("starlings-server: STARLINGS_SERVER_CONFIG must be an absolute path");
         std::process::exit(1);
     }
+    // Multi-tenant: guarded security mode unless configured otherwise.
+    if let Err(error) =
+        kernel::config::set_surface_security_mode(kernel::config::SecurityMode::Guarded, None)
+    {
+        eprintln!("starlings-server: {error}");
+        std::process::exit(1);
+    }
     let loaded_config = match explicit_config.as_deref() {
         Some(path) => Config::try_load_from(path),
         None => Config::try_load(),
@@ -302,6 +310,7 @@ async fn main() {
         config.project_instructions.enabled,
         Some(workspace.as_path()),
         &config.project_instructions,
+        starlings_cli::run_flags::prompt_notes(&config, "server", None),
     )
     .await
     {
@@ -330,6 +339,13 @@ async fn main() {
             );
         }
     }
+    // `[mcp]` changes in the configuration file apply while this runs.
+    let _mcp_watch = kernel::mcp::watch::spawn(
+        &kernel,
+        explicit_config
+            .clone()
+            .unwrap_or_else(kernel::config::config_file_path),
+    );
 
     // The conversation layer (`thread_*`, `turn_*`, server requests) is
     // served by a user-space host: it runs each thread's turns, including
@@ -355,15 +371,23 @@ async fn main() {
 
     // The web dashboard, when asked for: the desktop's chat UI on a
     // loopback port, every API call authenticated with a token.
+    // `[dashboard]` of the configuration file turns it on and shapes it too.
+    let dashboard_config_path = explicit_config
+        .clone()
+        .unwrap_or_else(kernel::config::config_file_path);
+    let dashboard = starlings_cli::app::settings::dashboard(&dashboard_config_path);
     if let Some(web) = kernel::config::legacy_env::var("STARLINGS_SERVER_WEB")
         .ok()
-        .filter(|value| !value.is_empty() && !matches!(value.as_str(), "0" | "false" | "no"))
+        .filter(|value| !value.is_empty())
+        .or_else(|| dashboard.enabled.then(|| "1".to_string()))
+        .filter(|value| !matches!(value.as_str(), "0" | "false" | "no"))
     {
         let web_addr = if matches!(web.as_str(), "1" | "true" | "yes") {
-            "127.0.0.1:7780".to_string()
+            dashboard.address.clone()
         } else {
             web
         };
+        logging::also_to_file(&config.logging, &config.data_dir);
         if !is_loopback_bind(&web_addr) && !allow_insecure_remote {
             eprintln!(
                 "starlings-server: refusing non-loopback web bind {web_addr}; set \
@@ -411,15 +435,62 @@ async fn main() {
             eprintln!("starlings-server: this build has no web UI; set STARLINGS_WEB_UI_DIR to a built crates/tauri-app/ui/dist");
         }
         eprintln!("starlings-server: web dashboard at http://{bound}/#token={token}");
-        tokio::spawn(starlings_cli::app::web::serve(
-            listener,
-            app,
-            starlings_cli::app::web::WebOptions {
-                token,
-                allow_remote: allow_insecure_remote,
-                ui_dir,
-            },
-        ));
+        let options = match (starlings_cli::app::web::WebOptions {
+            token,
+            allow_remote: allow_insecure_remote,
+            ui_dir,
+            ..Default::default()
+        })
+        .with_settings(&dashboard)
+        {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("starlings-server: {error}");
+                std::process::exit(1);
+            }
+        };
+        tokio::spawn(starlings_cli::app::web::serve(listener, app, options));
+    }
+    // The HTTP API (OpenAI-compatible routes, sessions, jobs), when asked
+    // for with STARLINGS_SERVER_API=1|ADDR or `[api_server] enabled = true`.
+    {
+        let config_path = explicit_config
+            .clone()
+            .unwrap_or_else(kernel::config::config_file_path);
+        let asked = kernel::config::legacy_env::var("STARLINGS_SERVER_API")
+            .ok()
+            .filter(|value| !value.is_empty() && !matches!(value.as_str(), "0" | "false" | "no"));
+        match starlings_cli::api_server::ApiSettings::load(&config_path) {
+            Ok(mut settings) if settings.enabled || asked.is_some() => {
+                if let Some(address) =
+                    asked.filter(|value| !matches!(value.as_str(), "1" | "true" | "yes"))
+                {
+                    settings.bind = address;
+                }
+                settings.allow_remote |= allow_insecure_remote;
+                match starlings_cli::serve_cmd::start(
+                    Arc::clone(&kernel),
+                    hub.clone(),
+                    &config,
+                    config_path.clone(),
+                    settings,
+                    None,
+                )
+                .await
+                {
+                    Ok((server, address)) => starlings_cli::serve_cmd::announce(&server, address),
+                    Err(error) => {
+                        eprintln!("starlings-server: API server unavailable: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("starlings-server: API server unavailable: {error}");
+                std::process::exit(1);
+            }
+        }
     }
     let _hub = hub;
 

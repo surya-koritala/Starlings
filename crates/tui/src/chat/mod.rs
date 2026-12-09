@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
+use starlings_i18n::t;
 use starlings_sdk::{
     ServerRequest, ServerRequestAnswer, ServerRequestBody, StopReason, TurnEvent, TurnItem,
     TurnUsage,
@@ -549,7 +550,7 @@ pub fn readable_result(preview: &str) -> String {
                     }
                     if text.trim().is_empty() {
                         if let Some(code) = map.get("exit_code") {
-                            return format!("exit code {code}");
+                            return t!("exit code {code}", code = code);
                         }
                     }
                     return text;
@@ -794,7 +795,7 @@ impl ChatView {
                 if let Some(error) = error {
                     self.note(format!("✗ {error}"), Tone::Error);
                 }
-                self.attend("the turn ended");
+                self.attend(t!("the turn ended"));
                 self.last_tool = None;
                 self.turn = None;
                 self.pending = None;
@@ -806,21 +807,23 @@ impl ChatView {
             }
             ChatUpdate::SteerRefused(text) => {
                 self.queued.push_front(text);
-                self.notice("the turn did not take it; it is queued for after this turn");
+                self.notice(t!(
+                    "the turn did not take it; it is queued for after this turn"
+                ));
             }
             ChatUpdate::AnswerRefused(error) => {
                 self.answering = false;
-                self.notice(format!("refused: {error}"));
+                self.notice(t!("refused: {error}", error = error));
             }
             ChatUpdate::Lines(lines) => self.commit.extend(lines),
             ChatUpdate::Notice(text) => self.notice(text),
             ChatUpdate::Status(status) => self.status = status,
             ChatUpdate::Sessions(items) => {
                 if items.is_empty() {
-                    self.notice("no saved conversations");
+                    self.notice(t!("no saved conversations"));
                 } else {
                     self.picker = Some(Picker {
-                        title: "Resume a conversation".into(),
+                        title: t!("Resume a conversation").into(),
                         items: items
                             .into_iter()
                             .map(|item| Choice {
@@ -828,7 +831,11 @@ impl ChatView {
                                     "{} · {}{}",
                                     item.when,
                                     item.thread_id.get(..8).unwrap_or(&item.thread_id),
-                                    if item.current { " · current" } else { "" }
+                                    if item.current {
+                                        format!(" · {}", t!("current"))
+                                    } else {
+                                        String::new()
+                                    }
                                 ),
                                 label: item.title,
                                 run: ChoiceRun::Resume(item.thread_id.clone()),
@@ -842,7 +849,7 @@ impl ChatView {
             }
             ChatUpdate::Choose { title, items } => {
                 if items.is_empty() {
-                    self.notice("nothing to choose from");
+                    self.notice(t!("nothing to choose from"));
                 } else {
                     self.picker = Some(Picker {
                         title,
@@ -956,9 +963,13 @@ impl ChatView {
                 ..
             } => self.note(
                 format!(
-                    "· context pressure: {} of {} tokens, {evicted_messages} older message(s) paged out",
-                    compact_number(u64::from(active_tokens)),
-                    compact_number(u64::from(budget_tokens))
+                    "· {}",
+                    t!(
+                        "context pressure: {active} of {budget} tokens, {evicted} older message(s) paged out",
+                        active = compact_number(u64::from(active_tokens)),
+                        budget = compact_number(u64::from(budget_tokens)),
+                        evicted = evicted_messages
+                    )
                 ),
                 Tone::Dim,
             ),
@@ -976,7 +987,13 @@ impl ChatView {
                 Tone::Dim,
             ),
             TurnItem::SteeringApplied { message } => {
-                self.note(format!("↳ the agent took: {}", truncate(&message, 100)), Tone::Dim)
+                self.note(
+                    format!(
+                        "↳ {}",
+                        t!("the agent took: {message}", message = truncate(&message, 100))
+                    ),
+                    Tone::Dim,
+                )
             }
             TurnItem::ServerRequest { request } => {
                 self.end_message();
@@ -1003,15 +1020,37 @@ impl ChatView {
                 }
             }
             TurnItem::ModeChosen { mode, reason } => {
-                self.note(format!("· mode: {mode} — {reason}"), Tone::Dim)
+                self.note(
+                    format!(
+                        "· {}",
+                        t!("mode: {mode} — {reason}", mode = mode, reason = reason)
+                    ),
+                    Tone::Dim,
+                )
             }
             TurnItem::PhaseChanged { to, .. } => self.note(format!("· {to}"), Tone::Dim),
             TurnItem::BriefUpdated { file, version, .. }
             | TurnItem::FileUpdated { file, version, .. } => {
-                self.note(format!("· {file} updated (version {version})"), Tone::Dim)
+                self.note(
+                    format!(
+                        "· {}",
+                        t!(
+                            "{file} updated (version {version})",
+                            file = file,
+                            version = version
+                        )
+                    ),
+                    Tone::Dim,
+                )
             }
             TurnItem::PlanUpdated { version, .. } => {
-                self.note(format!("· plan updated (version {version})"), Tone::Dim)
+                self.note(
+                    format!(
+                        "· {}",
+                        t!("plan updated (version {version})", version = version)
+                    ),
+                    Tone::Dim,
+                )
             }
             TurnItem::SubagentStarted {
                 step_id,
@@ -1020,8 +1059,17 @@ impl ChatView {
                 ..
             } => self.note(
                 format!(
-                    "↳ {role} started on step {step_id} ({})",
-                    if read_only { "read-only" } else { "may change state" }
+                    "↳ {}",
+                    t!(
+                        "{role} started on step {step_id} ({access})",
+                        role = role,
+                        step_id = step_id,
+                        access = if read_only {
+                            t!("read-only")
+                        } else {
+                            t!("may change state")
+                        }
+                    )
                 ),
                 Tone::Dim,
             ),
@@ -1032,11 +1080,34 @@ impl ChatView {
                 summary,
                 ..
             } => self.note(
-                format!("↳ {role} on step {step_id}: {status}{}", if summary.is_empty() { String::new() } else { format!(" — {}", truncate(&summary, 120)) }),
+                format!(
+                    "↳ {}",
+                    t!(
+                        "{role} on step {step_id}: {status}{summary}",
+                        role = role,
+                        step_id = step_id,
+                        status = status,
+                        summary = if summary.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", truncate(&summary, 120))
+                        }
+                    )
+                ),
                 if status == "done" { Tone::Dim } else { Tone::Warn },
             ),
             TurnItem::ToolDenied { tool, reason, .. } => {
-                self.note(format!("✗ {tool} refused by the kernel: {reason}"), Tone::Error)
+                self.note(
+                    format!(
+                        "✗ {}",
+                        t!(
+                            "{tool} refused by the kernel: {reason}",
+                            tool = tool,
+                            reason = reason
+                        )
+                    ),
+                    Tone::Error,
+                )
             }
             TurnItem::Report { report } => {
                 for line in report_lines(&report) {
@@ -1047,9 +1118,10 @@ impl ChatView {
                 plan_version,
                 automatic,
             } => self.note(
-                format!(
-                    "plan version {plan_version} approved{}",
-                    if automatic { " by configuration" } else { "" }
+                t!(
+                    "plan version {plan_version} approved{by}",
+                    plan_version = plan_version,
+                    by = if automatic { t!(" by configuration") } else { "" }
                 ),
                 Tone::Ok,
             ),
@@ -1058,28 +1130,42 @@ impl ChatView {
             }
             TurnItem::VerifierStarted { round, .. } => self.note(
                 if round == 0 {
-                    "↳ independent verifier started".to_string()
+                    format!("↳ {}", t!("independent verifier started"))
                 } else {
-                    format!("↳ independent verifier started (after repair round {round})")
+                    format!(
+                        "↳ {}",
+                        t!(
+                            "independent verifier started (after repair round {round})",
+                            round = round
+                        )
+                    )
                 },
                 Tone::Dim,
             ),
             TurnItem::Verified { verdict, checks } => self.note(
                 format!(
-                    "↳ verification: {verdict} ({} check(s))",
-                    checks.as_array().map_or(0, Vec::len)
+                    "↳ {}",
+                    t!(
+                        "verification: {verdict} ({count} check(s))",
+                        verdict = verdict,
+                        count = checks.as_array().map_or(0, Vec::len)
+                    )
                 ),
                 if verdict == "verified" { Tone::Ok } else { Tone::Warn },
             ),
             TurnItem::RepairStarted { round, failing } => self.note(
                 format!(
-                    "↳ repair round {round}: {} failing check(s) sent back",
-                    failing.as_array().map_or(0, Vec::len)
+                    "↳ {}",
+                    t!(
+                        "repair round {round}: {count} failing check(s) sent back",
+                        round = round,
+                        count = failing.as_array().map_or(0, Vec::len)
+                    )
                 ),
                 Tone::Warn,
             ),
             TurnItem::Verification { result, .. } => {
-                self.note(format!("result: {result}"), Tone::Dim)
+                self.note(t!("result: {result}", result = result), Tone::Dim)
             }
             TurnItem::Error { message, .. } => self.note(format!("✗ {message}"), Tone::Error),
             TurnItem::TurnCompleted {
@@ -1128,7 +1214,9 @@ impl ChatView {
             Verbosity::New | Verbosity::All => (160, RESULT_LINES),
         };
         let (mark, tone, detail) = match (decision, error) {
-            ("allowed", Some(error)) => ("✗", Tone::Error, Some(format!("failed: {error}"))),
+            ("allowed", Some(error)) => {
+                ("✗", Tone::Error, Some(t!("failed: {error}", error = error)))
+            }
             ("allowed", None) => ("✓", Tone::Ok, None),
             (decision, _) => (
                 "✗",
@@ -1178,7 +1266,10 @@ impl ChatView {
         }
         if lines.len() > result_lines {
             self.commit(StyledLine::toned(
-                format!("    … {} more line(s)", lines.len() - result_lines),
+                format!(
+                    "    … {}",
+                    t!("{count} more line(s)", count = lines.len() - result_lines)
+                ),
                 Tone::Dim,
             ));
         }
@@ -1196,9 +1287,9 @@ impl ChatView {
             parts.push(stop_name(stop).to_string());
         }
         parts.push(format!("{:.1}s", elapsed.as_secs_f64()));
-        parts.push(format!(
-            "{} tokens",
-            compact_number(u64::from(usage.total_tokens))
+        parts.push(t!(
+            "{count} tokens",
+            count = compact_number(u64::from(usage.total_tokens))
         ));
         if let Some((cost, estimated)) = cost {
             parts.push(format!(
@@ -1208,7 +1299,7 @@ impl ChatView {
             ));
         }
         if usage.tool_calls > 0 {
-            parts.push(format!("{} tool call(s)", usage.tool_calls));
+            parts.push(t!("{count} tool call(s)", count = usage.tool_calls));
         }
         let tone = match stop {
             StopReason::Failed | StopReason::Rejected => Tone::Error,
@@ -1248,13 +1339,14 @@ impl ChatView {
                             Tone::Plain,
                         )
                         .push(
-                            format!(
-                                "{}{who} needs your approval",
-                                action
+                            t!(
+                                "{action}{who} needs your approval",
+                                action = action
                                     .as_deref()
                                     .filter(|action| !action.is_empty())
                                     .map(|action| format!("  [{action}]"))
-                                    .unwrap_or_default()
+                                    .unwrap_or_default(),
+                                who = who
                             ),
                             Tone::Dim,
                         )
@@ -1282,7 +1374,10 @@ impl ChatView {
                     StyledLine::new()
                         .push("? ", Tone::Warn)
                         .push(
-                            format!("plan version {plan_version} needs approval"),
+                            t!(
+                                "plan version {plan_version} needs approval",
+                                plan_version = plan_version
+                            ),
                             Tone::Strong,
                         )
                         .push(format!(" — {prompt}"), Tone::Plain)
@@ -1291,7 +1386,7 @@ impl ChatView {
             }
         }
         self.pending = Some(request);
-        self.attend("the agent is waiting for you");
+        self.attend(t!("the agent is waiting for you"));
     }
 
     // ---- keys ----
@@ -1308,7 +1403,10 @@ impl ChatView {
                     .push(first, Tone::User)
                     .hang(2),
             ),
-            None => self.commit(StyledLine::toned("› continuing the saved run", Tone::Dim)),
+            None => self.commit(StyledLine::toned(
+                format!("› {}", t!("continuing the saved run")),
+                Tone::Dim,
+            )),
         }
         for line in lines {
             self.commit(
@@ -1339,7 +1437,7 @@ impl ChatView {
     fn interrupt(&mut self) -> Option<ChatAction> {
         let turn = self.turn.as_mut()?;
         turn.interrupting = true;
-        self.notice = Some("interrupting…".into());
+        self.notice = Some(t!("interrupting…").into());
         Some(ChatAction::Interrupt {
             turn_id: turn.id.clone(),
         })
@@ -1527,7 +1625,7 @@ impl ChatView {
                     return Some(ChatAction::Quit);
                 }
                 self.exit_armed = Some(now);
-                self.notice("press Ctrl+C again to exit");
+                self.notice(t!("press Ctrl+C again to exit"));
             }
             (KeyCode::Char('d'), true, _) => {
                 if editor.is_empty() && self.turn.is_none() {
@@ -1708,12 +1806,12 @@ impl ChatView {
         self.commit(StyledLine::new());
         if matching.is_empty() {
             self.commit(StyledLine::toned(
-                format!("No command mentions {filter}."),
+                t!("No command mentions {filter}.", filter = filter),
                 Tone::Dim,
             ));
             return;
         }
-        self.commit(StyledLine::toned("Commands", Tone::Heading));
+        self.commit(StyledLine::toned(t!("Commands"), Tone::Heading));
         for (usage, description) in matching {
             self.commit(
                 StyledLine::new()
@@ -1725,36 +1823,36 @@ impl ChatView {
         if !filter.is_empty() {
             return;
         }
-        self.commit(StyledLine::toned("Keys", Tone::Heading));
+        self.commit(StyledLine::toned(t!("Keys"), Tone::Heading));
         for (keys, description) in [
             (
                 "Enter",
-                "send; while the agent works, add it to the running turn",
+                t!("send; while the agent works, add it to the running turn"),
             ),
-            ("Alt+Enter, Ctrl+J, \\ Enter", "new line"),
+            ("Alt+Enter, Ctrl+J, \\ Enter", t!("new line")),
             (
                 "Esc, Ctrl+C",
-                "interrupt the agent; Ctrl+C twice at an empty prompt exits",
+                t!("interrupt the agent; Ctrl+C twice at an empty prompt exits"),
             ),
-            ("Up / Down", "earlier input; move between lines"),
-            ("Tab", "complete a command"),
+            ("Up / Down", t!("earlier input; move between lines")),
+            ("Tab", t!("complete a command")),
             (
                 "Ctrl+A/E/U/K/W",
-                "start/end of line, delete to start/end, delete word",
+                t!("start/end of line, delete to start/end, delete word"),
             ),
-            ("Ctrl+L", "clear the screen"),
-            ("Ctrl+D", "exit at an empty prompt"),
-            ("Ctrl+G", "write the message in your editor ($EDITOR)"),
-            ("Ctrl+P", "the command palette"),
-            ("Ctrl+V", "attach the image on the clipboard"),
-            ("Esc Esc", "earlier prompts: edit one and send it again"),
+            ("Ctrl+L", t!("clear the screen")),
+            ("Ctrl+D", t!("exit at an empty prompt")),
+            ("Ctrl+G", t!("write the message in your editor ($EDITOR)")),
+            ("Ctrl+P", t!("the command palette")),
+            ("Ctrl+V", t!("attach the image on the clipboard")),
+            ("Esc Esc", t!("earlier prompts: edit one and send it again")),
             (
                 "!command",
-                "run a shell command; @path or @url adds its text",
+                t!("run a shell command; @path or @url adds its text"),
             ),
             (
                 "y / s / a / n",
-                "at an approval: allow once, for this session, always, deny",
+                t!("at an approval: allow once, for this session, always, deny"),
             ),
         ] {
             self.commit(
@@ -1841,7 +1939,7 @@ impl ChatView {
         for text in &self.queued {
             live.push(
                 StyledLine::new()
-                    .push("  ⧗ queued: ", Tone::Dim)
+                    .push(format!("  ⧗ {} ", t!("queued:")), Tone::Dim)
                     .push(truncate(text, width.saturating_sub(14)), Tone::Dim),
             );
         }
@@ -1862,9 +1960,9 @@ impl ChatView {
                     .push(picker.title.clone(), Tone::Heading)
                     .push(
                         if picker.filter.is_empty() {
-                            "  ↑/↓ Enter · 1-9 · type to filter · Esc".to_string()
+                            format!("  {}", t!("↑/↓ Enter · 1-9 · type to filter · Esc"))
                         } else {
-                            format!("  filter: {}", picker.filter)
+                            format!("  {}", t!("filter: {filter}", filter = picker.filter))
                         },
                         Tone::Dim,
                     ),
@@ -1896,7 +1994,10 @@ impl ChatView {
                 );
             }
             if visible.is_empty() {
-                live.push(StyledLine::toned("  nothing matches", Tone::Dim));
+                live.push(StyledLine::toned(
+                    format!("  {}", t!("nothing matches")),
+                    Tone::Dim,
+                ));
             }
         }
         let matches = self.matching_commands();
@@ -1920,44 +2021,48 @@ impl ChatView {
                 ..
             }) => {
                 let mut line = StyledLine::new()
-                    .push("allow? ", Tone::Warn)
+                    .push(format!("{} ", t!("allow?")), Tone::Warn)
                     .push("y", Tone::Accent)
-                    .push(" once  ", Tone::Plain);
+                    .push(format!(" {}  ", t!("once")), Tone::Plain);
                 if let (Some(offer), None) = (&session_rule, &origin) {
                     line = line.push("s", Tone::Accent).push(
-                        format!(" this session ({})  ", session_rule_label(offer)),
+                        format!(
+                            " {}  ",
+                            t!("this session ({rule})", rule = session_rule_label(offer))
+                        ),
                         Tone::Plain,
                     );
                 }
                 if origin.is_none() {
-                    line = line
-                        .push("a", Tone::Accent)
-                        .push(" always (this exact call, here)  ", Tone::Plain);
+                    line = line.push("a", Tone::Accent).push(
+                        format!(" {}  ", t!("always (this exact call, here)")),
+                        Tone::Plain,
+                    );
                 }
                 live.push(
                     line.push("n", Tone::Accent)
-                        .push(" deny", Tone::Plain)
+                        .push(format!(" {}", t!("deny")), Tone::Plain)
                         .hang(7),
                 );
             }
             Some(_) => live.push(
                 StyledLine::new()
-                    .push("plan? ", Tone::Warn)
+                    .push(format!("{} ", t!("plan?")), Tone::Warn)
                     .push("a", Tone::Accent)
-                    .push(" approve  ", Tone::Plain)
+                    .push(format!(" {}  ", t!("approve")), Tone::Plain)
                     .push("c", Tone::Accent)
-                    .push(" request changes  ", Tone::Plain)
+                    .push(format!(" {}  ", t!("request changes")), Tone::Plain)
                     .push("r", Tone::Accent)
-                    .push(" reject  ", Tone::Plain)
+                    .push(format!(" {}  ", t!("reject")), Tone::Plain)
                     .push("esc", Tone::Accent)
-                    .push(" interrupt", Tone::Plain),
+                    .push(format!(" {}", t!("interrupt")), Tone::Plain),
             ),
             None => {
                 let prompt = match self.pending.as_ref().map(|pending| &pending.body) {
                     Some(ServerRequestBody::UserQuestion { .. }) => {
-                        StyledLine::toned("answer › ", Tone::Warn)
+                        StyledLine::toned(format!("{} › ", t!("answer")), Tone::Warn)
                     }
-                    Some(_) => StyledLine::toned("changes › ", Tone::Warn),
+                    Some(_) => StyledLine::toned(format!("{} › ", t!("changes")), Tone::Warn),
                     None => StyledLine::toned("› ", Tone::Accent),
                 };
                 let (rows, at) = self.editor.render(&prompt, width);
@@ -1994,7 +2099,7 @@ impl ChatView {
         }
         if let Some((used, 0)) = status.context {
             left.push((
-                format!("ctx {}", compact_number(u64::from(used))),
+                t!("ctx {used}", used = compact_number(u64::from(used))),
                 Tone::Dim,
             ));
         }
@@ -2002,17 +2107,21 @@ impl ChatView {
             let percent = (f64::from(used) * 100.0 / f64::from(max)).round() as u64;
             let filled = (percent as usize / 10).min(10);
             left.push((
-                format!(
-                    "ctx {} {}/{} {percent}%",
-                    format_args!("{}{}", "▰".repeat(filled), "▱".repeat(10 - filled)),
-                    compact_number(u64::from(used)),
-                    compact_number(u64::from(max))
+                t!(
+                    "ctx {bar} {used}/{max} {percent}%",
+                    bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(10 - filled)),
+                    used = compact_number(u64::from(used)),
+                    max = compact_number(u64::from(max)),
+                    percent = percent
                 ),
                 if percent >= 85 { Tone::Warn } else { Tone::Dim },
             ));
         }
         if status.tokens > 0 {
-            left.push((format!("{} tok", compact_number(status.tokens)), Tone::Dim));
+            left.push((
+                t!("{tokens} tok", tokens = compact_number(status.tokens)),
+                Tone::Dim,
+            ));
         }
         if let Some((cost, estimated)) = status.cost {
             left.push((
@@ -2021,10 +2130,10 @@ impl ChatView {
             ));
         }
         if status.orchestrated {
-            left.push(("orchestrated".into(), Tone::Warn));
+            left.push((t!("orchestrated").into(), Tone::Warn));
         }
         if status.dry_run {
-            left.push(("dry run".into(), Tone::Warn));
+            left.push((t!("dry run").into(), Tone::Warn));
         }
         if let Some(battery) = &self.display.battery {
             left.push((battery.clone(), Tone::Dim));
@@ -2038,16 +2147,19 @@ impl ChatView {
                 let elapsed = now.saturating_duration_since(turn.started);
                 (
                     format!(
-                        "{} {} {:.0}s · esc to interrupt",
+                        "{} {}",
                         spinner(elapsed),
-                        if turn.interrupting {
-                            "interrupting"
-                        } else if self.pending.is_some() {
-                            "waiting for you"
-                        } else {
-                            "working"
-                        },
-                        elapsed.as_secs_f64().floor()
+                        t!(
+                            "{state} {seconds}s · esc to interrupt",
+                            state = if turn.interrupting {
+                                t!("interrupting")
+                            } else if self.pending.is_some() {
+                                t!("waiting for you")
+                            } else {
+                                t!("working")
+                            },
+                            seconds = format!("{:.0}", elapsed.as_secs_f64().floor())
+                        )
                     ),
                     Tone::Accent,
                 )
@@ -2094,7 +2206,10 @@ pub fn transcript(thread: &str, history: &[(String, String)]) -> Vec<StyledLine>
     let mut lines = vec![
         StyledLine::new(),
         StyledLine::toned(
-            format!("── conversation {} ──", thread.get(..8).unwrap_or(thread)),
+            t!(
+                "── conversation {id} ──",
+                id = thread.get(..8).unwrap_or(thread)
+            ),
             Tone::Dim,
         ),
     ];
@@ -2129,7 +2244,7 @@ pub fn transcript(thread: &str, history: &[(String, String)]) -> Vec<StyledLine>
         }
         if total > 12 {
             lines.push(StyledLine::toned(
-                format!("  … {} more line(s)", total - 12),
+                format!("  … {}", t!("{count} more line(s)", count = total - 12)),
                 Tone::Dim,
             ));
         }
@@ -2151,17 +2266,20 @@ pub fn banner(
             .push("Starlings", Tone::Heading)
             .push(format!(" {version}"), Tone::Dim),
         StyledLine::new()
-            .push("  model ", Tone::Dim)
+            .push(format!("  {} ", t!("model")), Tone::Dim)
             .push(model, Tone::Plain)
-            .push(" · provider ", Tone::Dim)
+            .push(format!(" · {} ", t!("provider")), Tone::Dim)
             .push(provider, Tone::Plain),
         StyledLine::new()
-            .push("  workspace ", Tone::Dim)
+            .push(format!("  {} ", t!("workspace")), Tone::Dim)
             .push(workspace, Tone::Plain)
-            .push(" · conversation ", Tone::Dim)
+            .push(format!(" · {} ", t!("conversation")), Tone::Dim)
             .push(thread.get(..8).unwrap_or(thread), Tone::Plain),
         StyledLine::toned(
-            "  Enter send · Alt+Enter new line · Esc interrupt · /help commands",
+            format!(
+                "  {}",
+                t!("Enter send · Alt+Enter new line · Esc interrupt · /help commands")
+            ),
             Tone::Dim,
         )
         .hang(2),

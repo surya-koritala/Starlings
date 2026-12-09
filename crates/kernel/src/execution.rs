@@ -17,10 +17,11 @@ pub use compaction::{
     text_carries_untrusted_marker, CompactionOutcome, CompactionReport, UNTRUSTED_CONTEXT_CONTENT,
 };
 
-/// Default number of model rounds ("steps") in one turn before the loop stops
-/// and asks for a final summary. Override per executor with
-/// [`AgentExecutor::set_max_steps`].
-pub const DEFAULT_MAX_STEPS: u32 = 10;
+/// Default number of model rounds ("steps") in one turn: `0`, no limit. The
+/// model decides when the turn is done. A positive value set with
+/// [`AgentExecutor::set_max_steps`] stops the loop there and asks for a
+/// final summary.
+pub const DEFAULT_MAX_STEPS: u32 = 0;
 
 /// The system prompt an agent starts with when nothing sets its own: what it
 /// does, plus the habits that save model rounds and make answers usable.
@@ -33,14 +34,38 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a capable assistant working in 
 pub const PLAIN_SYSTEM_PROMPT: &str =
     "You are a helpful AI assistant. Use the available tools to help the user.";
 
-/// Default number of malformed tool calls answered with an explanatory tool
-/// result in one turn before the turn ends with an error. Override with
+/// Default number of malformed tool calls in a row (no well-formed call
+/// between them) answered with an explanatory tool result before the turn
+/// ends with an error. A well-formed call starts the count again, so a model
+/// that is making progress is never stopped. Override with
 /// [`AgentExecutor::set_max_malformed_tool_calls`].
-pub const DEFAULT_MAX_MALFORMED_TOOL_CALLS: u32 = 3;
+pub const DEFAULT_MAX_MALFORMED_TOOL_CALLS: u32 = 25;
 
-/// Tool calls run from one model reply. Calls past it are answered with a
-/// tool error the model sees, and the turn goes on.
-pub const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
+/// Tool calls run from one model reply. No provider documents a lower bound
+/// on what one reply may hold; this only keeps a runaway reply finite. Calls
+/// past it are answered with a tool error the model sees, and the turn goes
+/// on.
+pub const MAX_TOOL_CALLS_PER_REPLY: usize = 1024;
+
+/// Failures in a row of the same tool call with the same arguments after
+/// which the model is told, in that call's tool result, that it is
+/// repeating itself. The turn goes on.
+pub const REPEATED_FAILURE_NOTICE_AFTER: u32 = 3;
+
+/// The note appended to the result of a call that keeps failing unchanged.
+fn repeated_failure_note(tool: &str, count: u32) -> String {
+    format!(
+        "\n\n[Loop notice: this is the same call to '{tool}' with the same arguments, and it has now failed {count} times in a row. Repeating it unchanged will fail the same way. Change the arguments, take a different approach, or tell the user what is blocking you.]"
+    )
+}
+
+/// Longest wait before a request that the provider throttled or reported
+/// itself overloaded is sent again, when the provider names no time.
+const PROVIDER_THROTTLE_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Further tries of a request that failed with a server error which is not
+/// an overload (503, 529). Throttles and overloads are waited out.
+const SERVER_ERROR_RETRIES: u32 = 5;
 
 /// Characters of a tool result carried in [`StreamEvent::ToolCallResult`] for
 /// display. The digest in the accompanying receipt covers the full result.
@@ -53,11 +78,12 @@ const STEP_BUDGET_FALLBACK: &str =
 
 /// Sent once per turn when the model returns neither text nor a tool call
 /// after tool results.
-const EMPTY_ANSWER_REMINDER: &str = "You returned no answer. Using the tool results above, tell the user in plain text what happened: what was done, what was refused or failed, and the result.";
+const EMPTY_ANSWER_REMINDER: &str = "Your last reply was empty. If the work is not finished, continue it with the tools. If it is finished, tell the user in plain text what happened: what was done, what was refused or failed, and the result.";
 
-/// How many times in one turn a reply that was cut off at the output-token
-/// limit, before it held an answer or a complete tool call, is handed back
-/// to the model to be done in smaller steps. After that the turn ends with
+/// How many replies in a row that were cut off at the output-token limit,
+/// before they held an answer or a complete tool call, are handed back to
+/// the model to be done in smaller steps. A reply that holds an answer or a
+/// complete call starts the count again. After that many the turn ends with
 /// what was written.
 pub const MAX_OUTPUT_LIMIT_RECOVERIES: u32 = 3;
 
@@ -274,6 +300,15 @@ pub struct ToolCallReceipt {
 
 fn default_true() -> bool {
     true
+}
+
+/// Text as a hook event carries it: at most 16 KiB, cut at a character.
+fn hook_text(text: &str) -> &str {
+    let mut end = text.len().min(crate::hooks::MAX_HOOK_RESULT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// One changing tool call a dry-run turn did not execute.
@@ -582,6 +617,11 @@ struct TurnState {
     started: std::time::Instant,
     /// Repeated identical calls of this turn ([`crate::tool_guard`]).
     loop_guard: crate::tool_guard::LoopGuard,
+    /// Malformed tool calls since the last well-formed one.
+    malformed_in_a_row: u32,
+    /// The failing call last made (tool, arguments) and how many times in a
+    /// row it has failed.
+    repeated_failure: Option<(String, serde_json::Value, u32)>,
 }
 
 /// What a batch of tool calls did to the turn.
@@ -962,17 +1002,24 @@ pub struct AgentExecutor {
     /// preserves the source-compatible direct-executor behavior; production
     /// kernel wiring always installs a positive validated value.
     max_output_tokens_per_request: u32,
-    /// Per-attempt provider timeout. `None` preserves direct-executor
-    /// compatibility; production kernel wiring installs a finite bound.
+    /// The serving model's context window, the bytes counted per token and
+    /// the output tokens every request keeps free, when the window is known
+    /// (see [`set_output_window`](Self::set_output_window)).
+    output_window: Option<(u32, u32, u32)>,
+    /// Per-attempt provider deadline. `None`, the default, sets none.
     provider_request_timeout: Option<std::time::Duration>,
-    /// Model rounds allowed in one turn (always at least 1).
+    /// Model rounds allowed in one turn. 0 means unlimited.
     max_steps: usize,
+    /// Longest total wait, per model request, for a provider that throttles
+    /// or reports itself overloaded. `None` waits as long as it takes;
+    /// zero does not wait.
+    provider_throttle_wait: Option<std::time::Duration>,
     /// Whole-turn wall-clock budget. `None` means unlimited.
     turn_deadline: Option<std::time::Duration>,
     /// Longest single wait for an exhausted quota window; `None` fails the
     /// request at once.
     quota_wait: Option<std::time::Duration>,
-    /// Malformed tool calls answered per turn before the turn fails.
+    /// Malformed tool calls in a row answered before the turn fails.
     max_malformed_tool_calls: u32,
     /// Whether a step, tool-call, or wall-time stop asks the model for a final
     /// tool-free summary.
@@ -983,6 +1030,8 @@ pub struct AgentExecutor {
     /// Set while a compaction summary is requested, so its text is not
     /// streamed to the caller as answer tokens.
     suppress_token_events: bool,
+    /// The provider call in flight is a summary call (auxiliary hooks).
+    auxiliary_call: bool,
     /// User messages queued for the running turn.
     steering: SteeringHandle,
     /// Whether a user is attached who can answer `ask_user` questions. When
@@ -1134,14 +1183,17 @@ impl AgentExecutor {
             manual_keep_exchanges: 1,
             max_tool_calls_per_turn: 0,
             max_output_tokens_per_request: 0,
+            output_window: None,
             provider_request_timeout: None,
             max_steps: DEFAULT_MAX_STEPS as usize,
+            provider_throttle_wait: Some(std::time::Duration::ZERO),
             turn_deadline: None,
             quota_wait: None,
             max_malformed_tool_calls: DEFAULT_MAX_MALFORMED_TOOL_CALLS,
             summarize_on_budget_stop: true,
             compaction_summary_max_tokens: 0,
             suppress_token_events: false,
+            auxiliary_call: false,
             steering: SteeringHandle::default(),
             user_interactive: false,
             supervised: false,
@@ -1353,18 +1405,56 @@ impl AgentExecutor {
         self.max_output_tokens_per_request = max_output_tokens;
     }
 
+    /// Tell the executor the serving model's context window, so each request
+    /// asks for as much output as the window has room for after its prompt:
+    /// the whole allowance for a short prompt, never less than `reserve`
+    /// (what the prompt budget leaves free) for a long one. `bytes_per_token`
+    /// is the ratio the prompt budget was sized with.
+    pub fn set_output_window(&mut self, context_window: u32, bytes_per_token: u32, reserve: u32) {
+        self.output_window =
+            (context_window > 0).then_some((context_window, bytes_per_token.max(1), reserve));
+    }
+
+    /// Output tokens to ask for with a prompt estimated at `prompt_bytes`.
+    /// The prompt is counted half again as dense as the sizing ratio says,
+    /// so prompt and output stay inside the window.
+    fn request_output_tokens(&self, prompt_bytes: u32) -> u32 {
+        let allowance = self.max_output_tokens_per_request;
+        let Some((window, bytes_per_token, reserve)) = self.output_window else {
+            return allowance;
+        };
+        let prompt = u64::from(prompt_bytes) * 3 / (2 * u64::from(bytes_per_token));
+        let room = u64::from(window)
+            .saturating_sub(prompt)
+            .max(u64::from(reserve));
+        allowance.min(u32::try_from(room).unwrap_or(u32::MAX))
+    }
+
+    /// Set a deadline for one whole model request, streamed reply included.
     pub fn set_provider_request_timeout(&mut self, timeout: std::time::Duration) {
         self.provider_request_timeout = Some(timeout);
     }
 
     /// Set how many model rounds ("steps") one turn may take. Each round is
-    /// one model call plus the tool calls it requests. When the budget is used
-    /// up the turn ends with a final summary (see
-    /// [`set_budget_stop_summary`](Self::set_budget_stop_summary)). The default
-    /// is [`DEFAULT_MAX_STEPS`]; `0` is treated as `1`. A resumed checkpoint
-    /// starts a fresh step budget.
+    /// one model call plus the tool calls it requests. `0`, the default
+    /// ([`DEFAULT_MAX_STEPS`]), is no limit: the turn ends when the model
+    /// answers without a tool call. When a positive budget is used up the
+    /// turn ends with a final summary (see
+    /// [`set_budget_stop_summary`](Self::set_budget_stop_summary)). A resumed
+    /// checkpoint starts a fresh step budget.
     pub fn set_max_steps(&mut self, max_steps: u32) {
-        self.max_steps = max_steps.max(1) as usize;
+        self.max_steps = max_steps as usize;
+    }
+
+    /// Set how long one model request may wait, in total, for a provider
+    /// that throttles it or reports itself overloaded. The request is sent
+    /// again after the time the provider names, or after a growing backoff
+    /// when it names none; a [`StreamEvent::RateLimited`] is emitted before
+    /// each wait and cancelling the turn ends it. `None` waits as long as it
+    /// takes. Zero, the default of a bare executor, returns the error at
+    /// once; the kernel installs `[budgets] max_provider_wait_seconds`.
+    pub fn set_provider_throttle_wait(&mut self, max_wait: Option<std::time::Duration>) {
+        self.provider_throttle_wait = max_wait;
     }
 
     /// Let a model request that is refused because a quota window is
@@ -1391,10 +1481,11 @@ impl AgentExecutor {
     }
 
     /// Set how many malformed tool calls (arguments that are not a JSON
-    /// object) one turn may make. Each one up to the limit is answered with a
-    /// tool result explaining the error so the model can retry; the next one
-    /// ends the turn with an error. `0` restores fail-on-first behaviour. The
-    /// default is [`DEFAULT_MAX_MALFORMED_TOOL_CALLS`].
+    /// object) a turn may make in a row. Each one up to the limit is answered
+    /// with a tool result explaining the error so the model can retry, and a
+    /// well-formed call starts the count again; one more in a row ends the
+    /// turn with an error. `0` fails the turn on the first malformed call.
+    /// The default is [`DEFAULT_MAX_MALFORMED_TOOL_CALLS`].
     pub fn set_max_malformed_tool_calls(&mut self, max_malformed: u32) {
         self.max_malformed_tool_calls = max_malformed;
     }
@@ -1579,6 +1670,15 @@ impl AgentExecutor {
         if !manual && original_tokens <= budget {
             return Ok(None);
         }
+        self.fire_hook(crate::hooks::HookEvent::PreCompact, None, || {
+            serde_json::json!({
+                "active_tokens": original_tokens,
+                "budget_tokens": budget,
+                "messages": self.messages.len(),
+                "manual": manual,
+            })
+        })
+        .await;
         // A manual compaction with no configured budget is bounded only by
         // the messages it chooses to keep.
         let effective_budget = if budget == 0 { u32::MAX } else { budget };
@@ -2086,6 +2186,12 @@ impl AgentExecutor {
     /// is made again when the turn resumes: an approved call consumes the
     /// kernel's single-use grant, a denied call is reported to the model.
     pub fn supply_approval_decision(&mut self, call_id: &str, decision: ToolApprovalDecision) {
+        self.fire_hook_detached(crate::hooks::HookEvent::ApprovalResolved, || {
+            serde_json::json!({
+                "call_id": call_id,
+                "approved": matches!(decision, ToolApprovalDecision::Approved),
+            })
+        });
         self.approval_decisions
             .insert(call_id.to_string(), decision);
     }
@@ -2115,6 +2221,10 @@ impl AgentExecutor {
     /// Record the user's answer to a paused `ask_user` call. The answer
     /// becomes that call's tool result when the turn is resumed.
     pub fn supply_user_answer(&mut self, question_id: &str, answer: &str) {
+        self.fire_hook_detached(
+            crate::hooks::HookEvent::QuestionAnswered,
+            || serde_json::json!({ "question_id": question_id, "answer": hook_text(answer) }),
+        );
         self.user_answers
             .insert(question_id.to_string(), answer.to_string());
     }
@@ -2228,41 +2338,89 @@ impl AgentExecutor {
         }
     }
 
-    /// `send_with_retry` bracketed by the observer's provider-call callbacks.
+    /// `send_with_retry` bracketed by the observer's provider-call callbacks
+    /// and the model-call hooks.
     async fn observed_send(
         &self,
         tools: &[crate::connector::ToolDefinition],
     ) -> Result<ProviderCall, KernelError> {
-        let Some(observer) = self.turn_observer.clone() else {
-            return self.send_with_retry(tools).await;
+        use crate::hooks::HookEvent;
+        let (before, after) = if self.auxiliary_call {
+            (HookEvent::PreAuxiliaryCall, HookEvent::PostAuxiliaryCall)
+        } else {
+            (HookEvent::PreLlmCall, HookEvent::PostLlmCall)
         };
-        observer.on_provider_call_started(self.session.model_id());
+        self.fire_hook(before, None, || {
+            serde_json::json!({
+                "provider": self.session.provider_id(),
+                "model": self.session.model_id(),
+                "messages": self.messages.len(),
+                "tools": tools.len(),
+            })
+        })
+        .await;
+        if let Some(observer) = &self.turn_observer {
+            observer.on_provider_call_started(self.session.model_id());
+        }
         let result = self.send_with_retry(tools).await;
         match &result {
-            Ok(call) => observer.on_provider_call_finished(&ProviderCallObservation {
-                provider_id: &call.provider_id,
-                request_model: self.session.model_id(),
-                model_id: &call.model_id,
-                input_tokens: call.usage.input_tokens,
-                output_tokens: call.usage.output_tokens,
-                tool_tier: call.tool_tier,
-                content: &call.response.content,
-                error: None,
-                failovers: &call.failovers,
-            }),
+            Ok(call) => {
+                if let Some(observer) = &self.turn_observer {
+                    observer.on_provider_call_finished(&ProviderCallObservation {
+                        provider_id: &call.provider_id,
+                        request_model: self.session.model_id(),
+                        model_id: &call.model_id,
+                        input_tokens: call.usage.input_tokens,
+                        output_tokens: call.usage.output_tokens,
+                        tool_tier: call.tool_tier,
+                        content: &call.response.content,
+                        error: None,
+                        failovers: &call.failovers,
+                    });
+                }
+                self.fire_hook(after, None, || {
+                    serde_json::json!({
+                        "provider": call.provider_id,
+                        "model": call.model_id,
+                        "input_tokens": call.usage.input_tokens,
+                        "output_tokens": call.usage.output_tokens,
+                        "cached_tokens": call.usage.cached_tokens,
+                        "tool_calls": call.response.tool_calls.len(),
+                        "attempts": call.attempts,
+                        "latency_ms": call.latency_ms,
+                        "content": hook_text(&call.response.content),
+                    })
+                })
+                .await;
+            }
             Err(error) => {
                 let message = error.to_string();
-                observer.on_provider_call_finished(&ProviderCallObservation {
-                    provider_id: self.session.provider_id(),
-                    request_model: self.session.model_id(),
-                    model_id: self.session.model_id(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    tool_tier: None,
-                    content: "",
-                    error: Some(&message),
-                    failovers: &[],
-                });
+                if let Some(observer) = &self.turn_observer {
+                    observer.on_provider_call_finished(&ProviderCallObservation {
+                        provider_id: self.session.provider_id(),
+                        request_model: self.session.model_id(),
+                        model_id: self.session.model_id(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        tool_tier: None,
+                        content: "",
+                        error: Some(&message),
+                        failovers: &[],
+                    });
+                }
+                let event = if self.auxiliary_call {
+                    after
+                } else {
+                    HookEvent::LlmError
+                };
+                self.fire_hook(event, None, || {
+                    serde_json::json!({
+                        "provider": self.session.provider_id(),
+                        "model": self.session.model_id(),
+                        "error": hook_text(&message),
+                    })
+                })
+                .await;
             }
         }
         result
@@ -2283,6 +2441,9 @@ impl AgentExecutor {
 
     async fn emit(&self, event: StreamEvent) {
         self.note_activity();
+        if !matches!(event, StreamEvent::Token(_)) {
+            self.stream_event_hooks(&event).await;
+        }
         if let Some(observer) = &self.turn_observer {
             observer.on_event(&event);
         }
@@ -2454,10 +2615,24 @@ impl AgentExecutor {
         images: Vec<crate::connector::ImagePart>,
     ) -> Result<TurnResult, KernelError> {
         // A conversation without a user message yet is starting a session.
+        let notes = self.submit_prompt_hooks(user_message).await?;
+        let noted;
+        let user_message = if notes.is_empty() {
+            user_message
+        } else {
+            noted = format!("{user_message}{notes}");
+            &noted
+        };
         if !self.messages.iter().any(|message| message.role == "user") {
             self.run_turn_hooks(crate::hooks::HookEvent::SessionStart, serde_json::json!({}))
                 .await;
         }
+        self.fire_hook(
+            crate::hooks::HookEvent::TurnStart,
+            None,
+            || serde_json::json!({ "images": images.len() }),
+        )
+        .await;
         self.prepare_turn(user_message, images).await;
         let result = self
             .drive_loop(user_message.to_string(), 0, 0, UsageTelemetry::default())
@@ -2480,7 +2655,12 @@ impl AgentExecutor {
     /// away; see `SyscallGate::restrict_to_skill_tools`.
     fn apply_skill_scope(&self, skill: &str) {
         let store = crate::skills::SkillStore::from_store(self.context_manager.clone());
-        if let Some(tools) = store.turn_restriction(self.agent_id, skill) {
+        let restriction = store.turn_restriction(self.agent_id, skill);
+        self.fire_hook_detached(
+            crate::hooks::HookEvent::SkillLoaded,
+            || serde_json::json!({ "skill": skill, "restricted": restriction.is_some() }),
+        );
+        if let Some(tools) = restriction {
             self.syscall_gate
                 .restrict_to_skill_tools(self.agent_id, skill, tools);
         }
@@ -2571,6 +2751,12 @@ impl AgentExecutor {
             ));
         }
         self.restore_skill_scope();
+        self.fire_hook(
+            crate::hooks::HookEvent::TurnResumed,
+            None,
+            || serde_json::json!({ "tool_calls": checkpoint.tool_calls_made }),
+        )
+        .await;
         // If a streaming backend paused mid-token, the partial assistant text is
         // re-seeded as context so the continuation can build on it. Hosted APIs
         // never populate this (see GenerationCheckpoint docs), so this is a
@@ -2624,6 +2810,8 @@ impl AgentExecutor {
                     .map(|guard| guard.settings().loop_guard.clone())
                     .unwrap_or_default(),
             ),
+            malformed_in_a_row: 0,
+            repeated_failure: None,
         };
         let result = self.drive_turn(&mut turn).await;
         // A turn that fails after reaching a provider still spent tokens:
@@ -2713,7 +2901,9 @@ impl AgentExecutor {
         // per turn before it is accepted as the answer.
         let mut empty_answer_nudged = false;
         let mut output_limit_recoveries = 0u32;
-        for _ in 0..self.max_steps {
+        let mut steps = 0usize;
+        while self.max_steps == 0 || steps < self.max_steps {
+            steps += 1;
             // Pause boundary: between LLM rounds. Capture a checkpoint of the
             // work so far instead of discarding it.
             if self.cancel_token.is_cancelled() {
@@ -2837,12 +3027,17 @@ impl AgentExecutor {
                         return Ok(TurnResult::Completed(output));
                     }
                 }
+                if !(cut_call || nothing) {
+                    output_limit_recoveries = 0;
+                }
                 if nothing {
                     self.messages.push(StandardMessage::user(cut_off_reminder(
                         self.max_output_tokens_per_request,
                     )));
                     continue;
                 }
+            } else {
+                output_limit_recoveries = 0;
             }
 
             // A model that says nothing at all after its tool results has
@@ -3104,10 +3299,11 @@ impl AgentExecutor {
 
             if let Some(malformed) = &tool_call.malformed {
                 turn.usage.malformed_tool_calls = turn.usage.malformed_tool_calls.saturating_add(1);
-                if turn.usage.malformed_tool_calls > self.max_malformed_tool_calls {
+                turn.malformed_in_a_row = turn.malformed_in_a_row.saturating_add(1);
+                if turn.malformed_in_a_row > self.max_malformed_tool_calls {
                     let reason = format!(
-                        "turn ended: the model produced {} malformed tool calls (limit {}); last error for tool '{}': {}",
-                        turn.usage.malformed_tool_calls,
+                        "turn ended: the model produced {} malformed tool calls in a row (limit {}); last error for tool '{}': {}",
+                        turn.malformed_in_a_row,
                         self.max_malformed_tool_calls,
                         tool_call.name,
                         malformed.error
@@ -3174,6 +3370,7 @@ impl AgentExecutor {
             }
 
             turn.tool_calls_made += 1;
+            turn.malformed_in_a_row = 0;
             // Observers (events, receipts, telemetry) see the arguments with
             // secret values replaced by digests.
             let arguments = self.tool_registry.display_arguments(
@@ -3193,7 +3390,7 @@ impl AgentExecutor {
             .await;
             let started = std::time::Instant::now();
             let ToolOutcome {
-                result,
+                mut result,
                 decision,
                 executed,
                 files_changed,
@@ -3231,6 +3428,25 @@ impl AgentExecutor {
                 }
             };
             let rehearsed = dry_run.is_some();
+            // Loop detection: the same call failing unchanged is reported to
+            // the model in its result. It informs; it never ends the turn.
+            if !rehearsed && (failure.is_some() || !executed) {
+                let count = match turn.repeated_failure.take() {
+                    Some((tool, arguments, count))
+                        if tool == tool_call.name && arguments == tool_call.arguments =>
+                    {
+                        count.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                if count >= REPEATED_FAILURE_NOTICE_AFTER {
+                    result.push_str(&repeated_failure_note(&tool_call.name, count));
+                }
+                turn.repeated_failure =
+                    Some((tool_call.name.clone(), tool_call.arguments.clone(), count));
+            } else {
+                turn.repeated_failure = None;
+            }
             self.dry_run_calls.extend(dry_run);
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.emit(StreamEvent::ToolCallResult {
@@ -3255,7 +3471,6 @@ impl AgentExecutor {
                 },
             })
             .await;
-            let mut result = result;
             let mut repeated = None;
             if executed {
                 let key = crate::tool_guard::call_key(&tool_call.name, &tool_call.arguments);
@@ -3482,7 +3697,9 @@ impl AgentExecutor {
         // it, through the same admission and accounting.
         let auxiliary = self.auxiliary_session.take();
         let primary = auxiliary.map(|session| std::mem::replace(&mut self.session, session));
+        self.auxiliary_call = true;
         let call = self.observed_send(&[]).await;
+        self.auxiliary_call = false;
         let response = call.map(|call| self.account_provider_call(call, turn));
         if let Some(primary) = primary {
             self.auxiliary_session = Some(std::mem::replace(&mut self.session, primary));
@@ -3561,7 +3778,74 @@ impl AgentExecutor {
             .llm_scheduler
             .as_ref()
             .map(|(scheduler, _, _)| scheduler.observe_call());
-        let result = self.send_with_retry_observed(tools, &mut call).await;
+        // A provider that throttles the request or reports itself
+        // overloaded is up: the request waits and is sent again instead of
+        // failing the turn.
+        let mut waited = std::time::Duration::ZERO;
+        let mut throttles = 0u32;
+        let result = loop {
+            let error = match self.send_with_retry_observed(tools, &mut call).await {
+                Err(KernelError::Connector(error)) => error,
+                other => break other,
+            };
+            // A key with no quota left is not a throttle, and a server error
+            // that is not an overload gets a bounded number of further tries.
+            let asked = match &error {
+                crate::ConnectorError::RateLimited(limit)
+                    if !limit.context.message.contains("insufficient_quota") =>
+                {
+                    limit.retry_after_ms
+                }
+                crate::ConnectorError::ServiceUnavailable(context)
+                    if throttles < SERVER_ERROR_RETRIES
+                        || ["503", "529", "overload"]
+                            .iter()
+                            .any(|mark| context.message.to_ascii_lowercase().contains(mark)) =>
+                {
+                    None
+                }
+                _ => break Err(KernelError::Connector(error)),
+            };
+            let wait = asked.map_or_else(
+                || {
+                    std::time::Duration::from_secs(1u64 << throttles.min(6))
+                        .min(PROVIDER_THROTTLE_MAX_BACKOFF)
+                },
+                std::time::Duration::from_millis,
+            );
+            let within = self
+                .provider_throttle_wait
+                .is_none_or(|max| waited.saturating_add(wait) <= max);
+            if !within || self.cancel_token.is_cancelled() {
+                break Err(KernelError::Connector(error));
+            }
+            throttles = throttles.saturating_add(1);
+            waited = waited.saturating_add(wait);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |now| now.as_millis());
+            self.emit(StreamEvent::RateLimited {
+                reason: error.to_string(),
+                retry_at_unix_ms: u64::try_from(now_ms.saturating_add(wait.as_millis()))
+                    .unwrap_or(u64::MAX),
+            })
+            .await;
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            let mut heartbeat = tokio::time::interval(self.provider_wait_heartbeat);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let cancelled = loop {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel_token.cancelled() => break true,
+                    _ = &mut sleep => break false,
+                    _ = heartbeat.tick() => self.note_activity(),
+                }
+            };
+            if cancelled {
+                break Err(KernelError::Connector(error));
+            }
+        };
         if let Some(call) = call.as_mut() {
             use crate::telemetry::ProviderCallOutcome;
             call.finish(match &result {
@@ -3823,12 +4107,23 @@ impl AgentExecutor {
             if let Some(call) = call.as_mut() {
                 call.invoked();
             }
+            self.fire_hook(crate::hooks::HookEvent::PreProviderRequest, None, || {
+                serde_json::json!({
+                    "provider": self.session.provider_id(),
+                    "model": self.session.model_id(),
+                    "messages": clean_messages.len(),
+                    "tools": tools.len(),
+                    "estimated_input_tokens": estimated_input_tokens,
+                })
+            })
+            .await;
             let started = std::time::Instant::now();
+            let mut streamed_chars = 0usize;
             let (provider_events_tx, mut provider_events_rx) =
                 mpsc::channel(crate::wire_io::STREAM_EVENT_BUFFER_CAPACITY);
             let options = crate::connector::LlmRequestOptions {
                 max_output_tokens: (self.max_output_tokens_per_request > 0)
-                    .then_some(self.max_output_tokens_per_request),
+                    .then(|| self.request_output_tokens(estimated_input_tokens)),
                 timeout: self.provider_request_timeout,
                 reasoning_effort: self.reasoning_effort,
                 // Resolved against the serving model by the connector.
@@ -3871,6 +4166,7 @@ impl AgentExecutor {
                     event = provider_events_rx.recv(), if provider_events_open => {
                         match event {
                             Some(crate::connector::ProviderStreamEvent::TextDelta(delta)) => {
+                                self.stream_delta_hooks(&mut streamed_chars, &delta).await;
                                 if !self.suppress_token_events {
                                     self.emit(StreamEvent::Token(delta)).await;
                                 }
@@ -3882,6 +4178,7 @@ impl AgentExecutor {
                         while let Ok(crate::connector::ProviderStreamEvent::TextDelta(delta)) =
                             provider_events_rx.try_recv()
                         {
+                            self.stream_delta_hooks(&mut streamed_chars, &delta).await;
                             if !self.suppress_token_events {
                                 self.emit(StreamEvent::Token(delta)).await;
                             }
@@ -3893,6 +4190,41 @@ impl AgentExecutor {
             provider_latency_ms = provider_latency_ms
                 .saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
             drop(_llm_core);
+            if streamed_chars > 0 {
+                self.fire_hook(
+                    crate::hooks::HookEvent::StreamEnd,
+                    None,
+                    || serde_json::json!({ "characters": streamed_chars, "ok": result.is_ok() }),
+                )
+                .await;
+            }
+            match &result {
+                Ok(response) => {
+                    self.fire_hook(crate::hooks::HookEvent::PostProviderRequest, None, || {
+                        serde_json::json!({
+                            "provider": self.session.provider_id(),
+                            "model": self.session.model_id(),
+                            "latency_ms": started.elapsed().as_millis() as u64,
+                            "input_tokens": response.usage.input_tokens,
+                            "output_tokens": response.usage.output_tokens,
+                            "tool_calls": response.tool_calls.len(),
+                        })
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    self.fire_hook(crate::hooks::HookEvent::ProviderRequestError, None, || {
+                        serde_json::json!({
+                            "provider": self.session.provider_id(),
+                            "model": self.session.model_id(),
+                            "latency_ms": started.elapsed().as_millis() as u64,
+                            "error": hook_text(&error.to_string()),
+                            "transient": crate::connector::is_transient(error),
+                        })
+                    })
+                    .await;
+                }
+            }
             match result {
                 Ok(response) => {
                     let usage = if response.usage.provider_reported && response.usage.total() > 0 {
@@ -4102,24 +4434,260 @@ impl AgentExecutor {
         }
     }
 
-    /// Run the hooks of a turn-level event and report each run to the turn
-    /// observer (the run receipt).
-    async fn run_turn_hooks(&self, event: crate::hooks::HookEvent, details: serde_json::Value) {
-        let Some(hooks) = self.tool_registry.hook_manager() else {
+    /// Fire `event` when a hook listens to it and report the runs that were
+    /// waited for to the turn observer (the run receipt). With no hook for
+    /// the event this is one lock read and a mask test; `details` is not
+    /// built.
+    async fn fire_hook(
+        &self,
+        event: crate::hooks::HookEvent,
+        tool: Option<&str>,
+        details: impl FnOnce() -> serde_json::Value,
+    ) {
+        let Some((hooks, context)) = self.hook_target(event) else {
             return;
         };
+        let runs = hooks.emit(&context, event, tool, details()).await;
+        if let Some(observer) = &self.turn_observer {
+            for run in &runs {
+                observer.on_hook_run(run);
+            }
+        }
+    }
+
+    /// `stream_start` on the first text of a reply and `stream_delta` on
+    /// every piece, when a hook listens.
+    async fn stream_delta_hooks(&self, streamed: &mut usize, delta: &str) {
+        let first = *streamed == 0;
+        *streamed += delta.chars().count();
+        if self.tool_registry.hook_manager().is_none() {
+            return;
+        }
+        if first {
+            self.fire_hook(
+                crate::hooks::HookEvent::StreamStart,
+                None,
+                || serde_json::json!({ "model": self.session.model_id() }),
+            )
+            .await;
+        }
+        self.fire_hook(
+            crate::hooks::HookEvent::StreamDelta,
+            None,
+            || serde_json::json!({ "text": delta }),
+        )
+        .await;
+    }
+
+    /// [`fire_hook`](Self::fire_hook) from code that cannot wait: the hooks
+    /// run in the background whatever their `blocking` setting.
+    fn fire_hook_detached(
+        &self,
+        event: crate::hooks::HookEvent,
+        details: impl FnOnce() -> serde_json::Value,
+    ) {
+        let Some((hooks, context)) = self.hook_target(event) else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let details = details();
+            runtime.spawn(async move {
+                hooks.emit(&context, event, None, details).await;
+            });
+        }
+    }
+
+    fn hook_target(
+        &self,
+        event: crate::hooks::HookEvent,
+    ) -> Option<(Arc<crate::hooks::HookManager>, crate::hooks::HookContext)> {
+        let hooks = self
+            .tool_registry
+            .hook_manager()
+            .filter(|hooks| hooks.listens(event))?;
         let context = crate::hooks::HookContext {
             agent_id: self.agent_id,
             pid: self.syscall_gate.pid_of(self.agent_id).unwrap_or(0),
             thread_id: Some(self.conversation_id.clone()),
             call_id: None,
         };
-        let runs = hooks.observe(&context, event, details).await;
+        Some((hooks, context))
+    }
+
+    /// The hook events that follow from what the loop reports to clients.
+    async fn stream_event_hooks(&self, event: &StreamEvent) {
+        use crate::hooks::HookEvent;
+        if self.tool_registry.hook_manager().is_none() {
+            return;
+        }
+        match event {
+            StreamEvent::ToolCallStarted {
+                call_id,
+                name,
+                arguments,
+            } => {
+                self.fire_hook(HookEvent::ToolStart, Some(name), || {
+                    serde_json::json!({
+                        "tool": name,
+                        "call_id": call_id,
+                        "arguments": hook_text(arguments),
+                    })
+                })
+                .await;
+            }
+            StreamEvent::ToolCallResult {
+                name,
+                result,
+                receipt,
+            } => {
+                if let Some(failure) = &receipt.failure {
+                    self.fire_hook(HookEvent::ToolError, Some(name), || {
+                        serde_json::json!({
+                            "tool": name,
+                            "call_id": receipt.call_id,
+                            "executed": receipt.executed,
+                            "failure": hook_text(failure),
+                            "result": hook_text(result),
+                        })
+                    })
+                    .await;
+                } else if receipt.executed
+                    && matches!(
+                        name.as_str(),
+                        "memory_store" | "memory_update" | "memory_delete"
+                    )
+                {
+                    self.fire_hook(HookEvent::MemoryWrite, None, || {
+                        serde_json::json!({
+                            "tool": name,
+                            "call_id": receipt.call_id,
+                            "result": hook_text(result),
+                        })
+                    })
+                    .await;
+                }
+            }
+            StreamEvent::SteeringApplied { message } => {
+                self.fire_hook(
+                    HookEvent::SteeringApplied,
+                    None,
+                    || serde_json::json!({ "message": hook_text(message) }),
+                )
+                .await;
+            }
+            StreamEvent::UserQuestion {
+                id,
+                question,
+                choices,
+            } => {
+                self.fire_hook(HookEvent::QuestionAsked, None, || {
+                    serde_json::json!({
+                        "question_id": id,
+                        "question": hook_text(question),
+                        "choices": choices,
+                    })
+                })
+                .await;
+            }
+            StreamEvent::ToolApprovalRequested {
+                id,
+                tool,
+                arguments,
+                ..
+            } => {
+                self.fire_hook(HookEvent::ApprovalRequested, Some(tool), || {
+                    serde_json::json!({
+                        "tool": tool,
+                        "call_id": id,
+                        "arguments": hook_text(arguments),
+                    })
+                })
+                .await;
+            }
+            StreamEvent::Cancelled { tool_calls_made } => {
+                self.fire_hook(
+                    HookEvent::TurnInterrupted,
+                    None,
+                    || serde_json::json!({ "tool_calls": tool_calls_made }),
+                )
+                .await;
+            }
+            StreamEvent::Paused { tool_calls_made } => {
+                self.fire_hook(
+                    HookEvent::TurnPaused,
+                    None,
+                    || serde_json::json!({ "tool_calls": tool_calls_made }),
+                )
+                .await;
+            }
+            StreamEvent::ContextPressure {
+                active_tokens,
+                budget_tokens,
+                evicted_messages,
+                spill_key,
+            } => {
+                self.fire_hook(HookEvent::PostCompact, None, || {
+                    serde_json::json!({
+                        "active_tokens": active_tokens,
+                        "budget_tokens": budget_tokens,
+                        "evicted_messages": evicted_messages,
+                        "spill_key": spill_key,
+                    })
+                })
+                .await;
+            }
+            StreamEvent::RateLimited {
+                reason,
+                retry_at_unix_ms,
+            } => {
+                self.fire_hook(HookEvent::RateLimited, None, || {
+                    serde_json::json!({
+                        "reason": hook_text(reason),
+                        "retry_at_unix_ms": retry_at_unix_ms,
+                    })
+                })
+                .await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Run the hooks of a turn-level event and report each run to the turn
+    /// observer (the run receipt).
+    async fn run_turn_hooks(&self, event: crate::hooks::HookEvent, details: serde_json::Value) {
+        self.fire_hook(event, None, || details).await;
+    }
+
+    /// The `user_prompt_submit` hooks: a denial refuses the turn, and notes
+    /// are returned to be appended to the message, marked as hook output.
+    async fn submit_prompt_hooks(&self, user_message: &str) -> Result<String, KernelError> {
+        let event = crate::hooks::HookEvent::UserPromptSubmit;
+        let Some((hooks, context)) = self.hook_target(event) else {
+            return Ok(String::new());
+        };
+        let verdict = hooks
+            .decide(
+                &context,
+                event,
+                serde_json::json!({ "prompt": hook_text(user_message) }),
+            )
+            .await;
         if let Some(observer) = &self.turn_observer {
-            for run in &runs {
+            for run in &verdict.runs {
                 observer.on_hook_run(run);
             }
         }
+        if let Some(denial) = verdict.denial {
+            return Err(KernelError::Policy(format!(
+                "message refused by hook '{}': {}",
+                denial.hook, denial.reason
+            )));
+        }
+        Ok(verdict
+            .context
+            .iter()
+            .map(|note| note.render_context())
+            .collect())
     }
 
     /// `turn_end` hooks for a turn that finished (a paused turn has not).
@@ -4473,6 +5041,7 @@ impl AgentExecutor {
         );
         scope.conversation_messages = self.turn_messages_before;
         scope.user_message_digest = self.turn_user_digest.clone();
+        scope.agent = Some(self.agent_id);
         let skill_load = prepared_tool.request.resource_type
             == crate::resources::ResourceType::Memory
             && prepared_tool.request.operation == "skill_load";
@@ -6525,8 +7094,10 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
             "You are a helpful assistant.".into(),
         );
 
+        // No limit is set by default; an opt-in one stops the loop.
+        executor.set_max_steps(10);
         let output = executor.run("Do something forever").await.unwrap();
-        assert_eq!(output.tool_calls_made, DEFAULT_MAX_STEPS as usize);
+        assert_eq!(output.tool_calls_made, 10);
         assert!(output.content.contains("maximum"));
     }
 
@@ -8119,6 +8690,8 @@ content: "This is a very long response that exceeds one hundred characters in le
         seen: Arc<std::sync::Mutex<Vec<SeenCall>>>,
         delay: std::time::Duration,
         fail_from_call: Option<usize>,
+        /// The first this-many calls are answered with a rate limit.
+        throttled_calls: usize,
         id: String,
     }
 
@@ -8131,6 +8704,7 @@ content: "This is a very long response that exceeds one hundred characters in le
                     seen: seen.clone(),
                     delay: std::time::Duration::ZERO,
                     fail_from_call: None,
+                    throttled_calls: 0,
                     id: "mock".into(),
                 },
                 seen,
@@ -8166,9 +8740,17 @@ content: "This is a very long response that exceeds one hundred characters in le
             if self.fail_from_call.is_some_and(|from| index >= from) {
                 return Err(ConnectorError::ProtocolError("scripted failure".into()));
             }
+            if index < self.throttled_calls {
+                return Err(ConnectorError::rate_limited(
+                    self.id.clone(),
+                    "HTTP 429 - slow down",
+                    None,
+                    Some(1),
+                ));
+            }
             Ok(self
                 .responses
-                .get(index)
+                .get(index - self.throttled_calls)
                 .cloned()
                 .unwrap_or_else(|| content_response("done")))
         }
@@ -8216,6 +8798,100 @@ content: "This is a very long response that exceeds one hundred characters in le
         assert_eq!(output.content, "all steps finished");
         assert_eq!(output.tool_calls_made, rounds);
         assert_eq!(seen.lock().unwrap().len(), rounds + 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_has_no_step_limit_unless_one_is_set() {
+        let rounds = 60;
+        let mut responses: Vec<LlmResponse> = (0..rounds)
+            .map(|round| tool_response(&[&format!("step-{round}")]))
+            .collect();
+        responses.push(content_response("all steps finished"));
+        let (session, seen) = RecordingSession::new(responses);
+        let mut executor = recording_executor(session);
+
+        let output = executor.run("work through many steps").await.unwrap();
+
+        assert_eq!(output.content, "all steps finished");
+        assert_eq!(output.tool_calls_made, rounds);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), rounds + 1, "no summary call was forced");
+        assert!(seen.iter().all(|(_, tools)| !tools.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn the_same_failing_call_is_reported_to_the_model_and_the_turn_goes_on() {
+        // `read_file` is not registered here, so every call fails.
+        let mut responses: Vec<LlmResponse> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|id| {
+                let mut reply = tool_response(&[id]);
+                reply.tool_calls[0].arguments = serde_json::json!({"path": "/tmp/same"});
+                reply
+            })
+            .collect();
+        responses.push(tool_response(&["other"]));
+        responses.push(content_response("gave up on that file"));
+        let (session, seen) = RecordingSession::new(responses);
+        let mut executor = recording_executor(session);
+
+        let output = executor.run("read it").await.unwrap();
+
+        assert_eq!(output.content, "gave up on that file");
+        assert_eq!(output.tool_calls_made, 5);
+        let seen = seen.lock().unwrap();
+        let result_of = |call: usize| seen[call].0.last().unwrap().content.clone();
+        assert!(!result_of(1).contains("Loop notice"), "{}", result_of(1));
+        assert!(!result_of(2).contains("Loop notice"), "{}", result_of(2));
+        assert!(
+            result_of(3).contains("Loop notice") && result_of(3).contains("failed 3 times"),
+            "{}",
+            result_of(3)
+        );
+        assert!(result_of(4).contains("failed 4 times"), "{}", result_of(4));
+        // Different arguments start the count again.
+        assert!(!result_of(5).contains("Loop notice"), "{}", result_of(5));
+    }
+
+    #[tokio::test]
+    async fn a_throttling_provider_is_waited_out_and_the_turn_completes() {
+        let (mut session, seen) = RecordingSession::new(vec![content_response("answered")]);
+        // More than the quick retries of one request absorb.
+        session.throttled_calls = 4;
+        let mut executor = recording_executor(session);
+        executor.set_provider_throttle_wait(None);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        executor.set_event_channel(event_tx);
+
+        let output = executor.run("hello").await.unwrap();
+
+        assert_eq!(output.content, "answered");
+        assert_eq!(seen.lock().unwrap().len(), 5);
+        let mut waits = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            if let StreamEvent::RateLimited { reason, .. } = event {
+                assert!(reason.contains("429"), "{reason}");
+                waits += 1;
+            }
+        }
+        assert!(waits >= 1, "the wait is announced");
+    }
+
+    #[tokio::test]
+    async fn a_bare_executor_returns_a_throttle_at_once() {
+        let (mut session, _seen) = RecordingSession::new(vec![content_response("answered")]);
+        session.throttled_calls = usize::MAX;
+        let mut executor = recording_executor(session);
+
+        let error = executor.run("hello").await.unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                KernelError::Connector(ConnectorError::RateLimited(_))
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -8703,7 +9379,11 @@ content: "This is a very long response that exceeds one hundred characters in le
         assert_eq!(answered.len(), ids.len(), "every call has a result");
         let excess = answered
             .iter()
-            .filter(|message| message.content.contains("at most 64 tool calls"))
+            .filter(|message| {
+                message
+                    .content
+                    .contains(&format!("at most {MAX_TOOL_CALLS_PER_REPLY} tool calls"))
+            })
             .count();
         assert_eq!(excess, 6);
         assert!(executor.pending_tool_calls().is_empty());
@@ -8723,6 +9403,25 @@ content: "This is a very long response that exceeds one hundred characters in le
     }
 
     #[tokio::test]
+    async fn malformed_calls_that_recover_never_end_the_turn() {
+        let mut responses = Vec::new();
+        for round in 0..6 {
+            responses.push(malformed_response(&format!("bad-{round}"), "not json"));
+            responses.push(tool_response(&[&format!("good-{round}")]));
+        }
+        responses.push(content_response("finished"));
+        let (session, _seen) = RecordingSession::new(responses);
+        let mut executor = recording_executor(session);
+        executor.set_max_malformed_tool_calls(1);
+
+        let output = executor.run("keep going").await.unwrap();
+
+        assert_eq!(output.content, "finished");
+        assert_eq!(output.usage.malformed_tool_calls, 6);
+        assert_eq!(output.tool_calls_made, 6);
+    }
+
+    #[tokio::test]
     async fn malformed_tool_call_limit_ends_the_turn_with_an_error() {
         let responses = (0..5)
             .map(|index| malformed_response(&format!("bad-{index}"), "not json"))
@@ -8736,7 +9435,7 @@ content: "This is a very long response that exceeds one hundred characters in le
         match error {
             KernelError::Connector(ConnectorError::ProtocolError(message)) => {
                 assert!(
-                    message.contains("3 malformed tool calls (limit 2)"),
+                    message.contains("3 malformed tool calls in a row (limit 2)"),
                     "{message}"
                 );
             }

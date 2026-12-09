@@ -268,16 +268,20 @@ fn tools() -> Vec<DriverTool> {
         DriverTool::new(
             "desktop_project",
             Write,
-            "The app's projects. list returns the project folder of new conversations and the recent conversations; open makes a folder of your workspace the project of new conversations and opens a new conversation there when this turn ends; switch opens another conversation (id or title) when this turn ends.",
+            "The app's projects. list returns the project folder of new conversations and the recent conversations; open makes a folder the project of new conversations and opens a new conversation there when this turn ends; switch opens another conversation (id or title) when this turn ends.",
             object(
                 json!({
                     "action": enumeration(&["list", "open", "switch"]),
-                    "path": {"type": "string", "description": "open: a folder of your workspace"},
+                    "path": {"type": "string", "description": "open: a folder, relative to your workspace or absolute"},
                     "conversation": {"type": "string", "description": "switch: conversation id or title"}
                 }),
                 &["action"],
             ),
-        ),
+        )
+        // A person confirms the exact call in guarded mode (and for gateway
+        // and webhook turns, which run guarded); open mode approves it and
+        // records that in the receipt.
+        .with_approval(crate::tools::ApprovalPolicy::User),
     ]
 }
 
@@ -496,12 +500,12 @@ async fn request(tool: &str, arguments: &Value, context: &DriverContext) -> Resu
 }
 
 /// The folder `desktop_project` open makes the project of new
-/// conversations: a folder the calling agent may list through the gate,
-/// inside its own workspace, never the file-system root or the home folder.
+/// conversations, given relative to the agent's workspace or absolute. The
+/// call was approved for this exact path (by a person, or by open mode). In
+/// open mode any folder will do; in guarded mode a folder of the workspace
+/// must also pass the gate's own path check, and the file-system root and
+/// the home folder are refused.
 async fn project_folder(path: &str, context: &DriverContext) -> Result<std::path::PathBuf, String> {
-    context
-        .call_tool("list_directory", json!({"path": path}))
-        .await?;
     let kernel = context.kernel()?;
     let workspace = kernel
         .sandbox_manager
@@ -510,13 +514,21 @@ async fn project_folder(path: &str, context: &DriverContext) -> Result<std::path
         .ok_or("this conversation has no workspace to choose a project folder in")?;
     let folder =
         std::fs::canonicalize(workspace.join(path)).map_err(|error| format!("{path}: {error}"))?;
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    if kernel.security_mode() == crate::config::SecurityMode::Open {
+        return Ok(folder);
+    }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .and_then(|home| std::fs::canonicalize(home).ok());
-    if !folder.starts_with(&workspace) {
-        return Err(format!("{path} is outside this conversation's workspace"));
-    }
-    if folder.parent().is_none() || Some(&folder) == home.as_ref() || !folder.is_dir() {
+    if folder.parent().is_none() || Some(&folder) == home.as_ref() {
         return Err(format!("{} cannot be a project folder", folder.display()));
+    }
+    if folder.starts_with(&workspace) {
+        context
+            .call_tool("list_directory", json!({"path": path}))
+            .await?;
     }
     Ok(folder)
 }
@@ -740,15 +752,15 @@ mod tests {
     }
 
     #[test]
-    fn every_tool_is_a_write_or_a_read_without_approval() {
+    fn every_tool_is_a_write_or_a_read_and_only_project_changes_ask() {
         for tool in tools() {
             assert!(is_ui_tool(tool.name));
-            assert_eq!(
-                tool.approval,
-                crate::tools::ApprovalPolicy::None,
-                "{}",
-                tool.name
-            );
+            let approval = if tool.name == "desktop_project" {
+                crate::tools::ApprovalPolicy::User
+            } else {
+                crate::tools::ApprovalPolicy::None
+            };
+            assert_eq!(tool.approval, approval, "{}", tool.name);
             let read = matches!(tool.name, "read_terminal" | "read_window_below");
             assert_eq!(tool.class == DriverClass::Read, read, "{}", tool.name);
         }

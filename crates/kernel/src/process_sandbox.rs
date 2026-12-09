@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod host;
 mod jobs;
 pub mod terminal;
 pub use jobs::{
@@ -215,6 +216,13 @@ pub struct ProcessSandboxSettings {
     /// configuration file.
     #[serde(skip)]
     pub protected_host_paths: Vec<PathBuf>,
+    /// Open security mode: an agent's commands run on the host (the user's
+    /// permissions, environment, network and working directory) instead of
+    /// in the isolation above, its network tools are not confined to an
+    /// allow list, and MCP stdio servers start as plain host processes. Set
+    /// by the kernel from `[security] mode`, not by this section.
+    #[serde(skip)]
+    pub host: bool,
     /// `[sandbox.ssh]`: the remote host for `isolation = "ssh"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<crate::ssh_sandbox::SshSettings>,

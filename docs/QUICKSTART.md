@@ -231,6 +231,14 @@ starlings -c "summarize what this project does"
 The agent works in the directory you start it in. State (conversations,
 checkpoints, audit records) is kept under `data_dir`.
 
+By default `starlings` runs in **open** security mode: every tool is offered,
+nothing asks for approval, and commands run on this machine as you, so the
+model has your full machine access. Start it with `--guarded` (or set
+`[security] mode = "guarded"`, or `STARLINGS_SECURITY_MODE=guarded`) for
+permission profiles, approval prompts and the process sandbox. No mode limits
+model rounds, tool calls, time or tokens unless you set a limit in `[budgets]`.
+See [SECURITY_MODES.md](SECURITY_MODES.md).
+
 ### The chat
 
 On a terminal, `starlings` opens a chat at the bottom of the screen. The
@@ -259,6 +267,7 @@ list prices when no pricing is configured), and what the agent is doing.
 | `/resume [N\|ID]` | Pick a saved conversation to continue (`starlings --conversation ID` does the same at start) |
 | `/skills` | The skills that apply to this conversation; `/skill enable\|disable NAME` |
 | `/memory [list]`, `/memory show\|pin\|forget ID` | What Starlings remembers about you and this project ([MEMORY.md](MEMORY.md)) |
+| `/hooks` | The configured hooks ([HOOKS.md](HOOKS.md)) |
 | `/mcp` | MCP servers, their state and tools ([MCP.md](MCP.md)) |
 | `/cost`, `/status` | Tokens and cost per model; model, context, workspace and settings |
 | `/help` | Every command and key |
@@ -274,6 +283,12 @@ a chat app; `starlings gateway` then answers there, with approvals as
 buttons only you can press. `starlings jobs add "every day at 9am" "..."`
 runs prompts on a schedule, and `--profile NAME` keeps a separate
 configuration, data and keys. See [GATEWAY.md](GATEWAY.md).
+
+### From other programs
+
+`starlings serve` exposes the agent over HTTP in the OpenAI shapes: point any
+OpenAI client at `http://127.0.0.1:7790/v1` with the key it prints. See
+[API_SERVER.md](API_SERVER.md).
 
 ## Troubleshooting
 

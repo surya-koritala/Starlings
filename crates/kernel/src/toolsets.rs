@@ -364,17 +364,29 @@ fn resolve_one(
         }
         return Ok(tools);
     }
-    builtin_tools(name, registry, seen).ok_or_else(|| {
-        format!(
-            "unknown toolset '{name}' (known: {})",
-            builtin_names()
-                .into_iter()
-                .map(str::to_string)
-                .chain(custom.keys().cloned())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })
+    if let Some(tools) = builtin_tools(name, registry, seen) {
+        return Ok(tools);
+    }
+    // Any other name stands for the registered tools called NAME or NAME_*.
+    let prefix = format!("{name}_");
+    let tools: BTreeSet<String> = registry
+        .list_tools()
+        .into_iter()
+        .filter(|tool| tool == name || tool.starts_with(&prefix))
+        .collect();
+    if !tools.is_empty() {
+        return Ok(tools);
+    }
+    let custom_names: Vec<&str> = custom.keys().map(String::as_str).collect();
+    Err(format!(
+        "there is no toolset '{name}': it is not in [toolsets]{}, not a built-in toolset ({}) and no tool is named {name} or {name}_*",
+        if custom_names.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", custom_names.join(", "))
+        },
+        builtin_names().join(", ")
+    ))
 }
 
 /// The tools `names` select, limited to registered ones. An operator-defined
@@ -505,7 +517,10 @@ mod tests {
         custom.insert("broken".to_string(), vec!["no_such_tool".into()]);
         assert!(resolve(&names(&["broken"]), &custom, &registry).is_err());
         let error = resolve(&names(&["nope"]), &custom, &registry).unwrap_err();
-        assert!(error.contains("unknown toolset 'nope'") && error.contains("mine"));
+        assert!(
+            error.contains("no toolset 'nope'") && error.contains("(broken, mine)"),
+            "{error}"
+        );
         assert!(list(&custom, &registry)
             .iter()
             .any(|set| set.name == "mine" && set.custom));

@@ -1,5 +1,10 @@
 # MCP servers as tools
 
+> In open security mode (the default of the CLI, desktop app, gateway and
+> jobs) stdio servers run as ordinary programs and HTTP servers are reached
+> directly; the sandbox and egress allow-lists below apply in guarded mode.
+> See [SECURITY_MODES.md](SECURITY_MODES.md).
+
 Starlings can use tools, resources and prompts from Model Context Protocol
 (MCP) servers. Each server is declared in the configuration file; its tools
 appear to agents as `mcp__<server>__<tool>` and every call goes through the
@@ -20,6 +25,9 @@ starlings mcp add notes -- /opt/mcp-notes/bin/notes-server --quiet
 # A remote server (Streamable HTTP) that signs in with OAuth.
 starlings mcp add linear --oauth https://mcp.linear.app/mcp
 
+# A well-known server from the preset list (`starlings mcp presets`).
+starlings mcp add --preset github
+
 # Servers from the `mcpServers` JSON block other MCP clients use.
 starlings mcp import ~/path/to/mcp.json
 
@@ -36,14 +44,17 @@ and how long each step took. A server that does not start is saved with
 | Command | What it does |
 |---|---|
 | `mcp add NAME [OPTIONS] -- COMMAND [ARG...]` | Add a stdio server |
-| `mcp add NAME [OPTIONS] URL` | Add a Streamable HTTP server; its host goes on its allow-list |
+| `mcp add NAME [OPTIONS] URL` | Add a Streamable HTTP server; its host goes on its allow-list (`--sse`: the older HTTP+SSE transport) |
+| `mcp add --preset PRESET [NAME] [-- ARG...]`, `mcp presets` | Add a well-known server from the preset list; list the presets |
 | `mcp add-json NAME JSON` | Add one entry of an `mcpServers` block |
 | `mcp import FILE\|- [--yes]` | Add every entry of an `mcpServers` (or `servers`) block, after showing what each may reach and asking |
 | `mcp list`, `mcp get NAME` | Entries, network, sign-in state, cached tool count |
 | `mcp test NAME` | Start the server, list its tools, time start, `tools/list` and `ping` |
 | `mcp remove NAME` | Remove the entry and its stored credentials (its directory is kept) |
 | `mcp enable NAME`, `mcp disable NAME` | Offer, or stop offering, its tools |
-| `mcp login NAME [--no-browser]`, `mcp logout NAME` | OAuth sign-in to an HTTP server |
+| `mcp configure NAME [--enable TOOL] [--disable TOOL] [--only TOOL,...] [--all]` | Choose which of the server's tools are offered; with no option, pick on the terminal (or print the list when there is none) |
+| `mcp scan [NAME] [--pin] [--fail-on SEVERITY]` | Security scan of the entries and their remembered tool lists |
+| `mcp login NAME [--no-browser\|--paste\|--device]`, `mcp logout NAME` | OAuth sign-in to an HTTP server |
 | `mcp resources NAME`, `mcp read NAME URI` | List and read its resources |
 | `mcp prompts NAME`, `mcp prompt NAME PROMPT [KEY=VALUE...]` | List and render its prompts |
 
@@ -51,17 +62,33 @@ Options of `add`: `--env NAME[=VALUE]`, `--allow-host HOST`, `--allow-port
 PORT`, `--readonly-path PATH`, `--memory-mb N`, `--bearer-token-env
 NAME[=VALUE]`, `--oauth`, `--client-id ID`, `--client-secret-env NAME`,
 `--scope SCOPE`, `--callback-port PORT`, `--approval none|user|administrator`,
-`--trust-read-only-hints`, `--group GROUP`, `--disabled`, `--replace`,
+`--trust-read-only-hints`, `--group GROUP`, `--sse`, `--tool TOOL`,
+`--exclude-tool TOOL`, `--no-sampling`, `--sampling-provider NAME`,
+`--sampling-max-tokens N`, `--no-elicitation`, `--disabled`, `--replace`,
 `--no-test`. Every command takes `--config FILE` and, where it prints data,
-`--json`. In a session, `/mcp` shows each server's state.
+`--json`.
+
+In a session, `/mcp` shows each server's state, `/mcp tools NAME` its
+offered and hidden tools, `/mcp enable NAME` and `/mcp disable NAME` change
+the entry and apply it, `/mcp restart [NAME]` stops and starts servers, and
+`/mcp reload` (also `/reload mcp`) applies the configuration file now.
 
 ## Configuration
 
 ```toml
 [mcp]
 max_restarts = 3          # restarts after a crash before the server stays down
-call_timeout_secs = 60    # one tools/call
+call_timeout_secs = 600   # one tools/call
 lazy = true               # start servers with a cached tool list at their first call
+auto_reload = true        # apply changes to [mcp] in this file while running
+legacy_sse_fallback = true # try HTTP+SSE when an http server refuses Streamable HTTP
+# sampling_provider = "anthropic"  # provider for sampling requests (default: the default provider)
+
+# Deliver server notifications to a webhook (see "Events").
+# [mcp.events]
+# webhook_url = "https://hooks.example.com/mcp"
+# secret_env = "MCP_EVENTS_SECRET"          # signs each delivery
+# events = ["tools/list_changed", "resources/updated"]   # default: all but progress and cancelled
 
 # A local server over stdio, started in the native process sandbox.
 [[mcp.servers]]
@@ -76,6 +103,13 @@ approval = "user"                           # for every non-read-only tool (defa
 trust_read_only_hints = false               # default
 # group = "research"                        # only agents in this namespace group see the tools
 # enabled = false                           # keep the entry, offer nothing
+# tools = ["search", "read"]                # offer only these tools (default: all)
+# exclude_tools = ["delete_note"]           # hide these tools
+# sampling = false                          # do not let the server ask the model (default true)
+# sampling_provider = "local"               # provider for its sampling requests
+# sampling_max_tokens = 2000                # output limit of one sampling request
+# elicitation = false                       # do not let the server ask the user (default true)
+# subscribe = ["note://inbox"]              # resources whose updates the server should announce
 
 # A remote server over Streamable HTTP with a bearer token.
 [[mcp.servers]]
@@ -84,6 +118,14 @@ transport = "http"
 url = "https://mcp.example.com/mcp"
 bearer_token_env = "DOCS_MCP_TOKEN"          # the token is read from this variable (or the credential store)
 allowed_hosts = ["mcp.example.com"]
+# event_stream = false                       # do not keep a stream open for notifications between calls
+
+# A remote server that speaks only the older HTTP+SSE transport.
+[[mcp.servers]]
+name = "old"
+transport = "sse"
+url = "https://old.example.com/sse"
+allowed_hosts = ["old.example.com"]
 
 # A remote server that signs in with OAuth (`starlings mcp login linear`).
 [[mcp.servers]]
@@ -123,7 +165,7 @@ the JSON block many MCP clients share: `{"mcpServers": {NAME: {...}}}`, or
 | `url` (`type` `http`, `streamable-http` or absent) | `transport = "http"`, `url`, the URL's host (and a non-default port) on `allowed_hosts` |
 | `headers: {"Authorization": "Bearer T"}` | `bearer_token_env = "MCP_<NAME>_TOKEN"`; the token goes to the credential store (`Bearer ${VAR}` becomes `bearer_token_env = "VAR"`) |
 | `disabled: true` | `enabled = false` |
-| `type: "sse"` | refused: the older HTTP+SSE transport is not supported |
+| `url` with `type: "sse"` | `transport = "sse"` (the older HTTP+SSE transport) |
 | `cwd`, other headers | not carried over; a note says so |
 
 Names are made valid (`"Local Files"` becomes `local-files`). An existing
@@ -167,7 +209,8 @@ tool results or status reports.
    and that PKCE with S256 is offered;
 3. registers a public client (RFC 7591) unless `oauth.client_id` is set;
 4. listens on `http://127.0.0.1:<port>/callback`, prints the authorization
-   URL and opens the browser (`--no-browser` only prints it);
+   URL and opens the browser (`--no-browser` only prints it; `--paste` reads
+   the redirect address from the terminal instead, see below);
 5. waits up to five minutes for the redirect, ignores any request whose
    `state` does not match, and exchanges the code with the PKCE verifier and
    the server URL as the resource indicator (RFC 8707).
@@ -183,6 +226,23 @@ authorization server on another host (`auth.example.com` for
 `mcp.example.com`) is therefore contacted only once it is on the server's
 `allowed_hosts`: `starlings mcp login` names the host and, on a terminal,
 offers to add it.
+
+Two more ways to sign in, for a machine without a browser:
+
+- `starlings mcp login NAME --paste` prints the authorization URL. Open it
+  in a browser anywhere; after you approve, the browser is sent to
+  `http://127.0.0.1:<port>/callback?code=...`, which cannot load on another
+  machine. Paste that whole address (or the code alone) into the terminal.
+  An address whose `state` belongs to another sign-in is refused, and the
+  code is still bound to this sign-in by PKCE.
+- `starlings mcp login NAME --device` uses the device flow (RFC 8628) when
+  the authorization server has a `device_authorization_endpoint`: it prints
+  a page and a short code to enter on any device, then asks the token
+  endpoint at the server's interval (slowing down when told to) until you
+  approve, refuse, or the code expires. The client is registered for the
+  device grant unless `oauth.client_id` is set.
+
+Both go through the same egress policy as the browser flow.
 
 When the kernel connects, the access token is sent as a bearer token. It is
 refreshed a minute before it expires and once more when the server answers
@@ -234,7 +294,7 @@ NAME`.
   stdio server is not started and the reason is reported. There is no
   unconfined fallback and no option to run an MCP server as a plain host
   process. The container backend is not used for MCP servers.
-- **HTTP servers** are contacted only when the URL's host and port pass the
+- **HTTP servers** (Streamable HTTP and HTTP+SSE) are contacted only when the URL's host and port pass the
   server's egress policy. The resolved addresses must be public (unless an
   IP literal is listed) and are pinned for the connection; redirects and
   ambient proxies are disabled. `https` is required except for a loopback IP
@@ -308,12 +368,157 @@ claims) they are read-only. The operator has the same through
   limit until the kernel restarts. A start that fails before the server
   ever ran (a missing sign-in, an unreachable host) is not a restart: the
   next call tries again.
-- `notifications/tools/list_changed` marks the list stale; the next call
-  to that server re-reads `tools/list` and replaces the server's tools.
+- `notifications/tools/list_changed` makes the kernel re-read `tools/list`
+  and replace the server's tools at once. On stdio and HTTP+SSE it arrives
+  on the session's stream; on Streamable HTTP it arrives in a response
+  stream or on the standalone stream the kernel keeps open after
+  `initialize` (`event_stream`, on by default; a server without one answers
+  405 and nothing is kept open).
+- With `[mcp] auto_reload = true` (the default) the configuration file is
+  checked every two seconds. When `[mcp]` changed, servers whose entry is
+  the same keep running; removed and changed ones are stopped and their
+  tools withdrawn; new and changed ones are registered as at boot. A file
+  that does not parse or validate changes nothing. `/reload mcp` does the
+  same on demand, and `/mcp restart [NAME]` restarts servers whose entry
+  did not change.
 - `AgentKernelImpl::shutdown` stops every server and removes its tools.
 - `kernel.mcp().status()` reports, per server: running, started on demand,
-  restarts, tools, skipped tools, the server's name and version, the last
-  start time and the last error.
+  restarts, tools, skipped tools, tools hidden by the entry's filter, the
+  server's name and version, the last start time and the last error.
+
+## Transports
+
+| `transport` | What it is |
+|---|---|
+| `stdio` (default) | A sandboxed child process; newline-delimited JSON on its standard input and output |
+| `http` | Streamable HTTP: one POST per message, answered with JSON or an event stream, plus an optional standalone stream |
+| `sse` | The older HTTP+SSE transport (revision 2024-11-05): a long-lived `GET` event stream whose first event, `endpoint`, names the URL that takes messages by POST |
+
+An `http` server that answers the first POST with a 4xx status (404, 405,
+400) is tried once over HTTP+SSE at the same URL when `[mcp]
+legacy_sse_fallback` is on (the default); set `transport = "sse"` to skip
+the first attempt, or turn the fallback off to never try. The `endpoint` a
+server names must be on the stream's own origin: that is the only origin
+the connection is pinned to and the egress policy admitted.
+
+## Choosing tools
+
+`tools` (an allow-list; empty means all) and `exclude_tools` in a server's
+entry decide which of its tools are registered; the four resource and prompt
+tools can be excluded by name too. Hidden tools are never offered to a
+model and are listed as `hidden` in the server's status. `starlings mcp
+configure NAME` edits the two keys: `--disable TOOL` and `--enable TOOL`
+change single tools, `--only A,B` keeps a fixed list (tools the server adds
+later stay hidden), `--all` offers everything, and with no option on a
+terminal it shows a numbered list to toggle. The filter is not part of what
+invalidates the cached tool list.
+
+## Presets
+
+`starlings mcp presets` lists ready-made entries for well-known public
+servers (`context7`, `fetch`, `filesystem`, `git`, `github`, `linear`,
+`memory`, `notion`, `playwright`, `sentry`, `sequential-thinking`, `time`).
+`starlings mcp add --preset PRESET [NAME] [-- ARG...]` writes the entry:
+remote presets get their URL, its host on `allowed_hosts`, and OAuth or a
+bearer variable; local ones run through `npx` or `uvx` with the package
+registry on `allowed_hosts`. A preset is only a starting point: the result
+is an ordinary entry, with the same sandbox and gate as any other.
+
+## Sampling
+
+A server may ask the client's model for a completion
+(`sampling/createMessage`). The kernel announces the capability to a server
+whose entry has `sampling = true` (the default) and answers by running the
+request on a registered model provider: the entry's `sampling_provider`,
+else `[mcp] sampling_provider`, else the default provider. The server's
+`maxTokens` is capped by `sampling_max_tokens`; text content is passed on,
+other content types are replaced by a placeholder, and requests are limited
+to 64 messages. The server gets the text, the model name and the stop
+reason. It cannot name tools, read the conversation or choose credentials,
+and the model's answer is not added to any conversation. Each request is
+logged with the server, provider, model and tokens used. Set `sampling =
+false` (or `--no-sampling`) for a server that should not spend model
+tokens.
+
+## Elicitation
+
+A server may ask the user for a few values (`elicitation/create`): a
+message and a flat schema of text, number, yes/no and choice fields. With
+`elicitation = true` (the default) the kernel hands the request to the
+conversation host, which puts it to the user of the turn whose tool call
+the server is serving, as `user_question` requests: one question per field,
+with the choices offered, shown by the terminal chat, the TUI, the desktop
+app, the web dashboard and ACP clients like any other question. An answer
+is checked against the field's type; an empty answer skips an optional
+field; `decline` (or an answer that does not fit) declines. The server is
+told `cancel` when the turn's client cannot show questions (headless runs,
+`-c`), when nobody answers in time, when the turn is interrupted, or when
+the request cannot be tied to one running turn. The server's message is
+shown with control characters made visible and is marked as coming from
+the server.
+
+A question waits inside the tool call that caused it, so the call's own
+timeout (`[mcp] call_timeout_secs`) also bounds the answer; raise it for
+servers that ask.
+
+A question goes only to the turn whose tool call it belongs to. Each
+`tools/call` carries a progress token (`_meta.progressToken`); a request
+that names that token is routed to the agent and turn that made the call.
+A request that names no token is accepted only while exactly one call is
+in flight on that server, and only if that call came from an agent's turn.
+The question is also refused unless the calling agent may see the server
+(its `group` namespace). Otherwise the server is told `cancel` and nobody
+is asked, so on a server with several users or conversations a question
+never reaches another conversation. This holds in every security mode.
+Sampling requests are not routed to any user: they run on the configured
+provider.
+
+## Events
+
+With `[mcp.events] webhook_url` set, each notification a server sends
+(`tools/list_changed`, `resources/list_changed`, `prompts/list_changed`,
+`resources/updated` for the URIs in a server's `subscribe`, `message`, ...)
+is posted to that URL as JSON:
+
+```json
+{"id": "<uuid>", "source": "mcp", "server": "notes",
+ "event": "resources/updated", "at": "2026-01-01T00:00:00Z",
+ "data": {"uri": "note://inbox"}}
+```
+
+`events` narrows the list (names without the `notifications/` prefix);
+empty means all but `progress` and `cancelled`. With `secret_env` set, the
+request carries `X-Starlings-Signature: sha256=<hex>`, the HMAC-SHA256 of
+the body under that secret. The URL must be `https` (or `http` to a
+loopback address); redirects are not followed, a delivery is tried once
+with a 10 second timeout, and a failure is logged. Deliveries never hold a
+server's connection.
+
+## Security scan
+
+`starlings mcp scan [NAME]` reads each entry and the tool list the server
+gave the last time it started. It starts nothing and contacts nobody.
+
+| Code | Severity | Meaning |
+|---|---|---|
+| `shell-command`, `downloads-code` | high | The command is a shell, or its arguments download or pipe code |
+| `secret-in-entry` | high | The arguments or URL seem to hold a credential |
+| `plain-http` | high (low on loopback) | The URL is not `https` |
+| `tool-instructions`, `hidden-text` | high | A tool description or schema carries text that instructs the model, or invisible characters |
+| `tool-changed` | high | A tool's description or schema changed since it was pinned |
+| `unpinned-package` | medium | `npx`, `uvx`, ... fetches a package without a pinned version |
+| `approval-none` | medium | Changing tools run without approval |
+| `private-network`, `sensitive-path` | medium | The entry reaches a private address or reads a sensitive directory |
+| `tool-shadowing`, `tool-added` | medium | A tool refers to another server's tools, or appeared since the pin |
+| `trusts-hints`, `duplicate-tool` | low | The server's read-only marks are trusted; two servers offer the same tool name |
+| `sampling`, `no-credentials`, `tools-unknown` | info | Facts worth knowing |
+
+`--pin` records a digest of every tool's description and schema under
+`<data_dir>/mcp/.pins/`; later scans report tools that changed or appeared
+since. `--fail-on info|low|medium|high` makes the exit code 1 when a
+finding of that severity or worse exists, for scripts; `--json` prints the
+findings. `starlings_cli::mcp::security_findings` is the same scan for
+other commands.
 
 ## Errors
 
@@ -341,12 +546,14 @@ or retitle the terminal. `--json` output keeps the exact text, escaped.
 
 ## Limits
 
-- Requests from the server are refused except `ping`: no sampling, roots or
-  elicitation.
-- HTTP: Streamable HTTP only (no HTTP+SSE transport); no standalone GET event
-  stream, so a list change on an HTTP server is seen only when it arrives in
-  a response stream; only an `Authorization` bearer header (from a variable
-  or OAuth).
+- Requests from the server: `ping`, `sampling/createMessage` and
+  `elicitation/create` are answered; `roots/list` answers an empty list (a
+  server never sees agent workspaces); anything else is refused. Sampling
+  passes text only and offers the server no tools.
+- HTTP: only an `Authorization` bearer header (from a variable or OAuth).
+  The standalone stream is not resumed with `Last-Event-ID`: after a
+  dropped stream, notifications sent in the gap are missed.
+- Events go out to a webhook; they do not start agent turns.
 - Calls to one server are not serialized by the kernel; the server must
   handle concurrent requests or answer them in order.
 - The stdio sandbox has the process sandbox's limits (Linux: address-space
@@ -362,7 +569,12 @@ or retitle the terminal. `--json` output keeps the exact text, escaped.
 with `echo` (read-only hint), `write_note`, `probe` (reports what the process
 can see), `net` (tries a direct connection and one through the proxy),
 `add_tool` (announces a list change) and `crash`, one resource and one
-prompt. The tests in `crates/kernel/tests/mcp_client.rs` run it in the
+prompt. Sampling, elicitation, tool filters and reload are tested against
+an in-memory server (`crates/kernel/src/mcp/client_side_tests.rs`); the
+HTTP+SSE transport, the fallback to it, a Streamable HTTP server that
+samples mid-call and announces a change on its standalone stream, the
+event webhook, and the paste and device sign-ins against local servers
+(`crates/kernel/tests/mcp_client.rs`). The tests in `crates/kernel/tests/mcp_client.rs` run it in the
 platform's sandbox (they print `SKIP` where the sandbox cannot run, or fail
 with `STARLINGS_REQUIRE_NATIVE_SANDBOX=1`), use wiremock for HTTP and a mock
 authorization server for OAuth; `overhead_numbers` prints start and per-call

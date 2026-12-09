@@ -57,6 +57,17 @@ installer; automatic downgrade is not enabled. Clean-host install, upgrade,
 failed-update, and operator-led rollback evidence remains required for every
 supported platform.
 
+### Update channels
+
+The app's `[updates] channel` (see [DESKTOP_APP.md](DESKTOP_APP.md)) chooses
+which manifest addresses are read: the stable channel uses only the endpoint
+in `tauri.conf.json`; the preview channel first tries
+`releases/download/preview/latest.json` and then that endpoint. The public
+key, the signature check and the reviewed-version check before installation
+are the same on every channel and for an operator-set `endpoint`. Preview
+builds publish no desktop installers and no `latest.json`, so the preview
+address answers nothing until a release workflow publishes one.
+
 ## Version and asset contract
 
 `scripts/verify_desktop_release.py` blocks drift between every workspace crate,

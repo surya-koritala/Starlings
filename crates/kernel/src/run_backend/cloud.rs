@@ -245,10 +245,14 @@ impl RunBackend for DaytonaBackend {
                 &format!("/toolbox/{id}/toolbox/process/execute"),
             )?
             .timeout(command.timeout + Duration::from_secs(30))
-            .json(&json!({
-                "command": format!("sh -c {}", shell_quote(&script)),
-                "timeout": command.timeout.as_secs(),
-            })),
+            .json(&{
+                let mut body = json!({"command": format!("sh -c {}", shell_quote(&script))});
+                // No limit set: the field is left out, so Daytona sets none.
+                if command.timeout < super::NO_TIME_LIMIT {
+                    body["timeout"] = command.timeout.as_secs().into();
+                }
+                body
+            }),
             "Daytona execute",
         )
         .await?;
