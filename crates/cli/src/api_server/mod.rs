@@ -337,12 +337,9 @@ fn resolve_key(settings: &ApiSettings, dir: &Path) -> Result<(String, bool), Str
         }
     }
     let key = format!("sk-starlings-{}", crate::app::web::new_token());
-    std::fs::write(&path, &key).map_err(|error| format!("{}: {error}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    store::private_dir(dir)
+        .and_then(|()| store::write_private(&path, key.as_bytes()))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok((key, true))
 }
 
@@ -358,7 +355,7 @@ impl ApiServer {
         gateway: Option<Arc<Gateway>>,
     ) -> Result<Arc<Self>, String> {
         settings.turn_mode()?;
-        let store = Store::open(&config.data_dir, settings.max_stored_responses);
+        let store = Store::open(&config.data_dir, settings.max_stored_responses)?;
         let (key, key_generated) = resolve_key(&settings, store.dir())?;
         let workspace = settings
             .workspace
@@ -755,5 +752,21 @@ mod tests {
             ..settings
         };
         assert_eq!(resolve_key(&settings, dir.path()).unwrap().0, "configured");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_generated_key_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("api_server");
+        let settings = ApiSettings {
+            key_env: "STARLINGS_API_KEY_UNSET_IN_TESTS".into(),
+            ..ApiSettings::default()
+        };
+        resolve_key(&settings, &dir).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("key")), 0o600);
     }
 }

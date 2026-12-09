@@ -48,32 +48,45 @@ fn valid_id(id: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, bytes)?;
+/// Write `bytes` to `path` atomically, owner-only from the first byte;
+/// an error when the file cannot be owner-only.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    kernel::config::write_owner_only_atomic(path, bytes)
+}
+
+/// Create `dir` (and its parents) readable by the owner only; an existing
+/// directory is narrowed to the owner.
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
-    std::fs::rename(&temporary, path)
+    #[cfg(not(unix))]
+    builder.create(dir)
 }
 
 impl Store {
     /// Open (and create) the store under `data_dir`. `max_responses` of 0
     /// keeps every response.
-    pub fn open(data_dir: &Path, max_responses: usize) -> Self {
+    pub fn open(data_dir: &Path, max_responses: usize) -> Result<Self, String> {
         let dir = data_dir.join("api_server");
-        let _ = std::fs::create_dir_all(dir.join("responses"));
+        private_dir(&dir)
+            .and_then(|()| private_dir(&dir.join("responses")))
+            .map_err(|error| format!("{}: {error}", dir.display()))?;
         let index = std::fs::read(dir.join("index.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self {
+        Ok(Self {
             dir,
             index: Mutex::new(index),
             max_responses,
-        }
+        })
     }
 
     /// The directory, for the generated key file.
@@ -188,12 +201,12 @@ mod tests {
     #[test]
     fn responses_survive_a_reopen_and_ids_cannot_climb() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), 0);
+        let store = Store::open(dir.path(), 0).unwrap();
         store.put("resp_abc123", &stored("t1")).unwrap();
         store.set_session("key", "t1");
         assert!(store.put("resp_../x", &stored("t1")).is_err());
         assert!(store.get("../index").is_none());
-        let store = Store::open(dir.path(), 0);
+        let store = Store::open(dir.path(), 0).unwrap();
         assert_eq!(store.get("resp_abc123").unwrap().messages, 3);
         assert_eq!(store.latest("t1").as_deref(), Some("resp_abc123"));
         assert_eq!(store.session("key").as_deref(), Some("t1"));
@@ -205,11 +218,25 @@ mod tests {
     #[test]
     fn the_oldest_response_goes_when_a_limit_is_set() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), 2);
+        let store = Store::open(dir.path(), 2).unwrap();
         for id in ["resp_a", "resp_b", "resp_c"] {
             store.put(id, &stored(id)).unwrap();
         }
         assert!(store.get("resp_a").is_none());
         assert!(store.get("resp_c").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_store_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 0).unwrap();
+        store.put("resp_abc123", &stored("t1")).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(store.dir()), 0o700);
+        assert_eq!(mode(&store.dir().join("responses")), 0o700);
+        assert_eq!(mode(&store.response_path("resp_abc123")), 0o600);
+        assert_eq!(mode(&store.dir().join("index.json")), 0o600);
     }
 }
