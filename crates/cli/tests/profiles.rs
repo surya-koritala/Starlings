@@ -54,14 +54,25 @@ fn ok(output: Output) -> String {
     text
 }
 
-fn config_root(home: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/starlings")
-    } else {
-        home.join("starlings")
-    }
+/// The configuration directory `starlings profile list` reports for
+/// `name`: where the binary itself puts the profile.
+fn profile_dir(listing: &str, name: &str) -> PathBuf {
+    listing
+        .lines()
+        .find_map(|line| {
+            let mut words = line.trim_start_matches(['*', ' ']).splitn(2, ' ');
+            (words.next() == Some(name)).then(|| PathBuf::from(words.next().unwrap().trim()))
+        })
+        .unwrap_or_else(|| panic!("no profile {name} in {listing}"))
 }
 
+// Windows takes the configuration and data folders from the Known Folder
+// API, which no environment variable redirects, so this test would create
+// and switch profiles in the real user's folders there.
+#[cfg_attr(
+    windows,
+    ignore = "profile folders cannot be redirected per process on Windows"
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn profiles_keep_jobs_gateway_settings_and_tokens_apart() {
     let home = tempfile::tempdir().unwrap();
@@ -132,7 +143,10 @@ async fn profiles_keep_jobs_gateway_settings_and_tokens_apart() {
         )
         .mount(&telegram)
         .await;
-    let work_config = config_root(home).join("profiles/work");
+    let listing = ok(run(&["profile", "list"], &[], ""));
+    let work_config = profile_dir(&listing, "work");
+    let default_config = profile_dir(&listing, "default");
+    assert!(work_config.starts_with(&default_config), "{listing}");
     std::fs::write(
         work_config.join("gateway.toml"),
         format!("[telegram]\napi_base = \"{}\"\n", telegram.uri()),
@@ -149,7 +163,7 @@ async fn profiles_keep_jobs_gateway_settings_and_tokens_apart() {
     );
     let keys = std::fs::read_to_string(work_config.join("credentials.json")).unwrap();
     assert!(keys.contains("SECRET-TOKEN"));
-    assert!(!config_root(home).join("credentials.json").exists());
+    assert!(!default_config.join("credentials.json").exists());
     let work_status = ok(run(&["--profile", "work", "gateway", "status"], &[], ""));
     assert!(
         work_status.contains("telegram  on; owner not paired"),
