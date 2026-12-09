@@ -1348,17 +1348,26 @@ impl ResourceBrokerImpl {
             }
             _ => None,
         };
+        // In open security mode every sandbox reports `Trusted` and its
+        // commands run on the host through the sandbox manager; an operator's
+        // own `Trusted` sandbox in guarded mode keeps its registered provider.
+        let host_process = matches!(sandbox, Some((_, IsolationLevel::Trusted)))
+            && self
+                .sandbox_manager
+                .as_ref()
+                .is_some_and(|manager| manager.runs_commands_on_host());
         let isolated_process = match sandbox {
             Some((
                 sandbox_id,
-                IsolationLevel::Container
-                | IsolationLevel::Process
-                | IsolationLevel::Remote
-                | IsolationLevel::Trusted,
+                IsolationLevel::Container | IsolationLevel::Process | IsolationLevel::Remote,
             )) if request.resource_type == ResourceType::Application => Some(sandbox_id),
+            Some((sandbox_id, IsolationLevel::Trusted))
+                if host_process && request.resource_type == ResourceType::Application =>
+            {
+                Some(sandbox_id)
+            }
             _ => None,
         };
-        let host_process = matches!(sandbox, Some((_, IsolationLevel::Trusted)));
         // Checkpoint hook: record what this operation is about to change.
         // File tools name their paths; a sandboxed command is bracketed by
         // workspace manifests instead.

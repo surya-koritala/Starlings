@@ -186,6 +186,10 @@ pub trait SandboxManager: Send + Sync {
     fn commands_can_run(&self, _sandbox_id: SandboxId) -> bool {
         true
     }
+    /// Whether agents' commands run on the host (open security mode).
+    fn runs_commands_on_host(&self) -> bool {
+        false
+    }
 }
 
 /// An action that may be intercepted by the sandbox.
@@ -3761,6 +3765,10 @@ impl SandboxManager for SandboxManagerImpl {
                     .is_some_and(|ssh| ssh.validate().is_ok()),
                 _ => true,
             })
+    }
+
+    fn runs_commands_on_host(&self) -> bool {
+        self.host_mode()
     }
 
     fn holds_git_repository(&self, sandbox_id: SandboxId) -> bool {
