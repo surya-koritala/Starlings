@@ -23,6 +23,9 @@ const USAGE: &str = "\
 Usage:
   starlings mcp add NAME [OPTIONS] -- COMMAND [ARG...]   Add a local (stdio) server
   starlings mcp add NAME [OPTIONS] URL                   Add a remote (Streamable HTTP) server
+  starlings mcp add --preset PRESET [NAME] [OPTIONS] [-- ARG...]
+                                                         Add a well-known server (starlings mcp presets)
+  starlings mcp presets                                  The well-known servers
   starlings mcp add-json NAME JSON                       Add one entry of an mcpServers block
   starlings mcp import FILE|- [--yes]                    Add every server of an mcpServers block
                                                          (shows what each may reach; asks first)
@@ -31,7 +34,15 @@ Usage:
   starlings mcp test NAME                                Start it, list its tools, time each phase
   starlings mcp remove NAME                              Remove it and its stored credentials
   starlings mcp enable|disable NAME
-  starlings mcp login NAME [--no-browser]                Sign in to an HTTP server with OAuth
+  starlings mcp configure NAME [--enable TOOL] [--disable TOOL] [--only TOOL,...] [--all]
+                                                         Choose which of a server's tools are offered
+                                                         (no option: pick on the terminal)
+  starlings mcp scan [NAME] [--pin] [--fail-on info|low|medium|high]
+                                                         Security scan of the entries and their tools
+  starlings mcp login NAME [--no-browser|--paste|--device]
+                                                         Sign in to an HTTP server with OAuth: in a
+                                                         browser here, by pasting the redirect address
+                                                         from a browser elsewhere, or with a device code
   starlings mcp logout NAME
   starlings mcp resources NAME | read NAME URI
   starlings mcp prompts NAME | prompt NAME PROMPT [KEY=VALUE...]
@@ -55,6 +66,13 @@ OPTIONS (add):
                              Approval each changing tool needs (default user)
   --trust-read-only-hints    Treat tools the server marks read-only as read-only
   --group GROUP              Only agents in this namespace group see the tools
+  --sse                      The URL speaks the older HTTP+SSE transport (also tried
+                             automatically when a server refuses Streamable HTTP)
+  --tool TOOL                Offer only this tool (repeatable); --exclude-tool TOOL hides one
+  --no-sampling              Do not let the server ask the model for completions
+  --sampling-provider NAME   Model provider for its sampling requests
+  --sampling-max-tokens N    Output limit of one sampling request
+  --no-elicitation           Do not let the server ask the user questions
   --disabled                 Save it without starting it
   --replace                  Replace an entry of the same name
   --no-test                  Do not start the server after adding it
@@ -66,6 +84,9 @@ COMMON OPTIONS:
 A stdio server runs in the native process sandbox (bubblewrap on Linux, Seatbelt on macOS,
 an AppContainer on Windows) with a private directory and no network unless --allow-host is
 given. Every tool call from an agent passes the syscall gate. See docs/MCP.md.";
+
+#[path = "mcp_extra.rs"]
+mod extra;
 
 struct Context {
     path: PathBuf,
@@ -172,6 +193,7 @@ fn describe(server: &McpServerConfig) -> String {
             line
         }
         McpTransport::Http => format!("http: {}", server.url.as_deref().unwrap_or("")),
+        McpTransport::Sse => format!("sse: {}", server.url.as_deref().unwrap_or("")),
     }
 }
 
@@ -316,7 +338,21 @@ fn needs_sign_in(report: &McpTestReport) -> bool {
     })
 }
 
-async fn login(context: &Context, name: &str, browser: bool) -> i32 {
+/// How `login` gets the operator's approval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    /// Open the browser here and wait for the loopback redirect.
+    Browser,
+    /// Print the link and wait for the loopback redirect.
+    Link,
+    /// Print the link and read the pasted redirect address.
+    Paste,
+    /// The device flow: a page on any device and a short code.
+    Device,
+}
+
+async fn login(context: &Context, name: &str, mode: SignIn) -> i32 {
+    let browser = mode == SignIn::Browser;
     let mut file = match context.file() {
         Ok(file) => file,
         Err(error) => return fail(error),
@@ -325,7 +361,7 @@ async fn login(context: &Context, name: &str, browser: bool) -> i32 {
         Ok(server) => server,
         Err(error) => return fail(error),
     };
-    if server.transport != McpTransport::Http {
+    if !server.transport.is_remote() {
         return fail(format!(
             "'{name}' is a stdio server; only HTTP servers sign in"
         ));
@@ -361,6 +397,10 @@ async fn login(context: &Context, name: &str, browser: bool) -> i32 {
     // The server names the hosts of its sign-in; each one not yet on its
     // allow-list is contacted only once the operator adds it.
     let settings = context.config.sandbox.resolved(&context.config.data_dir);
+    if mode == SignIn::Device {
+        let secret = secret.as_deref().map(String::as_str);
+        return extra::device_login(context, &mut file, server, secret).await;
+    }
     let pending = loop {
         match start_login(&server, &settings, secret.as_deref().map(String::as_str)).await {
             Ok(pending) => break pending,
@@ -390,7 +430,12 @@ async fn login(context: &Context, name: &str, browser: bool) -> i32 {
         "Sign in to MCP server '{name}' in your browser:\n\n  {}\n",
         printable(pending.url())
     );
-    if browser && open_browser(pending.url()) {
+    if mode == SignIn::Paste {
+        eprintln!(
+            "Open the link in any browser. After you approve, it is sent to an address starting with {}",
+            pending.redirect_uri()
+        );
+    } else if browser && open_browser(pending.url()) {
         eprintln!(
             "(Opened in your browser. Waiting up to {} seconds for it to come back to {}.)",
             LOGIN_TIMEOUT.as_secs(),
@@ -403,7 +448,17 @@ async fn login(context: &Context, name: &str, browser: bool) -> i32 {
             LOGIN_TIMEOUT.as_secs()
         );
     }
-    match pending.finish(LOGIN_TIMEOUT).await {
+    let finished = if mode == SignIn::Paste {
+        eprintln!("That page may fail to load; paste its whole address (or the code) here:");
+        let mut pasted = String::new();
+        if std::io::stdin().read_line(&mut pasted).is_err() {
+            return fail("nothing could be read from standard input");
+        }
+        pending.finish_with_redirect(&pasted).await
+    } else {
+        pending.finish(LOGIN_TIMEOUT).await
+    };
+    match finished {
         Ok(tokens) => {
             match tokens.save(context.store.as_ref(), name) {
                 Ok(()) => {
@@ -482,7 +537,7 @@ async fn save_and_test(
             );
             return 0;
         }
-        let status = login(context, &server.name, true).await;
+        let status = login(context, &server.name, SignIn::Browser).await;
         if status != 0 {
             return status;
         }
@@ -491,7 +546,7 @@ async fn save_and_test(
     let (mut ok, mut report) = test_server(context, &server, false).await;
     if !ok
         && needs_sign_in(&report)
-        && server.transport == McpTransport::Http
+        && server.transport.is_remote()
         && server.oauth.is_none()
         && server.bearer_token_env.is_none()
         && interactive()
@@ -499,7 +554,7 @@ async fn save_and_test(
             "The server asks for a sign-in. Sign in with OAuth now?",
             true,
         )
-        && login(context, &server.name, true).await == 0
+        && login(context, &server.name, SignIn::Browser).await == 0
     {
         server = file_server(context, &server.name).unwrap_or(server);
         (ok, report) = test_server(context, &server, false).await;
@@ -561,7 +616,7 @@ fn parse_add(args: &[String]) -> Result<AddRequest, String> {
         ..Default::default()
     };
     let mut secrets = Vec::new();
-    let (mut replace, mut test, mut oauth) = (false, true, false);
+    let (mut replace, mut test, mut oauth, mut sse) = (false, true, false, false);
     let mut oauth_config = kernel::mcp::McpOAuthConfig::default();
     let mut index = 1;
     let value = |index: &mut usize, flag: &str| -> Result<String, String> {
@@ -652,6 +707,16 @@ fn parse_add(args: &[String]) -> Result<AddRequest, String> {
                 oauth_config.callback_port =
                     Some(u16::try_from(port).map_err(|_| "--callback-port needs a port number")?);
             }
+            "--sse" => sse = true,
+            "--no-sampling" => server.sampling = false,
+            "--sampling-provider" => server.sampling_provider = Some(value(&mut index, argument)?),
+            "--sampling-max-tokens" => {
+                let tokens = number(value(&mut index, argument)?, argument)?;
+                server.sampling_max_tokens = Some(u32::try_from(tokens).unwrap_or(u32::MAX));
+            }
+            "--no-elicitation" => server.elicitation = false,
+            "--tool" => server.tools.push(value(&mut index, argument)?),
+            "--exclude-tool" => server.exclude_tools.push(value(&mut index, argument)?),
             "--disabled" => server.enabled = false,
             "--replace" => replace = true,
             "--no-test" => test = false,
@@ -681,7 +746,13 @@ fn parse_add(args: &[String]) -> Result<AddRequest, String> {
     if oauth {
         server.oauth = Some(oauth_config);
     }
-    if server.transport == McpTransport::Http {
+    if sse {
+        if server.url.is_none() {
+            return Err("--sse goes with a URL".into());
+        }
+        server.transport = McpTransport::Sse;
+    }
+    if server.transport.is_remote() {
         allow_url(&mut server)?;
     }
     server.validate()?;
@@ -870,6 +941,30 @@ pub async fn run(argv: &[String]) -> i32 {
     };
     let configured = |name: &str| context.file().and_then(|file| file.server(name));
     match command.as_str() {
+        "add" if rest.iter().any(|argument| argument == "--preset") => {
+            match extra::parse_preset(rest) {
+                Ok(request) => {
+                    save_and_test(
+                        &context,
+                        request.server,
+                        request.secrets,
+                        request.replace,
+                        request.test,
+                    )
+                    .await
+                }
+                Err(error) => usage_error(error),
+            }
+        }
+        "presets" => extra::presets(json),
+        "configure" | "tools" => match extra::configure(&context, rest, json).await {
+            Ok(code) => code,
+            Err(error) => usage_error(error),
+        },
+        "scan" => match extra::scan(&context, rest, json) {
+            Ok(code) => code,
+            Err(error) => usage_error(error),
+        },
         "add" => match parse_add(rest) {
             Ok(request) => {
                 save_and_test(
@@ -1066,9 +1161,17 @@ pub async fn run(argv: &[String]) -> i32 {
         }
         "login" | "reauth" => {
             let mut rest = rest.to_vec();
-            let browser = !take_flag(&mut rest, "--no-browser");
+            let mode = if take_flag(&mut rest, "--device") {
+                SignIn::Device
+            } else if take_flag(&mut rest, "--paste") {
+                SignIn::Paste
+            } else if take_flag(&mut rest, "--no-browser") {
+                SignIn::Link
+            } else {
+                SignIn::Browser
+            };
             match rest.as_slice() {
-                [name] => login(&context, name, browser).await,
+                [name] => login(&context, name, mode).await,
                 _ => usage_error("login takes one server NAME".into()),
             }
         }

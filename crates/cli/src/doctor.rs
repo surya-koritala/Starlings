@@ -319,7 +319,7 @@ fn mcp(config: &Config) -> Vec<Check> {
                         check("mcp", Status::Ok, format!("'{name}': stdio, `{command}`"))
                     }
                 }
-                McpTransport::Http => {
+                McpTransport::Http | McpTransport::Sse => {
                     let url = server.url.as_deref().unwrap_or_default();
                     let host = url
                         .split("://")

@@ -33,6 +33,8 @@ pub mod installation;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
+/// `/mcp` and `/reload mcp` in the interactive session.
+pub mod mcp_chat;
 /// `/memory`: list, show, forget and pin memory entries.
 pub mod memory_cmd;
 /// `/model` in the interactive session.
