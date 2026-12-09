@@ -141,6 +141,19 @@ impl Respond for Camofox {
     }
 }
 
+/// Grant the exact approval for one call, then make it.
+async fn approved(
+    kernel: &kernel::AgentKernelImpl,
+    agent: uuid::Uuid,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    kernel
+        .approve_tool_call(agent, tool, &arguments, ApprovalPolicy::User)
+        .map_err(|error| error.to_string())?;
+    call(kernel, agent, tool, arguments).await
+}
+
 #[tokio::test]
 async fn camofox_is_driven_through_the_browser_tools_under_the_kernel_policy() {
     let server = MockServer::start().await;
@@ -205,7 +218,8 @@ async fn camofox_is_driven_through_the_browser_tools_under_the_kernel_policy() {
         .unwrap();
     assert!(!ambiguous.contains("[ref="), "{outline}");
 
-    // A consequential click still needs the exact approval.
+    // Facts are matched to the server's refs heuristically, so every
+    // element action fails closed: `unknown`, approved exactly.
     let delete = json!({"ref": ref_of(&snapshot, "button", "Delete account")});
     let needs = call(&kernel, agent, "browser_click", delete.clone())
         .await
@@ -216,7 +230,8 @@ async fn camofox_is_driven_through_the_browser_tools_under_the_kernel_policy() {
         .approve_tool_call(agent, "browser_click", &delete, ApprovalPolicy::User)
         .unwrap();
     let clicked = call(&kernel, agent, "browser_click", delete).await.unwrap();
-    assert_eq!(clicked["action_class"], "delete");
+    assert_eq!(clicked["action_class"], "unknown");
+    assert_eq!(clicked["rule"], "unknown.unverified-element-facts");
     assert!(camofox.log().contains(&"click e3".to_string()));
 
     let snapshot = call(&kernel, agent, "browser_snapshot", json!({}))
@@ -224,11 +239,18 @@ async fn camofox_is_driven_through_the_browser_tools_under_the_kernel_policy() {
         .unwrap();
     let email = ref_of(&snapshot, "textbox", "Email");
     let typing = json!({"ref": email, "text": "a@b.example", "submit": true});
-    call(&kernel, agent, "browser_type", typing).await.unwrap();
+    let needs = call(&kernel, agent, "browser_type", typing.clone())
+        .await
+        .unwrap_err();
+    assert!(needs.contains("requires User approval"), "{needs}");
+    assert!(!camofox.log().iter().any(|entry| entry.starts_with("type ")));
+    approved(&kernel, agent, "browser_type", typing)
+        .await
+        .unwrap();
     let log = camofox.log();
     assert!(log.contains(&"type e4 a@b.example".to_string()), "{log:?}");
     assert!(log.contains(&"press Enter".to_string()), "{log:?}");
-    let unsupported = call(
+    let unsupported = approved(
         &kernel,
         agent,
         "browser_select",
@@ -279,7 +301,9 @@ async fn camofox_is_driven_through_the_browser_tools_under_the_kernel_policy() {
         .await
         .unwrap();
     let offers = json!({"ref": ref_of(&snapshot, "link", "Offers")});
-    let landed = call(&kernel, agent, "browser_click", offers).await.unwrap();
+    let landed = approved(&kernel, agent, "browser_click", offers)
+        .await
+        .unwrap();
     assert_eq!(landed["navigated"], true);
     assert!(camofox.log().contains(&"navigate about:blank".to_string()));
 

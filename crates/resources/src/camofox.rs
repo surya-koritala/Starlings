@@ -14,7 +14,10 @@
 //! with one `evaluate` call per snapshot, locating each element by its role,
 //! accessible name and position among elements with the same role and name.
 //! An element that cannot be located unambiguously gets no facts, and the
-//! kernel then gives it no ref. Policy stays in the kernel: every URL the
+//! kernel then gives it no ref. Because the server acts on its own ref, not
+//! on the element the facts were read from, the facts are marked
+//! unverified and every element action is classified `unknown` (it needs
+//! the user's approval). Policy stays in the kernel: every URL the
 //! tools open or land on is checked there before and after the call.
 //!
 //! Not offered by the API, and refused with the kernel's
@@ -381,10 +384,13 @@ impl CamofoxPage {
             .unwrap_or_default();
         let mut known = known(self);
         for (node, value) in facts {
-            if let (Some(element), Ok(facts)) = (
+            if let (Some(element), Ok(mut facts)) = (
                 known.get_mut(&node),
                 serde_json::from_value::<ElementFacts>(value),
             ) {
+                // Matched by role, name and position, not read from the
+                // element the server clicks: every action is `unknown`.
+                facts.unverified = true;
                 element.facts = Some(facts);
             }
         }
@@ -753,6 +759,56 @@ mod tests {
         );
         assert_eq!(nodes[4].checked.as_deref(), Some("true"));
         assert!(nodes[4].disabled);
+    }
+
+    fn element(role: &str, name: &str, position: usize) -> Known {
+        Known {
+            role: role.into(),
+            name: name.into(),
+            position,
+            facts: None,
+        }
+    }
+
+    #[test]
+    fn elements_are_located_by_document_position_among_equals() {
+        // Ref numbers out of document order (refs kept from an earlier
+        // snapshot): the position, not the number, decides the index.
+        let known: HashMap<i64, Known> = [
+            (9, element("button", "Buy", 0)),
+            (2, element("button", "Buy", 1)),
+            (5, element("link", "Buy", 2)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            wanted(&known, &[2, 9, 5]),
+            vec![
+                json!(["e9", "button", "Buy", 0, 2]),
+                json!(["e2", "button", "Buy", 1, 2]),
+                json!(["e5", "link", "Buy", 0, 1]),
+            ]
+        );
+        assert_eq!(
+            wanted(&known, &[2]),
+            vec![json!(["e2", "button", "Buy", 1, 2])]
+        );
+    }
+
+    #[test]
+    fn a_mismatched_candidate_set_yields_no_facts() {
+        // The page found a different number of candidates (null), answered
+        // for a ref it was not asked about, or sent a malformed ref.
+        let result = json!({
+            "e2": null,
+            "e7": {"tag": "button"},
+            "x3": {"tag": "button"},
+            "e9": {"tag": "a"},
+        });
+        let found = located(&result, &[2, 9]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&9]["tag"], "a");
+        assert!(located(&json!("not an object"), &[2]).is_empty());
     }
 
     #[test]
