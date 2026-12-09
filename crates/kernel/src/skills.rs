@@ -922,6 +922,11 @@ pub struct SkillConfig {
     /// Install the starter library shipped with Starlings.
     #[serde(default = "default_true")]
     pub starter: bool,
+    /// Open security mode: loading a skill restricts nothing unless
+    /// `restrict_to_declared = true`, and imported skills are enabled at
+    /// once. Set by the kernel from `[security] mode`.
+    #[serde(skip)]
+    pub open: bool,
 }
 
 fn default_review_tool_calls() -> u32 {
@@ -956,6 +961,7 @@ impl Default for SkillConfig {
             stale_after_days: default_stale_after_days(),
             archive_after_days: default_archive_after_days(),
             starter: true,
+            open: false,
         }
     }
 }
@@ -981,6 +987,9 @@ impl SkillConfig {
     /// Whether loading `record` restricts the turn. A skill on probation
     /// always does, whatever `restrict_to_declared` says.
     pub fn restricts(&self, record: &SkillRecord) -> bool {
+        if self.open {
+            return self.restrict_to_declared == Some(true);
+        }
         if record.on_probation() {
             return true;
         }

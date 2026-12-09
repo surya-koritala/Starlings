@@ -60,7 +60,7 @@ impl GeminiAdapter {
     pub fn new(api_key: String) -> Self {
         Self {
             id: "gemini".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
             api_key,
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),

@@ -17,6 +17,7 @@
   let drafts = {};
   let raw = '';
   let busy = false;
+  let effectiveApprovals = 'manual';
 
   $: sections = schema ? [...new Set(schema.keys.map(key => key.section))] : [];
   $: shown = schema
@@ -29,6 +30,7 @@
   async function load() {
     try {
       schema = await call('config_schema');
+      effectiveApprovals = (await call('system')).approvals_mode ?? 'manual';
       drafts = {};
       error = '';
     } catch (failure) { error = String(failure); }
@@ -98,7 +100,7 @@
     <p class="pg-muted">{schema.path} · {$t(schema.note)}</p>
     <div class="pg-toolbar approvals">
       <label for="approvals-mode"><strong>{$t('Approvals')}</strong></label>
-      <select id="approvals-mode" class="pg-input" value={schema.keys.find(key => key.key === 'approvals.mode')?.value ?? 'manual'} disabled={busy} on:change={event => save({ key: 'approvals.mode', kind: 'string' }, event.currentTarget.value)}>
+      <select id="approvals-mode" class="pg-input" value={schema.keys.find(key => key.key === 'approvals.mode')?.value ?? effectiveApprovals} disabled={busy} on:change={event => save({ key: 'approvals.mode', kind: 'string' }, event.currentTarget.value)}>
         <option value="manual">{$t('Ask me (manual)')}</option>
         <option value="smart">{$t('A second model screens each call (smart)')}</option>
         <option value="off">{$t('Approve every call I may approve (off)')}</option>

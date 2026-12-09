@@ -398,15 +398,15 @@ async fn logs_are_tailed_and_filtered() {
             )
         })
         .collect();
-    std::fs::write(rig.data_dir.join("logs/server.log"), lines).unwrap();
+    std::fs::write(rig.data_dir.join("logs/starlings.log"), lines).unwrap();
     let all = call(&app, "logs", json!({"lines": 5})).await;
-    assert_eq!(all["file"], "server.log");
+    assert_eq!(all["file"], "starlings.log");
     assert_eq!(all["lines"].as_array().unwrap().len(), 5);
     assert!(all["lines"][4].as_str().unwrap().ends_with("line 50"));
     let errors = call(
         &app,
         "logs",
-        json!({"file": "server.log", "level": "error"}),
+        json!({"file": "starlings.log", "level": "error"}),
     )
     .await;
     assert_eq!(errors["lines"].as_array().unwrap().len(), 5);

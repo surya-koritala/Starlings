@@ -960,6 +960,40 @@ async fn a_different_verifier_provider_and_model_are_used_when_configured() {
 }
 
 #[test]
+fn sub_agents_and_the_verifier_have_no_budget_unless_one_is_set() {
+    let defaults = HarnessConfig::default();
+    for budget in [defaults.child_budget, defaults.verifier.budget] {
+        assert_eq!(
+            (budget.max_steps, budget.max_tool_calls, budget.max_tokens),
+            (0, 0, 0)
+        );
+        assert!(budget.wall_time.is_zero());
+    }
+    assert_eq!(defaults.max_rate_limit_wait, Duration::MAX);
+
+    let settings: kernel::config::OrchestratorSettings = toml::from_str(
+        r#"
+        [child]
+        max_steps = 20
+        max_tool_calls = 30
+        max_tokens = 200000
+        wall_time_secs = 600
+
+        [verifier]
+        max_tool_calls = 40
+        "#,
+    )
+    .unwrap();
+    let harness = HarnessConfig::from_settings(&settings).unwrap();
+    assert_eq!(harness.child_budget.max_steps, 20);
+    assert_eq!(harness.child_budget.max_tool_calls, 30);
+    assert_eq!(harness.child_budget.max_tokens, 200_000);
+    assert_eq!(harness.child_budget.wall_time, Duration::from_secs(600));
+    assert_eq!(harness.verifier.budget.max_tool_calls, 40);
+    assert_eq!(harness.verifier.budget.max_steps, 0);
+}
+
+#[test]
 fn the_verifier_settings_are_read_from_the_configuration() {
     let settings: kernel::config::OrchestratorSettings = toml::from_str(
         r#"

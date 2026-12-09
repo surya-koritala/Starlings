@@ -339,7 +339,7 @@ async fn execute(parsed: Args) -> Result<FlockReport, String> {
     };
     let lead_provider = role("flock-lead", "flock_lead", &parsed.lead)?;
     let follower_provider = role("flock-follower", "flock_follower", &parsed.follower)?;
-    let harness = HarnessConfig::from_settings(&config.orchestrator)
+    let harness = HarnessConfig::from_config(&config)
         .map_err(|error| format!("invalid [orchestrator] configuration: {error}"))?;
     let defaults = FlockConfig::default();
     let flock = Flock::new(

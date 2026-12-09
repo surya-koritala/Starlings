@@ -911,7 +911,9 @@ async fn repeated_multi_agent_pause_resume_releases_permits_and_checkpoints() {
         tenant_tokens_per_min: 0,
         rpm: 0,
         tpm: 0,
-        max_concurrent: 0,
+        // A configured concurrency limit puts the LLM scheduler on its
+        // default cores, which this test saturates; it admits every agent.
+        max_concurrent: u32::try_from(AGENTS).unwrap(),
         ..kernel::config::BudgetConfig::default()
     };
     let kernel = Arc::new(

@@ -311,11 +311,14 @@ const FAILED_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Starlings</
 <body style=\"font-family:sans-serif;margin:3em\"><h2>Sign-in failed</h2>\
 <p>Return to the terminal for details.</p>";
 
-/// Wait for the browser to return to the loopback listener and give the
-/// query of that request.
+/// Wait for the browser to return to the loopback listener with `state`
+/// and give the query of that request. Any other request (another path, a
+/// missing or wrong state) is answered 404 and the wait goes on, so no
+/// other local page or process can end the sign-in or supply its own code.
 async fn await_redirect(
     listener: &tokio::net::TcpListener,
     redirect_path: &str,
+    state: &str,
 ) -> Result<Vec<(String, String)>, String> {
     loop {
         let (mut stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
@@ -335,6 +338,9 @@ async fn await_redirect(
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let query = parse_query(query);
         let relevant = path == redirect_path
+            && query
+                .iter()
+                .any(|(name, value)| name == "state" && value == state)
             && query
                 .iter()
                 .any(|(name, _)| name == "code" || name == "error");
@@ -392,11 +398,20 @@ pub async fn authorization_code(
         .local_addr()
         .map_err(|error| error.to_string())?
         .port();
-    let redirect = format!("http://localhost:{port}{}", endpoint.redirect_path);
     let (verifier, challenge) = pkce_pair()?;
     let state = random_token(24)?;
+    let mut redirect = format!("http://localhost:{port}{}", endpoint.redirect_path);
+    if endpoint.flow == Flow::KeyExchange {
+        // This flow has no state parameter: the nonce rides in the
+        // callback address, whose query the provider keeps.
+        redirect = format!("{redirect}?state={}", encode(&state));
+    }
     prompt.open(&authorize_url(endpoint, &redirect, &state, &challenge));
-    let query = limited(timeout, await_redirect(&listener, &endpoint.redirect_path)).await?;
+    let query = limited(
+        timeout,
+        await_redirect(&listener, &endpoint.redirect_path, &state),
+    )
+    .await?;
     let get = |name: &str| {
         query
             .iter()
@@ -410,10 +425,6 @@ pub async fn authorization_code(
         )
         .trim()
         .to_string());
-    }
-    // A key exchange has no state parameter; the verifier binds the code.
-    if endpoint.flow != Flow::KeyExchange && get("state") != Some(state.as_str()) {
-        return Err("the sign-in reply does not belong to this request (state mismatch)".into());
     }
     let code = get("code").ok_or("the sign-in reply has no code")?;
     exchange_code(endpoint, code, &verifier, &redirect).await
@@ -562,8 +573,17 @@ mod tests {
             assert_eq!(get("code_challenge_method"), "S256");
             assert_eq!(get("scope"), "openid inference");
             let redirect = get("redirect_uri");
-            // A reply with the wrong state first would end the flow, so
-            // only the right one is sent here.
+            // Requests without the state, with another one or on another
+            // path are ignored; the wait goes on to the right one.
+            for stray in [
+                format!("{redirect}?code=stolen&state=other"),
+                format!("{redirect}?code=stolen"),
+                format!("{redirect}?error=access_denied"),
+                redirect.replace("/callback", "/other") + "?code=stolen",
+            ] {
+                let status = reqwest::get(stray).await.unwrap().status();
+                assert_eq!(status, 404);
+            }
             reqwest::get(format!("{redirect}?code=the-code&state={}", get("state")))
                 .await
                 .unwrap()
@@ -594,7 +614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reply_with_another_state_is_refused() {
+    async fn a_reply_with_another_state_never_ends_the_wait() {
         let endpoint = endpoint("http://127.0.0.1:9", Flow::Pkce);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -611,10 +631,62 @@ mod tests {
             opened: Some(sender),
             ..Recorder::default()
         };
-        let error = authorization_code(&endpoint, &mut prompt, Duration::from_secs(20))
+        let error = authorization_code(&endpoint, &mut prompt, Duration::from_secs(2))
             .await
             .unwrap_err();
-        assert!(error.contains("state mismatch"), "{error}");
+        assert!(error.contains("not finished in time"), "{error}");
+    }
+
+    /// The key exchange carries a nonce in its callback address: a callback
+    /// without it is ignored, and only the provider's return with it is
+    /// exchanged.
+    #[tokio::test]
+    async fn the_key_exchange_requires_the_nonce_in_its_callback() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("\"code\":\"the-code\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "sk-or-key"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = endpoint(&server.uri(), Flow::KeyExchange);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let browser = tokio::spawn(async move {
+            let url: String = receiver.await.unwrap();
+            let query = parse_query(url.split_once('?').unwrap().1);
+            let callback = query
+                .iter()
+                .find(|(key, _)| key == "callback_url")
+                .unwrap()
+                .1
+                .clone();
+            let (base, nonce) = callback.split_once("?state=").expect("a nonce");
+            assert!(nonce.len() >= 24);
+            for stray in [
+                format!("{base}?code=stolen"),
+                format!("{base}?state=guess&code=stolen"),
+            ] {
+                assert_eq!(reqwest::get(stray).await.unwrap().status(), 404);
+            }
+            reqwest::get(format!("{callback}&code=the-code"))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        });
+        let mut prompt = Recorder {
+            opened: Some(sender),
+            ..Recorder::default()
+        };
+        let tokens = authorization_code(&endpoint, &mut prompt, Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "sk-or-key");
+        assert!(browser.await.unwrap().contains("Signed in"));
     }
 
     #[tokio::test]

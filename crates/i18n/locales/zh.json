@@ -71,7 +71,7 @@
   "Already in that conversation.": "已经在该对话中。",
   "Could not resume {thread}: {error}": "无法继续 {thread}：{error}",
   "Resumed {thread}.": "已继续 {thread}。",
-  "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).": "没有 MCP 服务器。用 `starlings mcp add` 添加（docs/MCP.md）。",
+  "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).": "没有 MCP 服务器。使用 `starlings mcp add` 添加一个（docs/MCP.md）。",
   "running": "运行中",
   "starts on first call": "首次调用时启动",
   "stopped": "已停止",
@@ -385,5 +385,14 @@
   "the wake word": "唤醒词",
   "who you are to this session and what you may do": "你在本次会话中的身份以及你可以做什么",
   "git worktrees for side work": "用于旁支工作的 git worktree",
-  "approve every tool call a user may approve (toggle)": "批准用户有权批准的所有工具调用（切换）"
+  "approve every tool call a user may approve (toggle)": "批准用户有权批准的所有工具调用（切换）",
+  "MCP servers are up to date with the configuration.": "MCP 服务器与配置一致。",
+  "MCP settings reloaded; no server changed.": "已重新加载 MCP 设置；没有服务器变化。",
+  "MCP servers reloaded: {changes}.": "已重新加载 MCP 服务器：{changes}。",
+  "MCP servers were not reloaded: {error}": "未能重新加载 MCP 服务器：{error}",
+  "MCP server '{name}' is not configured.": "MCP 服务器 '{name}' 未配置。",
+  "No MCP server is enabled.": "没有启用的 MCP 服务器。",
+  "Restarted: {names}.": "已重启：{names}。",
+  "the configured hooks (see `starlings hooks`)": "已配置的钩子（参见 `starlings hooks`）",
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP 服务器及其工具；启用、禁用、重启、重新加载"
 }

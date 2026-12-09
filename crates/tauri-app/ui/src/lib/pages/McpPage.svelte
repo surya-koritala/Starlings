@@ -32,7 +32,23 @@
     try { await call(command, args); notice = done; error = ''; await load(); } catch (failure) { error = String(failure); } finally { busy = false; }
   }
 
-  onMount(load);
+  let presets = [];
+  let presetArguments = {};
+
+  async function addPreset(preset) {
+    busy = true;
+    try {
+      await call('mcp_add', { name: preset.name, preset: preset.name, arguments: presetArguments[preset.name] ?? '' });
+      notice = $t('Added {name}.', { name: preset.name });
+      error = '';
+      await load();
+    } catch (failure) { error = String(failure); } finally { busy = false; }
+  }
+
+  onMount(async () => {
+    await load();
+    try { presets = await call('mcp_presets'); } catch {}
+  });
 </script>
 
 <section class="pg" aria-labelledby="mcp-heading">
@@ -64,6 +80,30 @@
         </li>
       {:else}
         <li class="pg-muted">{$t('No MCP servers.')}</li>
+      {/each}
+    </ul>
+  {/if}
+  {#if presets.length}
+    <h2 id="mcp-presets-heading">{$t('Presets')}</h2>
+    <p class="pg-muted">{$t('Ready-made entries for well-known servers; each becomes an ordinary entry in the configuration that you can edit.')}</p>
+    <ul class="pg-list" aria-labelledby="mcp-presets-heading">
+      {#each presets as preset (preset.name)}
+        {@const added = (servers ?? []).some(server => server.name === preset.name)}
+        <li>
+          <div>
+            <strong>{preset.name}</strong> <span class="pg-muted">{preset.target}</span>
+            <div class="pg-muted">{preset.description}{preset.env.length ? ` · ${$t('reads {variables}', { variables: preset.env.join(', ') })}` : ''}</div>
+          </div>
+          {#if added}<span class="pg-tag on">{$t('added')}</span>{:else}
+            <div class="pg-toolbar">
+              {#if preset.arguments}
+                <label class="visually-hidden" for={`preset-${preset.name}`}>{$t('Arguments for {name}', { name: preset.name })}</label>
+                <input id={`preset-${preset.name}`} class="pg-input" placeholder={preset.arguments} bind:value={presetArguments[preset.name]} />
+              {/if}
+              <button class="pg-btn" disabled={busy} on:click={() => addPreset(preset)}>{$t('Add')} <span class="visually-hidden">{preset.name}</span></button>
+            </div>
+          {/if}
+        </li>
       {/each}
     </ul>
   {/if}

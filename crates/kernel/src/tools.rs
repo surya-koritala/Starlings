@@ -2745,7 +2745,7 @@ impl ToolRegistry {
                     "cwd": {"type": "string", "description": "workspace subdirectory"},
                     "background": {"type": "boolean"},
                     "pty": {"type": "boolean", "description": "run under a pseudo-terminal"},
-                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "description": "at most 30 in a sandbox; on the host 600 by default"},
                     "escalation": crate::process_sandbox::escalation_parameter_schema()
                 },
                 "required": ["command"]

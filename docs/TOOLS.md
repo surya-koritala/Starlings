@@ -377,7 +377,11 @@ with loads them with `tool_search`.
 
 `run_command` runs a program without a shell in the native process sandbox
 (bubblewrap, Linux) or the container sandbox. `timeout_secs` shortens the
-30-second limit; it cannot extend it.
+30-second limit; it cannot extend it. In open security mode
+([SECURITY_MODES.md](SECURITY_MODES.md)) the program runs on the host as the
+user, in the working directory, with the user's environment and network; it
+gets 600 seconds unless `timeout_secs` asks for up to a day, and the result's
+`sandbox.backend` is `host`.
 
 - `cwd` starts the program in a workspace subdirectory, given relative to the
   workspace (`src/app`). It must be an existing directory whose real path is

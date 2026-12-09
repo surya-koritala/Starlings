@@ -385,5 +385,14 @@
   "the wake word": "le mot d'activation",
   "who you are to this session and what you may do": "qui vous êtes pour cette session et ce que vous pouvez faire",
   "git worktrees for side work": "worktrees git pour le travail annexe",
-  "approve every tool call a user may approve (toggle)": "approuver tout appel d'outil qu'un utilisateur peut approuver (bascule)"
+  "approve every tool call a user may approve (toggle)": "approuver tout appel d'outil qu'un utilisateur peut approuver (bascule)",
+  "MCP servers are up to date with the configuration.": "Les serveurs MCP sont à jour avec la configuration.",
+  "MCP settings reloaded; no server changed.": "Paramètres MCP rechargés ; aucun serveur n'a changé.",
+  "MCP servers reloaded: {changes}.": "Serveurs MCP rechargés : {changes}.",
+  "MCP servers were not reloaded: {error}": "Les serveurs MCP n'ont pas été rechargés : {error}",
+  "MCP server '{name}' is not configured.": "Le serveur MCP '{name}' n'est pas configuré.",
+  "No MCP server is enabled.": "Aucun serveur MCP n'est activé.",
+  "Restarted: {names}.": "Redémarrés : {names}.",
+  "the configured hooks (see `starlings hooks`)": "les hooks configurés (voir `starlings hooks`)",
+  "MCP servers and their tools; enable, disable, restart, reload": "serveurs MCP et leurs outils ; activer, désactiver, redémarrer, recharger"
 }

@@ -350,6 +350,20 @@ impl Gateway {
             Err(error) => ("failed", error),
         };
         let _ = store.finish_scheduled_run(id, status, &text);
+        self.kernel
+            .emit_hook(
+                kernel::AgentId::nil(),
+                kernel::hooks::HookEvent::JobRun,
+                || {
+                    serde_json::json!({
+                        "job_id": job.id,
+                        "prompt": job.prompt.chars().take(2000).collect::<String>(),
+                        "status": status,
+                        "result": text.chars().take(2000).collect::<String>(),
+                    })
+                },
+            )
+            .await;
         let target = job.deliver.clone().or_else(|| {
             job.created_by
                 .strip_prefix("agent:")

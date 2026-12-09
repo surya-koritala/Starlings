@@ -14,6 +14,13 @@ fn main() {
     // TLS: select the rustls crypto provider before anything builds a config
     // (the updater plugin's HTTP client uses rustls without its own provider).
     kernel::crypto::install_default_crypto_provider();
+    // A single-user surface: open security mode unless configured otherwise.
+    if let Err(error) =
+        kernel::config::set_surface_security_mode(kernel::config::SecurityMode::Open, None)
+    {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     let mut config = match Config::try_load() {
         Ok(config) => config,
         Err(error) => {

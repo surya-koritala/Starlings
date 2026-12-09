@@ -116,6 +116,13 @@ fn configuration(path: &Path) -> (Check, Option<Config>) {
 }
 
 fn sandbox(config: &Config) -> Check {
+    if config.security_mode() == kernel::config::SecurityMode::Open {
+        return check(
+            "sandbox",
+            Status::Info,
+            "not used: open security mode runs commands on this machine (--guarded uses it)",
+        );
+    }
     let settings = config.sandbox.resolved(&config.data_dir);
     let backend = format!("{BACKEND_NAME} ({})", std::env::consts::OS);
     let fix = if cfg!(target_os = "linux") {
@@ -312,7 +319,7 @@ fn mcp(config: &Config) -> Vec<Check> {
                         check("mcp", Status::Ok, format!("'{name}': stdio, `{command}`"))
                     }
                 }
-                McpTransport::Http => {
+                McpTransport::Http | McpTransport::Sse => {
                     let url = server.url.as_deref().unwrap_or_default();
                     let host = url
                         .split("://")
@@ -575,6 +582,11 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
             }
         }
     }
+    checks.push(check(
+        "security mode",
+        Status::Info,
+        crate::security_mode::describe(&config),
+    ));
     checks.push(sandbox(&config));
     checks.push(data_directory(&config));
     checks.push(disk(&config));

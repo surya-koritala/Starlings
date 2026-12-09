@@ -28,9 +28,7 @@ use kernel::conversation::{StopReason, TurnMode};
 use kernel::AgentKernelImpl;
 use starlings_cli::commands::{self, Chat, Effect};
 use starlings_cli::providers::register_providers;
-use starlings_cli::session::{
-    failure_event, output_format, run_turn, OutputFormat, Terminal, TurnReport,
-};
+use starlings_cli::session::{failure_event, output_format, OutputFormat, Terminal, TurnReport};
 use starlings_tui::chat::sanitize_lines as inert;
 use tokio::sync::Notify;
 
@@ -55,11 +53,15 @@ USAGE:
   starlings --conversation ID        Resume a conversation (the ID printed by /id)
   starlings --orchestrate            Plan first: research runs, changes wait for approval
   starlings acp [--orchestrate]      Agent Client Protocol agent on stdin/stdout (docs/ACP.md)
+  starlings acp --check | --setup [zed|jetbrains|vscode|all] [--print]
+                                     Is it ready for an editor; add it to an editor's agents
   starlings --dry-run -c \"...\"       Plan only: read-only tools run, no changing tool executes
   starlings policy <ARGS...>         Validate or dry-run a policy document (offline)
   starlings models [--json] [--refresh]
                                      List the provider's models and capabilities
                                      (--refresh downloads the model catalog first)
+  starlings hooks <COMMAND>          List, test and check the configured hooks
+                                     (starlings hooks help, docs/HOOKS.md)
   starlings mcp <COMMAND>            Add, list, test, sign in to and remove MCP servers
                                      (starlings mcp help, docs/MCP.md)
   starlings flock run [OPTIONS] TASK...  A lead writes a skill per task family; followers
@@ -81,6 +83,9 @@ USAGE:
                                      files and MCP servers, untrusted until you enable them
   starlings gateway [setup|pair|status]  Talk to the agent from Telegram, Discord, Slack or
                                      email (starlings gateway --help, docs/GATEWAY.md)
+  starlings serve [--bind ADDR]      HTTP API: OpenAI-compatible /v1/chat/completions,
+                                     /v1/responses, /v1/models; sessions and jobs
+                                     (starlings serve --help, docs/API_SERVER.md)
   starlings device serve [OPTIONS]   Run a hosted agent's commands on this computer
                                      (starlings device --help, docs/SANDBOX.md)
   starlings jobs add|list|remove|pause|resume|run-now
@@ -124,6 +129,11 @@ OPTIONS:
   --no-project-instructions      Do not add AGENTS.md / CLAUDE.md files to the prompt
   --plain                        Use the line REPL instead of the full-screen chat
   --profile <NAME>               Use profile NAME (also STARLINGS_PROFILE)
+  --open | --guarded             Security mode of this run (default open; also
+                                 STARLINGS_SECURITY_MODE and [security] mode). Open gives
+                                 the model your full machine access: every tool, no
+                                 approval prompts, commands on this machine. See
+                                 docs/SECURITY_MODES.md
   -h, --help                     Print this help and exit
   -V, --version                  Print the exact build version and exit
 
@@ -227,6 +237,11 @@ fn main() {
         eprintln!("starlings: {error}");
         std::process::exit(2);
     }
+    // `--open` / `--guarded` apply to every command, like `--profile`.
+    if let Err(error) = starlings_cli::security_mode::select(&mut argv) {
+        eprintln!("starlings: {error}");
+        std::process::exit(2);
+    }
     starlings_cli::language::select(&mut argv);
     if argv.len() == 2 && matches!(argv[1].as_str(), "--version" | "-V") {
         println!("starlings {}", env!("CARGO_PKG_VERSION"));
@@ -245,9 +260,14 @@ fn main() {
         .block_on(run(argv));
 }
 
-async fn run(argv: Vec<String>) {
+async fn run(mut argv: Vec<String>) {
     // TLS: select the rustls crypto provider before anything builds a config.
     kernel::crypto::install_default_crypto_provider();
+    let mut profile = starlings_cli::run_flags::Profile::default();
+    // The commands of `starlings_cli::subcommands` (config, sessions, usage, ...).
+    if let Some(code) = starlings_cli::subcommands::dispatch(&mut argv).await {
+        std::process::exit(code);
+    }
     // Offline subcommands that don't need a kernel/DB are dispatched before any
     // initialization. `starlings policy …` validates/dry-runs a declarative policy
     // document (the SELinux checkpolicy/sesearch analogue) — see docs/POLICY.md.
@@ -267,6 +287,7 @@ async fn run(argv: Vec<String>) {
     // `skill` and `import` open the local store themselves; `setup`, `model`
     // and `doctor` read and write the configuration only.
     match argv.get(1).map(String::as_str) {
+        Some("hooks") => std::process::exit(starlings_cli::hooks_cmd::run(&argv).await),
         Some("skill") => {
             if let Some(code) = starlings_cli::skill_hub::run_cli(&argv[2..]).await {
                 std::process::exit(code);
@@ -281,6 +302,10 @@ async fn run(argv: Vec<String>) {
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
+        Some("serve") => {
+            logging::init_logging_to_stderr();
+            std::process::exit(starlings_cli::serve_cmd::run(&argv[2..]).await)
+        }
         Some("approvals") => {
             std::process::exit(starlings_cli::security_cmd::run_approvals(&argv[2..]))
         }
@@ -299,6 +324,12 @@ async fn run(argv: Vec<String>) {
         }
         _ => {}
     }
+    // `acp --check` and `acp --setup` answer without a kernel.
+    if argv.get(1).map(String::as_str) == Some("acp") {
+        if let Some(status) = starlings_cli::acp::setup::run(&argv[2..]) {
+            std::process::exit(status);
+        }
+    }
     // `flock` takes its own options and boots its own kernel.
     if argv.get(1).map(String::as_str) == Some("flock") {
         logging::init_logging_to_stderr();
@@ -312,12 +343,30 @@ async fn run(argv: Vec<String>) {
         .iter()
         .any(|argument| matches!(argument.as_str(), "--help" | "-h"))
     {
-        println!("{USAGE}");
+        println!(
+            "{USAGE}\n\nPER-RUN OPTIONS:\n{}\n\nMORE COMMANDS:\n{}",
+            starlings_cli::run_flags::USAGE,
+            starlings_cli::subcommands::USAGE
+        );
         return;
     }
-    if let Some(unknown) = unrecognized_flag(&argv) {
-        eprintln!("starlings: unrecognized option '{unknown}'\n\n{USAGE}");
+    let options = starlings_cli::run_flags::RunOptions::take(&mut argv).unwrap_or_else(|error| {
+        eprintln!("starlings: {error}\n\n(starlings --help lists the options)");
         std::process::exit(2);
+    });
+    if let Some(unknown) = unrecognized_flag(&argv) {
+        eprintln!(
+            "starlings: unrecognized option '{unknown}'{}\n\n(starlings --help lists the options)",
+            starlings_cli::subcommands::suggest_option(unknown)
+        );
+        std::process::exit(2);
+    }
+    if let Some(directory) = &options.in_dir {
+        let directory = starlings_cli::subcommands::host_path(directory);
+        if let Err(error) = std::env::set_current_dir(&directory) {
+            eprintln!("starlings: --in {}: {error}", directory.display());
+            std::process::exit(2);
+        }
     }
     let output = output_format(&argv).unwrap_or_else(|error| {
         eprintln!("starlings: {error}\n\n{USAGE}");
@@ -339,7 +388,6 @@ async fn run(argv: Vec<String>) {
     // Install structured logging first so kernel init (persistence/auth) logs emit.
     // Standard output carries the answer (`-c`, pipe mode) or a protocol
     // (`acp`), so log lines always go to standard error.
-    logging::init_logging_to_stderr();
     if let Some(Err(path)) = kernel::config::explicit_config_path() {
         fail(format!(
             "{} must be an absolute path, not {}",
@@ -347,21 +395,32 @@ async fn run(argv: Vec<String>) {
             path.display()
         ));
     }
-    let mut config = Config::try_load()
-        .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
+    let load = || {
+        let mut config = if options.ignore_user_config {
+            Config::default()
+        } else {
+            Config::try_load()
+                .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")))
+        };
+        options.apply(&mut config);
+        config
+    };
+    let mut config = load();
+    logging::configure(&config.logging, &config.data_dir);
+    starlings_cli::run_flags::apply_network(&config);
+    starlings_cli::sessions_cmd::set_timezone(config.timezone.as_deref());
     // An interactive session (a terminal, no prompt given) can ask questions.
     let session_in_terminal = !acp
         && atty_is_terminal()
         && starlings_cli::session::headless_prompt(&argv, None).is_none();
     let config_path = kernel::config::config_file_path();
-    if config.llm_provider.is_empty() && session_in_terminal {
+    if config.llm_provider.is_empty() && session_in_terminal && !options.ignore_user_config {
         // The first start: set up a provider before anything else.
         eprintln!("No configuration yet, so `starlings setup` runs first.\n");
         if let Err(error) = setup_cmd::first_run_setup().await {
             fail(format!("setup: {error}"));
         }
-        config = Config::try_load()
-            .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
+        config = load();
     }
     // No file, but a provider key in the environment: use it. A key setup
     // stored is added (in memory only).
@@ -373,30 +432,47 @@ async fn run(argv: Vec<String>) {
     if let Some(guidance) =
         starlings_cli::first_run::missing_provider_guidance(&config, &config_path)
     {
-        if !session_in_terminal {
-            eprintln!("starlings: {guidance}");
-            std::process::exit(1);
+        if acp {
+            // An editor is offered `starlings setup` as an authentication
+            // method instead (docs/ACP.md).
+            eprintln!("starlings: no model provider is set up; the editor is asked to set one up");
+        } else {
+            if !session_in_terminal || options.ignore_user_config {
+                eprintln!("starlings: {guidance}");
+                std::process::exit(1);
+            }
+            eprintln!(
+                "starlings: provider '{}' cannot be used: its key or address is missing.",
+                config.llm_provider
+            );
+            if let Err(error) = setup_cmd::first_run_setup().await {
+                fail(format!("setup: {error}"));
+            }
+            config = load();
+            starlings_cli::credentials::hydrate(&mut config);
         }
-        eprintln!(
-            "starlings: provider '{}' cannot be used: its key or address is missing.",
-            config.llm_provider
-        );
-        if let Err(error) = setup_cmd::first_run_setup().await {
-            fail(format!("setup: {error}"));
-        }
-        config = Config::try_load()
-            .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
-        starlings_cli::credentials::hydrate(&mut config);
     }
+    // `-w/--worktree`: the session works in a git worktree of its own.
+    if config.run.worktree {
+        let name = options.worktree.clone().flatten();
+        match starlings_cli::worktree_cmd::enter(name.as_deref()) {
+            Ok(path) => eprintln!("\x1b[90mWorktree: {}\x1b[0m", path.display()),
+            Err(error) => fail(format!("--worktree: {error}")),
+        }
+    }
+    let images =
+        starlings_cli::run_flags::load_images(&options.images).unwrap_or_else(|error| fail(error));
+    profile.mark("configuration");
     // The chat owns the terminal: from here on log lines go to a file, so
     // the kernel's start-up notes do not land on its screen.
     let full_screen = session_in_terminal
         && !argv.iter().any(|argument| argument == "--plain")
+        && config.display.interface != "plain"
         && unsafe { libc::isatty(1) != 0 }
         && std::env::var("TERM").map_or(true, |term| term != "dumb");
     if full_screen {
         let _ = std::fs::create_dir_all(&config.data_dir);
-        let _ = logging::redirect_to_file(&config.data_dir.join("starlings.log"));
+        logging::leave_terminal(&config.data_dir.join("starlings.log"));
     }
     // `--backend NAME`: where this run's commands go.
     if let Some(name) = flag_value(&argv, "--backend") {
@@ -405,12 +481,14 @@ async fn run(argv: Vec<String>) {
     }
     // `--approvals MODE`: how this run's approval requests are answered.
     if let Some(mode) = flag_value(&argv, "--approvals") {
-        config.approvals.mode = mode
-            .parse()
-            .unwrap_or_else(|error: String| usage_error(&error));
+        config.approvals.mode = Some(
+            mode.parse()
+                .unwrap_or_else(|error: String| usage_error(&error)),
+        );
     }
-    if argv.iter().any(|argument| argument == "--yolo") {
-        config.approvals.mode = kernel::approvals::ApprovalMode::Off;
+    // `--yolo` / `[run] yolo`: the same as `--approvals off`.
+    if config.run.yolo {
+        config.approvals.mode = Some(kernel::approvals::ApprovalMode::Off);
     }
     // Startup failures (unwritable data dir, corrupt DB, unreachable provider)
     // degrade to a clear message + non-zero exit rather than a panic backtrace.
@@ -428,6 +506,7 @@ async fn run(argv: Vec<String>) {
     // `current_agent`. Fixed-epoch provider/cgroup quotas are durable and need
     // no background reset task. Held for the process lifetime.
     let _runtime = kernel.start_runtime();
+    profile.mark("kernel");
     // MCP servers from `[mcp]`: stdio servers start only in the process
     // sandbox. One that cannot start is reported and its tools are absent.
     // Servers with a cached tool list start at their first call.
@@ -443,10 +522,13 @@ async fn run(argv: Vec<String>) {
             );
         }
     }
+    // `[mcp]` changes in the configuration file apply while this runs.
+    let _mcp_watch = kernel::mcp::watch::spawn(&kernel, config_path.clone());
     // Browser control is compiled in only with the `browser` feature; without
     // it the kernel answers "browser unavailable" and offers no browser tools.
     #[cfg(feature = "browser")]
     kernel.install_browser_driver(Arc::new(resources::cdp::ChromiumDriver::new()));
+    profile.mark("mcp servers");
     register_providers(&kernel, &config);
     starlings_cli::providers::register_task_models(&kernel, &config);
     for note in starlings_cli::extensions::install(
@@ -472,6 +554,7 @@ async fn run(argv: Vec<String>) {
         instructions_enabled,
         std::env::current_dir().ok().as_deref(),
         &config.project_instructions,
+        starlings_cli::run_flags::prompt_notes(&config, "cli", None),
     )
     .await
     {
@@ -497,6 +580,7 @@ async fn run(argv: Vec<String>) {
             provider: config.llm_provider.clone(),
             profile: config.permission_profile.clone(),
             orchestrate: argv.iter().any(|a| a == "--orchestrate") || config.orchestrator.enabled,
+            config: config.clone(),
         };
         let served = starlings_cli::acp::serve(
             hub,
@@ -549,6 +633,44 @@ async fn run(argv: Vec<String>) {
         .unwrap_or_else(|error| fail(format!("invalid [orchestrator] configuration: {error}")));
     let hub = ConversationHub::install(&kernel, hub_config);
 
+    // `--continue` / `--resume`: a conversation by recency, title or ID.
+    let mut new_title = None;
+    let mut resumed_by_option = false;
+    let conversation_id = match conversation_id {
+        Some(id) => Some(id),
+        None if options.resume.is_some() || options.continue_.is_some() => {
+            let saved = starlings_cli::sessions_cmd::entries(&kernel, &hub).await;
+            let here = std::env::current_dir().ok();
+            match starlings_cli::sessions_cmd::resolve(&saved, &options, &config, here.as_deref())
+                .unwrap_or_else(|error| fail(error))
+            {
+                Some(starlings_cli::sessions_cmd::Resume::Thread(thread, directory)) => {
+                    if let Some(directory) = directory {
+                        if std::env::set_current_dir(&directory).is_ok() {
+                            eprintln!("\x1b[90mWorking in {}\x1b[0m", directory.display());
+                            starlings_cli::session::load_project_instructions(
+                                &kernel,
+                                instructions_enabled,
+                                Some(&directory),
+                                &config.project_instructions,
+                                starlings_cli::run_flags::prompt_notes(&config, "cli", None),
+                            )
+                            .await;
+                        }
+                    }
+                    resumed_by_option = true;
+                    Some(thread.to_string())
+                }
+                Some(starlings_cli::sessions_cmd::Resume::Create(title)) => {
+                    new_title = Some(title);
+                    None
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+
     // A conversation is a thread on a durable agent. `--conversation` names
     // one from an earlier run; otherwise a new agent is created.
     let thread = match conversation_id.as_deref() {
@@ -600,6 +722,20 @@ async fn run(argv: Vec<String>) {
             ))
         }),
     };
+
+    if let Err(error) = starlings_cli::subcommands::prepare_conversation(
+        &kernel,
+        &config,
+        thread,
+        conversation_id.is_none(),
+        new_title.as_deref(),
+        instructions_enabled,
+    )
+    .await
+    {
+        fail(error);
+    }
+    profile.mark("conversation");
 
     // Ctrl-C interrupts the running turn; at the prompt it exits.
     let interrupt = Arc::new(Notify::new());
@@ -656,10 +792,30 @@ async fn run(argv: Vec<String>) {
             events: json.then_some(&mut events as &mut dyn Write),
             stream_text: None,
         };
-        let report = match run_turn(&hub, thread, &prompt, mode, &mut terminal).await {
+        let started = std::time::Instant::now();
+        let report = match starlings_cli::subcommands::run_budgeted_turn(
+            &hub,
+            thread,
+            &prompt,
+            mode,
+            &mut terminal,
+            images,
+            &config.run,
+        )
+        .await
+        {
             Ok(report) => report,
             Err(e) => fail_in(Some(thread), format!("run failed: {e}")),
         };
+        profile.mark("turn");
+        starlings_cli::subcommands::write_run_files(
+            &kernel,
+            &config,
+            thread,
+            &report,
+            started.elapsed(),
+            &profile,
+        );
         if json {
             // The result line carries the stop reason and the exit status;
             // a failed turn is reported there, not as a startup error.
@@ -699,6 +855,17 @@ async fn run(argv: Vec<String>) {
     // the current session may be controlled; headless modes are limited to an
     // isolated one.
     kernel.set_desktop_attended(true);
+    for line in starlings_cli::subcommands::session_start_lines(
+        &kernel,
+        &hub,
+        &config,
+        thread,
+        resumed_by_option && !full_screen,
+    )
+    .await
+    {
+        eprintln!("\x1b[90m{}\x1b[0m", inert(&line));
+    }
     let mut chat = Chat {
         kernel: Arc::clone(&kernel),
         hub: hub.clone(),
@@ -728,10 +895,11 @@ async fn run(argv: Vec<String>) {
         let chat = starlings_cli::chat::run_terminal(chat, options)
             .await
             .unwrap_or_else(|error| fail(format!("the terminal failed: {error}")));
+        starlings_cli::sessions_cmd::auto_title(&kernel, &config, chat.thread).await;
         finish_background_reviews(&kernel).await;
         kernel.flush_telemetry().await;
         eprintln!(
-            "\x1b[90mSaved. Continue with: starlings --conversation {}\x1b[0m",
+            "\x1b[90mSaved. Continue with: starlings --continue (or --resume {})\x1b[0m",
             chat.thread
         );
         return;
@@ -895,7 +1063,14 @@ async fn run(argv: Vec<String>) {
         in_turn.store(false, Ordering::SeqCst);
         let ended = match result {
             Ok(report) => {
-                print_turn(&report);
+                print_turn(
+                    &report,
+                    config.display.show_usage,
+                    config
+                        .display
+                        .show_cost
+                        .then(|| commands::cost_text(chat.usage().1)),
+                );
                 starlings_cli::slash::work::TurnEnd {
                     reply: report.outcome.content.clone(),
                     stopped: report.outcome.stop_reason != StopReason::Completed,
@@ -919,6 +1094,7 @@ async fn run(argv: Vec<String>) {
             eprintln!("\x1b[36m❯ \x1b[0m{}", inert(prompt));
         }
     }
+    starlings_cli::sessions_cmd::auto_title(&kernel, &config, chat.thread).await;
     finish_background_reviews(&kernel).await;
     kernel.flush_telemetry().await;
     eprintln!("\n\x1b[90mSaved: {}\x1b[0m", chat.thread);
@@ -940,7 +1116,7 @@ async fn finish_background_reviews(kernel: &AgentKernelImpl) {
 }
 
 /// Print the end of an interactive turn.
-fn print_turn(report: &TurnReport) {
+fn print_turn(report: &TurnReport, show_usage: bool, cost: Option<String>) {
     let out = &report.outcome;
     match out.stop_reason {
         StopReason::Failed => {
@@ -963,16 +1139,24 @@ fn print_turn(report: &TurnReport) {
     if !report.streamed {
         println!("\n\x1b[37m{}\x1b[0m", inert(out.content.trim_end()));
     }
+    if !show_usage {
+        eprintln!();
+        return;
+    }
+    let cost = cost.unwrap_or_default();
     if out.usage.tool_calls > 0 {
         // No price is shown: the turn's usage carries tokens, and a figure
         // derived from a fixed rate would be wrong for almost every model.
         // `/usage` reports cost from the configured pricing.
         eprintln!(
-            "\x1b[90m  [{} tools, {} tokens]\x1b[0m\n",
+            "\x1b[90m  [{} tools, {} tokens{cost}]\x1b[0m\n",
             out.usage.tool_calls, out.usage.total_tokens
         );
     } else {
-        eprintln!("\x1b[90m  [{} tokens]\x1b[0m\n", out.usage.total_tokens);
+        eprintln!(
+            "\x1b[90m  [{} tokens{cost}]\x1b[0m\n",
+            out.usage.total_tokens
+        );
     }
 }
 

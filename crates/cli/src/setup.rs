@@ -723,6 +723,13 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
         io.say("Note: [provider.capabilities] in the configuration now applies to this model.");
     }
     if !options.model_only {
+        if let Ok(saved) = kernel::config::Config::try_load_from(&path) {
+            io.say(format!(
+                "Security mode: {}. Change it with [security] mode in the configuration, \
+                 --open / --guarded, or STARLINGS_SECURITY_MODE (docs/SECURITY_MODES.md).",
+                crate::security_mode::describe(&saved)
+            ));
+        }
         io.say(
             "Next: `starlings` for a session, `starlings -c \"...\"` for one answer, \
              `starlings doctor` to check everything.",
@@ -771,7 +778,7 @@ mod tests {
 
     #[test]
     fn an_invalid_result_is_refused_before_anything_is_written() {
-        let error = configuration_text(Some("[budgets]\nmax_steps = 0\n"), "anthropic", "m", None)
+        let error = configuration_text(Some("[budgets]\nmax_usd = -1.0\n"), "anthropic", "m", None)
             .unwrap_err();
         assert!(error.contains("does not load"), "{error}");
     }

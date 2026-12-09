@@ -87,6 +87,9 @@ pub struct DockerBackend {
     workspace: PathBuf,
     name: String,
     started: tokio::sync::OnceCell<()>,
+    /// Bind repository metadata and Starlings' state read-only (guarded
+    /// security mode); off in open mode, like the local host commands.
+    protect_workspace: bool,
 }
 
 impl DockerBackend {
@@ -110,7 +113,15 @@ impl DockerBackend {
             workspace: workspace.to_path_buf(),
             name,
             started: tokio::sync::OnceCell::new(),
+            protect_workspace: true,
         }
+    }
+
+    /// Whether `.git`, `.env`, `.starlings` and the other protected entries
+    /// are bound read-only (the default; open security mode turns it off).
+    pub fn with_protected_workspace(mut self, protect: bool) -> Self {
+        self.protect_workspace = protect;
+        self
     }
 
     fn docker(&self) -> PathBuf {
@@ -139,7 +150,12 @@ impl DockerBackend {
         ]);
         // Repository metadata and Starlings' own state stay read-only, and
         // commands run as this user, as in the local process sandbox.
-        for name in super::protected_entries(&self.workspace) {
+        let protected = if self.protect_workspace {
+            super::protected_entries(&self.workspace)
+        } else {
+            Vec::new()
+        };
+        for name in protected {
             args.extend([
                 "-v".into(),
                 format!(

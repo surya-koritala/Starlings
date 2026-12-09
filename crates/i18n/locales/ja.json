@@ -71,7 +71,7 @@
   "Already in that conversation.": "すでにその会話にいます。",
   "Could not resume {thread}: {error}": "{thread} を再開できませんでした: {error}",
   "Resumed {thread}.": "{thread} を再開しました。",
-  "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).": "MCP サーバーがありません。`starlings mcp add` で追加できます (docs/MCP.md)。",
+  "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).": "MCP サーバーがありません。`starlings mcp add` で追加してください (docs/MCP.md)。",
   "running": "実行中",
   "starts on first call": "初回の呼び出しで起動",
   "stopped": "停止中",
@@ -385,5 +385,14 @@
   "the wake word": "ウェイクワード",
   "who you are to this session and what you may do": "このセッションでのあなたの身元と、許可されている操作",
   "git worktrees for side work": "並行作業用の git worktree",
-  "approve every tool call a user may approve (toggle)": "ユーザーが承認できるツール呼び出しをすべて承認 (切り替え)"
+  "approve every tool call a user may approve (toggle)": "ユーザーが承認できるツール呼び出しをすべて承認 (切り替え)",
+  "MCP servers are up to date with the configuration.": "MCP サーバーは設定と一致しています。",
+  "MCP settings reloaded; no server changed.": "MCP の設定を再読み込みしました。変更されたサーバーはありません。",
+  "MCP servers reloaded: {changes}.": "MCP サーバーを再読み込みしました: {changes}。",
+  "MCP servers were not reloaded: {error}": "MCP サーバーを再読み込みできませんでした: {error}",
+  "MCP server '{name}' is not configured.": "MCP サーバー '{name}' は設定されていません。",
+  "No MCP server is enabled.": "有効な MCP サーバーはありません。",
+  "Restarted: {names}.": "再起動しました: {names}。",
+  "the configured hooks (see `starlings hooks`)": "設定済みのフック (`starlings hooks` を参照)",
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP サーバーとそのツール。有効化、無効化、再起動、再読み込み"
 }

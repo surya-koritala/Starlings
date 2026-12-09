@@ -126,6 +126,25 @@ impl App {
                 Err(error) => Err(error),
             },
             "skill_hub" => self.skill_hub(args).await,
+            "mcp_presets" => Ok(json!(kernel::mcp::presets::PRESETS
+                .iter()
+                .map(|preset| json!({
+                    "name": preset.name,
+                    "description": preset.description,
+                    "target": preset.target(),
+                    "env": preset.env,
+                    "arguments": preset.arguments,
+                }))
+                .collect::<Vec<_>>())),
+            "api_server" => self.api_server(),
+            "hooks" => {
+                let config = self.config();
+                Ok(json!({
+                    "hooks": config.hooks,
+                    "lines": crate::hooks_cmd::list_lines(&config),
+                    "problems": crate::hooks_cmd::problems(&config),
+                }))
+            }
             "profiles" => Ok(profiles()),
             "profile_create" => profile_create(args),
             "profile_use" => profile_use(args),
@@ -701,13 +720,17 @@ impl App {
                 path.file_name()
                     .is_some_and(|file| file.to_string_lossy() == *name)
             }),
-            None => files.first(),
+            // The rotating `[logging] file` first.
+            None => files
+                .iter()
+                .find(|path| **path == crate::report_cmd::log_file(&self.config().data_dir))
+                .or(files.first()),
         };
         let Some(path) = chosen else {
             return match wanted {
                 Some(name) => Err(format!("there is no log file '{name}'")),
                 None => Ok(json!({ "files": names, "file": null, "lines": [],
-                    "note": "No log files yet. The server keeps logs/server.log, the terminal chat starlings.log." })),
+                    "note": "No log files yet. With [logging] file = true (the default) the server and the terminal clients write logs/starlings.log." })),
             };
         };
         let limit = arg::<Option<usize>>(args, "lines")?
@@ -1212,6 +1235,24 @@ impl App {
         }))
     }
 
+    /// `[api_server]`: the HTTP API's settings, without its key.
+    fn api_server(&self) -> Result<Value, String> {
+        let api = crate::api_server::ApiSettings::load(&self.config_path)?;
+        Ok(json!({
+            "enabled": api.enabled,
+            "bind": api.bind,
+            "key_env": api.key_env,
+            "key_set": api.key.is_some() || std::env::var_os(&api.key_env).is_some(),
+            "allow_remote": api.allow_remote,
+            "cors_origins": api.cors_origins,
+            "model_name": api.model_name,
+            "honor_model": api.honor_model,
+            "session_reuse": api.session_reuse,
+            "permission_profile": api.permission_profile,
+            "command": "starlings serve",
+        }))
+    }
+
     /// A skills-hub command (`search`, `browse`, `install`, …) as `/skills` runs it.
     async fn skill_hub(&self, args: &Value) -> Result<Value, String> {
         let line: String = arg(args, "line")?;
@@ -1239,6 +1280,9 @@ impl App {
         "ui_embedded": super::web::ui_embedded(),
         "executable": std::env::current_exe().ok().map(|path| path.display().to_string()),
         "update_command": "starlings update",
+        "security_mode": config.security_mode_with_source().0.as_str(),
+        "security_mode_source": config.security_mode_with_source().1.label(),
+        "approvals_mode": config.approvals.mode().to_string(),
                 })
     }
 }

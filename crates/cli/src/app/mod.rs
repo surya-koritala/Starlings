@@ -652,7 +652,19 @@ impl App {
             name: normalized,
             ..Default::default()
         };
+        let preset = arg::<Option<String>>(&args, "preset")?.filter(|preset| !preset.is_empty());
         match (url, command) {
+            _ if preset.is_some() => {
+                let preset = preset.unwrap_or_default();
+                let found = kernel::mcp::presets::find(&preset)
+                    .ok_or_else(|| format!("there is no preset '{preset}'"))?;
+                let extra: Vec<String> = arg::<Option<String>>(&args, "arguments")?
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                server = found.server(&server.name, &extra)?;
+            }
             (Some(url), None) => {
                 server.transport = McpTransport::Http;
                 server.url = Some(url.trim().to_string());

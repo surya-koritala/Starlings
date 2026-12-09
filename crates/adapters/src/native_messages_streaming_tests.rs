@@ -384,7 +384,7 @@ async fn typed_streams_bound_wire_and_replay_data_and_reject_broken_frames() {
     }
     let server = MockServer::start().await;
     let body = event(
-        json!({"candidates": [{"content": {"parts": [{"text": "x".repeat(256 * 1024)}]}, "finishReason": "STOP"}]}),
+        json!({"candidates": [{"content": {"parts": [{"text": "x".repeat(kernel::connector::ProviderMessageMetadata::MAX_BYTES)}]}, "finishReason": "STOP"}]}),
     );
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_string(body))

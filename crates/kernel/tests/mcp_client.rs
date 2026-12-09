@@ -1061,11 +1061,559 @@ mod oauth {
         assert!(authorization.received_requests().await.unwrap().is_empty());
     }
 
+    /// A browser on another machine cannot reach the loopback redirect: the
+    /// operator pastes the address it was sent to instead.
+    #[tokio::test]
+    async fn sign_in_by_pasting_the_redirect_address() {
+        let authorization = authorization_server().await;
+        let mcp = protected_mcp(&authorization).await;
+        let server = remote(&mcp, &authorization);
+        let settings = ProcessSandboxSettings::default();
+
+        let pending = start_login(&server, &settings, None).await.unwrap();
+        let asked = query(pending.url());
+        let forged = format!("{}?code=code-1&state=someone-else", asked["redirect_uri"]);
+        let error = pending.finish_with_redirect(&forged).await.unwrap_err();
+        assert!(error.contains("another sign-in"), "{error}");
+
+        let pending = start_login(&server, &settings, None).await.unwrap();
+        let asked = query(pending.url());
+        let pasted = format!(
+            "{}?code=code-1&state={}\n",
+            asked["redirect_uri"], asked["state"]
+        );
+        let tokens = pending.finish_with_redirect(&pasted).await.unwrap();
+        assert_eq!(tokens.access_token, "access-1");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-1"));
+    }
+
+    /// The device flow: a code to type on any device, then polling the
+    /// token endpoint until the operator has approved.
+    #[tokio::test]
+    async fn sign_in_with_a_device_code() {
+        use kernel::mcp::oauth::start_device_login;
+        let authorization = authorization_server().await;
+        let mcp = protected_mcp(&authorization).await;
+        let server = remote(&mcp, &authorization);
+        let settings = ProcessSandboxSettings::default();
+
+        // This authorization server offers no device sign-in.
+        let error = start_device_login(&server, &settings, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("no device sign-in"), "{error}");
+
+        let base = authorization.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+                "device_authorization_endpoint": format!("{base}/device"),
+                "code_challenge_methods_supported": ["S256"]})))
+            .with_priority(1)
+            .mount(&authorization)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/device"))
+            .and(body_string_contains("client_id=client-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "device_code": "device-1", "user_code": "WDJB-MJHT",
+                "verification_uri": format!("{base}/activate"),
+                "verification_uri_complete": format!("{base}/activate?user_code=WDJB-MJHT"),
+                "expires_in": 600, "interval": 1})))
+            .mount(&authorization)
+            .await;
+        // Not approved yet, then asked to slow down, then approved.
+        for (error, priority) in [("authorization_pending", 1), ("slow_down", 2)] {
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .and(body_string_contains("device_code=device-1"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": error})))
+                .up_to_n_times(1)
+                .with_priority(priority)
+                .mount(&authorization)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("device_code=device-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "access-device", "token_type": "Bearer",
+                "expires_in": 3600, "refresh_token": "refresh-device"})))
+            .with_priority(5)
+            .mount(&authorization)
+            .await;
+
+        let pending = start_device_login(&server, &settings, None).await.unwrap();
+        assert_eq!(pending.user_code(), "WDJB-MJHT");
+        assert_eq!(pending.verification_uri(), format!("{base}/activate"));
+        assert!(pending
+            .verification_uri_complete()
+            .unwrap()
+            .ends_with("user_code=WDJB-MJHT"));
+        let tokens = pending
+            .finish(std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "access-device");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-device"));
+        assert_eq!(tokens.client_id, "client-1");
+        let polls = authorization
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.url.path() == "/token")
+            .count();
+        assert_eq!(polls, 3);
+        let grant = authorization
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|request| request.url.path() == "/token")
+            .map(|request| url_form(&String::from_utf8_lossy(&request.body)))
+            .unwrap();
+        assert_eq!(
+            grant["grant_type"],
+            "urn:ietf:params:oauth:grant-type:device_code"
+        );
+
+        // A refused sign-in ends the wait with the reason.
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("device_code=device-1"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"error": "access_denied"})),
+            )
+            .with_priority(1)
+            .mount(&authorization)
+            .await;
+        let refused = start_device_login(&server, &settings, None)
+            .await
+            .unwrap()
+            .finish(std::time::Duration::from_secs(60))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("refused"), "{refused}");
+    }
+
     fn url_form(body: &str) -> std::collections::HashMap<String, String> {
         reqwest::Url::parse(&format!("http://x/?{body}"))
             .unwrap()
             .query_pairs()
             .into_owned()
             .collect()
+    }
+}
+
+/// Remote transports against a small local HTTP server that can hold a
+/// stream open: the older HTTP+SSE transport, and Streamable HTTP with a
+/// server that asks the client for things and announces changes.
+mod remote_sessions {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct Request {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: Value,
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> Option<Request> {
+        let mut buffer = Vec::new();
+        let head_end = loop {
+            if let Some(at) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break at;
+            }
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        };
+        let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let mut first = lines.next()?.split_whitespace();
+        let (method, path) = (first.next()?.to_string(), first.next()?.to_string());
+        let headers: HashMap<String, String> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+        let length: usize = headers
+            .get("content-length")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut body = buffer[head_end + 4..].to_vec();
+        while body.len() < length {
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        Some(Request {
+            method,
+            path,
+            headers,
+            body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        })
+    }
+
+    async fn respond(stream: &mut TcpStream, status: &str, extra: &str, body: &str) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(format!("{head}{body}").as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn json_response(stream: &mut TcpStream, extra: &str, body: Value) {
+        let extra = format!("Content-Type: application/json\r\n{extra}");
+        respond(stream, "200 OK", &extra, &body.to_string()).await;
+    }
+
+    /// Start a response whose body is an event stream that stays open.
+    async fn open_stream(stream: &mut TcpStream) {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.flush().await;
+    }
+
+    async fn event(stream: &mut TcpStream, name: &str, data: &str) {
+        let _ = stream
+            .write_all(format!("event: {name}\r\ndata: {data}\r\n\r\n").as_bytes())
+            .await;
+        let _ = stream.flush().await;
+    }
+
+    fn remote(name: &str, transport: McpTransport, port: u16, path: &str) -> McpServerConfig {
+        McpServerConfig {
+            name: name.into(),
+            transport,
+            url: Some(format!("http://127.0.0.1:{port}{path}")),
+            allowed_hosts: vec!["127.0.0.1".into()],
+            allowed_ports: vec![port],
+            ..Default::default()
+        }
+    }
+
+    fn result_of(request: &Request, tools: &[&str]) -> Value {
+        let result = match request.body["method"].as_str() {
+            Some("initialize") => json!({"protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "mini", "version": "1"}}),
+            Some("tools/list") => json!({"tools": tools.iter().map(|name| json!({
+                "name": name, "inputSchema": {"type": "object"}})).collect::<Vec<_>>()}),
+            Some("tools/call") => json!({"content": [{"type": "text",
+                "text": format!("called {}", request.body["params"]["name"].as_str().unwrap_or(""))}]}),
+            _ => json!({}),
+        };
+        json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})
+    }
+
+    /// A server of the older transport: `GET /sse` is the event stream,
+    /// which names `/messages?session=one`; a POST anywhere else is refused
+    /// with 405, as such servers refuse Streamable HTTP.
+    async fn legacy_server() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let events: Arc<tokio::sync::Mutex<Option<TcpStream>>> = Arc::default();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let Some(request) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    match (request.method.as_str(), request.path.as_str()) {
+                        ("GET", "/sse") => {
+                            // Held until the stream is stored, so a message
+                            // posted at once still finds it.
+                            let mut slot = events.lock().await;
+                            open_stream(&mut stream).await;
+                            event(&mut stream, "endpoint", "/messages?session=one").await;
+                            *slot = Some(stream);
+                        }
+                        ("POST", "/messages?session=one") => {
+                            if request.body.get("id").is_some() {
+                                let reply = result_of(&request, &["legacy_echo"]);
+                                if let Some(events) = events.lock().await.as_mut() {
+                                    event(events, "message", &reply.to_string()).await;
+                                }
+                            }
+                            respond(&mut stream, "202 Accepted", "", "").await;
+                        }
+                        _ => respond(&mut stream, "405 Method Not Allowed", "", "").await,
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn the_older_http_sse_transport_is_spoken_and_fallen_back_to() {
+        for (transport, fallback, works) in [
+            (McpTransport::Sse, true, true),
+            // Streamable HTTP is refused with 405: the event stream is tried.
+            (McpTransport::Http, true, true),
+            (McpTransport::Http, false, false),
+        ] {
+            let port = legacy_server().await;
+            let kernel = AgentKernelImpl::new().unwrap();
+            kernel
+                .configure_mcp(McpConfig {
+                    legacy_sse_fallback: fallback,
+                    servers: vec![remote("old", transport, port, "/sse")],
+                    ..Default::default()
+                })
+                .unwrap();
+            let status = kernel.connect_mcp_servers().await;
+            if !works {
+                let error = status[0].last_error.clone().unwrap();
+                assert!(error.contains("405") && error.contains("sse"), "{error}");
+                continue;
+            }
+            assert_eq!(status[0].tools, ["mcp__old__legacy_echo"], "{status:?}");
+            assert_eq!(status[0].server.as_deref(), Some("mini 1"));
+            let standard = agent(&kernel, "standard").await;
+            let result = approved_call(&kernel, standard, "mcp__old__legacy_echo", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(result["content"], "called legacy_echo");
+            assert_eq!(result["trust"], UNTRUSTED_MCP_CONTENT);
+            kernel.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_stream_that_names_another_origin_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if read_request(&mut stream).await.is_some() {
+                    open_stream(&mut stream).await;
+                    event(&mut stream, "endpoint", "http://169.254.169.254/messages").await;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        });
+        let kernel = AgentKernelImpl::new().unwrap();
+        kernel
+            .configure_mcp(McpConfig {
+                servers: vec![remote("old", McpTransport::Sse, port, "/sse")],
+                ..Default::default()
+            })
+            .unwrap();
+        let status = kernel.connect_mcp_servers().await;
+        let error = status[0].last_error.clone().unwrap();
+        assert!(error.contains("another origin"), "{error}");
+    }
+
+    #[derive(Default)]
+    struct Session {
+        /// The standalone stream (`GET /mcp`).
+        events: tokio::sync::Mutex<Option<TcpStream>>,
+        /// The answer the client posted to the server's own request.
+        answered: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Value>>>,
+        grown: std::sync::atomic::AtomicBool,
+        /// Webhook deliveries: the signature header and the body.
+        hooks: Mutex<Vec<(String, Value)>>,
+    }
+
+    /// A Streamable HTTP server. `tools/call` of `ask` answers with an event
+    /// stream on which it first asks the client for a completion; `grow`
+    /// adds a tool and announces it on the standalone stream. `/hook` takes
+    /// webhook deliveries.
+    async fn streaming_server() -> (u16, Arc<Session>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let session = Arc::new(Session::default());
+        let shared = session.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let session = shared.clone();
+                tokio::spawn(async move {
+                    use std::sync::atomic::Ordering;
+                    let Some(request) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    if request.path == "/hook" {
+                        let signature = request
+                            .headers
+                            .get("x-starlings-signature")
+                            .cloned()
+                            .unwrap_or_default();
+                        session
+                            .hooks
+                            .lock()
+                            .unwrap()
+                            .push((signature, request.body));
+                        return respond(&mut stream, "204 No Content", "", "").await;
+                    }
+                    if request.method == "GET" {
+                        open_stream(&mut stream).await;
+                        *session.events.lock().await = Some(stream);
+                        return;
+                    }
+                    let body = &request.body;
+                    let name = body["params"]["name"].as_str().unwrap_or_default();
+                    match body["method"].as_str() {
+                        // The client's answer to `srv-1`.
+                        None if body["id"] == "srv-1" => {
+                            if let Some(waiting) = session.answered.lock().await.take() {
+                                let _ = waiting.send(body.clone());
+                            }
+                            respond(&mut stream, "202 Accepted", "", "").await;
+                        }
+                        Some("tools/call") if name == "ask" => {
+                            let (sender, answered) = tokio::sync::oneshot::channel();
+                            *session.answered.lock().await = Some(sender);
+                            open_stream(&mut stream).await;
+                            let ask = json!({"jsonrpc": "2.0", "id": "srv-1",
+                                "method": "sampling/createMessage",
+                                "params": {"maxTokens": 100, "messages": [{"role": "user",
+                                    "content": {"type": "text", "text": "name a color"}}]}});
+                            event(&mut stream, "message", &ask.to_string()).await;
+                            let answer = answered.await.unwrap_or(Value::Null);
+                            let reply = json!({"jsonrpc": "2.0", "id": body["id"], "result": {
+                                "content": [{"type": "text", "text": format!("the model said {}",
+                                    answer["result"]["content"]["text"].as_str().unwrap_or("nothing"))}]}});
+                            event(&mut stream, "message", &reply.to_string()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Some(method) if method.starts_with("notifications/") => {
+                            respond(&mut stream, "202 Accepted", "", "").await;
+                        }
+                        Some(method) => {
+                            let tools: &[&str] = if session.grown.load(Ordering::SeqCst) {
+                                &["ask", "grow", "late"]
+                            } else {
+                                &["ask", "grow"]
+                            };
+                            let reply = result_of(&request, tools);
+                            let extra = if method == "initialize" {
+                                "Mcp-Session-Id: s-1\r\n"
+                            } else {
+                                ""
+                            };
+                            json_response(&mut stream, extra, reply).await;
+                            if method == "tools/call" && name == "grow" {
+                                session.grown.store(true, Ordering::SeqCst);
+                                if let Some(events) = session.events.lock().await.as_mut() {
+                                    let changed = json!({"jsonrpc": "2.0",
+                                        "method": "notifications/tools/list_changed"});
+                                    event(events, "message", &changed.to_string()).await;
+                                }
+                            }
+                        }
+                        None => respond(&mut stream, "400 Bad Request", "", "").await,
+                    }
+                });
+            }
+        });
+        (port, session)
+    }
+
+    struct Blue;
+
+    #[async_trait::async_trait]
+    impl kernel::mcp::sampling::SamplingHandler for Blue {
+        async fn sample(
+            &self,
+            _server: &str,
+            request: kernel::mcp::sampling::SamplingRequest,
+        ) -> Result<kernel::mcp::sampling::SamplingAnswer, String> {
+            assert_eq!(request.messages[0].content, "name a color");
+            assert_eq!(request.max_tokens, Some(100));
+            Ok(kernel::mcp::sampling::SamplingAnswer {
+                text: "blue".into(),
+                model: "test".into(),
+                truncated: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamable_server_samples_mid_call_and_announces_changes_between_calls() {
+        const SECRET: &str = "STARLINGS_TEST_MCP_EVENT_SECRET";
+        std::env::set_var(SECRET, "hook-secret");
+        let (port, session) = streaming_server().await;
+        let kernel = AgentKernelImpl::new().unwrap();
+        kernel.mcp().set_sampling_handler(Arc::new(Blue));
+        kernel
+            .configure_mcp(McpConfig {
+                events: kernel::mcp::events::McpEventsConfig {
+                    webhook_url: Some(format!("http://127.0.0.1:{port}/hook")),
+                    secret_env: Some(SECRET.into()),
+                    events: Vec::new(),
+                },
+                servers: vec![remote("live", McpTransport::Http, port, "/mcp")],
+                ..Default::default()
+            })
+            .unwrap();
+        let status = kernel.connect_mcp_servers().await;
+        assert_eq!(
+            status[0].tools,
+            ["mcp__live__ask", "mcp__live__grow"],
+            "{status:?}"
+        );
+        let standard = agent(&kernel, "standard").await;
+        let result = approved_call(&kernel, standard, "mcp__live__ask", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"], "the model said blue");
+
+        // The standalone stream is open before the change is announced.
+        for _ in 0..200 {
+            if session.events.lock().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(session.events.lock().await.is_some());
+        approved_call(&kernel, standard, "mcp__live__grow", json!({}))
+            .await
+            .unwrap();
+        let mut tools = Vec::new();
+        for _ in 0..300 {
+            tools = kernel.mcp().status().await[0].tools.clone();
+            if tools.len() == 3 && !session.hooks.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            tools,
+            ["mcp__live__ask", "mcp__live__grow", "mcp__live__late"]
+        );
+        // The announcement was also delivered to the webhook, signed.
+        let (signature, body) = session.hooks.lock().unwrap()[0].clone();
+        assert_eq!(body["source"], "mcp");
+        assert_eq!(body["server"], "live");
+        assert_eq!(body["event"], "tools/list_changed");
+        assert!(
+            signature.starts_with("sha256=") && signature.len() == 7 + 64,
+            "{signature}"
+        );
+        kernel.shutdown().await.unwrap();
     }
 }

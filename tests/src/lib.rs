@@ -181,6 +181,9 @@ mod skills;
 mod approval_rules;
 
 #[cfg(test)]
+mod security_modes;
+
+#[cfg(test)]
 mod thread_authz;
 
 #[cfg(test)]

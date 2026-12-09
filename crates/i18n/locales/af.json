@@ -385,5 +385,14 @@
   "the wake word": "die wekwoord",
   "who you are to this session and what you may do": "wie jy vir hierdie sessie is en wat jy mag doen",
   "git worktrees for side work": "git-worktrees vir kantwerk",
-  "approve every tool call a user may approve (toggle)": "keur elke hulpmiddeloproep goed wat 'n gebruiker mag goedkeur (skakelaar)"
+  "approve every tool call a user may approve (toggle)": "keur elke hulpmiddeloproep goed wat 'n gebruiker mag goedkeur (skakelaar)",
+  "MCP servers are up to date with the configuration.": "MCP-bedieners stem ooreen met die konfigurasie.",
+  "MCP settings reloaded; no server changed.": "MCP-instellings herlaai; geen bediener het verander nie.",
+  "MCP servers reloaded: {changes}.": "MCP-bedieners herlaai: {changes}.",
+  "MCP servers were not reloaded: {error}": "MCP-bedieners is nie herlaai nie: {error}",
+  "MCP server '{name}' is not configured.": "MCP-bediener '{name}' is nie gekonfigureer nie.",
+  "No MCP server is enabled.": "Geen MCP-bediener is geaktiveer nie.",
+  "Restarted: {names}.": "Herbegin: {names}.",
+  "the configured hooks (see `starlings hooks`)": "die gekonfigureerde hakies (sien `starlings hooks`)",
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP-bedieners en hul gereedskap; aktiveer, deaktiveer, herbegin, herlaai"
 }

@@ -8,7 +8,7 @@ the call and an approval is an exact, single-use grant for that one call.
 
 ```toml
 [approvals]
-mode = "manual"              # "manual" (default), "smart" or "off"
+mode = "manual"              # "manual", "smart" or "off"; unset: off in open mode, manual in guarded
 smart_deny = "deny"          # smart: "deny" a call the screen judges dangerous, or "ask" you
 screen_timeout_secs = 30     # smart: after this the request goes to you
 
@@ -26,6 +26,16 @@ path = "docs/*"              # a file, or "dir/*" for anything under dir
 | `manual` | You answer it (once, a session rule, or deny). |
 | `smart` | A second model reads the call and answers APPROVE, DENY or ESCALATE. Approved calls run, denied ones are refused with the reason (or put to you with `smart_deny = "ask"`), uncertain ones are put to you with the screen's note. If the screen fails or times out, you decide. |
 | `off` | Every request a user may approve is approved. |
+
+**The security mode decides the default** ([SECURITY_MODES.md](SECURITY_MODES.md)).
+`Config::effective_approval_mode` is the one place that decides: an
+`[approvals] mode` that is set (in the file, by `--approvals` or `--yolo`)
+wins; unset, open mode means `off` and guarded mode `manual`. In open mode
+with the mode resolving to `off`, the syscall gate itself approves every call
+that needs an approval, administrator ones included, and the receipt records
+`approval_source = "mode:open"`; no request reaches this table. Set
+`mode = "manual"` or `"smart"` in open mode to have requests answered as
+below while keeping the rest of open mode (host commands, every tool).
 
 In every mode, a call that needs an administrator's approval goes to a
 person, and a request that no person can see (a headless run) is denied

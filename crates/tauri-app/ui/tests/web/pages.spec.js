@@ -108,3 +108,14 @@ test('approvals, plugins and the skills hub reach their backends', async ({ page
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   await expect(page.locator('pre.pg-pre')).not.toBeEmpty();
 });
+
+test('the system page shows the security mode, the HTTP API and the hooks; a preset adds an MCP server', async ({ page }) => {
+  await page.goto(`/#token=${TOKEN}`);
+  await open(page, 'System');
+  await expect(page.getByRole('row', { name: /Security mode/ })).toContainText(/open|guarded/);
+  await expect(page.getByRole('heading', { name: 'HTTP API' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Hooks' })).toBeVisible();
+  await open(page, 'MCP');
+  const presets = page.getByRole('list', { name: 'Presets' });
+  await expect(presets.getByRole('listitem').first()).toBeVisible();
+});

@@ -46,6 +46,14 @@ from 0, as on the wire. The items include:
 - `error`, and `turn_completed` with the stop reason, content and `usage`
   (input, output and total tokens, model requests and tool calls).
 
+A headless run is not cut short by the harness: there is no default limit on
+model rounds, tool calls, wall-clock time, output tokens or request rate, and
+a provider's rate limit or overload is waited out. The run ends when the
+model answers. To bound an unattended run, set `[budgets] max_steps`,
+`max_tool_calls`, `max_turn_seconds` or `max_usd` (see "Loop limits" in
+[ARCHITECTURE.md](ARCHITECTURE.md)); a run stopped by one of them ends with
+a summary of what was done and what remains.
+
 ### `result`
 
 Always the last line.

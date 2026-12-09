@@ -47,9 +47,6 @@ pub struct DashboardSettings {
     pub file_roots: Vec<PathBuf>,
     /// Whether the files page may write, create and delete.
     pub files_writable: bool,
-    /// Keep the server's log in `logs/server.log` of the data directory for
-    /// the logs page.
-    pub log_file: bool,
 }
 
 impl Default for DashboardSettings {
@@ -65,7 +62,6 @@ impl Default for DashboardSettings {
             trusted_proxy_users: Vec::new(),
             file_roots: Vec::new(),
             files_writable: true,
-            log_file: true,
         }
     }
 }

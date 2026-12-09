@@ -71,7 +71,7 @@
   "Already in that conversation.": "Вы уже в этом диалоге.",
   "Could not resume {thread}: {error}": "Не удалось возобновить {thread}: {error}",
   "Resumed {thread}.": "Возобновлён {thread}.",
-  "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).": "Серверов MCP нет. Добавьте сервер командой `starlings mcp add` (docs/MCP.md).",
+  "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).": "Нет серверов MCP. Добавьте сервер командой `starlings mcp add` (docs/MCP.md).",
   "running": "работает",
   "starts on first call": "запускается при первом вызове",
   "stopped": "остановлен",
@@ -385,5 +385,14 @@
   "the wake word": "слово активации",
   "who you are to this session and what you may do": "кто вы в этой сессии и что вам разрешено",
   "git worktrees for side work": "git worktree для параллельной работы",
-  "approve every tool call a user may approve (toggle)": "одобрять каждый вызов инструмента, который может одобрить пользователь (переключатель)"
+  "approve every tool call a user may approve (toggle)": "одобрять каждый вызов инструмента, который может одобрить пользователь (переключатель)",
+  "MCP servers are up to date with the configuration.": "Серверы MCP соответствуют конфигурации.",
+  "MCP settings reloaded; no server changed.": "Настройки MCP перезагружены; ни один сервер не изменился.",
+  "MCP servers reloaded: {changes}.": "Серверы MCP перезагружены: {changes}.",
+  "MCP servers were not reloaded: {error}": "Серверы MCP не перезагружены: {error}",
+  "MCP server '{name}' is not configured.": "Сервер MCP '{name}' не настроен.",
+  "No MCP server is enabled.": "Ни один сервер MCP не включён.",
+  "Restarted: {names}.": "Перезапущены: {names}.",
+  "the configured hooks (see `starlings hooks`)": "настроенные хуки (см. `starlings hooks`)",
+  "MCP servers and their tools; enable, disable, restart, reload": "серверы MCP и их инструменты; включить, выключить, перезапустить, перезагрузить"
 }

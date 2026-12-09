@@ -71,7 +71,7 @@
   "Already in that conversation.": "Zaten bu konuşmadasınız.",
   "Could not resume {thread}: {error}": "{thread} sürdürülemedi: {error}",
   "Resumed {thread}.": "{thread} sürdürüldü.",
-  "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).": "MCP sunucusu yok. `starlings mcp add` ile ekleyin (docs/MCP.md).",
+  "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).": "MCP sunucusu yok. `starlings mcp add` ile bir tane ekleyin (docs/MCP.md).",
   "running": "çalışıyor",
   "starts on first call": "ilk çağrıda başlar",
   "stopped": "durduruldu",
@@ -385,5 +385,14 @@
   "the wake word": "uyandırma sözcüğü",
   "who you are to this session and what you may do": "bu oturumda kim olduğunuz ve neler yapabileceğiniz",
   "git worktrees for side work": "paralel işler için git worktree'ler",
-  "approve every tool call a user may approve (toggle)": "kullanıcının onaylayabileceği her araç çağrısını onayla (aç/kapat)"
+  "approve every tool call a user may approve (toggle)": "kullanıcının onaylayabileceği her araç çağrısını onayla (aç/kapat)",
+  "MCP servers are up to date with the configuration.": "MCP sunucuları yapılandırmayla güncel.",
+  "MCP settings reloaded; no server changed.": "MCP ayarları yeniden yüklendi; hiçbir sunucu değişmedi.",
+  "MCP servers reloaded: {changes}.": "MCP sunucuları yeniden yüklendi: {changes}.",
+  "MCP servers were not reloaded: {error}": "MCP sunucuları yeniden yüklenemedi: {error}",
+  "MCP server '{name}' is not configured.": "MCP sunucusu '{name}' yapılandırılmamış.",
+  "No MCP server is enabled.": "Etkin MCP sunucusu yok.",
+  "Restarted: {names}.": "Yeniden başlatıldı: {names}.",
+  "the configured hooks (see `starlings hooks`)": "yapılandırılmış kancalar (bkz. `starlings hooks`)",
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP sunucuları ve araçları; etkinleştir, devre dışı bırak, yeniden başlat, yeniden yükle"
 }

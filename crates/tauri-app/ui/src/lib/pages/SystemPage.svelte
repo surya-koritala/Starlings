@@ -20,6 +20,8 @@
   let notice = '';
   let running = false;
   let live = false;
+  let api = null;
+  let hooks = null;
 
   async function doctor() {
     running = true;
@@ -32,6 +34,7 @@
 
   onMount(async () => {
     try { system = await call('system'); } catch (failure) { error = String(failure); }
+    try { [api, hooks] = await Promise.all([call('api_server'), call('hooks')]); } catch (failure) { error = String(failure); }
   });
 </script>
 
@@ -47,6 +50,8 @@
         <tr><th scope="row">{$t('Profile')}</th><td>{system.profile ?? $t('default')}</td></tr>
         <tr><th scope="row">{$t('Provider and model')}</th><td>{system.provider} · {system.model}</td></tr>
         <tr><th scope="row">{$t('Permission profile')}</th><td>{system.permission_profile}</td></tr>
+        <tr><th scope="row">{$t('Security mode')}</th><td>{system.security_mode} <span class="pg-muted">({$t('from {source}', { source: system.security_mode_source })})</span></td></tr>
+        <tr><th scope="row">{$t('Approvals')}</th><td>{system.approvals_mode}</td></tr>
         <tr><th scope="row">{$t('Configuration file')}</th><td><code>{system.config_path}</code></td></tr>
         <tr><th scope="row">{$t('Data directory')}</th><td><code>{system.data_dir}</code></td></tr>
         {#if system.executable}<tr><th scope="row">{$t('Program')}</th><td><code>{system.executable}</code></td></tr>{/if}
@@ -61,6 +66,16 @@
     {/if}
   {:else if !error}
     <p>{$t('Loading…')}</p>
+  {/if}
+  {#if api}
+    <h2>{$t('HTTP API')}</h2>
+    <p>{api.enabled ? $t('On at {bind}; also served by starlings gateway and starlings-server.', { bind: api.bind }) : $t('Off. Run {command}, or set [api_server] enabled = true on the Configuration page.', { command: api.command })}</p>
+    <p class="pg-muted">{api.key_set ? $t('A key is set ({variable}).', { variable: api.key_env }) : $t('No key is set: set {variable} before exposing it.', { variable: api.key_env })} {api.allow_remote ? $t('Remote clients are allowed.') : $t('Loopback only.')}</p>
+  {/if}
+  {#if hooks}
+    <h2>{$t('Hooks')}</h2>
+    <pre class="pg-pre">{hooks.lines.join('\n')}</pre>
+    {#each hooks.problems as problem}<p class="pg-error">{problem}</p>{/each}
   {/if}
   <h2>{$t('Health checks')}</h2>
   <div class="pg-toolbar">

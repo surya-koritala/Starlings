@@ -23,38 +23,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::PluginManifest;
 
-/// `[security] mode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SecurityMode {
-    /// Requests are accepted at install without a prompt (and recorded).
-    #[default]
-    Open,
-    /// Requests are shown and need consent; approval and read-only trust
-    /// come only from the user's configuration.
-    Guarded,
-}
+pub use kernel::config::SecurityMode;
 
-impl SecurityMode {
-    /// `[security] mode` of the configuration file (`open` when absent or
-    /// unreadable).
-    pub fn load() -> Self {
-        crate::config_table("security")
-            .ok()
-            .and_then(|table| {
-                table
-                    .get("mode")
-                    .and_then(|mode| mode.as_str())
-                    .map(str::to_string)
-            })
-            .map_or(Self::Open, |mode| {
-                if mode == "guarded" {
-                    Self::Guarded
-                } else {
-                    Self::Open
-                }
-            })
-    }
+/// `[security] mode` in force for plugins, resolved as everywhere else
+/// (flag, `STARLINGS_SECURITY_MODE`, the configuration file, the surface's
+/// default; see `kernel::config::resolve_security_mode`).
+pub fn load_security_mode() -> SecurityMode {
+    let file = crate::config_table("security").ok().and_then(|table| {
+        table
+            .get("mode")
+            .and_then(|mode| mode.as_str())
+            .and_then(|mode| mode.parse().ok())
+    });
+    kernel::config::resolve_security_mode(file).0
 }
 
 /// What a plugin asks for, was granted, or what the user configured.

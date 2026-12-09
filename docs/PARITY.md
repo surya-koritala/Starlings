@@ -37,11 +37,11 @@ not been run against a live model.
 | Streaming † | yes | partial [1] | yes | yes | yes | yes | yes | partial [2] |
 | Interrupt † | partial [3] | partial [4] | yes | yes | yes | yes | yes | partial [5] |
 | Steering † | partial [6] | no [7] | partial [8] | partial [9] | partial [10] | partial [11] | no [12] | partial [13] |
-| User questions † | partial [14] | no [15] | yes | yes | yes | yes | no [16] | partial [17] |
+| User questions † | partial [14] | no [15] | yes | yes | yes | yes | partial [16] | partial [17] |
 | Tool approvals † | partial [18] | partial [19] | yes | yes | yes | yes | yes | partial [20] |
 | Plan mode / orchestrator † | yes | no [21] | partial [22] | yes | yes | yes | partial [23] | no [24] |
 | Sub-agent visibility † | yes | no [25] | yes | yes | yes | yes | yes | no [26] |
-| Memory commands † | partial [27] | no [28] | pending [29] | partial [30] | partial [31] | yes | no [32] | no [33] |
+| Memory commands † | partial [27] | no [28] | pending [29] | partial [30] | partial [31] | yes | partial [32] | no [33] |
 | Rewind | partial [34] | no [35] | yes | partial [36] | partial [37] | yes | yes | pending [38] |
 | Receipts † | partial [39] | no [40] | partial [41] | partial [42] | partial [43] | yes | yes | no [44] |
 | Dry-run | yes | no [45] | yes | yes | yes | yes | yes | pending [46] |
@@ -67,7 +67,7 @@ not been run against a live model.
 13. **Steering — gateway** (partial): a message sent while a direct turn runs joins it; one the turn cannot take is answered with a note
 14. **User questions — starlings CLI** (partial): interactive clients only; a headless run declares that nobody can answer and the turn proceeds unanswered
 15. **User questions — starlings-code** (no): a batch job has nobody to ask; the task contract is the only input
-16. **User questions — ACP** (no): ACP protocol version 1 has no free-text question to the user; the turn proceeds unanswered
+16. **User questions — ACP** (partial): a form (`elicitation/create`) where the client declares `elicitation.form`; any other client gets a permission card with the suggested answers and Skip, so a question without suggestions can only be skipped there
 17. **User questions — gateway** (partial): answered by the paired owner with a choice button or a typed reply
 18. **Tool approvals — starlings CLI** (partial): interactive clients only (y once, s session rule, n deny); a headless run is never asked and the call is refused, as before
 19. **Tool approvals — starlings-code** (partial): it grants the approval for its own registered test tool as the operator of the job; other calls that need approval are refused
@@ -83,7 +83,7 @@ not been run against a live model.
 29. **Memory commands — TUI** (pending): no memory view; use `starlingsctl memory`
 30. **Memory commands — desktop** (partial): the memory panel lists, pins and forgets entries and `/memory show` shows one; editing and exporting is `starlingsctl memory`
 31. **Memory commands — web** (partial): the memory panel lists, pins and forgets entries and `/memory show` shows one; editing and exporting is `starlingsctl memory`
-32. **Memory commands — ACP** (no): ACP has no memory operations; use `starlingsctl memory`
+32. **Memory commands — ACP** (partial): `/memory` as a prompt lists, shows, pins and forgets what the agent remembers; editing and exporting is `starlingsctl memory`
 33. **Memory commands — gateway** (no): there are no memory commands in a chat; use `starlings` or `starlingsctl memory`
 34. **Rewind — starlings CLI** (partial): `/checkpoints`, `/rewind`, `/undo` and `/retry` in the interactive clients; there is no headless flag
 35. **Rewind — starlings-code** (no): a job has no conversation thread to rewind; each candidate is its own branch, kept or discarded by the job's tests
@@ -124,5 +124,5 @@ not been run against a live model.
 70. **Context compaction — starlings CLI** (partial): automatic compaction on every turn and `/compress [focus]` (also `/compact`) in the interactive clients; there is no headless flag
 71. **Context compaction — starlings-code** (partial): automatic compaction applies to its kernel turns; a batch job has no command to compact by hand
 72. **Context compaction — TUI** (partial): automatic compaction is shown as a note in the conversation view; the TUI has no `/compact` command, so compacting by hand is `thread_compact` through the SDK
-73. **Context compaction — ACP** (partial): automatic compaction applies to its turns; `starlings acp` has no `/compact` command, so there is no compacting by hand
+73. **Context compaction — ACP** (partial): automatic compaction on every turn and `/compress [focus]` (also `/compact`) as a prompt
 74. **Context compaction — gateway** (partial): automatic compaction applies to its turns; there is no command for it in a chat

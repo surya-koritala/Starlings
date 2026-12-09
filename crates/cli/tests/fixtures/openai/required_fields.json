@@ -1,0 +1,13 @@
+{
+  "chat.completion": ["id", "object", "created", "model", "choices", "usage"],
+  "chat.completion.choice": ["index", "message", "finish_reason"],
+  "chat.completion.message": ["role", "content"],
+  "chat.completion.usage": ["prompt_tokens", "completion_tokens", "total_tokens"],
+  "chat.completion.chunk": ["id", "object", "created", "model", "choices"],
+  "response": ["id", "object", "created_at", "status", "model", "output", "parallel_tool_calls", "tool_choice", "tools", "usage"],
+  "response.output.message": ["id", "type", "status", "role", "content"],
+  "response.output_text": ["type", "text", "annotations"],
+  "response.usage": ["input_tokens", "input_tokens_details", "output_tokens", "output_tokens_details", "total_tokens"],
+  "model": ["id", "object", "created", "owned_by"],
+  "error": ["message", "type", "param", "code"]
+}

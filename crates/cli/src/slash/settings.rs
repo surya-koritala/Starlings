@@ -347,7 +347,7 @@ mod tests {
         let path = directory.path().join("config.toml");
         std::fs::write(&path, format!("# mine\n{BASE}")).unwrap();
         let mut approvals = kernel::approvals::ApprovalSettings {
-            mode: kernel::approvals::ApprovalMode::Smart,
+            mode: Some(kernel::approvals::ApprovalMode::Smart),
             ..Default::default()
         };
         approvals.always_allow.push(kernel::approvals::AllowRule {

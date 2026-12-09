@@ -385,5 +385,14 @@
   "the wake word": "호출어",
   "who you are to this session and what you may do": "이 세션에서의 사용자 신원과 허용된 작업",
   "git worktrees for side work": "별도 작업용 git worktree",
-  "approve every tool call a user may approve (toggle)": "사용자가 승인할 수 있는 모든 도구 호출을 승인 (토글)"
+  "approve every tool call a user may approve (toggle)": "사용자가 승인할 수 있는 모든 도구 호출을 승인 (토글)",
+  "MCP servers are up to date with the configuration.": "MCP 서버가 구성과 일치합니다.",
+  "MCP settings reloaded; no server changed.": "MCP 설정을 다시 불러왔습니다. 변경된 서버가 없습니다.",
+  "MCP servers reloaded: {changes}.": "MCP 서버를 다시 불러왔습니다: {changes}.",
+  "MCP servers were not reloaded: {error}": "MCP 서버를 다시 불러오지 못했습니다: {error}",
+  "MCP server '{name}' is not configured.": "MCP 서버 '{name}'이(가) 구성되지 않았습니다.",
+  "No MCP server is enabled.": "활성화된 MCP 서버가 없습니다.",
+  "Restarted: {names}.": "다시 시작함: {names}.",
+  "the configured hooks (see `starlings hooks`)": "구성된 훅 (`starlings hooks` 참고)",
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP 서버와 도구. 활성화, 비활성화, 다시 시작, 다시 불러오기"
 }

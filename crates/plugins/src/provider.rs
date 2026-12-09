@@ -18,8 +18,6 @@ use serde_json::{json, Value};
 use crate::host::PluginChannel;
 use crate::manifest::{PluginManifest, ProviderSpec};
 
-const COMPLETE_TIMEOUT: Duration = Duration::from_secs(600);
-
 /// The provider id of plugin `name`.
 pub fn provider_id(name: &str) -> String {
     format!("{}{name}", crate::PLUGIN_PREFIX)
@@ -148,7 +146,9 @@ impl PluginSession {
             .request(
                 "starlings/provider/complete",
                 params,
-                Some(options.timeout.unwrap_or(COMPLETE_TIMEOUT)),
+                // No deadline of our own: `[budgets] max_request_seconds`
+                // when set, else the MCP call timeout.
+                options.timeout,
             )
             .await
             .map_err(ConnectorError::ConnectionFailed)?;

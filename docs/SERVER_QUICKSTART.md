@@ -212,7 +212,7 @@ trusted_proxies = []            # reverse proxies that sign people in (see below
 trusted_proxy_users = []        # users that header may name; empty accepts any
 file_roots = []                 # more directories for the Files page
 files_writable = true           # the Files page may write, create and delete
-log_file = true                 # keep logs/server.log for the Logs page
+# The Logs page reads [logging] file (logs/starlings.log, rotated).
 ```
 
 A reverse proxy that signs people in is trusted only with a shared secret:

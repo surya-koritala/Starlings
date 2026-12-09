@@ -1,0 +1,14 @@
+{
+  "accept": "application/json",
+  "content-type": "application/json",
+  "user-agent": "OpenAI/Python 1.99.0",
+  "x-stainless-lang": "python",
+  "x-stainless-package-version": "1.99.0",
+  "x-stainless-os": "Linux",
+  "x-stainless-arch": "x64",
+  "x-stainless-runtime": "CPython",
+  "x-stainless-runtime-version": "3.12.4",
+  "x-stainless-async": "false",
+  "x-stainless-retry-count": "0",
+  "x-stainless-read-timeout": "600"
+}
