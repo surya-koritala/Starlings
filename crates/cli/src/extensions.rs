@@ -228,13 +228,101 @@ pub fn plugins_lines() -> Vec<String> {
         .collect()
 }
 
-/// The commands this module adds by name.
-pub async fn slash(chat: &mut Chat, name: &str, argument: &str) -> Outcome {
-    match name {
-        "/plugins" => Outcome {
+/// `/plugins [list | enable NAME | disable NAME]`: with nothing after it, a
+/// picker of the installed plugins (Enter turns one on or off) and their
+/// commands.
+pub fn plugins_command(argument: &str) -> Outcome {
+    let words: Vec<&str> = argument.split_whitespace().collect();
+    match words.as_slice() {
+        ["list"] => Outcome {
             lines: plugins_lines(),
             effect: Effect::None,
         },
+        [action @ ("enable" | "disable"), name] => {
+            let changed = plugins::PluginSettings::load()
+                .and_then(|settings| settings.store().set_enabled(name, *action == "enable"));
+            text(match changed {
+                Ok(plugin) => format!(
+                    "{} is {}; it takes effect at the next start.",
+                    plugin.name,
+                    if plugin.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                ),
+                Err(error) => format!("/plugins {action}: {error}"),
+            })
+        }
+        [] => match plugin_choices() {
+            Ok(items) if !items.is_empty() => Outcome {
+                lines: Vec::new(),
+                effect: Effect::Client(crate::slash::ClientEffect::Choose {
+                    title: "Plugins (Enter turns one on or off; a command fills the input)".into(),
+                    items,
+                }),
+            },
+            _ => Outcome {
+                lines: plugins_lines(),
+                effect: Effect::None,
+            },
+        },
+        _ => text("Use: /plugins [list | enable NAME | disable NAME]"),
+    }
+}
+
+/// The installed plugins, then the commands of the loaded ones, as picker
+/// entries. Manifest text is not ours: it is made inert.
+fn plugin_choices() -> Result<Vec<starlings_tui::chat::Choice>, String> {
+    use starlings_tui::chat::{sanitize, Choice, ChoiceRun};
+    let store = plugins::PluginSettings::load()?.store();
+    let mut items: Vec<Choice> = store
+        .list()?
+        .iter()
+        .map(|plugin| Choice {
+            label: format!(
+                "{}{}",
+                if plugin.enabled { "✓ " } else { "  " },
+                sanitize(&plugin.name)
+            ),
+            detail: format!(
+                "{} · {}",
+                sanitize(&plugin.version),
+                if plugin.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ),
+            key: plugin.name.clone(),
+            run: ChoiceRun::Command(format!(
+                "/plugins {} {}",
+                if plugin.enabled { "disable" } else { "enable" },
+                plugin.name
+            )),
+        })
+        .collect();
+    if let Some(loaded) = loaded() {
+        for (manifest, command) in loaded.commands() {
+            items.push(Choice {
+                label: sanitize(&format!("/{}", command.name)).into_owned(),
+                detail: sanitize(&format!(
+                    "{} (plugin {})",
+                    command.description, manifest.name
+                ))
+                .into_owned(),
+                key: command.name.clone(),
+                run: ChoiceRun::Draft(format!("/{} ", command.name)),
+            });
+        }
+    }
+    Ok(items)
+}
+
+/// The commands this module adds by name.
+pub async fn slash(chat: &mut Chat, name: &str, argument: &str) -> Outcome {
+    match name {
+        "/plugins" => plugins_command(argument),
         "/personality" => text(crate::persona::command(&chat.kernel, chat.thread, argument).await),
         "/journey" => text(crate::journey::command(&chat.kernel, chat.thread, argument)),
         "/learn" => turn(crate::skill_hub::learn_prompt(argument)),
