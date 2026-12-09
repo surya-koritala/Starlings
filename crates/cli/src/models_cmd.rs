@@ -16,7 +16,7 @@ use starlings_cli::models;
 
 const USAGE: &str = "\
 Usage:
-  starlings models [--config <file>] [--json]
+  starlings models [--config <file>] [--json] [--refresh]
 
 List the models the configured provider reports, with context window and
 capabilities. Values come from discovery, then [provider.capabilities]
@@ -24,17 +24,20 @@ overrides, then adapter defaults; see docs/PROVIDERS.md.
 
 OPTIONS:
   --config <file>   Read this configuration file instead of the default
-  --json            Print machine-readable JSON";
+  --json            Print machine-readable JSON
+  --refresh         Download the model catalog ([model_catalog] url) first";
 
 /// Run the `models` subcommand. `args` is the full process argv; this is only
 /// called when `args[1] == "models"`.
 pub async fn run(args: &[String]) -> i32 {
     let mut json = false;
+    let mut refresh = false;
     let mut config_path: Option<&str> = None;
     let mut index = 2;
     while index < args.len() {
         match args[index].as_str() {
             "--json" => json = true,
+            "--refresh" => refresh = true,
             "--config" => {
                 index += 1;
                 match args.get(index) {
@@ -70,6 +73,15 @@ pub async fn run(args: &[String]) -> i32 {
     if let Some(note) = starlings_cli::providers::complete_for_run(&mut config) {
         eprintln!("{note}");
     }
+    let settings = &config.model_catalog;
+    if settings.enabled && (refresh || starlings_cli::catalog::is_stale(settings)) {
+        match starlings_cli::catalog::refresh(settings).await {
+            Ok(count) if refresh => eprintln!("Model catalog: {count} models."),
+            Ok(_) => {}
+            Err(error) => eprintln!("starlings models: the model catalog was not updated: {error}"),
+        }
+    }
+    starlings_cli::catalog::install(&config);
     match models::list_models(&config).await {
         Ok(listing) if json => match serde_json::to_string_pretty(&listing) {
             Ok(text) => {

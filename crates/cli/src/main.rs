@@ -57,7 +57,9 @@ USAGE:
   starlings acp [--orchestrate]      Agent Client Protocol agent on stdin/stdout (docs/ACP.md)
   starlings --dry-run -c \"...\"       Plan only: read-only tools run, no changing tool executes
   starlings policy <ARGS...>         Validate or dry-run a policy document (offline)
-  starlings models [--json]          List the provider's models and capabilities
+  starlings models [--json] [--refresh]
+                                     List the provider's models and capabilities
+                                     (--refresh downloads the model catalog first)
   starlings mcp <COMMAND>            Add, list, test, sign in to and remove MCP servers
                                      (starlings mcp help, docs/MCP.md)
   starlings flock run [OPTIONS] TASK...  A lead writes a skill per task family; followers
@@ -75,6 +77,15 @@ USAGE:
                                      email (starlings gateway --help, docs/GATEWAY.md)
   starlings jobs add|list|remove|pause|resume|run-now
                                      Scheduled prompts, run by the gateway (starlings jobs --help)
+  starlings login [NAME]             Sign in to a provider in the browser or with a device
+                                     code; logout NAME forgets it (docs/AUTH.md)
+  starlings auth list|add|remove|priority|refresh
+                                     Stored keys, key pools and sign-ins (no values shown)
+  starlings usage [--provider ID]    The provider's rate limits and account credit
+  starlings moa list|configure|delete|run
+                                     Mixtures of agents (docs/MOA.md); /moa in a conversation
+  starlings local hardware|list|download|remove|run
+                                     Model files on this machine and a local server for them
   starlings profile list|create|use|delete
                                      Separate configurations, data and keys
 
@@ -90,7 +101,7 @@ OPTIONS:
   --output <text|json>           What a headless run (-c, a prompt argument, piped input)
                                  writes on standard output: the answer (text, default) or
                                  newline-delimited JSON events (docs/HEADLESS.md)
-  --reasoning-effort <LEVEL>     Ask the model for low, medium or high reasoning effort
+  --reasoning-effort <LEVEL>     Ask the model for minimal, low, medium, high, xhigh or max effort
                                  where it supports a setting (default: [provider]
                                  reasoning_effort, else the provider's own)
   --no-project-instructions      Do not add AGENTS.md / CLAUDE.md files to the prompt
@@ -154,7 +165,7 @@ fn reasoning_effort_flag(argv: &[String]) -> Option<kernel::connector::Reasoning
         .iter()
         .position(|argument| argument == "--reasoning-effort")?;
     let Some(value) = argv.get(index + 1) else {
-        eprintln!("starlings: --reasoning-effort needs low, medium or high\n\n{USAGE}");
+        eprintln!("starlings: --reasoning-effort needs minimal, low, medium, high, xhigh or max\n\n{USAGE}");
         std::process::exit(2);
     };
     match value.parse() {
@@ -221,6 +232,12 @@ async fn run(argv: Vec<String>) {
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
+        Some("login" | "logout" | "auth") => {
+            std::process::exit(starlings_cli::auth::run(&argv).await)
+        }
+        Some("local") => std::process::exit(starlings_cli::local_cmd::run(&argv[2..]).await),
+        Some("moa") => std::process::exit(starlings_cli::moa::run(&argv[2..]).await),
+        Some("usage") => std::process::exit(starlings_cli::usage_cmd::run(&argv[2..]).await),
         Some("jobs") => std::process::exit(starlings_cli::gateway_cmd::run_jobs(&argv[2..]).await),
         Some("gateway") => {
             logging::init_logging_to_stderr();

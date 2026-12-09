@@ -10,8 +10,14 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 
 /// `starlings acp`: an Agent Client Protocol agent over stdio.
 pub mod acp;
+/// An external Agent Client Protocol agent used as a model (`acp-agent`).
+pub mod acp_backend;
 /// The chat backend shared by the desktop app and the web dashboard.
 pub mod app;
+/// `starlings login`, `logout` and `auth`: provider sign-in and stored keys.
+pub mod auth;
+/// The model catalog: context windows and list prices (`[model_catalog]`).
+pub mod catalog;
 /// The full-screen chat, the interactive client on a terminal.
 pub mod chat;
 /// `starlingsctl cluster ...`: kernel-backed cluster administration.
@@ -30,11 +36,15 @@ pub mod gateway_cmd;
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// `starlings local`: model files on this machine.
+pub mod local_cmd;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
 /// `/memory`: list, show, forget and pin memory entries.
 pub mod memory_cmd;
+/// Mixtures of agents: `/moa` and `starlings moa`.
+pub mod moa;
 /// `/model` in the interactive session.
 pub mod model_switch;
 /// Model and capability listing for the configured provider.
@@ -65,6 +75,8 @@ pub mod session;
 pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
+/// `starlings usage`: rate limits and account credit of the provider.
+pub mod usage_cmd;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///
@@ -234,4 +246,15 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
         Feature::Skills,
         Support::Partial("`/skills` lists the skills that apply to the session and `/skill enable|disable` switches one (announced with `available_commands_update`); the model loads enabled skills through the `skill` tools; installing is `starlingsctl skill`"),
     )
+}
+
+/// Serializes tests that change process environment variables.
+#[cfg(test)]
+pub(crate) mod test_env {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub fn lock() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
