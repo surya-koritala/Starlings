@@ -1,0 +1,76 @@
+# Approvals
+
+Some tool calls need an approval before they run (where they do is decided by
+the security mode, the permission profile and the policy; see
+[SANDBOX.md](SANDBOX.md) and [POLICY.md](POLICY.md)). `[approvals]` chooses
+who answers those requests. Whatever answers, the syscall gate still decides
+the call and an approval is an exact, single-use grant for that one call.
+
+```toml
+[approvals]
+mode = "manual"              # "manual" (default), "smart" or "off"
+smart_deny = "deny"          # smart: "deny" a call the screen judges dangerous, or "ask" you
+screen_timeout_secs = 30     # smart: after this the request goes to you
+
+[[approvals.always_allow]]   # approved in every mode, without asking
+tool = "run_command"
+argv = ["git", "status"]     # exact words; end with "*" for any further arguments
+
+[[approvals.always_allow]]
+tool = "write_file"
+path = "docs/*"              # a file, or "dir/*" for anything under dir
+```
+
+| Mode | What happens to a request |
+|---|---|
+| `manual` | You answer it (once, a session rule, or deny). |
+| `smart` | A second model reads the call and answers APPROVE, DENY or ESCALATE. Approved calls run, denied ones are refused with the reason (or put to you with `smart_deny = "ask"`), uncertain ones are put to you with the screen's note. If the screen fails or times out, you decide. |
+| `off` | Every request a user may approve is approved. |
+
+In every mode, a call that needs an administrator's approval goes to a
+person, and a request that no person can see (a headless run) is denied
+unless an allow rule, `off` or the screen answers it.
+
+The screen runs on `[models] approval` when set, else the auxiliary model
+(`[models] auxiliary`), else the agent's own model. It sees the call as you
+would (secrets masked) inside a fenced block, is told the text is untrusted,
+and only a reply that begins with one of the three words counts: anything
+else is ESCALATE.
+
+An allow rule covers a command only when its words match exactly (or up to a
+final `*`) and the call asks for no `escalation`, `cwd`, `background` or
+`pty`, unless the rule lists that option in `options`:
+
+```toml
+[[approvals.always_allow]]
+tool = "run_command"
+argv = ["cargo", "test", "*"]
+options = ["cwd"]
+```
+
+Change the mode for one run with `starlings --approvals smart`, or during a
+session with `/approvals manual|smart|off` (`/approvals` alone shows it).
+
+`starlings approvals test run_command '{"command":"git","args":["status"]}'`
+says what these settings do with a call, and `starlings security audit` lists
+settings that weaken security (`--fail-on high` for CI).
+
+## Secrets in a password manager
+
+```toml
+[secrets]
+provider_key = "op://Private/Anthropic/credential"   # 1Password (`op read`)
+env = { DAYTONA_API_KEY = "bw://daytona" }           # Bitwarden (`bw get password`)
+```
+
+References are read once at start with the password manager's own command
+(`op` or `bw`, signed in); the values are never written to the configuration.
+`bw://ITEM/FIELD` takes `password` (default), `username`, `totp` or `notes`.
+
+## Prompt-injection scan
+
+`[project_instructions] injection_scan` scans `AGENTS.md` / `CLAUDE.md` text
+for instructions aimed at the model (overriding earlier instructions, hiding
+actions from the user, skipping approvals) and for invisible characters:
+`warn` (default) reports them at start and keeps the files, `block` leaves the
+files out, `off` does not scan.

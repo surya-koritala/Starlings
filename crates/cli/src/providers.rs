@@ -214,6 +214,8 @@ pub fn register_task_models(kernel: &AgentKernelImpl, config: &Config) {
     register_auxiliary_model(kernel, config);
     kernel.set_compaction_provider(register_task_model(kernel, config, "compaction"));
     kernel.set_subagent_provider(register_task_model(kernel, config, "subagent"));
+    // Found by its id by the approval screen of `[approvals] mode = "smart"`.
+    let _ = register_task_model(kernel, config, "approval");
 }
 
 /// A provider registered under another id, so a second model (or a second

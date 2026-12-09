@@ -20,6 +20,8 @@ pub mod cluster;
 pub mod commands;
 /// Where provider keys entered in setup are kept.
 pub mod credentials;
+/// `starlings device serve`: run a hosted agent's commands on this computer.
+pub mod device_cmd;
 /// `starlings doctor`: checks with a fix for each problem.
 pub mod doctor;
 /// Plugins, external memory, the persona and skill directories a run loads.
@@ -66,6 +68,10 @@ pub mod providers;
 pub mod questions;
 /// The interactive session's `/checkpoints`, `/rewind` and `/undo` commands.
 pub mod rewind;
+/// `[secrets]`: keys from 1Password or Bitwarden.
+pub mod secret_store;
+/// `starlings security audit`: settings that weaken security, with fixes.
+pub mod security_cmd;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;
@@ -75,6 +81,8 @@ pub mod setup;
 pub mod skill_commands;
 /// The skills hub: search, browse, install by name, update and audit.
 pub mod skill_hub;
+/// The rest of the slash commands, `!command`, and the work controls.
+pub mod slash;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///

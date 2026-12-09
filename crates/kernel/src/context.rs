@@ -4895,6 +4895,39 @@ impl SqliteContextManager {
             .unwrap_or_default()
     }
 
+    /// Recorded usage of every agent per UTC day (`YYYY-MM-DD`) and provider
+    /// model from `since` (RFC 3339) on, oldest day first.
+    pub fn usage_by_day(&self, since: &str) -> Vec<(String, ModelUsageTotal)> {
+        let conn = self.locked_conn();
+        let Ok(mut statement) = conn.prepare(
+            "SELECT substr(timestamp, 1, 10), COALESCE(provider, ''), COALESCE(model, ''), \
+             COUNT(*), COALESCE(SUM(tokens_used), 0), COALESCE(SUM(input_tokens), 0), \
+             COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_tokens), 0), \
+             COALESCE(SUM(estimated_cost_usd), 0.0) \
+             FROM usage_log WHERE timestamp >= ?1 GROUP BY 1, 2, 3 ORDER BY 1, 5 DESC",
+        ) else {
+            return Vec::new();
+        };
+        statement
+            .query_map([since], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ModelUsageTotal {
+                        provider: row.get(1)?,
+                        model: row.get(2)?,
+                        turns: row.get::<_, i64>(3)?.max(0) as u64,
+                        tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                        input_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+                        output_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+                        cached_tokens: row.get::<_, i64>(7)?.max(0) as u64,
+                        cost_usd: row.get(8)?,
+                    },
+                ))
+            })
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
     pub fn latest_usage(&self, agent_id: AgentId) -> Option<UsageRecord> {
         let conn = self.locked_conn();
         conn.query_row(

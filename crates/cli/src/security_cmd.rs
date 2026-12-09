@@ -1,0 +1,438 @@
+//! `starlings security audit`: settings that weaken this installation's
+//! security, each with its fix. Reports only; nothing is changed.
+
+use std::path::Path;
+
+use kernel::approvals::ApprovalMode;
+use kernel::config::Config;
+use kernel::mcp::McpTransport;
+use kernel::process_sandbox::DefaultIsolation;
+
+const USAGE: &str = "\
+starlings security audit [--fail-on high|medium|low] [--json]
+
+Checks the configuration file, the data directory, approvals, the policy,
+run backends and MCP servers, and lists what weakens security with a fix for
+each. --fail-on exits with status 1 when a finding at that level or above is
+found (for CI).";
+
+/// How much a finding matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+}
+
+impl Severity {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+/// One finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub severity: Severity,
+    pub area: &'static str,
+    pub message: String,
+    pub fix: String,
+}
+
+fn finding(severity: Severity, area: &'static str, message: String, fix: &str) -> Finding {
+    Finding {
+        severity,
+        area,
+        message,
+        fix: fix.into(),
+    }
+}
+
+/// Whether `url` is plain HTTP to another machine.
+fn plain_http_elsewhere(url: &str) -> bool {
+    url.starts_with("http://")
+        && !["http://127.0.0.1", "http://localhost", "http://[::1]"]
+            .iter()
+            .any(|local| url.starts_with(local))
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// Audit `config`, read from `config_path`.
+pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
+    use Severity::*;
+    let mut found = Vec::new();
+    let has_keys = config.api_keys.values().any(|key| !key.trim().is_empty());
+    if let Some(mode) = mode(config_path) {
+        if mode & 0o077 != 0 && has_keys {
+            found.push(finding(
+                High,
+                "config",
+                format!(
+                    "{} holds API keys and other users can read it (mode {:o})",
+                    config_path.display(),
+                    mode & 0o777
+                ),
+                "chmod 600 the file",
+            ));
+        }
+    }
+    if has_keys {
+        found.push(finding(
+            Medium,
+            "config",
+            "API keys are stored in the configuration file in plain text".into(),
+            "keep keys in the OS keychain (starlings setup) or set [provider] api_key_env, or [secrets] provider_key to a 1Password or Bitwarden reference",
+        ));
+    }
+    if let Some(mode) = mode(&config.data_dir) {
+        if mode & 0o002 != 0 {
+            found.push(finding(
+                High,
+                "data",
+                format!("{} is writable by every user", config.data_dir.display()),
+                "chmod 700 the data directory",
+            ));
+        }
+    }
+    if config.approvals.mode == ApprovalMode::Off {
+        found.push(finding(
+            Medium,
+            "approvals",
+            "[approvals] mode = \"off\": every call a user may approve runs without asking".into(),
+            "use mode = \"smart\" or \"manual\" where a person or a screen should decide",
+        ));
+    }
+    for rule in &config.approvals.always_allow {
+        if rule.argv.is_empty() && rule.path.is_none() {
+            found.push(finding(
+                Medium,
+                "approvals",
+                format!("an always_allow rule approves every {} call", rule.tool),
+                "give the rule argv or path",
+            ));
+        }
+        if rule.options.iter().any(|option| option == "escalation") {
+            found.push(finding(
+                Medium,
+                "approvals",
+                format!(
+                    "an always_allow rule for {} {} also approves sandbox escalations",
+                    rule.tool,
+                    rule.argv.join(" ")
+                ),
+                "drop \"escalation\" from the rule's options",
+            ));
+        }
+    }
+    if !config.mac_enforcing && config.policy_file.is_none() {
+        found.push(finding(
+            Medium,
+            "policy",
+            "mac_enforcing = false: the mandatory access control stage allows everything".into(),
+            "set mac_enforcing = true, or use a policy file",
+        ));
+    }
+    let sandbox = &config.sandbox;
+    if sandbox
+        .allowed_network_hosts
+        .iter()
+        .any(|host| host == "*" || host.starts_with("*."))
+    {
+        found.push(finding(
+            Low,
+            "sandbox",
+            "commands may reach wildcard network hosts".into(),
+            "list the hosts commands need in [sandbox] allowed_network_hosts",
+        ));
+    }
+    let backends = &sandbox.backends;
+    if sandbox.isolation == DefaultIsolation::Docker {
+        let docker = backends.docker.clone().unwrap_or_default();
+        if docker.network == "host" {
+            found.push(finding(
+                Medium,
+                "backend",
+                "the Docker backend shares the host network".into(),
+                "set [sandbox.docker] network = \"bridge\" or \"none\"",
+            ));
+        }
+        if docker
+            .run_args
+            .iter()
+            .any(|arg| arg == "--privileged" || arg.starts_with("--cap-add"))
+        {
+            found.push(finding(
+                High,
+                "backend",
+                "the Docker backend's container is privileged or has added capabilities".into(),
+                "remove --privileged / --cap-add from [sandbox.docker] run_args",
+            ));
+        }
+    }
+    for (table, gateway) in [("device", &backends.device), ("gateway", &backends.gateway)] {
+        if let Some(gateway) = gateway {
+            if plain_http_elsewhere(&gateway.url) {
+                found.push(finding(
+                    High,
+                    "backend",
+                    format!(
+                        "[sandbox.{table}] sends commands, files and its token over plain HTTP to {}",
+                        gateway.url
+                    ),
+                    "use https, an SSH tunnel to 127.0.0.1, or a private network",
+                ));
+            }
+        }
+    }
+    if backends.remote.sync_modes {
+        found.push(finding(
+            Low,
+            "backend",
+            "[sandbox.remote] sync_modes: files fetched from a run backend may become executable"
+                .into(),
+            "turn sync_modes off unless you need it",
+        ));
+    }
+    for server in &config.mcp.servers {
+        if server.transport == McpTransport::Http {
+            if let Some(url) = server
+                .url
+                .as_deref()
+                .filter(|url| plain_http_elsewhere(url))
+            {
+                found.push(finding(
+                    High,
+                    "mcp",
+                    format!(
+                        "MCP server '{}' is reached over plain HTTP ({url})",
+                        server.name
+                    ),
+                    "use an https address",
+                ));
+            }
+        }
+        let secret = |word: &str| {
+            let word = word.to_ascii_lowercase();
+            ["token=", "key=", "secret=", "password="]
+                .iter()
+                .any(|marker| word.contains(marker))
+        };
+        if server.args.iter().any(|arg| secret(arg)) {
+            found.push(finding(
+                Medium,
+                "mcp",
+                format!(
+                    "MCP server '{}' has a secret on its command line",
+                    server.name
+                ),
+                "pass it through env (the variable's name) instead of args",
+            ));
+        }
+    }
+    found.sort_by_key(|item| std::cmp::Reverse(item.severity));
+    found
+}
+
+/// Run `starlings security ARGS`; returns the exit status.
+pub fn run(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("audit") => {}
+        Some("-h" | "--help" | "help") | None => {
+            println!("{USAGE}");
+            return 0;
+        }
+        Some(other) => {
+            eprintln!("starlings security: unknown command '{other}'\n\n{USAGE}");
+            return 2;
+        }
+    }
+    let mut fail_on = None;
+    let mut json = false;
+    let mut rest = args[1..].iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--json" => json = true,
+            "--fail-on" => match rest.next().and_then(|level| Severity::parse(level)) {
+                Some(level) => fail_on = Some(level),
+                None => {
+                    eprintln!("starlings security audit: --fail-on needs high, medium or low");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("starlings security audit: unknown option '{other}'\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    let config = match Config::try_load() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("starlings security audit: {error}");
+            return 1;
+        }
+    };
+    let found = audit(&config, &kernel::config::config_file_path());
+    if json {
+        let items: Vec<_> = found
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "severity": item.severity.name(),
+                    "area": item.area,
+                    "message": item.message,
+                    "fix": item.fix,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::json!({ "findings": items }));
+    } else if found.is_empty() {
+        println!("No findings.");
+    } else {
+        for item in &found {
+            println!(
+                "{:<6} {:<9} {}\n                 fix: {}",
+                item.severity.name().to_uppercase(),
+                item.area,
+                item.message,
+                item.fix
+            );
+        }
+    }
+    let failed = fail_on.is_some_and(|level| found.iter().any(|item| item.severity >= level));
+    i32::from(failed)
+}
+
+/// What `[approvals]` would do with `tool(arguments)` when it needs approval.
+pub fn approval_outcome(
+    settings: &kernel::approvals::ApprovalSettings,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> String {
+    if let Some(rule) = settings.allowed(tool, arguments) {
+        return format!(
+            "approved without asking by the always_allow rule for {} {}",
+            rule.tool,
+            rule.path.clone().unwrap_or_else(|| rule.argv.join(" "))
+        );
+    }
+    match settings.mode {
+        ApprovalMode::Manual => "put to you (mode manual)".into(),
+        ApprovalMode::Smart => {
+            "screened by the approval model; uncertain calls are put to you".into()
+        }
+        ApprovalMode::Off => "approved without asking (mode off)".into(),
+    }
+}
+
+/// Run `starlings approvals test TOOL [JSON]`; returns the exit status.
+pub fn run_approvals(args: &[String]) -> i32 {
+    let (Some("test"), Some(tool)) = (args.first().map(String::as_str), args.get(1)) else {
+        println!("starlings approvals test TOOL ['{{\"command\":\"git\",\"args\":[\"status\"]}}']\n\nShows what [approvals] does with that call when it needs approval (docs/APPROVALS.md).");
+        return i32::from(!matches!(
+            args.first().map(String::as_str),
+            Some("-h" | "--help" | "help") | None
+        ));
+    };
+    let arguments = match args.get(2).map(|text| serde_json::from_str(text)) {
+        None => serde_json::json!({}),
+        Some(Ok(value)) => value,
+        Some(Err(error)) => {
+            eprintln!("starlings approvals test: the arguments are not JSON: {error}");
+            return 2;
+        }
+    };
+    match Config::try_load() {
+        Ok(config) => {
+            println!("{}", approval_outcome(&config.approvals, tool, &arguments));
+            0
+        }
+        Err(error) => {
+            eprintln!("starlings approvals test: {error}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_test_names_the_rule_or_the_mode() {
+        let mut settings = kernel::approvals::ApprovalSettings::default();
+        settings.always_allow.push(kernel::approvals::AllowRule {
+            tool: "run_command".into(),
+            argv: vec!["git".into(), "status".into()],
+            ..Default::default()
+        });
+        let status = serde_json::json!({"command": "git", "args": ["status"]});
+        assert!(approval_outcome(&settings, "run_command", &status).contains("git status"));
+        let push = serde_json::json!({"command": "git", "args": ["push"]});
+        assert!(approval_outcome(&settings, "run_command", &push).contains("manual"));
+    }
+
+    #[test]
+    fn a_default_configuration_has_no_high_findings() {
+        let config = Config::default();
+        let found = audit(&config, Path::new("/nonexistent/config.toml"));
+        assert!(
+            found.iter().all(|item| item.severity < Severity::High),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn weakening_settings_are_found_with_a_fix_and_sorted_by_severity() {
+        let mut config = Config::default();
+        config.approvals.mode = ApprovalMode::Off;
+        config
+            .approvals
+            .always_allow
+            .push(kernel::approvals::AllowRule {
+                tool: "run_command".into(),
+                ..Default::default()
+            });
+        config.sandbox.isolation = DefaultIsolation::Device;
+        config.sandbox.backends.device = Some(kernel::run_backend::gateway::GatewaySettings {
+            url: "http://10.0.0.5:7878".into(),
+            token_env: "T".into(),
+            allow_http: true,
+        });
+        let found = audit(&config, Path::new("/nonexistent/config.toml"));
+        assert_eq!(found[0].severity, Severity::High);
+        assert!(found[0].message.contains("plain HTTP"), "{found:?}");
+        assert!(found
+            .iter()
+            .any(|item| item.message.contains("mode = \"off\"")));
+        assert!(found
+            .iter()
+            .any(|item| item.message.contains("every run_command call")));
+        assert!(found.iter().all(|item| !item.fix.is_empty()));
+    }
+}

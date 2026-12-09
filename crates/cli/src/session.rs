@@ -47,7 +47,9 @@ pub fn headless_prompt(args: &[String], piped: Option<&str>) -> Option<String> {
                 command = args.get(index + 1).cloned();
                 index += 1;
             }
-            "--conversation" | "--output" | "--reasoning-effort" => index += 1,
+            "--conversation" | "--output" | "--reasoning-effort" | "--backend" | "--approvals" => {
+                index += 1
+            }
             "--" => {
                 if positional.is_none() {
                     positional = args.get(index + 1).cloned();
@@ -92,7 +94,7 @@ pub async fn load_project_instructions(
     kernel: &kernel::AgentKernelImpl,
     enabled: bool,
     working_dir: Option<&std::path::Path>,
-    max_bytes: usize,
+    settings: &kernel::config::ProjectInstructionSettings,
 ) -> Vec<String> {
     if !enabled {
         kernel.set_project_instructions(None).await;
@@ -101,12 +103,30 @@ pub async fn load_project_instructions(
     let Some(working_dir) = working_dir else {
         return vec!["Project instructions: none (no working directory)".into()];
     };
-    match harness::instructions::load(working_dir, max_bytes) {
+    match harness::instructions::load(working_dir, settings.max_bytes) {
         Some(instructions) => {
-            let lines = harness::instructions::describe(&instructions)
+            let mut lines: Vec<String> = harness::instructions::describe(&instructions)
                 .into_iter()
                 .map(|file| format!("Project instructions: {file}"))
                 .collect();
+            use kernel::injection_scan::{scan, ScanAction};
+            let found = match settings.injection_scan {
+                ScanAction::Off => Vec::new(),
+                _ => scan(&instructions.text),
+            };
+            for line in &found {
+                lines.push(format!(
+                    "Project instructions: possible prompt injection: {line}"
+                ));
+            }
+            if settings.injection_scan == ScanAction::Block && !found.is_empty() {
+                kernel.set_project_instructions(None).await;
+                lines.push(
+                    "Project instructions: left out ([project_instructions] injection_scan = \"block\")"
+                        .into(),
+                );
+                return lines;
+            }
             kernel.set_project_instructions(Some(instructions)).await;
             lines
         }
@@ -614,6 +634,24 @@ pub fn render_item(item: &TurnItem) -> Option<String> {
     Some(sanitize_lines(&line).into_owned())
 }
 
+/// Decides a server request without asking, when it returns an answer.
+pub type AutoAnswer = Arc<dyn Fn(&ServerRequestBody) -> Option<ServerRequestAnswer> + Send + Sync>;
+
+fn auto_answer_slot() -> &'static std::sync::RwLock<Option<AutoAnswer>> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<Option<AutoAnswer>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(Default::default)
+}
+
+/// What answers the requests of [`run_turn`] before the person is asked:
+/// the line REPL installs the session's approval settings (`/approvals`).
+/// The kernel checks an answer given this way like one that was typed.
+pub fn set_auto_answer(answer: Option<AutoAnswer>) {
+    *auto_answer_slot()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = answer;
+}
+
 /// The answer to one server request, read from the terminal. `None` means
 /// input ended at a plan approval: nothing is decided.
 fn answer_request(
@@ -622,6 +660,14 @@ fn answer_request(
     read_line: &mut dyn FnMut(&str) -> Option<String>,
     out: &mut dyn Write,
 ) -> Option<ServerRequestAnswer> {
+    let auto = auto_answer_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(answer) = auto.and_then(|auto| auto(&request.body)) {
+        let _ = writeln!(out, "  approved by your settings (/approvals)");
+        return Some(answer);
+    }
     match &request.body {
         ServerRequestBody::UserQuestion { question, choices } => {
             let question = UserQuestion {
@@ -764,12 +810,26 @@ pub async fn run_turn(
     mode: TurnMode,
     terminal: &mut Terminal<'_>,
 ) -> Result<TurnReport, ConversationError> {
+    run_turn_images(hub, thread, input, mode, terminal, Vec::new()).await
+}
+
+/// [`run_turn`], with images on the input (direct turns only).
+pub async fn run_turn_images(
+    hub: &ConversationHub,
+    thread: AgentId,
+    input: &str,
+    mode: TurnMode,
+    terminal: &mut Terminal<'_>,
+    images: Vec<kernel::vision::ImageInput>,
+) -> Result<TurnReport, ConversationError> {
     let client = if terminal.read_line.is_some() {
         ClientCapabilities::interactive()
     } else {
         ClientCapabilities::default()
     };
-    let mut turn = hub.start_local_turn(thread, input, mode, client).await?;
+    let mut turn = hub
+        .start_local_turn_images(thread, input, mode, client, false, images)
+        .await?;
     let turn_id = turn.turn_id().to_string();
     let mut verification = None;
     let mut report: Option<Report> = None;

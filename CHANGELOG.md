@@ -36,6 +36,36 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   `starlings journey` and `/journey`; `SOUL.md` and `/personality`;
   `.cursorrules` and `.cursor/rules/` as instruction files, and a list of
   instruction files in subdirectories (`docs/MEMORY.md`, `docs/HARNESS.md`).
+- Chat: about seventy more slash commands in the terminal, line REPL, desktop
+  and web chat, among them `/queue`, `/goal`, `/loop`, `/bg`, `/btw`,
+  `/steer`, `/save`, `/title`, `/branch`, `/copy`, `/context`, `/diff`,
+  `/worktree`, `/tools`, `/approvals`, `/reasoning`, `/skin`, `/init`,
+  `/review` and `/insights`; `!command` runs a shell command and hands its
+  output to the agent, `@path` and `@url` add a file or page to a message,
+  Ctrl+G writes the message in `$EDITOR`, Ctrl+V attaches a clipboard image,
+  bare `/model` opens a model picker, Esc Esc browses earlier prompts, and
+  the goal, loop, queue, background work and todo list are shown above the
+  input. Every behaviour is a `[chat]` setting (`docs/CHAT.md`). Commands of
+  features a build lacks (voice, plugins, mixture of agents, the task board,
+  gateway controls) say so instead of failing.
+- Run backends: `[sandbox] isolation` (or `starlings --backend NAME` for one
+  run) selects `ssh`, `docker`, `apptainer`/`singularity`, `modal`, `daytona`,
+  `vercel`, `device` (`starlings device serve` on another computer), an exec
+  `gateway` or an operator `plugin` driver. Every backend syncs the workspace
+  both ways so file tools and commands see the same files, and runs
+  background commands with exit notifications, `pty` commands with
+  `process_input`, and `sudo` through an askpass helper (`docs/SANDBOX.md`).
+- `[approvals]`: `mode = "manual" | "smart" | "off"` (`--approvals`,
+  `/approvals`); `smart` has a second model screen each request, approving
+  clear calls, denying dangerous ones and putting the rest to you; permanent
+  `always_allow` rules match exact commands or paths (`docs/APPROVALS.md`).
+- `starlings security audit [--fail-on LEVEL] [--json]` lists settings that
+  weaken security, each with its fix.
+- `[secrets]`: the provider key and environment variables read from
+  1Password (`op://`) or Bitwarden (`bw://`) at start.
+- `[project_instructions] injection_scan = "warn" | "block" | "off"`: project
+  instruction files are scanned for prompt injection and invisible text.
+
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup

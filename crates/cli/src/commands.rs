@@ -71,6 +71,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/status", "model, context, workspace and settings"),
     (
+        "/approvals [manual|smart|off]",
+        "who answers approval requests: you, a screening model, or nobody",
+    ),
+    (
         "/dry-run [on|off]",
         "judge changing tool calls instead of running them",
     ),
@@ -102,7 +106,7 @@ pub fn needs_idle(name: &str) -> bool {
             | "/history"
             | "/switch"
             | "/continue"
-    )
+    ) || crate::slash::needs_idle(name)
 }
 
 /// The conversation the commands act on.
@@ -118,6 +122,8 @@ pub struct Chat {
     pub orchestrated: bool,
     pub dry_run: bool,
     pub workspace: Option<std::path::PathBuf>,
+    /// What the commands keep between lines: settings, the queue, a goal.
+    pub session: crate::slash::Session,
 }
 
 /// A saved conversation.
@@ -143,6 +149,8 @@ pub enum Effect {
         history: Vec<(String, String)>,
         new: bool,
     },
+    /// Something only the client can do (open an editor, copy, repaint).
+    Client(crate::slash::ClientEffect),
 }
 
 /// Lines to show and what follows.
@@ -270,6 +278,9 @@ pub fn sessions(
                         })
                 })
                 .unwrap_or_else(|| "(no messages yet)".into());
+            if let Some(title) = crate::slash::title_of(kernel, session.thread) {
+                session.title = title;
+            }
             session
         })
         .collect()
@@ -349,6 +360,10 @@ impl Chat {
 
     /// Run one command line. `None` when `line` is not a command.
     pub async fn run(&mut self, line: &str) -> Option<Outcome> {
+        // The commands of `slash` (and `!command`) come first.
+        if let Some(outcome) = Box::pin(crate::slash::run(self, line)).await {
+            return Some(outcome);
+        }
         let mut words = line.split_whitespace();
         let name = words.next()?;
         if !name.starts_with('/') {
@@ -441,6 +456,24 @@ impl Chat {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
             "/mcp" => self.mcp().await,
+            "/approvals" => Outcome::text(match rest.as_slice() {
+                [] => {
+                    let settings = self.hub.approvals();
+                    format!(
+                        "Approvals: {} ({} permanent allow rule(s)). Use: /approvals manual|smart|off",
+                        settings.mode,
+                        settings.always_allow.len()
+                    )
+                }
+                [mode] => match mode.parse::<kernel::approvals::ApprovalMode>() {
+                    Ok(mode) => {
+                        self.hub.set_approval_mode(mode);
+                        format!("Approvals: {mode} from the next request on.")
+                    }
+                    Err(error) => error,
+                },
+                _ => "Use: /approvals [manual|smart|off]".into(),
+            }),
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
                     [] => !self.dry_run,
@@ -537,7 +570,7 @@ impl Chat {
         Outcome::lines(lines)
     }
 
-    fn cost(&self) -> Outcome {
+    pub(crate) fn cost(&self) -> Outcome {
         let rows = self
             .kernel
             .context_manager
@@ -673,6 +706,7 @@ impl Chat {
             Ok(thread) => {
                 self.kernel.set_dry_run(thread, self.dry_run);
                 self.thread = thread;
+                crate::slash::entered(self).await;
                 Outcome {
                     lines: vec![format!("New conversation {thread}.")],
                     effect: Effect::Switched {
@@ -742,6 +776,7 @@ impl Chat {
         self.thread = thread;
         self.provider = provider;
         self.kernel.set_dry_run(thread, self.dry_run);
+        crate::slash::entered(self).await;
         self.refresh_model();
         let history = recent_history(&self.kernel, thread, 12).await;
         Outcome {
