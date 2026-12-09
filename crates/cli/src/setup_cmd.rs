@@ -9,6 +9,10 @@ use starlings_cli::setup::{Prompter, SetupOptions};
 const SETUP_USAGE: &str = "\
 Usage:
   starlings setup [OPTIONS]
+  starlings setup <SECTION>   Go through one table of the configuration key by key
+                              (`provider` or `model`: the provider setup above)
+                              (display, sessions, run, logging, network, updates,
+                              budgets, sandbox, ...; docs/CONFIG_REFERENCE.md)
   starlings model [MODEL] [OPTIONS]
 
 `setup` chooses a provider (keys found in the environment and model servers
@@ -127,6 +131,23 @@ pub async fn run_setup(args: &[String]) -> i32 {
             "--api-key-stdin" => options.api_key_stdin = true,
             "--non-interactive" | "--yes" | "-y" => options.non_interactive = true,
             "--no-test" => options.skip_test = true,
+            "provider" | "model" if command == "setup" && index == 2 => {}
+            _ if command == "setup" && index == 2 && !flag.starts_with('-') => {
+                let path = kernel::config::config_file_path();
+                let stdin = std::io::stdin();
+                return match starlings_cli::config_cmd::setup_section(
+                    &path,
+                    flag,
+                    &mut stdin.lock(),
+                    &mut std::io::stderr(),
+                ) {
+                    Ok(changed) => {
+                        eprintln!("{changed} setting(s) changed in {}", path.display());
+                        0
+                    }
+                    Err(error) => usage_error(command, &error, SETUP_USAGE),
+                };
+            }
             _ if command == "model" && !flag.starts_with('-') && options.model.is_none() => {
                 options.model = Some(flag.to_string());
                 options.non_interactive = true;

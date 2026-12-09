@@ -223,6 +223,76 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<(), String> {
     save(path, &document).map_err(|error| format!("'{key}' was not changed: {error}"))
 }
 
+/// `starlings setup SECTION`: ask for each key of one table in turn,
+/// showing its value; an empty answer keeps it. Returns how many changed.
+pub fn setup_section(
+    path: &Path,
+    section: &str,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn std::io::Write,
+) -> Result<usize, String> {
+    let prefix = format!("{section}.");
+    let keys: Vec<Key> = config_schema::keys()
+        .into_iter()
+        .filter(|key| {
+            key.path.starts_with(&prefix)
+                && !key.path.contains("<name>")
+                && !key.path.contains("[]")
+        })
+        .collect();
+    if keys.is_empty() {
+        let mut sections: Vec<&str> = Vec::new();
+        let all = config_schema::keys();
+        for key in &all {
+            if let Some((table, _)) = key.path.split_once('.') {
+                if !sections.contains(&table) {
+                    sections.push(table);
+                }
+            }
+        }
+        let near = nearest(section, sections.iter().copied())
+            .map(|near| format!("; did you mean '{near}'?"))
+            .unwrap_or_default();
+        return Err(format!(
+            "there is no section '{section}'{near} (sections: {})",
+            sections.join(", ")
+        ));
+    }
+    let write = |out: &mut dyn std::io::Write, text: String| {
+        out.write_all(text.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|error| error.to_string())
+    };
+    write(
+        out,
+        format!("[{section}]: Enter keeps a value; a value is TOML or text.\n"),
+    )?;
+    let mut changed = 0;
+    for key in keys {
+        let config = Config::try_load_from(path).unwrap_or_default();
+        let current = get(&config, &key.path, false)?.join(", ");
+        write(out, format!("{} ({}) [{current}]: ", key.path, key.kind))?;
+        let mut line = String::new();
+        if input
+            .read_line(&mut line)
+            .map_err(|error| error.to_string())?
+            == 0
+        {
+            write(out, "\n".into())?;
+            break;
+        }
+        let answer = line.trim();
+        if answer.is_empty() {
+            continue;
+        }
+        match set(path, &key.path, answer) {
+            Ok(()) => changed += 1,
+            Err(error) => write(out, format!("  not changed: {error}\n"))?,
+        }
+    }
+    Ok(changed)
+}
+
 /// Remove `key` from the file at `path`; `false` when it was not there.
 pub fn unset(path: &Path, key: &str) -> Result<bool, String> {
     let parts = split_key(key)?;
@@ -551,6 +621,33 @@ mod tests {
         let path = directory.path().join("config.toml");
         std::fs::write(&path, text).unwrap();
         (directory, path)
+    }
+
+    #[test]
+    fn a_setup_section_asks_each_key_and_keeps_blank_answers() {
+        let (_directory, path) =
+            file("llm_provider = \"anthropic\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/d\"\n[api_keys]\n");
+        let keys: Vec<String> = config_schema::keys()
+            .into_iter()
+            .filter(|key| key.path.starts_with("display."))
+            .map(|key| key.path)
+            .collect();
+        let interface = keys
+            .iter()
+            .position(|key| key == "display.interface")
+            .unwrap();
+        let mut answers = "\n".repeat(interface);
+        answers.push_str("plain\n");
+        let mut shown = Vec::new();
+        let changed = setup_section(&path, "display", &mut answers.as_bytes(), &mut shown).unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        assert_eq!(changed, 1, "{shown}");
+        assert!(shown.contains("display.interface (string)"), "{shown}");
+        let config = Config::try_load_from(&path).unwrap();
+        assert_eq!(config.display.interface, "plain");
+        assert_eq!(config.llm_provider, "anthropic");
+        let error = setup_section(&path, "displa", &mut "".as_bytes(), &mut Vec::new());
+        assert!(error.unwrap_err().contains("did you mean 'display'"));
     }
 
     #[test]
