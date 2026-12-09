@@ -209,6 +209,22 @@ impl ConversationHub {
         client: ClientCapabilities,
         dry_run: bool,
     ) -> Result<LocalTurn, ConversationError> {
+        self.start_local_turn_attached(thread, input, mode, client, dry_run, Vec::new())
+            .await
+    }
+
+    /// [`start_local_turn_with`](Self::start_local_turn_with) with images
+    /// attached to the input.
+    pub async fn start_local_turn_attached(
+        &self,
+        thread: AgentId,
+        input: impl Into<String>,
+        mode: TurnMode,
+        client: ClientCapabilities,
+        dry_run: bool,
+        attachments: Vec<kernel::conversation::TurnImage>,
+    ) -> Result<LocalTurn, ConversationError> {
+        let attachments = kernel::conversation::turn_images(&attachments)?;
         let turn_id = uuid::Uuid::new_v4().to_string();
         let frames = ConversationHost::open_turn(
             self,
@@ -217,7 +233,7 @@ impl ConversationHub {
                 thread,
                 turn_id: turn_id.clone(),
                 input: input.into(),
-                attachments: Vec::new(),
+                attachments,
                 mode,
                 client,
                 dry_run,

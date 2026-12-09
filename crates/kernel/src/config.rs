@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ProviderId;
 
+pub mod client;
 pub mod legacy_env;
 
 /// Read a caller-owned principal PKCS#8 key: a bounded, current-owner-only
@@ -1498,6 +1499,44 @@ pub struct Config {
     /// `[agent]`: what an agent starts with when nothing sets its own.
     #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
     pub agent: AgentSettings,
+    /// `[display]`: what the terminal clients show.
+    #[serde(default)]
+    pub display: client::DisplaySettings,
+    /// `[sessions]`: titles, pruning and lookup of saved conversations.
+    #[serde(default)]
+    pub sessions: client::SessionSettings,
+    /// `[logging]`: the clients' log file, its level and rotation.
+    #[serde(default)]
+    pub logging: client::LoggingSettings,
+    /// `[network]`: proxy and address family of outgoing connections.
+    #[serde(default)]
+    pub network: client::NetworkSettings,
+    /// `[updates]`: the update notice, the backup before an update.
+    #[serde(default)]
+    pub updates: client::UpdateSettings,
+    /// `[run]`: defaults of the per-run options of `starlings`.
+    #[serde(default)]
+    pub run: client::RunSettings,
+    /// `[debug]`: `starlings debug share`.
+    #[serde(default)]
+    pub debug: client::DebugSettings,
+    /// `[lsp]`: language servers for `starlings lsp`.
+    #[serde(default)]
+    pub lsp: client::LspSettings,
+    /// Time zone of dates the clients print and group by: `local` (the
+    /// default), `UTC` or a fixed offset such as `+05:30`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// `[platform_hints]`: a line added to the system prompt per client
+    /// (`cli`, `acp`, ...), telling the model where its answer is shown.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub platform_hints: std::collections::BTreeMap<String, String>,
+    /// `[toolsets]`: named groups of tools for `-t/--toolsets` and `[run]
+    /// toolsets`, each a list of tool names (`web = ["web_search",
+    /// "web_fetch"]`). A name with no entry here stands for the tools named
+    /// `NAME` or `NAME_*`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub toolsets: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// `[agent]`: the defaults of an agent's prompt and tool list.
@@ -1963,6 +2002,17 @@ impl Default for Config {
             fallback: Vec::new(),
             project_instructions: ProjectInstructionSettings::default(),
             agent: AgentSettings::default(),
+            display: client::DisplaySettings::default(),
+            sessions: client::SessionSettings::default(),
+            logging: client::LoggingSettings::default(),
+            network: client::NetworkSettings::default(),
+            updates: client::UpdateSettings::default(),
+            run: client::RunSettings::default(),
+            debug: client::DebugSettings::default(),
+            lsp: client::LspSettings::default(),
+            timezone: None,
+            platform_hints: std::collections::BTreeMap::new(),
+            toolsets: std::collections::BTreeMap::new(),
         }
     }
 }
