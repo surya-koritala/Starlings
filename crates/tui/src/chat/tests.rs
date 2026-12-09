@@ -199,7 +199,8 @@ fn an_approval_is_one_key_and_never_enter() {
     ));
     let prompt = texts(&frame.live).join("\n");
     assert!(
-        prompt.contains("y once  s this session (commands starting `git status`)  n deny"),
+        prompt
+            .contains("y once  s this session (commands starting `git status`)  a always  n deny"),
         "{prompt}"
     );
     let now = Instant::now();
@@ -726,4 +727,152 @@ fn escape_sequences_from_the_model_and_tools_are_inert() {
         .position(|line| line.contains("Allow? [y/N]"))
         .unwrap();
     assert!(fake < rule, "{text}");
+}
+
+#[test]
+fn ctrl_keys_open_the_editor_the_palette_and_the_clipboard_image() {
+    let mut view = view();
+    let now = Instant::now();
+    type_text(&mut view, "draft text");
+    assert_eq!(
+        view.on_input(Input::Key(Key::ctrl('g')), now),
+        Some(ChatAction::Command("/prompt draft text".into()))
+    );
+    assert!(view.editor.is_empty());
+    assert_eq!(
+        view.on_input(Input::Key(Key::ctrl('p')), now),
+        Some(ChatAction::Command("/palette".into()))
+    );
+    assert_eq!(
+        view.on_input(Input::Key(Key::ctrl('v')), now),
+        Some(ChatAction::Command("/paste".into()))
+    );
+    // `!command` goes to the event loop as a command.
+    assert_eq!(
+        type_text(&mut view, "!ls -la\n"),
+        Some(ChatAction::Command("!ls -la".into()))
+    );
+}
+
+#[test]
+fn escape_twice_at_an_empty_prompt_browses_earlier_prompts() {
+    let mut view = view();
+    let now = Instant::now();
+    assert_eq!(
+        view.on_input(Input::Key(Key::plain(KeyCode::Esc)), now),
+        None
+    );
+    assert_eq!(
+        view.on_input(Input::Key(Key::plain(KeyCode::Esc)), now),
+        Some(ChatAction::Command("/rewind browse".into()))
+    );
+}
+
+#[test]
+fn a_picker_runs_a_command_fills_the_input_or_filters() {
+    let mut view = view();
+    let now = Instant::now();
+    let items = vec![
+        Choice::command("small", "200k context · in use", "/model small"),
+        Choice::command("large", "200k context", "/model large"),
+        Choice {
+            label: "/goal TEXT".into(),
+            detail: "a goal".into(),
+            key: "goal".into(),
+            run: ChoiceRun::Draft("/goal ".into()),
+        },
+    ];
+    view.apply(
+        ChatUpdate::Choose {
+            title: "Models".into(),
+            items: items.clone(),
+        },
+        now,
+    );
+    assert!(view.picking());
+    let live = texts(&view.frame(100, now).live).join("\n");
+    assert!(live.contains("Models"), "{live}");
+    assert!(live.contains("small") && live.contains("in use"), "{live}");
+    view.on_input(Input::Key(Key::plain(KeyCode::Down)), now);
+    assert_eq!(
+        view.on_input(Input::Key(Key::plain(KeyCode::Enter)), now),
+        Some(ChatAction::Command("/model large".into()))
+    );
+    assert!(!view.picking());
+    // A typed filter narrows the list; a draft entry fills the input.
+    view.apply(
+        ChatUpdate::Choose {
+            title: "Commands".into(),
+            items: items.clone(),
+        },
+        now,
+    );
+    type_text(&mut view, "goal");
+    assert_eq!(
+        view.on_input(Input::Key(Key::plain(KeyCode::Enter)), now),
+        None
+    );
+    assert_eq!(view.editor.text(), "/goal ");
+    // Esc closes it without running anything.
+    view.apply(
+        ChatUpdate::Choose {
+            title: "Models".into(),
+            items,
+        },
+        now,
+    );
+    assert_eq!(
+        view.on_input(Input::Key(Key::plain(KeyCode::Esc)), now),
+        None
+    );
+    assert!(!view.picking());
+}
+
+#[test]
+fn panels_timestamps_and_the_queue_show_above_the_input() {
+    let mut view = view();
+    let now = Instant::now();
+    view.clock = || "09:41".into();
+    view.display.timestamps = true;
+    view.display.busy = Busy::Queue;
+    view.apply(
+        ChatUpdate::Panels(vec![
+            StyledLine::new().push("◎ goal: ship the release", Tone::Plain)
+        ]),
+        now,
+    );
+    let live = texts(&view.frame(100, now).live).join("\n");
+    assert!(live.contains("◎ goal: ship the release"), "{live}");
+    started(&mut view, "first");
+    // Busy = queue: a message typed during a turn waits for it.
+    assert_eq!(type_text(&mut view, "second\n"), None);
+    assert_eq!(view.take_queued(), vec!["second".to_string()]);
+    let status = view.frame(120, now).live.last().unwrap().text();
+    assert!(status.contains("09:41"), "{status}");
+}
+
+#[test]
+fn panel_and_picker_text_from_the_model_is_inert() {
+    let mut view = view();
+    let now = Instant::now();
+    view.apply(
+        ChatUpdate::Choose {
+            title: "Models \x1b]52;c;evil\x07".into(),
+            items: vec![Choice::command("bad\x1b[2Jname", "", "/model x")],
+        },
+        now,
+    );
+    view.apply(
+        ChatUpdate::Panels(vec![
+            StyledLine::new().push("queued \x1b[31mred", Tone::Plain)
+        ]),
+        now,
+    );
+    let mut out = Vec::new();
+    let frame = view.frame(100, now);
+    for line in frame.live.iter().chain(&frame.commit) {
+        out.push(line.text());
+    }
+    let joined = out.join("\n");
+    assert!(!joined.contains('\x1b'), "{joined:?}");
 }
