@@ -258,7 +258,7 @@ jobs:
           rm -f "$RUNNER_TEMP/developer-id.p12"
           security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
-          security find-identity -v -p codesigning "$keychain" | grep -qF "\"$APPLE_SIGNING_IDENTITY\""
+          security find-identity -v -p codesigning "$keychain" | grep -F "\"$APPLE_SIGNING_IDENTITY\"" > /dev/null
           {
             echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
             echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
@@ -343,7 +343,7 @@ jobs:
           xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 30m
           xcrun stapler staple "$dmg"
           codesign --verify --deep --strict --verbose=2 "$app"
-          codesign -dv --verbose=2 "$app" 2>&1 | grep -qF "TeamIdentifier=$APPLE_TEAM_ID"
+          codesign -dv --verbose=2 "$app" 2>&1 | grep -F "TeamIdentifier=$APPLE_TEAM_ID" > /dev/null
           spctl --assess --type execute --verbose=2 "$app"
           xcrun stapler validate "$app"
           xcrun stapler validate "$dmg"
