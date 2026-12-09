@@ -848,7 +848,26 @@ pub fn secrets(source: Source, home: &Path) -> Vec<(&'static str, &'static str, 
 
 /// One line per agent that has something to import.
 pub fn found_agents(home: &Path, project: &Path) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = detected(home, project)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect();
+    if lines.is_empty() {
+        lines.push(
+            "No other agent's files were found (claude-code, codex, openclaw, cursor).".into(),
+        );
+    } else {
+        lines.push(
+            "Import one with: starlings import <AGENT> [--dry-run] [--secrets] [--sessions]  (all of them: starlings migrate)".into(),
+        );
+    }
+    lines
+}
+
+/// The agents with something to import under `home` and `project`, each
+/// with a line saying what.
+fn detected(home: &Path, project: &Path) -> Vec<(&'static str, String)> {
+    let mut found = Vec::new();
     for source in [
         Source::ClaudeCode,
         Source::Codex,
@@ -867,24 +886,77 @@ pub fn found_agents(home: &Path, project: &Path) -> Vec<String> {
         {
             continue;
         }
-        lines.push(format!(
-            "{:<12} {} skill(s), {} memory file(s), {} MCP server(s), {keys} key(s), {conversations} conversation(s)",
+        found.push((
             source.label(),
-            plan.skills.len(),
-            plan.memory.len(),
-            plan.mcp.len()
+            format!(
+                "{:<12} {} skill(s), {} memory file(s), {} MCP server(s), {keys} key(s), {conversations} conversation(s)",
+                source.label(),
+                plan.skills.len(),
+                plan.memory.len(),
+                plan.mcp.len()
+            ),
         ));
     }
-    if lines.is_empty() {
-        lines.push(
-            "No other agent's files were found (claude-code, codex, openclaw, cursor).".into(),
-        );
-    } else {
-        lines.push(
-            "Import one with: starlings import <AGENT> [--dry-run] [--secrets] [--sessions]".into(),
-        );
+    found
+}
+
+/// The `starlings import` argument lists `starlings migrate ARGS` runs: the
+/// named agent, or every agent found under `--home` / `--project` (default:
+/// the home and current directories), each with the same options.
+pub fn migrate_plan(arguments: &[String]) -> Result<Vec<Vec<String>>, String> {
+    if arguments
+        .first()
+        .is_some_and(|first| Source::parse(first).is_some())
+    {
+        return Ok(vec![arguments.to_vec()]);
     }
-    lines
+    let value = |name: &str| {
+        arguments
+            .iter()
+            .position(|argument| argument == name)
+            .and_then(|index| arguments.get(index + 1))
+            .map(PathBuf::from)
+    };
+    let home = value("--home")
+        .or_else(dirs::home_dir)
+        .ok_or("no home directory")?;
+    let project = value("--project")
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or("no current directory")?;
+    Ok(detected(&home, &project)
+        .into_iter()
+        .map(|(label, _)| {
+            std::iter::once(label.to_string())
+                .chain(arguments.iter().cloned())
+                .collect()
+        })
+        .collect())
+}
+
+/// `starlings migrate [AGENT] [OPTIONS]`: import from every agent found
+/// (or the one named), with `starlings import`'s options.
+pub async fn migrate(arguments: &[String]) -> i32 {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage:\n  starlings migrate [AGENT] [--dry-run] [--secrets] [--sessions] [--home DIR] [--project DIR]\n\nFind Claude Code, Codex CLI, OpenClaw and Cursor setups and import each\n(skills, memory, instruction files, MCP servers; keys with --secrets,\nconversations with --sessions). Everything imported starts untrusted.\n\n{USAGE}");
+        return 0;
+    }
+    let runs = match migrate_plan(arguments) {
+        Ok(runs) => runs,
+        Err(message) => {
+            eprintln!("starlings migrate: {message}");
+            return 1;
+        }
+    };
+    if runs.is_empty() {
+        println!("No other agent's files were found (claude-code, codex, openclaw, cursor).");
+        return 0;
+    }
+    let mut status = 0;
+    for run_arguments in runs {
+        println!("== {}", run_arguments[0]);
+        status = status.max(Box::pin(run(&run_arguments)).await);
+    }
+    status
 }
 
 #[cfg(test)]
@@ -1029,5 +1101,40 @@ mod tests {
         assert_eq!(cursor.memory.len(), 1);
         assert!(!cursor.memory[0].profile);
         assert_eq!(cursor.mcp[0].name, "db");
+    }
+
+    #[test]
+    fn migrate_imports_every_agent_found_with_the_same_options() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        std::fs::write(
+            home.path().join(".codex/AGENTS.md"),
+            "Prefer small commits.",
+        )
+        .unwrap();
+        let skill = home.path().join(".claude/skills/review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: review\ndescription: review code\n---\nRead the diff.",
+        )
+        .unwrap();
+        let arguments: Vec<String> = [
+            "--dry-run",
+            "--home",
+            home.path().to_str().unwrap(),
+            "--project",
+            project.path().to_str().unwrap(),
+        ]
+        .iter()
+        .map(|word| word.to_string())
+        .collect();
+        let runs = migrate_plan(&arguments).unwrap();
+        let agents: Vec<&str> = runs.iter().map(|run| run[0].as_str()).collect();
+        assert_eq!(agents, ["claude-code", "codex"]);
+        assert!(runs.iter().all(|run| run[1..] == arguments[..]));
+        let named: Vec<String> = vec!["cursor".into(), "--dry-run".into()];
+        assert_eq!(migrate_plan(&named).unwrap(), vec![named.clone()]);
     }
 }

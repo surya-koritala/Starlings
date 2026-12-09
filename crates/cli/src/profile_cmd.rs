@@ -17,6 +17,12 @@ Usage:
   starlings profile use <NAME>           Use NAME when neither --profile nor
                                          STARLINGS_PROFILE says otherwise
   starlings profile delete <NAME> --yes  Remove a profile's configuration, data and keys file
+  starlings profile rename <OLD> <NEW>   Rename a profile (directories and stored keys)
+  starlings profile purge-identity <NAME> --yes
+                                         Remove its stored keys, receipt signing key, MCP
+                                         sign-ins and gateway pairings; keep the rest
+  starlings profile migrate-identity <FROM> <TO> --yes
+                                         Move that identity from one profile to another
 
 Any command takes --profile <NAME>, as does the STARLINGS_PROFILE variable.";
 
@@ -70,6 +76,9 @@ fn fail(message: impl std::fmt::Display) -> i32 {
 
 /// `starlings profile …`.
 pub fn run(args: &[String]) -> i32 {
+    if let Some(code) = crate::profile_identity::run(args) {
+        return code;
+    }
     match args.first().map(String::as_str) {
         None | Some("list" | "ls") => {
             let active = active_profile();

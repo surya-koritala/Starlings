@@ -17,7 +17,10 @@ Usage:
   starlings sessions [list] [--all] [--archived] [--here] [--source TAG] [--limit N] [--json]
                                          Saved conversations, newest first (also `browse`)
   starlings sessions rename <SESSION> <TITLE>
-  starlings sessions export <SESSION> [--format json|markdown|trajectory] [-o FILE]
+  starlings sessions export <SESSION> [--format json|markdown|trajectory] [--max-tokens N] [-o FILE]
+  starlings sessions compress <FILE.jsonl> [--max-tokens N] [-o FILE]
+                                         Shrink trajectory lines to about N tokens (default
+                                         16000): long tool output is cut, then middle turns
   starlings sessions import <FILE.json> [--workspace DIR]
                                          A conversation exported as JSON
   starlings sessions import claude-code|codex [--limit N] [--dry-run] [--workspace DIR]
@@ -33,6 +36,10 @@ Usage:
   starlings sessions stats               Counts, messages, tokens and size
   starlings sessions optimize            Compact the database file
   starlings sessions repair              Check the database and say how to recover
+  starlings sessions recover [--force]   Copy every readable row into a new database file
+                                         and put it in place (Starlings must not be running)
+  starlings sessions set-journal-mode [wal]
+                                         Show the journal mode; `wal` checkpoints the log
 
 A SESSION is an ID, the start of an ID, a title, or `latest`.
 Continue one with: starlings --resume <SESSION>   (or --continue for the latest)";
@@ -389,6 +396,86 @@ pub fn trajectory(entry: &Entry, messages: &[StandardMessage]) -> String {
         .to_string()
 }
 
+/// The token budget `trajectory` compression aims for by default.
+pub const DEFAULT_TRAJECTORY_TOKENS: usize = 16_000;
+
+fn max_tokens(args: &[String]) -> Result<Option<usize>, String> {
+    value_of(args, "--max-tokens")
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|tokens| *tokens >= 200)
+                .ok_or_else(|| "--max-tokens needs a number of at least 200".to_string())
+        })
+        .transpose()
+}
+
+/// Shrink one trajectory line (see [`trajectory`]) to about `budget`
+/// tokens (4 bytes each): long tool results are cut to their start and
+/// end first; if that is not enough, the turns after the opening exchange
+/// are dropped from the middle, newest kept, and one `system` turn says how
+/// many went. A line already within the budget is returned unchanged.
+pub fn compress_trajectory(line: &str, budget: usize) -> Result<String, String> {
+    const TOOL_KEEP: usize = 1_200;
+    let tokens = |turns: &[Value]| -> usize {
+        turns
+            .iter()
+            .map(|turn| turn["value"].as_str().map_or(0, str::len))
+            .sum::<usize>()
+            / 4
+    };
+    let mut document: Value =
+        serde_json::from_str(line).map_err(|error| format!("not a trajectory line: {error}"))?;
+    let Some(turns) = document["conversations"].as_array().cloned() else {
+        return Err("not a trajectory line: no conversations".into());
+    };
+    if tokens(&turns) <= budget {
+        return Ok(line.to_string());
+    }
+    let mut turns: Vec<Value> = turns
+        .into_iter()
+        .map(|mut turn| {
+            let value = turn["value"].as_str().unwrap_or_default();
+            if turn["from"] == "tool" && value.len() > 2 * TOOL_KEEP {
+                let head: String = value.chars().take(TOOL_KEEP).collect();
+                let tail: String = value
+                    .chars()
+                    .rev()
+                    .take(TOOL_KEEP)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let cut = value.len() - head.len() - tail.len();
+                turn["value"] = json!(format!(
+                    "{head}\n[... {cut} bytes of tool output cut ...]\n{tail}"
+                ));
+            }
+            turn
+        })
+        .collect();
+    // The system turns and the first exchange stay; the middle goes, oldest first.
+    let keep_head = turns
+        .iter()
+        .position(|turn| turn["from"] == "gpt")
+        .map_or(turns.len(), |index| index + 1);
+    let mut dropped = 0;
+    while tokens(&turns) > budget && turns.len() > keep_head + 1 {
+        turns.remove(keep_head);
+        dropped += 1;
+    }
+    if dropped > 0 {
+        turns.insert(
+            keep_head,
+            json!({"from": "system", "value": format!("[{dropped} turns were left out here to fit {budget} tokens]")}),
+        );
+    }
+    document["conversations"] = Value::Array(turns);
+    document["compressed"] = json!({"budget_tokens": budget, "dropped_turns": dropped});
+    Ok(document.to_string())
+}
+
 /// A kernel and hub over the configured store, with no provider connected:
 /// what the session and usage commands read.
 pub struct Store {
@@ -438,52 +525,69 @@ impl Store {
         recorded_workspace: Option<&Path>,
         messages: &[StandardMessage],
     ) -> Result<AgentId, String> {
-        let messages = untrusted_history(source, messages);
-        let handle = self
-            .kernel
-            .create_agent_full(AgentConfig {
-                name: "cli-agent".into(),
-                task: "interactive assistant".into(),
-                llm_provider: self.config.llm_provider.clone(),
-                permission_profile: self.config.permission_profile.clone(),
-                priority: Priority::default(),
-                sandbox_config: Some(crate::session::workspace_sandbox(
-                    self.kernel.sandbox_manager.default_agent_config(),
-                    Some(workspace.to_path_buf()),
-                )),
-            })
-            .await
-            .map_err(|error| format!("failed to create the conversation: {error}"))?;
-        self.hub
-            .start_thread(Some(handle.id), Some("cli-agent".into()))
-            .await
-            .map_err(|error| error.message)?;
-        let conversation = self
-            .kernel
-            .agent_conversation_id(handle.id)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.kernel
-            .context_manager
-            .save_conversation(&conversation, handle.id, &messages)
-            .map_err(|error| error.to_string())?;
-        record_start(
+        import_messages(
             &self.kernel,
-            handle.id,
-            Some(workspace),
+            &self.hub,
+            &self.config,
+            title,
             source,
-            Some(title),
-        );
-        if let Some(recorded) = recorded_workspace {
-            set_meta(
-                &self.kernel,
-                handle.id,
-                RECORDED_WORKSPACE,
-                Some(&recorded.to_string_lossy()),
-            )?;
-        }
-        Ok(handle.id)
+            workspace,
+            recorded_workspace,
+            messages,
+        )
+        .await
     }
+}
+
+/// A new conversation on `kernel` holding `messages` as untrusted history,
+/// without a model call.
+#[allow(clippy::too_many_arguments)]
+pub async fn import_messages(
+    kernel: &AgentKernelImpl,
+    hub: &ConversationHub,
+    config: &Config,
+    title: &str,
+    source: &str,
+    workspace: &Path,
+    recorded_workspace: Option<&Path>,
+    messages: &[StandardMessage],
+) -> Result<AgentId, String> {
+    let messages = untrusted_history(source, messages);
+    let handle = kernel
+        .create_agent_full(AgentConfig {
+            name: "cli-agent".into(),
+            task: "interactive assistant".into(),
+            llm_provider: config.llm_provider.clone(),
+            permission_profile: config.permission_profile.clone(),
+            priority: Priority::default(),
+            sandbox_config: Some(crate::session::workspace_sandbox(
+                kernel.sandbox_manager.default_agent_config(),
+                Some(workspace.to_path_buf()),
+            )),
+        })
+        .await
+        .map_err(|error| format!("failed to create the conversation: {error}"))?;
+    hub.start_thread(Some(handle.id), Some("cli-agent".into()))
+        .await
+        .map_err(|error| error.message)?;
+    let conversation = kernel
+        .agent_conversation_id(handle.id)
+        .await
+        .map_err(|error| error.to_string())?;
+    kernel
+        .context_manager
+        .save_conversation(&conversation, handle.id, &messages)
+        .map_err(|error| error.to_string())?;
+    record_start(kernel, handle.id, Some(workspace), source, Some(title));
+    if let Some(recorded) = recorded_workspace {
+        set_meta(
+            kernel,
+            handle.id,
+            RECORDED_WORKSPACE,
+            Some(&recorded.to_string_lossy()),
+        )?;
+    }
+    Ok(handle.id)
 }
 
 /// Imported history as `user` and `assistant` text only, after a notice
@@ -549,6 +653,17 @@ pub async fn import_file(
     path: &str,
     args: &[String],
 ) -> Result<(AgentId, Vec<String>), String> {
+    import_file_into(&store.kernel, &store.hub, &store.config, path, args).await
+}
+
+/// [`import_file`] into a running kernel (the chat's `/backup import`).
+pub async fn import_file_into(
+    kernel: &AgentKernelImpl,
+    hub: &ConversationHub,
+    config: &Config,
+    path: &str,
+    args: &[String],
+) -> Result<(AgentId, Vec<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
     let document: Value =
         serde_json::from_str(&text).map_err(|error| format!("{path}: {error}"))?;
@@ -561,9 +676,17 @@ pub async fn import_file(
         .unwrap_or_else(|| "imported".into());
     let recorded = document["session"]["workspace"].as_str().map(PathBuf::from);
     let workspace = import_workspace(args)?;
-    let thread = store
-        .import(&title, "import", &workspace, recorded.as_deref(), &messages)
-        .await?;
+    let thread = import_messages(
+        kernel,
+        hub,
+        config,
+        &title,
+        "import",
+        &workspace,
+        recorded.as_deref(),
+        &messages,
+    )
+    .await?;
     let mut lines = vec![format!(
         "Imported as {thread}, working in {}",
         workspace.display()
@@ -898,8 +1021,13 @@ async fn run_inner(args: &[String]) -> Result<Vec<String>, String> {
             "-o",
             "--older-than",
             "--workspace",
+            "--max-tokens",
         ],
     );
+    if words.as_slice() == ["recover"] {
+        let config = Config::try_load().map_err(|error| error.to_string())?;
+        return recover(config, flag("--force")).await;
+    }
     let store = Store::open()?;
     let kernel = &store.kernel;
     let all = entries(kernel, &store.hub).await;
@@ -985,13 +1113,19 @@ async fn run_inner(args: &[String]) -> Result<Vec<String>, String> {
                         .load_conversation(&entry.conversation)
                         .map_err(|error| error.to_string())?,
                 ),
-                "trajectory" | "jsonl" => trajectory(
-                    &entry,
-                    &kernel
-                        .context_manager
-                        .load_conversation(&entry.conversation)
-                        .map_err(|error| error.to_string())?,
-                ),
+                "trajectory" | "jsonl" => {
+                    let line = trajectory(
+                        &entry,
+                        &kernel
+                            .context_manager
+                            .load_conversation(&entry.conversation)
+                            .map_err(|error| error.to_string())?,
+                    );
+                    match max_tokens(args)? {
+                        Some(budget) => compress_trajectory(&line, budget)?,
+                        None => line,
+                    }
+                }
                 other => {
                     return Err(format!(
                         "--format is json, markdown or trajectory, not '{other}'"
@@ -1046,6 +1180,29 @@ async fn run_inner(args: &[String]) -> Result<Vec<String>, String> {
                 lines.push(format!("No {agent} conversations were found."));
             }
             Ok(lines)
+        }
+        ["compress", path] => {
+            let budget = max_tokens(args)?.unwrap_or(DEFAULT_TRAJECTORY_TOKENS);
+            let text =
+                std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+            let mut out = String::new();
+            let (mut lines, mut shrunk) = (0, 0);
+            for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                let compressed = compress_trajectory(line, budget)?;
+                shrunk += usize::from(compressed != line);
+                lines += 1;
+                out.push_str(&compressed);
+                out.push('\n');
+            }
+            match value_of(args, "-o") {
+                Some(target) => {
+                    std::fs::write(target, out).map_err(|error| format!("{target}: {error}"))?;
+                    Ok(vec![format!(
+                        "{shrunk} of {lines} trajectories compressed to about {budget} tokens: {target}"
+                    )])
+                }
+                None => Ok(vec![out.trim_end().to_string()]),
+            }
         }
         ["import", path] => import_file(&store, path, args)
             .await
@@ -1172,8 +1329,115 @@ async fn run_inner(args: &[String]) -> Result<Vec<String>, String> {
                 Err(lines.join("\n"))
             }
         }
+        ["set-journal-mode"] => Ok(vec![format!(
+            "journal mode: {}",
+            kernel
+                .context_manager
+                .journal_mode()
+                .map_err(|error| error.to_string())?
+        )]),
+        ["set-journal-mode", mode] if mode.eq_ignore_ascii_case("wal") => {
+            kernel
+                .context_manager
+                .compact_storage()
+                .map_err(|error| error.to_string())?;
+            Ok(vec![
+                "journal mode: wal (the write-ahead log was checkpointed and truncated)".into(),
+            ])
+        }
+        ["set-journal-mode", mode] => Err(format!(
+            "journal mode '{mode}' is not available: usage limits are reserved in the database before each model call, so it opens only with WAL and synchronous=FULL. On a file system without WAL support (some network shares), set data_dir to a local disk."
+        )),
         _ => Err(USAGE.to_string()),
     }
+}
+
+/// `starlings sessions recover [--force]`: copy every readable row of a
+/// damaged database into a new file, check the copy, and put it in place;
+/// the damaged file is kept beside it. A running Starlings holds the
+/// database, and then nothing is done.
+pub async fn recover(config: Config, force: bool) -> Result<Vec<String>, String> {
+    let store = Store::open_with(config).map_err(|error| {
+        format!("{error}\nIf the database cannot be opened, restore a backup with starlingsctl backup-corruption-recover (docs/RUNBOOK.md)")
+    })?;
+    recover_with(&store, force).await
+}
+
+/// [`recover`] on an open store. The store keeps the damaged file open; the
+/// process should exit afterwards (the command does).
+pub async fn recover_with(store: &Store, force: bool) -> Result<Vec<String>, String> {
+    let data_dir = &store.config.data_dir;
+    let database = kernel::storage::resolve_database_path(data_dir);
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let problems = store
+        .kernel
+        .context_manager
+        .integrity_problems()
+        .map_err(|error| error.to_string())?;
+    if problems.is_empty() && !force {
+        return Ok(vec![
+            "The database passed its integrity check; nothing to recover (--force copies it anyway).".into(),
+        ]);
+    }
+    let mut lines: Vec<String> = problems
+        .into_iter()
+        .map(|problem| format!("damaged: {problem}"))
+        .collect();
+    // The copy is checked in a directory of its own, with its own lock.
+    let scratch = data_dir.join(format!("recover-{stamp}"));
+    std::fs::create_dir_all(&scratch).map_err(|error| format!("{}: {error}", scratch.display()))?;
+    let recovered = kernel::storage::resolve_database_path(&scratch);
+    store
+        .kernel
+        .context_manager
+        .copy_readable_into(&recovered)
+        .map_err(|error| format!("the readable rows could not be copied: {error}"))?;
+    let checked = {
+        let mut config = store.config.clone();
+        config.data_dir = scratch.clone();
+        let check = Store::open_with(config)?;
+        let problems = check
+            .kernel
+            .context_manager
+            .integrity_problems()
+            .map_err(|error| error.to_string())?;
+        if !problems.is_empty() {
+            return Err(format!(
+                "the copy in {} still reports: {}; the database was left in place",
+                recovered.display(),
+                problems.join("; ")
+            ));
+        }
+        entries(&check.kernel, &check.hub).await.len()
+    };
+    let renamed = |suffix: &str| {
+        let mut name = database.as_os_str().to_os_string();
+        name.push(suffix);
+        let from = PathBuf::from(&name);
+        name.push(format!(".damaged-{stamp}"));
+        (from, PathBuf::from(name))
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let (from, to) = renamed(suffix);
+        if from.exists() {
+            std::fs::rename(&from, &to).map_err(|error| {
+                format!(
+                    "{}: {error}; the checked copy is {}: put it in place with Starlings stopped",
+                    from.display(),
+                    recovered.display()
+                )
+            })?;
+        }
+    }
+    std::fs::rename(&recovered, &database)
+        .map_err(|error| format!("{}: {error}", database.display()))?;
+    let _ = std::fs::remove_dir_all(&scratch);
+    lines.push(format!(
+        "Recovered {checked} conversation(s) into {}; it passed its integrity check. The old file is {}.",
+        database.display(),
+        renamed("").1.display()
+    ));
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -1441,5 +1705,92 @@ mod tests {
         assert_eq!(directory, Some(PathBuf::from("/work/lib")));
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].content, "Added.");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recover_copies_the_conversations_into_a_new_file() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: data.path().to_path_buf(),
+            llm_provider: "local".into(),
+            ..Config::default()
+        };
+        config.provider.base_url = Some("http://127.0.0.1:9".into());
+        let here = data.path().canonicalize().unwrap();
+        let store = Store::open_with(config.clone()).unwrap();
+        store
+            .import(
+                "Kept",
+                "test",
+                &here,
+                None,
+                &[StandardMessage::user("hello".to_string())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.kernel.context_manager.journal_mode().unwrap(), "wal");
+        assert!(recover_with(&store, false).await.unwrap()[0].contains("nothing to recover"));
+        let lines = recover_with(&store, true).await.unwrap();
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("Recovered 1 conversation(s)"),
+            "{lines:?}"
+        );
+        let names: Vec<String> = std::fs::read_dir(data.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|name| name.contains(".damaged-")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().all(|name| !name.starts_with("recover-")),
+            "{names:?}"
+        );
+        assert!(kernel::storage::resolve_database_path(data.path()).is_file());
+        assert!(
+            recover(config, false)
+                .await
+                .unwrap_err()
+                .contains("running"),
+            "the open store holds the database"
+        );
+    }
+
+    #[test]
+    fn a_long_trajectory_is_compressed_to_its_budget_keeping_both_ends() {
+        let mut turns = vec![
+            json!({"from": "system", "value": "rules"}),
+            json!({"from": "human", "value": "fix the bug"}),
+            json!({"from": "gpt", "value": "looking"}),
+        ];
+        for index in 0..40 {
+            turns.push(json!({"from": "tool", "value": "x".repeat(5_000)}));
+            turns.push(json!({"from": "gpt", "value": format!("step {index}")}));
+        }
+        let line = json!({"id": "1", "conversations": turns}).to_string();
+        let short =
+            json!({"id": "2", "conversations": [{"from": "human", "value": "hi"}]}).to_string();
+        assert_eq!(compress_trajectory(&short, 1000).unwrap(), short);
+        let compressed: Value =
+            serde_json::from_str(&compress_trajectory(&line, 2_000).unwrap()).unwrap();
+        let kept = compressed["conversations"].as_array().unwrap();
+        let size: usize = kept
+            .iter()
+            .map(|turn| turn["value"].as_str().unwrap().len())
+            .sum();
+        assert!(size / 4 <= 2_000, "{size}");
+        assert_eq!(kept[1]["value"], "fix the bug");
+        assert!(kept[3]["value"]
+            .as_str()
+            .unwrap()
+            .contains("turns were left out"));
+        assert_eq!(kept.last().unwrap()["value"], "step 39");
+        assert!(compressed["compressed"]["dropped_turns"].as_u64().unwrap() > 0);
+        assert!(compress_trajectory("{}", 500).is_err());
     }
 }

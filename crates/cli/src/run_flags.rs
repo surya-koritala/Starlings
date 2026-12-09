@@ -318,7 +318,8 @@ impl RunOptions {
             config.memory.recall_each_turn = false;
             config.skills.enabled = false;
         }
-        if self.safe_mode {
+        config.run.safe_mode |= self.safe_mode;
+        if config.run.safe_mode {
             config.mcp.servers.clear();
             config.hooks.clear();
             config.allow_workspace_hooks = false;
@@ -701,6 +702,7 @@ mod tests {
         assert!(!config.project_instructions.enabled && !config.skills.enabled);
         assert_eq!(config.orchestrator.auto_approve.as_deref(), Some("always"));
         assert_eq!(config.run.skills, ["review"]);
+        assert!(config.run.safe_mode, "extensions are skipped too");
     }
 
     #[test]

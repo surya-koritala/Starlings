@@ -15,7 +15,7 @@ pub mod settings;
 pub mod work;
 
 mod control;
-mod display;
+pub mod display;
 mod fronts;
 mod info;
 
@@ -45,8 +45,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "delete conversations untouched that long at start",
     ),
     (
-        "/backup [snapshot|list|verify|restore] …",
-        "back up or restore the data directory",
+        "/backup [snapshot|list|verify|restore|export|import] …",
+        "back up, export or import the data directory and conversations",
     ),
     ("/bg PROMPT", "run a prompt in a background conversation"),
     (

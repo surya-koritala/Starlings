@@ -175,6 +175,13 @@ pub struct RunSettings {
     /// Messages placed at the start of every new conversation: a JSON array
     /// of `{"role": "user"|"assistant", "content": "..."}`.
     pub prefill_messages_file: Option<PathBuf>,
+    /// Start with nothing extra (`--safe-mode`): no plugins, external
+    /// memory, persona or skill directories, besides what `--ignore-user-config`
+    /// and `--ignore-rules` leave out.
+    pub safe_mode: bool,
+    /// The desktop app `starlings desktop` opens; unset looks where the
+    /// installers put it.
+    pub desktop_app: Option<PathBuf>,
 }
 
 impl Default for RunSettings {
@@ -192,6 +199,8 @@ impl Default for RunSettings {
             usage_file: None,
             profile_file: None,
             prefill_messages_file: None,
+            safe_mode: false,
+            desktop_app: None,
         }
     }
 }

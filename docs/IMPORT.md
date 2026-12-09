@@ -8,6 +8,8 @@ servers. Nothing it brings is trusted or switched on until you enable it.
 starlings import claude-code --dry-run   # show what would be imported
 starlings import claude-code             # import it
 starlings import codex | openclaw | cursor
+starlings migrate --dry-run              # every agent found here, the same options
+starlings migrate                        # import from all of them
 ```
 
 `--home DIR` reads another home directory and `--project DIR` another project

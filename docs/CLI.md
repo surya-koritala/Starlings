@@ -33,7 +33,7 @@ every key with its default.
 | `--cpu-profile PATH` | Write where start-up and the turn spent their time as JSON | `run.profile_file` |
 | `--ignore-user-config` | Start from defaults, not the configuration file | |
 | `--ignore-rules` | No instruction files, memory block or skill list | |
-| `--safe-mode` | Both of the above, and no MCP servers or hooks | |
+| `--safe-mode` | Both of the above, and no MCP servers, hooks, plugins, external memory, persona or skill directories | `run.safe_mode` |
 
 An unknown option or command is answered with the nearest known one.
 
@@ -44,7 +44,7 @@ An unknown option or command is answered with the nearest known one.
 | `starlings config get\|set\|unset\|list\|edit\|path\|env-path\|check\|migrate\|reference` | Read and change any key; `set` keeps a change only when the whole file still loads; `edit` opens `$VISUAL`/`$EDITOR` and checks the result |
 | `starlings setup [SECTION]` | Provider, key and model; with a section name (`display`, `sessions`, `run`, `logging`, ...) go through that table key by key |
 | `starlings doctor [--call] [--fix] [--ack CHECK] [--json]` | Checks with a fix each; `--fix` makes the repairs that need no decision |
-| `starlings sessions list\|rename\|export\|import\|delete\|prune\|archive\|pin\|stats\|optimize\|repair` | Saved conversations. `export --format json\|markdown\|trajectory`; `prune --older-than DAYS` keeps pinned ones |
+| `starlings sessions list\|rename\|export\|import\|delete\|prune\|archive\|pin\|stats\|optimize\|repair\|recover\|set-journal-mode\|compress` | Saved conversations. `export --format json\|markdown\|trajectory [--max-tokens N]`; `compress FILE.jsonl` shrinks trajectories to a token budget; `prune --older-than DAYS` keeps pinned ones; `recover` copies every readable row of a damaged database into a new file |
 | `starlings resume [ID\|TITLE]` | Continue a conversation (the latest without a name) |
 | `starlings usage [--days N] [--provider ID] [--model ID] [--account]` | Tokens and cost per model over days, and the rate limits the provider last reported in its replies; `--account` also asks the provider about the account's credit or balance (OpenRouter and DeepSeek publish this) |
 | `starlings insights [--days N]` | Conversations, models, tools, busiest days and hours |
@@ -62,6 +62,16 @@ An unknown option or command is answered with the nearest known one.
 | `starlings completion bash\|zsh\|fish\|powershell` | Shell completion script |
 | `starlings console` | A prompt for these commands |
 | `starlings import AGENT [--sessions]` | Skills, memory, MCP servers and (with `--sessions`) conversations of another agent ([IMPORT.md](IMPORT.md)) |
+| `starlings migrate [AGENT] [--dry-run]` | `import` for every agent found (Claude Code, Codex CLI, OpenClaw, Cursor) |
+| `starlings skin list\|use\|set`, `starlings pets list\|use\|off` | The chat's colours and mascot (`[chat]`) |
+| `starlings secrets onepassword\|bitwarden\|status` | Check `op` / `bw`, test-read references and write them to `[secrets]`; values are never shown |
+| `starlings slack manifest` | The Slack app manifest the gateway needs ([GATEWAY.md](GATEWAY.md)) |
+| `starlings approvals suggest [--apply]` | Always-allow rules for calls approved again and again in saved conversations |
+| `starlings computer-use install\|status\|doctor\|permissions` | Computer use ([COMPUTER_CONTROL.md](COMPUTER_CONTROL.md)) |
+| `starlings desktop [--app PATH]` | Open the desktop app (`[run] desktop_app`) |
+| `starlings browser status\|close-profile` | Stop browsers a crashed run left behind and remove their profiles |
+| `starlings profile rename\|purge-identity\|migrate-identity` | Rename a profile; remove or move its stored keys, receipt signing key, MCP sign-ins and gateway pairings |
+| `/backup export [DIR]`, `/backup import FILE\|BUNDLE` (in the chat) | A portable bundle from an online snapshot; a conversation file joins now, a bundle is checked and the offline command given |
 | `starlings update [--check] [--channel] [--no-backup] [--allow-downgrade]`, `starlings uninstall` | [INSTALL.md](INSTALL.md); an update copies the configuration and database to `<data dir>/backups` first (`updates.backup`) and refuses an older release unless allowed |
 
 ## Imported conversations

@@ -26,6 +26,9 @@ pub fn loaded() -> Option<&'static Loaded> {
 /// apply the settings that take effect before the kernel is built. Returns
 /// what could not be loaded, one line each.
 pub fn prepare(config: &mut Config) -> Vec<String> {
+    if config.run.safe_mode {
+        return Vec::new();
+    }
     harness::instructions::set_subdirectory_hints(config.project_instructions.subdirectory_hints);
     if let Some(loaded) = LOADED.get() {
         // A second kernel in the same process gets the same plugins.
@@ -61,6 +64,9 @@ pub fn install(
     config: &Config,
     workspace: Option<&Path>,
 ) -> Vec<String> {
+    if config.run.safe_mode {
+        return vec!["Safe mode: no plugins, external memory, persona or skill directories".into()];
+    }
     let mut notes = Vec::new();
     if let Some(name) = config.llm_provider.strip_prefix(plugins::PLUGIN_PREFIX) {
         let registered = channel(kernel, name).and_then(|channel| {
@@ -302,4 +308,22 @@ pub fn help_lines(skills: &[String]) -> Vec<String> {
         ));
     }
     lines
+}
+
+#[cfg(test)]
+mod safe_mode_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn safe_mode_loads_no_extensions() {
+        let mut config = Config::default();
+        config.run.safe_mode = true;
+        config.llm_provider = format!("{}missing", plugins::PLUGIN_PREFIX);
+        assert!(prepare(&mut config).is_empty());
+        let kernel = Arc::new(AgentKernelImpl::new().unwrap());
+        assert_eq!(
+            install(&kernel, &config, None),
+            vec!["Safe mode: no plugins, external memory, persona or skill directories"]
+        );
+    }
 }
