@@ -259,6 +259,7 @@ list prices when no pricing is configured), and what the agent is doing.
 | `/resume [N\|ID]` | Pick a saved conversation to continue (`starlings --conversation ID` does the same at start) |
 | `/skills` | The skills that apply to this conversation; `/skill enable\|disable NAME` |
 | `/memory [list]`, `/memory show\|pin\|forget ID` | What Starlings remembers about you and this project ([MEMORY.md](MEMORY.md)) |
+| `/hooks` | The configured hooks ([HOOKS.md](HOOKS.md)) |
 | `/mcp` | MCP servers, their state and tools ([MCP.md](MCP.md)) |
 | `/cost`, `/status` | Tokens and cost per model; model, context, workspace and settings |
 | `/help` | Every command and key |

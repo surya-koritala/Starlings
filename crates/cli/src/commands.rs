@@ -47,6 +47,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         crate::memory_cmd::MEMORY_USAGE,
         "what Starlings remembers about you and this project",
     ),
+    ("/hooks", "the configured hooks (see `starlings hooks`)"),
     (
         "/mcp",
         "MCP servers and their tools (manage with `starlings mcp`)",
@@ -402,6 +403,7 @@ impl Chat {
             "/memory" => {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
+            "/hooks" => Outcome::lines(crate::hooks_cmd::list_lines(&self.config)),
             "/mcp" => self.mcp().await,
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
@@ -631,7 +633,14 @@ impl Chat {
         {
             Ok(thread) => {
                 self.kernel.set_dry_run(thread, self.dry_run);
-                self.thread = thread;
+                let previous = std::mem::replace(&mut self.thread, thread);
+                self.kernel
+                    .emit_hook(
+                        previous,
+                        kernel::hooks::HookEvent::SessionReset,
+                        || serde_json::json!({ "new_thread_id": thread.to_string() }),
+                    )
+                    .await;
                 Outcome {
                     lines: vec![format!("New conversation {thread}.")],
                     effect: Effect::Switched {

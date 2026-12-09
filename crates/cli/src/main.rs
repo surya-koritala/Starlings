@@ -60,6 +60,8 @@ USAGE:
   starlings --dry-run -c \"...\"       Plan only: read-only tools run, no changing tool executes
   starlings policy <ARGS...>         Validate or dry-run a policy document (offline)
   starlings models [--json]          List the provider's models and capabilities
+  starlings hooks <COMMAND>          List, test and check the configured hooks
+                                     (starlings hooks help, docs/HOOKS.md)
   starlings mcp <COMMAND>            Add, list, test, sign in to and remove MCP servers
                                      (starlings mcp help, docs/MCP.md)
   starlings flock run [OPTIONS] TASK...  A lead writes a skill per task family; followers
@@ -222,6 +224,7 @@ async fn run(argv: Vec<String>) {
     // and `doctor` read and write the configuration only.
     match argv.get(1).map(String::as_str) {
         Some("skill") => std::process::exit(starlings_cli::skill_commands::run_cli(&argv[2..])),
+        Some("hooks") => std::process::exit(starlings_cli::hooks_cmd::run(&argv).await),
         Some("import") => std::process::exit(starlings_cli::import_cmd::run(&argv[2..]).await),
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),

@@ -5719,8 +5719,11 @@ impl AgentKernelImpl {
             LifecycleOperation::Stop,
             LifecycleOutcome::Requested,
         );
+        let parent = self.spawn_parents.get(&agent_id).map(|parent| *parent);
         let result = self.stop_agent_inner(agent_id).await;
         self.record_lifecycle_result(agent_id, LifecycleOperation::Stop, &result, started);
+        self.agent_end_hooks(agent_id, parent, "stopped", result.is_ok())
+            .await;
         result
     }
 
@@ -5781,8 +5784,11 @@ impl AgentKernelImpl {
             LifecycleOperation::Kill,
             LifecycleOutcome::Requested,
         );
+        let parent = self.spawn_parents.get(&agent_id).map(|parent| *parent);
         let result = self.kill_agent_inner(agent_id).await;
         self.record_lifecycle_result(agent_id, LifecycleOperation::Kill, &result, started);
+        self.agent_end_hooks(agent_id, parent, "killed", result.is_ok())
+            .await;
         result
     }
 

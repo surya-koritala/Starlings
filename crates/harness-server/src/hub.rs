@@ -26,6 +26,7 @@ use kernel::execution::{
     AgentOutput, SteeringHandle, StreamEvent, ToolApprovalDecision, ToolGateDecision, UserQuestion,
     TOOL_APPROVAL_PAUSE,
 };
+use kernel::hooks::HookEvent;
 use kernel::receipt::{redacted_preview, ReceiptRange};
 use kernel::tools::ApprovalPolicy;
 use kernel::{AgentConfig, AgentId, AgentKernelImpl, KernelError, Priority};
@@ -330,6 +331,13 @@ impl ConversationHub {
             Some(agent) => {
                 // Attaching to an existing agent is idempotent.
                 if self.meta(&kernel, agent)?.is_some() {
+                    kernel
+                        .emit_hook(
+                            agent,
+                            HookEvent::SessionOpen,
+                            || serde_json::json!({ "created": false }),
+                        )
+                        .await;
                     return self.info(&kernel, agent);
                 }
                 kernel.get_agent_status(agent).map_err(kernel_error)?;
@@ -365,6 +373,13 @@ impl ConversationHub {
             owner: Some(caller.owner()),
         };
         self.write_meta(&kernel, agent, &meta)?;
+        kernel
+            .emit_hook(
+                agent,
+                HookEvent::SessionOpen,
+                || serde_json::json!({ "created": true, "title": meta.title }),
+            )
+            .await;
         self.info(&kernel, agent)
     }
 
@@ -433,6 +448,13 @@ impl ConversationHub {
                 owner: Some(caller.owner()),
             },
         )?;
+        kernel
+            .emit_hook(
+                thread,
+                HookEvent::SessionFork,
+                || serde_json::json!({ "child_id": result.child_id.to_string() }),
+            )
+            .await;
         self.info(&kernel, result.child_id)
     }
 

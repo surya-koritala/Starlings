@@ -28,6 +28,8 @@ pub mod doctor;
 pub mod first_run;
 /// `starlings gateway` (chat platforms) and `starlings jobs` (scheduled jobs).
 pub mod gateway_cmd;
+/// `starlings hooks`: list, test and check the configured hooks.
+pub mod hooks_cmd;
 /// `starlings import`: skills, memory, instructions and MCP servers from other agents.
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.

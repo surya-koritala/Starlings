@@ -31,6 +31,14 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   (`/model`, `/compress`, `/status`, `/retry`, ...); `starlings acp --check`
   and `starlings acp --setup` for Zed and JetBrains IDEs; `[acp]`
   configuration table (`docs/ACP.md`).
+- Hooks: 48 events instead of 4 (tool, model call, provider request, stream,
+  turn, session, context compaction, approvals and questions, sub-agents,
+  skills, memory, the messaging gateway and scheduled jobs), `url` hooks that
+  receive the event as an HTTP `POST`, `blocking` and `fail_closed` per hook,
+  `user_prompt_submit` and `pre_gateway_dispatch` hooks that can refuse, and
+  `starlings hooks list|events|test|doctor` with `/hooks` in the chat. Only
+  `pre_tool_use` sits on the gate; no hook reply approves anything
+  (`docs/HOOKS.md`).
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup
