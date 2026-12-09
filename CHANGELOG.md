@@ -21,6 +21,16 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   turn on the conversation hub with the agent's own tools; requests carry a
   bearer key (`STARLINGS_API_KEY`, or one generated on first start). Every
   behaviour is a key of `[api_server]` (`docs/API_SERVER.md`).
+- `starlings acp`: `session/list`, `session/resume` and `session/fork`;
+  session modes (`direct`, `auto`, `orchestrate`, `dry-run`) and a model
+  switch from the editor (`session/set_mode`, `session/set_model`,
+  `session/set_config_option`); authentication methods (`authenticate`,
+  with `starlings setup` as a terminal method, so the agent starts without a
+  provider); images in prompts; the agent's questions as an
+  `elicitation/create` form or a permission card; the chat's slash commands
+  (`/model`, `/compress`, `/status`, `/retry`, ...); `starlings acp --check`
+  and `starlings acp --setup` for Zed and JetBrains IDEs; `[acp]`
+  configuration table (`docs/ACP.md`).
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup

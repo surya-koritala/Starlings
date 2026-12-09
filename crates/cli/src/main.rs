@@ -55,6 +55,8 @@ USAGE:
   starlings --conversation ID        Resume a conversation (the ID printed by /id)
   starlings --orchestrate            Plan first: research runs, changes wait for approval
   starlings acp [--orchestrate]      Agent Client Protocol agent on stdin/stdout (docs/ACP.md)
+  starlings acp --check | --setup [zed|jetbrains|vscode|all] [--print]
+                                     Is it ready for an editor; add it to an editor's agents
   starlings --dry-run -c \"...\"       Plan only: read-only tools run, no changing tool executes
   starlings policy <ARGS...>         Validate or dry-run a policy document (offline)
   starlings models [--json]          List the provider's models and capabilities
@@ -235,6 +237,12 @@ async fn run(argv: Vec<String>) {
         }
         _ => {}
     }
+    // `acp --check` and `acp --setup` answer without a kernel.
+    if argv.get(1).map(String::as_str) == Some("acp") {
+        if let Some(status) = starlings_cli::acp::setup::run(&argv[2..]) {
+            std::process::exit(status);
+        }
+    }
     // `flock` takes its own options and boots its own kernel.
     if argv.get(1).map(String::as_str) == Some("flock") {
         logging::init_logging_to_stderr();
@@ -309,20 +317,26 @@ async fn run(argv: Vec<String>) {
     if let Some(guidance) =
         starlings_cli::first_run::missing_provider_guidance(&config, &config_path)
     {
-        if !session_in_terminal {
-            eprintln!("starlings: {guidance}");
-            std::process::exit(1);
+        if acp {
+            // An editor is offered `starlings setup` as an authentication
+            // method instead (docs/ACP.md).
+            eprintln!("starlings: no model provider is set up; the editor is asked to set one up");
+        } else {
+            if !session_in_terminal {
+                eprintln!("starlings: {guidance}");
+                std::process::exit(1);
+            }
+            eprintln!(
+                "starlings: provider '{}' cannot be used: its key or address is missing.",
+                config.llm_provider
+            );
+            if let Err(error) = setup_cmd::first_run_setup().await {
+                fail(format!("setup: {error}"));
+            }
+            config = Config::try_load()
+                .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
+            starlings_cli::credentials::hydrate(&mut config);
         }
-        eprintln!(
-            "starlings: provider '{}' cannot be used: its key or address is missing.",
-            config.llm_provider
-        );
-        if let Err(error) = setup_cmd::first_run_setup().await {
-            fail(format!("setup: {error}"));
-        }
-        config = Config::try_load()
-            .unwrap_or_else(|error| fail(format!("failed to load configuration: {error}")));
-        starlings_cli::credentials::hydrate(&mut config);
     }
     // The chat owns the terminal: from here on log lines go to a file, so
     // the kernel's start-up notes do not land on its screen.
@@ -409,6 +423,7 @@ async fn run(argv: Vec<String>) {
             provider: config.llm_provider.clone(),
             profile: config.permission_profile.clone(),
             orchestrate: argv.iter().any(|a| a == "--orchestrate") || config.orchestrator.enabled,
+            config: config.clone(),
         };
         let served = starlings_cli::acp::serve(
             hub,

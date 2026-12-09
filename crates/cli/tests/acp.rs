@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{kernel_at, main_phase, register, step_done, Call, Reply};
+use common::{kernel_at, main_phase, register, step_done, Call, Recorder, Reply};
 use harness_server::{ConversationHub, HubConfig};
 use kernel::AgentKernelImpl;
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHal
 struct Client {
     #[allow(dead_code)]
     kernel: Arc<AgentKernelImpl>,
+    recorder: Arc<Recorder>,
     workspace: PathBuf,
     writer: WriteHalf<DuplexStream>,
     reader: BufReader<ReadHalf<DuplexStream>>,
@@ -37,11 +38,27 @@ async fn client(
     profile: &str,
     script: impl Fn(&Call) -> Reply + Send + Sync + 'static,
 ) -> Client {
+    client_with(
+        AcpConfig {
+            provider: common::PROVIDER.into(),
+            profile: profile.into(),
+            orchestrate,
+            config: kernel::config::Config::default(),
+        },
+        script,
+    )
+    .await
+}
+
+async fn client_with(
+    settings: AcpConfig,
+    script: impl Fn(&Call) -> Reply + Send + Sync + 'static,
+) -> Client {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let kernel = kernel_at(&dir.path().join("data"));
-    register(&kernel, script);
+    let recorder = register(&kernel, script);
     let hub = ConversationHub::install(
         &kernel,
         HubConfig {
@@ -54,17 +71,14 @@ async fn client(
     let agent = tokio::spawn(acp::serve(
         hub,
         Arc::clone(&kernel),
-        AcpConfig {
-            provider: common::PROVIDER.into(),
-            profile: profile.into(),
-            orchestrate,
-        },
+        settings,
         agent_reader,
         agent_writer,
     ));
     let (reader, writer) = tokio::io::split(ours);
     Client {
         kernel,
+        recorder,
         workspace,
         writer,
         reader: BufReader::new(reader),
@@ -188,9 +202,13 @@ async fn initialize_negotiates_version_one_and_is_required_first() {
     assert_eq!(result["agentCapabilities"]["loadSession"], true);
     assert_eq!(
         result["agentCapabilities"]["promptCapabilities"],
-        json!({"image": false, "audio": false, "embeddedContext": true})
+        json!({"image": true, "audio": false, "embeddedContext": true})
     );
-    assert_eq!(result["authMethods"], json!([]));
+    assert_eq!(
+        result["agentCapabilities"]["sessionCapabilities"],
+        json!({"list": {}, "resume": {}, "fork": {}})
+    );
+    assert_eq!(result["agentInfo"]["name"], "starlings");
 
     let (unknown, _) = client.call("session/unknown", json!({})).await;
     assert_eq!(unknown["error"]["code"], -32601);
@@ -478,7 +496,7 @@ async fn session_load_replays_the_conversation_and_continues_it() {
         )
         .await;
     assert!(loaded.get("error").is_none(), "{loaded}");
-    assert!(loaded["result"].is_null());
+    assert_eq!(loaded["result"]["modes"]["currentModeId"], "direct");
     assert!(
         text_of(&replay, "user_message_chunk").contains("remember the word heron"),
         "{replay:#?}"
@@ -638,7 +656,7 @@ async fn slash_commands_list_rewind_undo_and_dry_run_without_reaching_the_model(
         .map(|command| command["name"].as_str().unwrap())
         .collect();
     assert_eq!(
-        names,
+        names[..7],
         [
             "checkpoints",
             "rewind",
@@ -704,4 +722,556 @@ async fn slash_commands_list_rewind_undo_and_dry_run_without_reaching_the_model(
         .await;
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
     assert!(!note.exists());
+}
+
+fn session_config(edit: impl FnOnce(&mut kernel::config::AcpSettings)) -> AcpConfig {
+    let mut config = kernel::config::Config::default();
+    edit(&mut config.acp);
+    AcpConfig {
+        provider: common::PROVIDER.into(),
+        profile: "standard".into(),
+        orchestrate: false,
+        config,
+    }
+}
+
+#[tokio::test]
+async fn authentication_methods_are_offered_and_a_missing_provider_is_auth_required() {
+    let mut ready = client(false, "standard", |_| Reply::Text("hi".into())).await;
+    let result = ready.initialize().await;
+    let methods = result["authMethods"].as_array().unwrap();
+    assert_eq!(methods.len(), 2, "{result}");
+    assert_eq!(methods[0]["id"], "configured-provider");
+    assert!(methods[0].get("type").is_none());
+    assert_eq!(methods[1]["id"], "starlings-setup");
+    assert_eq!(methods[1]["type"], "terminal");
+    assert_eq!(methods[1]["args"], json!(["setup"]));
+    assert_eq!(
+        methods[1]["_meta"]["terminal-auth"]["args"],
+        json!(["setup"])
+    );
+    for method in ["configured-provider", "starlings-setup"] {
+        let (done, _) = ready
+            .call("authenticate", json!({"methodId": method}))
+            .await;
+        assert_eq!(done["result"], json!({}), "{done}");
+    }
+    let (unknown, _) = ready.call("authenticate", json!({"methodId": "sso"})).await;
+    assert_eq!(unknown["error"]["code"], -32602);
+
+    // No such provider is registered: only the terminal method is offered,
+    // and sessions wait for it.
+    let mut settings = session_config(|_| {});
+    settings.provider = "not-set-up".into();
+    let mut missing = client_with(settings, |_| Reply::Text("hi".into())).await;
+    let result = missing.initialize().await;
+    let methods = result["authMethods"].as_array().unwrap();
+    assert_eq!(methods.len(), 1, "{result}");
+    assert_eq!(methods[0]["id"], "starlings-setup");
+    let cwd = missing.workspace.to_string_lossy().to_string();
+    let (refused, _) = missing.call("session/new", json!({"cwd": cwd})).await;
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    let (refused, _) = missing
+        .call("authenticate", json!({"methodId": "starlings-setup"}))
+        .await;
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+}
+
+#[tokio::test]
+async fn sessions_are_listed_resumed_and_forked() {
+    let mut client = client(false, "standard", |call| {
+        Reply::Text(format!("echo: {}", call.prompt))
+    })
+    .await;
+    client.initialize().await;
+    let session = client.new_session().await;
+    let (response, _) = client
+        .call(
+            "session/prompt",
+            prompt(&session, "remember the word heron"),
+        )
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+
+    let cwd = client.workspace.to_string_lossy().to_string();
+    let (listed, _) = client.call("session/list", json!({"cwd": cwd})).await;
+    let sessions = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{listed}");
+    assert_eq!(sessions[0]["sessionId"], session.as_str());
+    assert_eq!(sessions[0]["title"], "remember the word heron");
+    assert_eq!(sessions[0]["cwd"], cwd.as_str());
+    assert!(sessions[0]["updatedAt"]
+        .as_str()
+        .is_some_and(|at| !at.is_empty()));
+    let (elsewhere, _) = client
+        .call("session/list", json!({"cwd": "/somewhere/else"}))
+        .await;
+    assert_eq!(elsewhere["result"]["sessions"], json!([]));
+
+    // Resume attaches without a replay.
+    let (resumed, _) = client
+        .call("session/resume", json!({"sessionId": session, "cwd": cwd}))
+        .await;
+    assert_eq!(
+        resumed["result"]["modes"]["currentModeId"], "direct",
+        "{resumed}"
+    );
+    let (response, seen) = client
+        .call("session/prompt", prompt(&session, "and again"))
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+    assert!(updates(&seen, "user_message_chunk").is_empty(), "{seen:#?}");
+    assert_eq!(updates(&seen, "available_commands_update").len(), 1);
+
+    // A fork is a new session that starts with the same conversation.
+    let (forked, _) = client
+        .call("session/fork", json!({"sessionId": session, "cwd": cwd}))
+        .await;
+    let fork = forked["result"]["sessionId"].as_str().unwrap().to_string();
+    assert_ne!(fork, session, "{forked}");
+    assert_eq!(forked["result"]["modes"]["currentModeId"], "direct");
+    let (loaded, replay) = client
+        .call("session/load", json!({"sessionId": fork, "cwd": cwd}))
+        .await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    assert!(
+        text_of(&replay, "user_message_chunk").contains("remember the word heron"),
+        "{replay:#?}"
+    );
+    let (response, _) = client
+        .call("session/prompt", prompt(&fork, "only in the fork"))
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let (_, replay) = client
+        .call("session/load", json!({"sessionId": session, "cwd": cwd}))
+        .await;
+    assert!(
+        !text_of(&replay, "user_message_chunk").contains("only in the fork"),
+        "{replay:#?}"
+    );
+
+    for method in ["session/resume", "session/fork"] {
+        let (refused, _) = client
+            .call(method, json!({"sessionId": "not-a-thread", "cwd": "/"}))
+            .await;
+        assert_eq!(refused["error"]["code"], -32602, "{method}: {refused}");
+    }
+}
+
+#[tokio::test]
+async fn the_mode_is_switched_from_the_editor_and_dry_run_holds_changes() {
+    let mut client = client(false, "standard", writing).await;
+    let note = client.workspace.join("notes.txt");
+    client.initialize().await;
+    let cwd = client.workspace.to_string_lossy().to_string();
+    let (created, _) = client.call("session/new", json!({"cwd": cwd})).await;
+    let session = created["result"]["sessionId"].as_str().unwrap().to_string();
+    let modes = &created["result"]["modes"];
+    assert_eq!(modes["currentModeId"], "direct", "{created}");
+    let ids: Vec<&str> = modes["availableModes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mode| mode["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["direct", "auto", "orchestrate", "dry-run"]);
+    assert_eq!(created["result"]["configOptions"][0]["id"], "mode");
+    assert_eq!(
+        created["result"]["configOptions"][0]["currentValue"],
+        "direct"
+    );
+
+    let (set, seen) = client
+        .call(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "dry-run"}),
+        )
+        .await;
+    assert_eq!(set["result"], json!({}), "{set}");
+    let changed = updates(&seen, "current_mode_update");
+    assert_eq!(changed.len(), 1, "{seen:#?}");
+    assert_eq!(changed[0]["currentModeId"], "dry-run");
+    assert_eq!(
+        updates(&seen, "config_option_update")[0]["configOptions"][0]["currentValue"],
+        "dry-run"
+    );
+    let (response, _) = client
+        .call("session/prompt", prompt(&session, "write the note"))
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert!(!note.exists(), "a dry run wrote the file");
+
+    let (set, _) = client
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": session, "configId": "mode", "value": "direct"}),
+        )
+        .await;
+    assert_eq!(
+        set["result"]["configOptions"][0]["currentValue"], "direct",
+        "{set}"
+    );
+    let (response, _) = client
+        .call("session/prompt", prompt(&session, "write the note"))
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert!(note.exists());
+
+    let (refused, _) = client
+        .call(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "yolo"}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], -32602);
+    let (refused, _) = client
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": session, "configId": "theme", "value": "dark"}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn the_default_mode_comes_from_the_configuration() {
+    let settings = session_config(|acp| acp.default_mode = Some("dry-run".into()));
+    let mut client = client_with(settings, writing).await;
+    client.initialize().await;
+    let cwd = client.workspace.to_string_lossy().to_string();
+    let (created, _) = client.call("session/new", json!({"cwd": cwd})).await;
+    assert_eq!(
+        created["result"]["modes"]["currentModeId"], "dry-run",
+        "{created}"
+    );
+    let session = created["result"]["sessionId"].as_str().unwrap().to_string();
+    let (response, _) = client
+        .call("session/prompt", prompt(&session, "write the note"))
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert!(!client.workspace.join("notes.txt").exists());
+}
+
+#[tokio::test]
+async fn the_model_is_switched_from_the_editor() {
+    let mut client = client(false, "standard", |_| Reply::Text("hi".into())).await;
+    client.initialize().await;
+    let session = client.new_session().await;
+    // A local model server needs no key, so the switch itself calls nothing.
+    let (set, seen) = client
+        .call(
+            "session/set_model",
+            json!({"sessionId": session, "modelId": "local:tiny-model"}),
+        )
+        .await;
+    assert_eq!(set["result"], json!({}), "{set}");
+    let options = updates(&seen, "config_option_update");
+    assert_eq!(options.len(), 1, "{seen:#?}");
+    let model = &options[0]["configOptions"][1];
+    assert_eq!(model["id"], "model");
+    assert_eq!(model["currentValue"], "tiny-model");
+    assert_eq!(model["options"][0]["value"], "tiny-model");
+    assert_eq!(
+        client
+            .kernel
+            .agent_manager
+            .get_agent_provider(session.parse().unwrap()),
+        Some("local".to_string())
+    );
+    let cwd = client.workspace.to_string_lossy().to_string();
+    let (resumed, _) = client
+        .call("session/resume", json!({"sessionId": session, "cwd": cwd}))
+        .await;
+    assert_eq!(
+        resumed["result"]["models"]["currentModelId"], "tiny-model",
+        "{resumed}"
+    );
+
+    let (refused, _) = client
+        .call(
+            "session/set_model",
+            json!({"sessionId": session, "modelId": "anthropic:claude-haiku-5-5 --save"}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    let (refused, _) = client
+        .call(
+            "session/set_model",
+            json!({"sessionId": "nope", "modelId": "local:tiny-model"}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], -32602);
+}
+
+/// A 1x1 PNG.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+#[tokio::test]
+async fn images_in_a_prompt_reach_the_model() {
+    let mut client = client(false, "standard", |_| Reply::Text("a pixel".into())).await;
+    client.kernel.connector.set_capability_overrides(
+        &common::PROVIDER.to_string(),
+        kernel::connector::CapabilityOverrides {
+            vision: Some(true),
+            ..Default::default()
+        },
+    );
+    client.initialize().await;
+    let session = client.new_session().await;
+    let (response, _) = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "mimeType": "image/png", "data": PIXEL},
+                {"type": "resource", "resource": {
+                    "uri": "file:///shot.png", "mimeType": "image/png", "blob": PIXEL,
+                }},
+            ]}),
+        )
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let images = client.recorder.images.lock().unwrap().clone();
+    assert_eq!(images.len(), 2, "{images:?}");
+    assert!(
+        images[0].starts_with("data:image/png;base64,"),
+        "{images:?}"
+    );
+    let prompts = client.recorder.prompts.lock().unwrap().clone();
+    assert!(!prompts.concat().contains("omitted"), "{prompts:?}");
+
+    // Bytes that are not the declared type refuse the prompt.
+    let (refused, _) = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [
+                {"type": "text", "text": "and this?"},
+                {"type": "image", "mimeType": "image/png", "data": "aGVsbG8="},
+            ]}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+}
+
+#[tokio::test]
+async fn images_can_be_turned_off_in_the_configuration() {
+    let mut client = client_with(session_config(|acp| acp.images = false), |_| {
+        Reply::Text("ok".into())
+    })
+    .await;
+    let result = client.initialize().await;
+    assert_eq!(
+        result["agentCapabilities"]["promptCapabilities"]["image"],
+        false
+    );
+    let session = client.new_session().await;
+    let (response, _) = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "mimeType": "image/png", "data": PIXEL},
+            ]}),
+        )
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert!(client.recorder.images.lock().unwrap().is_empty());
+    let prompts = client.recorder.prompts.lock().unwrap().concat();
+    assert!(
+        prompts.contains("an image was attached and omitted"),
+        "{prompts}"
+    );
+}
+
+fn asking(call: &Call) -> Reply {
+    match call.round() {
+        0 => Reply::Tool(
+            "ask_user",
+            json!({"question": "Which colour?", "choices": ["red", "blue"]}),
+        ),
+        _ => Reply::Text(format!("answer: {}", call.tool_results.join(" | "))),
+    }
+}
+
+#[tokio::test]
+async fn a_question_is_a_permission_card_with_the_choices() {
+    let mut client = client(false, "standard", asking).await;
+    client.initialize().await;
+    let session = client.new_session().await;
+    let id = client
+        .send("session/prompt", prompt(&session, "pick a colour"))
+        .await;
+    let mut cards = Vec::new();
+    let (response, seen) = client
+        .until_response(id, |request| {
+            assert_eq!(request["method"], "session/request_permission", "{request}");
+            cards.push(request["params"].clone());
+            Some(json!({"outcome": {"outcome": "selected", "optionId": "choice-1"}}))
+        })
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(cards.len(), 1, "{cards:#?}");
+    assert_eq!(cards[0]["toolCall"]["title"], "Which colour?");
+    let options: Vec<(&str, &str, &str)> = cards[0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| {
+            (
+                option["optionId"].as_str().unwrap(),
+                option["name"].as_str().unwrap(),
+                option["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        options,
+        [
+            ("choice-0", "red", "allow_once"),
+            ("choice-1", "blue", "allow_once"),
+            ("skip", "Skip", "reject_once"),
+        ]
+    );
+    let answer = text_of(&seen, "agent_message_chunk");
+    assert!(answer.contains("blue"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_client_with_forms_gets_the_question_as_an_elicitation() {
+    let mut client = client(false, "standard", asking).await;
+    let (initialized, _) = client
+        .call(
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}}),
+        )
+        .await;
+    assert!(initialized.get("error").is_none(), "{initialized}");
+    let session = client.new_session().await;
+    let id = client
+        .send("session/prompt", prompt(&session, "pick a colour"))
+        .await;
+    let mut forms = Vec::new();
+    let (response, seen) = client
+        .until_response(id, |request| {
+            assert_eq!(request["method"], "elicitation/create", "{request}");
+            forms.push(request["params"].clone());
+            Some(json!({"action": "accept", "content": {"answer": "blue"}}))
+        })
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(forms.len(), 1, "{forms:#?}");
+    assert_eq!(forms[0]["sessionId"], session.as_str());
+    assert_eq!(forms[0]["mode"], "form");
+    assert_eq!(forms[0]["message"], "Which colour?");
+    assert_eq!(
+        forms[0]["requestedSchema"]["properties"]["answer"]["enum"],
+        json!(["red", "blue"])
+    );
+    assert!(text_of(&seen, "agent_message_chunk").contains("blue"));
+}
+
+#[tokio::test]
+async fn questions_can_be_turned_off_in_the_configuration() {
+    let mut client = client_with(session_config(|acp| acp.questions = false), asking).await;
+    client.initialize().await;
+    let session = client.new_session().await;
+    // No request reaches the client; the turn goes on unanswered.
+    let (response, _) = client
+        .call("session/prompt", prompt(&session, "pick a colour"))
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+}
+
+#[tokio::test]
+async fn the_chat_commands_run_in_a_session() {
+    let mut client = client(false, "standard", |call| {
+        Reply::Text(format!("echo: {}", call.prompt))
+    })
+    .await;
+    client.initialize().await;
+    let session = client.new_session().await;
+    let (response, seen) = client.call("session/prompt", prompt(&session, "/id")).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(text_of(&seen, "agent_message_chunk").trim(), session);
+    let announced = updates(&seen, "available_commands_update");
+    let names: Vec<&str> = announced[0]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["name"].as_str().unwrap())
+        .collect();
+    for name in [
+        "help", "model", "retry", "compress", "memory", "mcp", "cost", "status", "id",
+    ] {
+        assert!(names.contains(&name), "{name} is missing from {names:?}");
+    }
+    for name in ["quit", "clear", "resume", "peripheral"] {
+        assert!(!names.contains(&name), "{name} is offered: {names:?}");
+    }
+    let mut unique = names.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "{names:?}");
+    let model = announced[0]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "model")
+        .unwrap();
+    assert_eq!(model["input"]["hint"], "[PROVIDER:]MODEL [--save]");
+
+    for (line, expected) in [
+        ("/status", "workspace"),
+        ("/help", "/model"),
+        ("/mcp", "No MCP servers"),
+        ("/clear", "not a session command"),
+    ] {
+        let (response, seen) = client.call("session/prompt", prompt(&session, line)).await;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        let shown = text_of(&seen, "agent_message_chunk");
+        assert!(shown.contains(expected), "{line}: {shown}");
+    }
+    assert!(
+        client.recorder.prompts.lock().unwrap().is_empty(),
+        "a command reached the model"
+    );
+
+    // /retry takes the last exchange back and asks it again as this turn.
+    let (response, _) = client
+        .call("session/prompt", prompt(&session, "say it once"))
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let (response, seen) = client
+        .call("session/prompt", prompt(&session, "/retry"))
+        .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let shown = text_of(&seen, "agent_message_chunk");
+    assert!(shown.contains("asking again"), "{shown}");
+    assert!(shown.contains("echo: say it once"), "{shown}");
+    assert_eq!(client.recorder.prompts.lock().unwrap().len(), 2);
+
+    // Another slash prompt still goes to the agent.
+    let (_, seen) = client
+        .call("session/prompt", prompt(&session, "/unknown thing"))
+        .await;
+    assert!(text_of(&seen, "agent_message_chunk").contains("echo: /unknown thing"));
+}
+
+#[tokio::test]
+async fn the_chat_commands_can_be_turned_off_in_the_configuration() {
+    let mut client = client_with(session_config(|acp| acp.chat_commands = false), |call| {
+        Reply::Text(format!("echo: {}", call.prompt))
+    })
+    .await;
+    client.initialize().await;
+    let session = client.new_session().await;
+    let (_, seen) = client
+        .call("session/prompt", prompt(&session, "/status"))
+        .await;
+    assert!(text_of(&seen, "agent_message_chunk").contains("echo: /status"));
+    let names = updates(&seen, "available_commands_update")[0]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(names, 7);
 }
