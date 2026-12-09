@@ -555,6 +555,9 @@ enum BudgetStop {
     WallTime,
     /// A dry-run turn kept repeating changes it had already rehearsed.
     DryRunRepeats,
+    /// The same call kept returning the same result (`[tools.loop_guard]
+    /// stop_after`).
+    Repeats,
 }
 
 /// Simulated calls of a dry-run turn that repeat a change already rehearsed
@@ -577,6 +580,8 @@ struct TurnState {
     total_tokens: u32,
     usage: UsageTelemetry,
     started: std::time::Instant,
+    /// Repeated identical calls of this turn ([`crate::tool_guard`]).
+    loop_guard: crate::tool_guard::LoopGuard,
 }
 
 /// What a batch of tool calls did to the turn.
@@ -920,6 +925,10 @@ pub struct AgentExecutor {
     tool_registry: Arc<ToolRegistry>,
     /// Where images a tool returned are kept; set by the kernel.
     attachment_store: Option<Arc<crate::vision::AttachmentStore>>,
+    /// File reads whose full result is still in the conversation.
+    read_memo: crate::tool_guard::ReadMemo,
+    /// Why the loop guard ended the turn, when it did.
+    loop_stop: Option<String>,
     context_manager: Arc<SqliteContextManager>,
     /// The syscall gate every tool call is checked against. **Mandatory** — it is
     /// a required constructor argument, so an executor cannot exist in an
@@ -1110,6 +1119,8 @@ impl AgentExecutor {
             resource_broker,
             tool_registry,
             attachment_store: None,
+            read_memo: Default::default(),
+            loop_stop: None,
             context_manager,
             syscall_gate,
             budget_enforcer: None,
@@ -2544,6 +2555,12 @@ impl AgentExecutor {
             total_tokens: seed_tokens,
             usage,
             started: std::time::Instant::now(),
+            loop_guard: crate::tool_guard::LoopGuard::new(
+                self.resource_broker
+                    .tool_guard()
+                    .map(|guard| guard.settings().loop_guard.clone())
+                    .unwrap_or_default(),
+            ),
         };
         let result = self.drive_turn(&mut turn).await;
         // A turn that fails after reaching a provider still spent tokens:
@@ -3175,8 +3192,47 @@ impl AgentExecutor {
                 },
             })
             .await;
-            let message = self.tool_result_message(tool_call, &result, executed);
-            self.messages.push(message);
+            let mut result = result;
+            let mut repeated = None;
+            if executed {
+                let key = crate::tool_guard::call_key(&tool_call.name, &tool_call.arguments);
+                let dedup = tool_call.name == "read_file"
+                    && self
+                        .resource_broker
+                        .tool_guard()
+                        .is_some_and(|guard| guard.settings().files.read_dedup);
+                let full = dedup.then(|| result.clone());
+                if let Some(note) = full
+                    .as_ref()
+                    .and_then(|full| self.read_memo.unchanged(&key, full, &self.messages))
+                {
+                    result = note;
+                }
+                match turn.loop_guard.observe(&key, &result) {
+                    crate::tool_guard::LoopVerdict::Clear => {}
+                    crate::tool_guard::LoopVerdict::Warn(repeats) => {
+                        result.push_str(&crate::tool_guard::loop_warning(&tool_call.name, repeats));
+                    }
+                    crate::tool_guard::LoopVerdict::Stop(repeats) => {
+                        repeated =
+                            Some(crate::tool_guard::loop_stop_text(&tool_call.name, repeats));
+                    }
+                }
+                let message = self.tool_result_message(tool_call, &result, executed);
+                if let Some(full) = full.filter(|full| *full == result) {
+                    self.read_memo
+                        .remember(key, &tool_call.id, &full, &message.content);
+                }
+                self.messages.push(message);
+            } else {
+                let message = self.tool_result_message(tool_call, &result, executed);
+                self.messages.push(message);
+            }
+            if let Some(reason) = repeated {
+                self.loop_stop = Some(reason.clone());
+                self.skip_tool_calls(&tool_calls[index + 1..], &reason);
+                return Ok(BatchOutcome::Stop(BudgetStop::Repeats));
+            }
             if rehearsed && self.dry_run_repeats() >= DRY_RUN_MAX_REPEATS {
                 let reason = self.budget_stop_text(BudgetStop::DryRunRepeats);
                 self.skip_tool_calls(&tool_calls[index + 1..], &reason);
@@ -3248,6 +3304,9 @@ impl AgentExecutor {
                 "Dry run ended: the model kept repeating changes it had already rehearsed."
                     .to_string()
             }
+            BudgetStop::Repeats => self.loop_stop.clone().unwrap_or_else(|| {
+                "Stopped: the same tool call kept returning the same result.".to_string()
+            }),
         }
     }
 
@@ -3285,7 +3344,9 @@ impl AgentExecutor {
         self.observe_stop(TurnStop::Budget {
             budget: match stop {
                 BudgetStop::Steps => TurnBudget::Steps,
-                BudgetStop::ToolCalls | BudgetStop::DryRunRepeats => TurnBudget::ToolCalls,
+                BudgetStop::ToolCalls | BudgetStop::DryRunRepeats | BudgetStop::Repeats => {
+                    TurnBudget::ToolCalls
+                }
                 BudgetStop::WallTime => TurnBudget::WallTime,
             },
             summarized: summary.is_some(),
@@ -3311,6 +3372,9 @@ impl AgentExecutor {
             BudgetStop::WallTime => "the time budget for this turn is used up",
             BudgetStop::DryRunRepeats => {
                 "this is a dry run and every requested change has been rehearsed; repeating them changes nothing"
+            }
+            BudgetStop::Repeats => {
+                "the same tool call kept returning the same result, so repeating it will not help"
             }
         };
         let instruction = format!(

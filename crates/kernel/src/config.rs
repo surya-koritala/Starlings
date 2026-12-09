@@ -1532,6 +1532,14 @@ pub struct Config {
         skip_serializing_if = "crate::drivers::board::BoardSettings::is_default"
     )]
     pub kanban: crate::drivers::board::BoardSettings,
+    /// `[tools]`: the repeat detector of the agent loop and the file guards
+    /// (read de-duplication, stale-write guard, fuzzy matching, checks
+    /// after a write). See `docs/TOOLS.md`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::tool_guard::ToolBehaviourSettings::is_default"
+    )]
+    pub tools: crate::tool_guard::ToolBehaviourSettings,
     /// `[integrations]`: connections and chat-platform tools.
     #[serde(
         default,
@@ -2029,6 +2037,7 @@ impl Default for Config {
             code_execution: Default::default(),
             web_extract: Default::default(),
             kanban: Default::default(),
+            tools: Default::default(),
             integrations: Default::default(),
         }
     }

@@ -406,3 +406,38 @@ grant is bound to all its arguments, and a session approval rule never covers
 a call that sets either (it needs its own approval). `process_list` and `process_kill` need
 no approval; a profile that may not launch commands may not use them either.
 They are outside the core set: the model loads them with `tool_search`.
+
+## Tool guards (`[tools]`)
+
+The agent loop and the file tools carry guards that make a model's mistakes
+cheaper. None of them is a security boundary: every call they see has
+already passed the syscall gate.
+
+```toml
+[tools.loop_guard]
+enabled = true     # watch for the same call returning the same result
+warn_after = 3     # identical repeats in a turn before the result carries a warning (0: never)
+stop_after = 0     # identical repeats before the turn ends (0: never)
+window = 20        # how many of the turn's latest calls are compared
+
+[tools.files]
+read_dedup = true         # a repeated, unchanged read_file is answered with a short note
+stale_write_guard = true  # refuse a write to a file changed on disk since the agent last read it
+fuzzy_match = true        # edit_file / apply_patch match text differing only in whitespace or typographic characters
+lint_builtin = true       # check JSON and TOML files after a write
+
+[tools.files.lint]        # a check per extension, run as the agent's own run_command after a write
+py = ["python3", "-m", "py_compile", "{path}"]
+```
+
+- The loop guard compares a call's tool, its arguments (key order ignored)
+  and its result. A changing result counts as progress. With `stop_after`
+  set, the turn ends with a summary like any other budget stop.
+- Read de-duplication only shortens a read while the earlier full result is
+  still in the conversation unchanged; after compaction the file is read in
+  full again.
+- The stale-write guard compares the file's content with what the agent last
+  read or wrote. A file the agent never read, a new file and a dry run pass.
+  The refusal tells the model to read the file again.
+- Findings of the checks after a write are added to the tool result under
+  `lint`; a check that cannot run is reported as skipped, never as a failure.

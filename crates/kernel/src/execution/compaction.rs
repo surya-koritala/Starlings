@@ -659,6 +659,7 @@ impl AgentExecutor {
                     total_tokens: 0,
                     usage: UsageTelemetry::default(),
                     started: std::time::Instant::now(),
+                    loop_guard: Default::default(),
                 };
                 self.account_provider_call(call, &mut scratch)
             }

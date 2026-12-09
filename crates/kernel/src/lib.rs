@@ -1813,6 +1813,10 @@ impl AgentKernelImpl {
             .resource_broker
             .drivers()
             .configure(config.driver_settings());
+        kernel
+            .resource_broker
+            .tool_guards()
+            .configure(config.tools.clone());
         crate::toolsets::apply(
             &config.agent.toolsets,
             &config.toolsets,
@@ -7767,6 +7771,7 @@ impl AgentKernelImpl {
         }
         self.enable_background_review();
         self.resource_broker.drivers().attach(self);
+        self.resource_broker.tool_guards().files.attach(self);
         let runtime = crate::runtime::KernelRuntime::new(self.clone());
         let _handles = runtime.start();
         // Handles are intentionally dropped — `running` flag drives the loop

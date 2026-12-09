@@ -558,6 +558,10 @@ pub trait ResourceBroker: Send + Sync {
     async fn execute(&self, request: ResourceRequest) -> Result<ResourceResponse, ResourceError>;
     fn list_capabilities(&self) -> Vec<ResourceCapability>;
     fn register_provider(&self, provider: Box<dyn ResourceProvider>) -> Result<(), ResourceError>;
+    /// The tool guards ([`crate::tool_guard`]) this broker applies, if any.
+    fn tool_guard(&self) -> Option<Arc<crate::tool_guard::ToolGuard>> {
+        None
+    }
 }
 
 /// Concrete resource broker implementation with permission validation.
@@ -575,6 +579,7 @@ pub struct ResourceBrokerImpl {
     /// Operator configuration for `web_search` / `web_fetch`.
     web: Arc<crate::web::WebToolsConfig>,
     drivers: Arc<crate::drivers::DriverHost>,
+    tool_guard: Arc<crate::tool_guard::ToolGuard>,
     /// File checkpoint store. When installed, the prior state of every
     /// workspace path a changing operation touches is recorded before it runs.
     checkpoints: std::sync::OnceLock<Arc<crate::file_checkpoints::CheckpointStore>>,
@@ -746,6 +751,16 @@ fn provider_join_result(result: ProviderJoinResult) -> Result<serde_json::Value,
 }
 
 /// What a composite filesystem operation needs beyond the sandbox handle.
+/// The tool guards of one file operation: the stale-write check before it,
+/// the record of what the agent now knows and the built-in checks after it.
+struct GuardedFile {
+    guard: Arc<crate::tool_guard::ToolGuard>,
+    agent: AgentId,
+    /// The path argument as the gate authorized it.
+    path: String,
+    policy: Option<Arc<dyn crate::vfs::fileops::PathPolicy>>,
+}
+
 struct CompositeFilesystem {
     agent: AgentId,
     /// The path argument exactly as the gate authorized it, before the
@@ -767,6 +782,7 @@ struct FilesystemTaskGuard {
 }
 
 impl FilesystemTaskGuard {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         manager: Arc<dyn SandboxManager>,
         sandbox_id: SandboxId,
@@ -775,26 +791,106 @@ impl FilesystemTaskGuard {
         permit: OwnedSemaphorePermit,
         context: Option<WorkspaceRequest>,
         composite: Option<CompositeFilesystem>,
+        guard: Option<GuardedFile>,
     ) -> Self {
         let cancellation = CancellationToken::new();
         let worker_cancellation = cancellation.clone();
         let handle = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let Some(guard) = guard else {
+                return Self::run(
+                    manager.as_ref(),
+                    sandbox_id,
+                    &operation,
+                    &parameters,
+                    context.as_ref(),
+                    composite,
+                    false,
+                    &worker_cancellation,
+                );
+            };
+            let settings = guard.guard.settings();
+            let fs = crate::vfs::fileops::SandboxFs::new(
+                manager.as_ref(),
+                sandbox_id,
+                guard.agent,
+                guard.policy.as_deref(),
+                &worker_cancellation,
+            );
+            let resolve = |path: &str| {
+                manager
+                    .resolve_file_path(sandbox_id, std::path::Path::new(path))
+                    .ok()
+            };
+            guard
+                .guard
+                .files
+                .check_write(
+                    &settings.files,
+                    &fs,
+                    &resolve,
+                    guard.agent,
+                    &operation,
+                    &guard.path,
+                    &parameters,
+                )
+                .map_err(ResourceError::OperationFailed)?;
+            let mut execution = Self::run(
+                manager.as_ref(),
+                sandbox_id,
+                &operation,
+                &parameters,
+                context.as_ref(),
+                composite,
+                settings.files.fuzzy_match,
+                &worker_cancellation,
+            )?;
+            guard.guard.files.record(
+                &settings.files,
+                &fs,
+                &resolve,
+                guard.agent,
+                &operation,
+                &guard.path,
+                &parameters,
+                &mut execution.data,
+            );
+            Ok(execution)
+        });
+        Self {
+            cancellation,
+            handle: Some(handle),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        manager: &dyn SandboxManager,
+        sandbox_id: SandboxId,
+        operation: &str,
+        parameters: &serde_json::Value,
+        context: Option<&WorkspaceRequest>,
+        composite: Option<CompositeFilesystem>,
+        fuzzy: bool,
+        worker_cancellation: &CancellationToken,
+    ) -> Result<WorkspaceExecution, ResourceError> {
+        {
             if let Some(composite) = composite {
                 // Multi-file operations are composed from the sandbox's
                 // single-file primitives; see `vfs::fileops`.
                 let fs = crate::vfs::fileops::SandboxFs::new(
-                    manager.as_ref(),
+                    manager,
                     sandbox_id,
                     composite.agent,
                     composite.policy.as_deref(),
-                    &worker_cancellation,
+                    worker_cancellation,
                 );
-                return crate::vfs::fileops::execute(
+                return crate::vfs::fileops::execute_with(
                     &fs,
-                    &operation,
+                    operation,
                     &composite.authorized_path,
-                    &parameters,
+                    parameters,
+                    fuzzy,
                 )
                 .map(|data| WorkspaceExecution { data, opened: None })
                 .map_err(ResourceError::OperationFailed);
@@ -802,16 +898,12 @@ impl FilesystemTaskGuard {
             manager
                 .execute_filesystem_scoped(
                     sandbox_id,
-                    &operation,
-                    &parameters,
-                    context.as_ref(),
-                    &worker_cancellation,
+                    operation,
+                    parameters,
+                    context,
+                    worker_cancellation,
                 )
                 .map_err(|error| ResourceError::OperationFailed(error.to_string()))
-        });
-        Self {
-            cancellation,
-            handle: Some(handle),
         }
     }
 
@@ -912,6 +1004,7 @@ impl ResourceBrokerImpl {
             path_policy: std::sync::OnceLock::new(),
             web: Arc::new(crate::web::WebToolsConfig::default()),
             drivers: Arc::new(crate::drivers::DriverHost::default()),
+            tool_guard: Arc::default(),
             checkpoints: std::sync::OnceLock::new(),
             confined_browser: std::sync::atomic::AtomicBool::new(false),
         }
@@ -943,6 +1036,12 @@ impl ResourceBrokerImpl {
     /// The driver host that serves [`ResourceType::Driver`] calls.
     pub fn drivers(&self) -> &Arc<crate::drivers::DriverHost> {
         &self.drivers
+    }
+
+    /// The tool guards applied to file operations and the agent loop
+    /// (`[tools]`).
+    pub fn tool_guards(&self) -> &Arc<crate::tool_guard::ToolGuard> {
+        &self.tool_guard
     }
 
     /// Operator configuration for the web tools served by this broker.
@@ -1425,14 +1524,40 @@ impl ResourceBrokerImpl {
                     authorized_path: target.clone(),
                     policy: self.path_policy.get().cloned(),
                 }),
+                Some(GuardedFile {
+                    guard: Arc::clone(&self.tool_guard),
+                    agent: request.agent_id,
+                    path: target.clone(),
+                    policy: self.path_policy.get().cloned(),
+                }),
             );
             match tokio::time::timeout(PROVIDER_EXECUTION_TIMEOUT, task.join()).await {
                 Ok(result) => {
                     task.handle.take();
-                    filesystem_join_result(result).map(|result| {
+                    let result = filesystem_join_result(result).map(|result| {
                         opened_scope = result.opened;
                         result.data
-                    })
+                    });
+                    match result {
+                        Ok(mut data) => {
+                            let settings = self.tool_guard.settings();
+                            let runs = crate::tool_guard::FileGuard::configured_lint(
+                                &settings.files,
+                                &|path: &str| {
+                                    Some(std::path::PathBuf::from(path.trim_start_matches("./")))
+                                },
+                                &request.operation,
+                                &target,
+                                &request.parameters,
+                            );
+                            self.tool_guard
+                                .files
+                                .run_configured_lint(request.agent_id, runs, &mut data)
+                                .await;
+                            Ok(data)
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(_) => {
                     task.cancel_and_drain().await;
@@ -1640,6 +1765,10 @@ impl ResourceBroker for ResourceBrokerImpl {
                 .flatten()
             })
             .collect()
+    }
+
+    fn tool_guard(&self) -> Option<Arc<crate::tool_guard::ToolGuard>> {
+        Some(Arc::clone(&self.tool_guard))
     }
 
     fn register_provider(&self, provider: Box<dyn ResourceProvider>) -> Result<(), ResourceError> {
