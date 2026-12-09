@@ -733,7 +733,9 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
         }
         "anthropic" => {
             let key = api_key(config, "anthropic", &["ANTHROPIC_API_KEY"])?;
-            let mut adapter = AnthropicAdapter::new(key).with_model(model(config));
+            let mut adapter = AnthropicAdapter::new(key)
+                .with_model(model(config))
+                .with_thinking(config.provider.thinking);
             if let Some(url) = config.provider.base_url.clone() {
                 adapter = adapter.with_base_url(url);
             }

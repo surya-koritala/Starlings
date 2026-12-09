@@ -81,12 +81,79 @@ fn image_blocks(message: &StandardMessage) -> Vec<Value> {
         .collect()
 }
 
+/// `max_tokens` for a request that names no output allowance.
+const DEFAULT_MAX_TOKENS: u32 = 4096;
+/// Above this many output tokens a request must stream: a unary response
+/// that long outlives HTTP timeouts.
+pub(super) const UNARY_MAX_TOKENS: u64 = 16_000;
+
+/// What the Messages API documents for a model id, where the request shape
+/// depends on it. An id this table does not know gets the current rules and
+/// no output ceiling of its own.
+struct ModelRules {
+    /// Largest `max_tokens` the model takes.
+    max_output: Option<u32>,
+    /// Takes `thinking: {"type": "adaptive"}` (older models think only with
+    /// a token budget, which is never sent).
+    adaptive: bool,
+    /// Takes `thinking: {"type": "disabled"}`.
+    disable: bool,
+}
+
+fn model_rules(model: &str) -> ModelRules {
+    let id = model.to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|name| id.contains(name));
+    let rules = |max_output, adaptive, disable| ModelRules {
+        max_output,
+        adaptive,
+        disable,
+    };
+    if has(&["fable", "mythos", "opus-5-5", "sonnet-5-5"]) {
+        // Thinking cannot be turned off; effort is the control.
+        rules(Some(128_000), true, false)
+    } else if has(&[
+        "opus-5",
+        "sonnet-5",
+        "haiku-5-5",
+        "opus-4-8",
+        "opus-4-7",
+        "opus-4-6",
+        "sonnet-4-6",
+    ]) {
+        rules(Some(128_000), true, true)
+    } else if has(&["haiku-4-5", "sonnet-4-5", "opus-4-5"]) {
+        rules(Some(64_000), false, true)
+    } else if has(&[
+        "claude-2",
+        "claude-3",
+        "opus-4-1",
+        "opus-4-0",
+        "sonnet-4-0",
+        "opus-4-2",
+        "sonnet-4-2",
+    ]) {
+        rules(Some(DEFAULT_MAX_TOKENS), false, true)
+    } else {
+        rules(None, true, true)
+    }
+}
+
+/// The largest `max_tokens` the Messages API documents for `model`, when
+/// the id is a known one.
+pub(super) fn documented_max_output(model: &str) -> Option<u32> {
+    model_rules(model).max_output
+}
+
+/// The error on a tool call whose arguments the output limit cut off.
+const CUT_OFF: &str = "the reply was cut off at the output limit";
+
 pub(super) fn request(
     messages: &[StandardMessage],
     tools: &[ToolDefinition],
     provider: &str,
     model: &str,
     options: LlmRequestOptions,
+    thinking: Option<ThinkingMode>,
     stream: bool,
 ) -> Result<Value, ConnectorError> {
     validate_provider_history(messages, provider, model)?;
@@ -157,9 +224,15 @@ pub(super) fn request(
                     blocks
                 };
                 let (content, calls) = parse_blocks(&blocks)?;
-                if content != message.content
-                    || calls != message.tool_calls.as_deref().unwrap_or_default()
-                {
+                // A call flagged as malformed or cut off is replayed with its
+                // empty input; the flag itself is not part of the blocks.
+                let held = message.tool_calls.as_deref().unwrap_or_default();
+                let same_calls = calls.len() == held.len()
+                    && calls.iter().zip(held).all(|(call, held)| {
+                        (&call.id, &call.name, &call.arguments)
+                            == (&held.id, &held.name, &held.arguments)
+                    });
+                if content != message.content || !same_calls {
                     return Err(invalid("native replay content or calls changed"));
                 }
                 for call in calls {
@@ -198,17 +271,56 @@ pub(super) fn request(
     if !results.is_empty() {
         output.push(json!({"role": "user", "content": results}));
     }
-    let replays_thinking = output.iter().any(|message| {
-        message["content"].as_array().is_some_and(|blocks| {
-            blocks.iter().any(|block| {
-                matches!(
-                    block["type"].as_str(),
-                    Some("thinking" | "redacted_thinking")
-                )
-            })
-        })
+    let rules = model_rules(model);
+    let thinking = thinking.filter(|mode| {
+        let taken = match mode {
+            ThinkingMode::Adaptive => rules.adaptive,
+            ThinkingMode::Off => rules.disable,
+        };
+        if !taken {
+            tracing::warn!(
+                target: "starlings::thinking",
+                provider,
+                model,
+                thinking = mode.as_str(),
+                "the model does not take this thinking setting; it is not sent"
+            );
+        }
+        taken
     });
-    let mut body = json!({"model": model, "messages": output, "max_tokens": options.max_output_tokens.unwrap_or(4096).min(4096)});
+    let is_thinking = |block: &Value| {
+        matches!(
+            block["type"].as_str(),
+            Some("thinking" | "redacted_thinking")
+        )
+    };
+    if thinking == Some(ThinkingMode::Off) {
+        // Thinking blocks are replayed only with thinking on: without them
+        // the request needs no binding control, which disabled thinking
+        // does not take.
+        for message in &mut output {
+            if let Some(blocks) = message["content"].as_array_mut() {
+                blocks.retain(|block| !is_thinking(block));
+            }
+        }
+        output.retain(|message| {
+            message["content"]
+                .as_array()
+                .is_none_or(|blocks| !blocks.is_empty())
+        });
+    }
+    let replays_thinking = output.iter().any(|message| {
+        message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(is_thinking))
+    });
+    // The caller's output allowance, never above the model's documented
+    // maximum.
+    let max_tokens = options
+        .max_output_tokens
+        .unwrap_or(DEFAULT_MAX_TOKENS)
+        .min(rules.max_output.unwrap_or(u32::MAX));
+    let mut body = json!({"model": model, "messages": output, "max_tokens": max_tokens});
     if replays_thinking {
         // Current models (Claude Opus 5.5, Claude Haiku 5.5 and later) bind
         // each thinking block to the system prompt, tools and messages
@@ -216,12 +328,17 @@ pub(super) fn request(
         // 400. The orchestrator's phases and the flock's lead change the
         // system prompt and tools within one conversation, so such blocks
         // are dropped instead (the model reasons again). Only models that
-        // think without being asked return blocks here, and all of them
-        // take adaptive thinking.
+        // think without being asked, or were asked to with the adaptive
+        // setting, return blocks here.
         body["thinking"] = json!({
             "type": "adaptive",
             "block_binding": {"prefix_mismatch_behavior": "drop_block"}
         });
+    } else if let Some(mode) = thinking {
+        body["thinking"] = json!({"type": match mode {
+            ThinkingMode::Adaptive => "adaptive",
+            ThinkingMode::Off => "disabled",
+        }});
     }
     if stream {
         body["stream"] = json!(true);
@@ -383,6 +500,70 @@ impl AnthropicStream {
     }
 }
 
+impl AnthropicStream {
+    /// The output limit is a normal stop that can leave the last block
+    /// open. Text is kept as written. A tool call is kept as a call that
+    /// must not run: its arguments are incomplete, so it is flagged for the
+    /// executor (with an empty, replayable input). A thinking block without
+    /// its signature cannot be replayed and is left out.
+    fn close_cut_off_blocks(&mut self) {
+        let open: Vec<usize> = self
+            .blocks
+            .iter()
+            .filter(|(_, block)| !block.closed)
+            .map(|(index, _)| *index)
+            .collect();
+        for index in open {
+            let block = self.blocks.get_mut(&index).expect("listed above");
+            match block.value["type"].as_str() {
+                Some("text") => block.closed = true,
+                Some("tool_use") => {
+                    block.value["input"] = json!({});
+                    block.malformed = Some(MalformedToolArguments {
+                        raw: block
+                            .arguments
+                            .chars()
+                            .take(MalformedToolArguments::MAX_RAW_BYTES / 4)
+                            .collect(),
+                        error: CUT_OFF.into(),
+                    });
+                    block.closed = true;
+                }
+                _ => {
+                    self.blocks.remove(&index);
+                }
+            }
+        }
+    }
+}
+
+/// Tool calls of a unary reply; the last block of a reply the output limit
+/// cut off, if it is a call, is flagged so that it is never executed.
+pub(super) fn unary_tool_calls(json: &Value) -> Vec<ToolCall> {
+    let blocks = json["content"].as_array().map_or(&[][..], Vec::as_slice);
+    let cut_off = json["stop_reason"] == "max_tokens";
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| {
+            if block["type"].as_str()? != "tool_use" {
+                return None;
+            }
+            let (id, name) = (block["id"].as_str()?, block["name"].as_str()?);
+            Some(if cut_off && index + 1 == blocks.len() {
+                ToolCall::malformed(id, name, &block["input"].to_string(), CUT_OFF)
+            } else {
+                ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: block["input"].clone(),
+                    malformed: None,
+                }
+            })
+        })
+        .collect()
+}
+
 impl crate::streaming::NativeSseProtocol for AnthropicStream {
     fn event(&mut self, json: Value) -> Result<Vec<String>, ConnectorError> {
         let kind = json["type"]
@@ -517,6 +698,9 @@ impl crate::streaming::NativeSseProtocol for AnthropicStream {
                 }
             }
             "message_stop" => {
+                if self.finish_reason.as_deref() == Some("max_tokens") {
+                    self.close_cut_off_blocks();
+                }
                 if !self.started
                     || self.finish_reason.is_none()
                     || self.blocks.values().any(|block| !block.closed)
@@ -564,7 +748,15 @@ impl crate::streaming::NativeSseProtocol for AnthropicStream {
             }
             values.push(block.value);
         }
-        let (content, mut tool_calls) = parse_blocks(&values)?;
+        // A reply the output limit cut off inside its first block (thinking
+        // that never finished) holds nothing.
+        let cut_off_empty =
+            values.is_empty() && self.finish_reason.as_deref() == Some("max_tokens");
+        let (content, mut tool_calls) = if cut_off_empty {
+            (String::new(), Vec::new())
+        } else {
+            parse_blocks(&values)?
+        };
         for call in &mut tool_calls {
             call.malformed = malformed_calls.remove(&call.id);
         }
@@ -573,8 +765,15 @@ impl crate::streaming::NativeSseProtocol for AnthropicStream {
         } else {
             LlmUsage::default()
         };
-        let metadata =
-            ProviderMessageMetadata::new(self.provider, self.model, json!({"blocks": values}))?;
+        let metadata = if cut_off_empty {
+            None
+        } else {
+            Some(ProviderMessageMetadata::new(
+                self.provider,
+                self.model,
+                json!({"blocks": values}),
+            )?)
+        };
         Ok(LlmResponse {
             content,
             finish_reason: if self.stopped {
@@ -585,7 +784,7 @@ impl crate::streaming::NativeSseProtocol for AnthropicStream {
             tokens_used: usage.total(),
             usage,
             tool_calls,
-            provider_metadata: Some(metadata),
+            provider_metadata: metadata,
         })
     }
 }

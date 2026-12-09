@@ -124,6 +124,7 @@ pub struct AnthropicAdapter {
     base_url: String,
     model: String,
     platform: Platform,
+    thinking: Option<ThinkingMode>,
 }
 
 impl AnthropicAdapter {
@@ -135,6 +136,7 @@ impl AnthropicAdapter {
             base_url: "https://api.anthropic.com/v1".to_string(),
             model: "claude-3-5-sonnet-20241022".to_string(),
             platform: Platform::Direct,
+            thinking: None,
         }
     }
 
@@ -171,6 +173,13 @@ impl AnthropicAdapter {
         }
     }
 
+    /// The thinking mode sent with every request (`[provider] thinking`);
+    /// `None` leaves the choice to the model.
+    pub fn with_thinking(mut self, thinking: Option<ThinkingMode>) -> Self {
+        self.thinking = thinking;
+        self
+    }
+
     /// Register under `id` instead of `anthropic`.
     pub fn with_id(mut self, id: impl Into<ProviderId>) -> Self {
         self.id = id.into();
@@ -195,6 +204,7 @@ struct AnthropicSession {
     base_url: String,
     model: String,
     platform: Platform,
+    thinking: Option<ThinkingMode>,
 }
 
 impl AnthropicSession {
@@ -332,6 +342,7 @@ impl AnthropicSession {
             &self.provider_id,
             &self.model,
             options,
+            self.thinking,
             true,
         )?;
         let request = self.post(&body).await?;
@@ -375,8 +386,22 @@ impl LlmSession for AnthropicSession {
             &self.provider_id,
             &self.model,
             options,
+            self.thinking,
             false,
         )?;
+        if body["max_tokens"].as_u64() > Some(protocol::UNARY_MAX_TOKENS) {
+            // A reply this long must stream; the caller still gets one
+            // complete response.
+            return self
+                .stream(
+                    messages,
+                    tools,
+                    options,
+                    &tokio_util::sync::CancellationToken::new(),
+                    None,
+                )
+                .await;
+        }
 
         let result = self.post(&body).await?.send().await;
 
@@ -405,25 +430,7 @@ impl LlmSession for AnthropicSession {
                     .filter(|block| block["type"] == "text")
                     .filter_map(|block| block["text"].as_str())
                     .collect();
-                let tool_calls = json["content"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|block| {
-                                if block["type"].as_str()? == "tool_use" {
-                                    Some(ToolCall {
-                                        id: block["id"].as_str()?.to_string(),
-                                        name: block["name"].as_str()?.to_string(),
-                                        arguments: block["input"].clone(),
-                                        malformed: None,
-                                    })
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let tool_calls = protocol::unary_tool_calls(&json);
                 Ok(LlmResponse {
                     provider_metadata: None,
                     content,
@@ -563,7 +570,11 @@ impl LlmProviderAdapter for AnthropicAdapter {
 
     async fn model_info(&self, model_id: &str) -> ModelInfo {
         // Listing is for operators; opening a session does not wait on it.
-        ModelInfo::new(model_id, self.capabilities(), ModelSource::Default)
+        // The documented output maximum of a known model id lets the kernel
+        // size the default output allowance for it.
+        let mut capabilities = self.capabilities();
+        capabilities.max_output_tokens = protocol::documented_max_output(model_id);
+        ModelInfo::new(model_id, capabilities, ModelSource::Default)
     }
 
     async fn is_available(&self) -> bool {
@@ -579,6 +590,7 @@ impl LlmProviderAdapter for AnthropicAdapter {
             base_url: self.base_url.clone(),
             model: self.model.clone(),
             platform: self.platform.clone(),
+            thinking: self.thinking,
         }))
     }
 

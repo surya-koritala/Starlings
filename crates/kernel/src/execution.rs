@@ -48,6 +48,37 @@ const STEP_BUDGET_FALLBACK: &str =
 /// after tool results.
 const EMPTY_ANSWER_REMINDER: &str = "You returned no answer. Using the tool results above, tell the user in plain text what happened: what was done, what was refused or failed, and the result.";
 
+/// How many times in one turn a reply that was cut off at the output-token
+/// limit, before it held an answer or a complete tool call, is handed back
+/// to the model to be done in smaller steps. After that the turn ends with
+/// what was written.
+pub const MAX_OUTPUT_LIMIT_RECOVERIES: u32 = 3;
+
+/// What the model is told when its reply was cut off with nothing usable in
+/// it (the limit was spent before any answer or tool call).
+fn cut_off_reminder(limit: u32) -> String {
+    format!(
+        "Your last reply was cut off at the output limit{} before it held an answer or a complete tool call, so none of it was used. Continue from where you were, in smaller steps: make one tool call at a time, write a large file in several parts (create it, then add to it) or change an existing file with an edit instead of rewriting it, and keep any reasoning brief.",
+        output_limit_text(limit)
+    )
+}
+
+/// The tool result for a call the output limit cut off.
+fn cut_off_tool_result(tool: &str, limit: u32) -> String {
+    format!(
+        "Tool '{tool}' was not executed: your reply was cut off at the output limit{} while you were writing this call, so its arguments are incomplete. Make the call again in smaller steps: write a large file in several parts (create it, then add to it), or change an existing file with an edit instead of rewriting it.",
+        output_limit_text(limit)
+    )
+}
+
+fn output_limit_text(limit: u32) -> String {
+    if limit == 0 {
+        String::new()
+    } else {
+        format!(" ({limit} tokens)")
+    }
+}
+
 /// Maximum LLM retry attempts on transient failures.
 const LLM_RETRIES: usize = 3;
 
@@ -678,6 +709,11 @@ pub struct UsageTelemetry {
     /// counts the tokens read from it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u32,
+    /// Replies the provider cut off at the output-token limit (finish
+    /// reason `max_tokens` or `length`). A cut-off tool call is never
+    /// executed. Older checkpoints deserialize this as zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_limit_stops: u32,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -1001,6 +1037,10 @@ pub struct AgentExecutor {
     /// Next number for a tool call recovered from reply text
     /// (`shim_call_<n>`).
     next_shim_call: u64,
+    /// The reply whose tool calls are being run was cut off at the output
+    /// limit: its last call, if its arguments did not parse, was cut off
+    /// rather than written wrongly.
+    reply_cut_off: bool,
 }
 
 /// How often a turn waiting on a provider call reports itself alive.
@@ -1111,6 +1151,7 @@ impl AgentExecutor {
             compaction_session: None,
             failed_turn: None,
             next_shim_call: 0,
+            reply_cut_off: false,
         }
     }
 
@@ -2584,6 +2625,7 @@ impl AgentExecutor {
         // An empty reply after tool results is answered with one reminder
         // per turn before it is accepted as the answer.
         let mut empty_answer_nudged = false;
+        let mut output_limit_recoveries = 0u32;
         for _ in 0..self.max_steps {
             // Pause boundary: between LLM rounds. Capture a checkpoint of the
             // work so far instead of discarding it.
@@ -2669,6 +2711,53 @@ impl AgentExecutor {
                     .saturating_add(u32::try_from(tool_calls.len()).unwrap_or(u32::MAX));
             }
 
+            // The output limit is a normal way for a reply to end. A call it
+            // cut off is never executed, and a reply it left without an
+            // answer or a complete call is neither "no answer" nor a
+            // provider failure: the model is told, a bounded number of times
+            // per turn, and continues in smaller steps.
+            let truncated = finish_is_length(response.finish_reason.as_deref());
+            let visible = crate::function_calling::strip_thinking(&response.content);
+            if truncated {
+                turn.usage.output_limit_stops = turn.usage.output_limit_stops.saturating_add(1);
+                let cut_call = tool_calls
+                    .last()
+                    .is_some_and(|call| call.malformed.is_some());
+                let nothing = tool_calls.is_empty() && visible.trim().is_empty();
+                if cut_call || nothing {
+                    output_limit_recoveries += 1;
+                    if output_limit_recoveries > MAX_OUTPUT_LIMIT_RECOVERIES {
+                        let mut content = visible.trim_end().to_string();
+                        if !content.is_empty() {
+                            content.push_str("\n\n");
+                        }
+                        content.push_str(&format!(
+                            "[Stopped: the model's reply was cut off at the output limit{} {} times in this turn, and the work is not finished. Ask for it in smaller steps, or raise the output limit.]",
+                            output_limit_text(self.max_output_tokens_per_request),
+                            output_limit_recoveries
+                        ));
+                        self.messages.push(StandardMessage::assistant(&content));
+                        let mut output = self.output(
+                            content,
+                            turn.tool_calls_made,
+                            turn.total_tokens,
+                            turn.usage,
+                        );
+                        output.truncated = true;
+                        self.observe_stop(TurnStop::FinalAnswer);
+                        self.emit(StreamEvent::Done(output.clone())).await;
+                        self.save_conversation()?;
+                        return Ok(TurnResult::Completed(output));
+                    }
+                }
+                if nothing {
+                    self.messages.push(StandardMessage::user(cut_off_reminder(
+                        self.max_output_tokens_per_request,
+                    )));
+                    continue;
+                }
+            }
+
             // A model that says nothing at all after its tool results has
             // not answered the user. Ask once for the answer instead of
             // ending the turn with empty content; a second empty reply is
@@ -2716,13 +2805,16 @@ impl AgentExecutor {
                     let _ = self.context_manager.remember(self.agent_id, memory).await;
                 }
 
-                let truncated = finish_is_length(response.finish_reason.as_deref());
-                let mut output = self.output(
-                    response.content,
-                    turn.tool_calls_made,
-                    turn.total_tokens,
-                    turn.usage,
-                );
+                // A plain answer the limit cut off is kept, and says so.
+                let mut content = response.content;
+                if truncated {
+                    content.push_str(&format!(
+                        "\n\n[This reply stops here: it reached the output limit{}.]",
+                        output_limit_text(self.max_output_tokens_per_request)
+                    ));
+                }
+                let mut output =
+                    self.output(content, turn.tool_calls_made, turn.total_tokens, turn.usage);
                 output.truncated = truncated;
                 self.observe_stop(TurnStop::FinalAnswer);
                 self.emit(StreamEvent::Done(output.clone())).await;
@@ -2739,7 +2831,10 @@ impl AgentExecutor {
             assistant_msg.provider_metadata = response.provider_metadata.clone();
             self.messages.push(assistant_msg);
 
-            match self.run_tool_batch(&tool_calls, turn).await? {
+            self.reply_cut_off = truncated;
+            let batch = self.run_tool_batch(&tool_calls, turn).await;
+            self.reply_cut_off = false;
+            match batch? {
                 BatchOutcome::Continue => {}
                 BatchOutcome::Paused(checkpoint) => return Ok(TurnResult::Paused(*checkpoint)),
                 BatchOutcome::Stop(stop) => return self.finish_at_budget(stop, turn).await,
@@ -2879,6 +2974,45 @@ impl AgentExecutor {
                 let reason = self.budget_stop_text(BudgetStop::WallTime);
                 self.skip_tool_calls(&tool_calls[index..], &reason);
                 return Ok(BatchOutcome::Stop(BudgetStop::WallTime));
+            }
+
+            // The last call of a reply the output limit cut off: incomplete,
+            // not malformed. It is answered, never executed, and does not
+            // count toward the malformed-call limit.
+            let cut_off = self.reply_cut_off && index + 1 == tool_calls.len();
+            if let Some(malformed) = tool_call.malformed.as_ref().filter(|_| cut_off) {
+                let result =
+                    cut_off_tool_result(&tool_call.name, self.max_output_tokens_per_request);
+                self.emit(StreamEvent::ToolCallStarted {
+                    call_id: tool_call.id.clone(),
+                    name: tool_call.name.clone(),
+                    arguments: malformed.raw.clone(),
+                })
+                .await;
+                self.emit(StreamEvent::ToolCallResult {
+                    name: tool_call.name.clone(),
+                    result: result.chars().take(TOOL_RESULT_PREVIEW_CHARS).collect(),
+                    receipt: ToolCallReceipt {
+                        call_id: tool_call.id.clone(),
+                        decision: ToolGateDecision::NotEvaluated {
+                            reason: "the reply was cut off at the output limit".into(),
+                        },
+                        duration_ms: 0,
+                        arguments_digest: crate::resources::opaque_identity(
+                            malformed.raw.as_bytes(),
+                        ),
+                        result_digest: crate::resources::opaque_identity(result.as_bytes()),
+                        executed: false,
+                        files_changed: Vec::new(),
+                        failure: None,
+                        approval_source: None,
+                        hooks: Vec::new(),
+                    },
+                })
+                .await;
+                self.messages
+                    .push(StandardMessage::tool_result(&tool_call.id, &result));
+                continue;
             }
 
             if let Some(malformed) = &tool_call.malformed {
@@ -8192,6 +8326,133 @@ content: "This is a very long response that exceeds one hundred characters in le
 
         assert!(output.content.contains("wall-clock budget"));
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    fn cut_off(content: &str, calls: Vec<ToolCall>) -> LlmResponse {
+        LlmResponse {
+            provider_metadata: None,
+            content: content.into(),
+            finish_reason: Some("max_tokens".into()),
+            tokens_used: 1,
+            usage: LlmUsage::reported(0, 1, 0),
+            tool_calls: calls,
+        }
+    }
+
+    fn cut_call(id: &str) -> ToolCall {
+        ToolCall::from_raw_arguments(
+            id,
+            "write_file",
+            "{\"path\": \"a.py\", \"content\": \"import",
+        )
+    }
+
+    /// The limit spent before any answer or call (thinking used it all):
+    /// the model is told and goes on. It is not "no answer".
+    #[tokio::test]
+    async fn a_reply_cut_off_with_nothing_in_it_is_handed_back_not_called_no_answer() {
+        let (session, seen) = RecordingSession::new(vec![
+            tool_response(&["read-1"]),
+            cut_off("", Vec::new()),
+            content_response("finished"),
+        ]);
+        let mut executor = recording_executor(session);
+        let output = executor.run("do it").await.unwrap();
+        assert_eq!(output.content, "finished");
+        assert!(!output.truncated);
+        assert_eq!(output.usage.output_limit_stops, 1);
+        let seen = seen.lock().unwrap();
+        let last = seen[2].0.last().unwrap();
+        assert_eq!(last.role, "user");
+        assert!(last.content.contains("cut off at the output limit"));
+        assert!(last.content.contains("smaller steps"));
+        assert!(seen[2]
+            .0
+            .iter()
+            .all(|message| message.content != EMPTY_ANSWER_REMINDER));
+    }
+
+    /// A call the limit cut off is answered, never executed, and is not a
+    /// malformed call; the complete call before it in the same reply runs.
+    #[tokio::test]
+    async fn a_tool_call_cut_off_at_the_output_limit_is_answered_not_executed() {
+        let mut complete = tool_response(&["read-1"]).tool_calls;
+        complete.push(cut_call("cut-1"));
+        let (session, seen) = RecordingSession::new(vec![
+            cut_off("Writing the file.", complete),
+            content_response("written in parts"),
+        ]);
+        let mut executor = recording_executor(session);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        executor.set_event_channel(event_tx);
+        let output = executor.run("write a.py").await.unwrap();
+        assert_eq!(output.content, "written in parts");
+        assert_eq!(output.tool_calls_made, 1, "only the complete call ran");
+        assert_eq!(output.usage.output_limit_stops, 1);
+        assert_eq!(output.usage.malformed_tool_calls, 0);
+        let seen = seen.lock().unwrap();
+        let answer = seen[1]
+            .0
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("cut-1"))
+            .expect("the cut-off call is answered with a tool result");
+        assert!(answer.content.contains("was not executed"));
+        assert!(answer.content.contains("cut off at the output limit"));
+        assert!(answer.content.contains("several parts"));
+        let mut not_evaluated = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let StreamEvent::ToolCallResult { receipt, .. } = event {
+                if let ToolGateDecision::NotEvaluated { reason } = &receipt.decision {
+                    assert!(!receipt.executed);
+                    not_evaluated.push((receipt.call_id.clone(), reason.clone()));
+                }
+            }
+        }
+        assert_eq!(
+            not_evaluated,
+            [(
+                "cut-1".to_string(),
+                "the reply was cut off at the output limit".to_string()
+            )]
+        );
+    }
+
+    /// Recovery is bounded: after the limit the turn ends as a completed,
+    /// truncated turn that says what happened. It is never a provider error.
+    #[tokio::test]
+    async fn output_limit_recovery_is_bounded_and_ends_the_turn_without_an_error() {
+        let replies = (0..=MAX_OUTPUT_LIMIT_RECOVERIES)
+            .map(|n| cut_off("Trying again.", vec![cut_call(&format!("cut-{n}"))]))
+            .collect();
+        let (session, seen) = RecordingSession::new(replies);
+        let mut executor = recording_executor(session);
+        let output = executor.run("write a.py").await.unwrap();
+        assert!(output.truncated);
+        assert_eq!(output.tool_calls_made, 0);
+        assert_eq!(
+            output.usage.output_limit_stops,
+            MAX_OUTPUT_LIMIT_RECOVERIES + 1
+        );
+        assert!(output.content.starts_with("Trying again."));
+        assert!(output.content.contains("cut off at the output limit"));
+        assert!(output.content.contains("not finished"));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            MAX_OUTPUT_LIMIT_RECOVERIES as usize + 1
+        );
+    }
+
+    /// A plain answer the limit cut off is kept and marked.
+    #[tokio::test]
+    async fn a_plain_answer_cut_off_at_the_output_limit_is_kept_and_says_so() {
+        let (session, seen) = RecordingSession::new(vec![cut_off("The report begins", Vec::new())]);
+        let mut executor = recording_executor(session);
+        let output = executor.run("write a report").await.unwrap();
+        assert!(output.truncated);
+        assert!(output.content.starts_with("The report begins"));
+        assert!(output.content.ends_with("it reached the output limit.]"));
+        assert_eq!(output.usage.output_limit_stops, 1);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

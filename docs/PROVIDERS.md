@@ -395,7 +395,7 @@ budget, conversion ratio and source. An unknown window changes nothing.
 The clamped budget is computed in two steps:
 
 1. Prompt tokens = window minus the completion allowance
-   (`budgets.max_output_tokens_per_request`, default 4096, at most half the
+   (see "Output limit" below; 4096 or 16,000 by default, at most half the
    window).
 2. Budget = prompt tokens x `context_bytes_per_token` (default 3).
 
@@ -543,7 +543,65 @@ parent's). It is sent only to a model that reports a setting.
 [provider]
 prompt_caching = true        # default; false sends no breakpoints
 reasoning_effort = "medium"  # low | medium | high; omit for the provider default
+# max_output_tokens = 32000  # output limit per request; omit for the default below
+# thinking = "adaptive"      # off | adaptive; omit for the model's default
 ```
+
+**Output limit.** The output-token allowance of one request is, in order:
+
+1. `[provider] max_output_tokens`, when set;
+2. 16,000 for a model whose output maximum is known (the documented maximum
+   of a Claude model, a discovered value, or `[provider.capabilities]
+   max_output_tokens`), when `[budgets] max_output_tokens_per_request` is
+   left at its built-in 4096;
+3. `[budgets] max_output_tokens_per_request` otherwise (4096 for a model
+   whose maximum is not known).
+
+It is never above a known model maximum (128,000 for Claude Opus 4.6 and
+later, Sonnet 4.6 and later, Haiku 5.5, Fable and Mythos; 64,000 for Haiku
+4.5, Sonnet 4.5 and Opus 4.5; 4096 for older Claude models). The kernel
+reserves this allowance for every request, and thinking counts toward it.
+16,000 is the most a request can ask for and still be answered without
+streaming inside common HTTP timeouts; the Anthropic adapter streams any
+request above it. To keep the earlier limit, set `max_output_tokens = 4096`.
+One reply is held to 256 KiB for replay, so a limit near the maximum can end
+in "stream exceeds the replay byte limit" on a very long reply.
+
+**A reply cut off at the output limit** (finish reason `max_tokens` or
+`length`) is a normal end of a reply, for every provider:
+
+- A tool call the limit cut off is never executed. It is answered with a
+  tool result that says so and asks for smaller steps (a large file written
+  in parts, or an edit instead of a rewrite); complete calls earlier in the
+  same reply run.
+- A reply the limit left with neither text nor a complete call (thinking
+  used the allowance) is handed back to the model with the same advice.
+- This happens at most 3 times in a turn. After that the turn ends as a
+  completed turn whose text says that the work is not finished.
+- A plain answer that was cut off is kept, with a closing line that says so.
+- Each cut-off reply is counted in the turn's usage and receipt
+  (`output_limit_stops`).
+
+**Thinking (Anthropic).** Without `thinking` no `thinking` field is sent.
+
+- `thinking = "adaptive"` sends `{"type": "adaptive"}`: the model decides
+  when and how much to think, and `reasoning_effort` sets the depth. A token
+  budget is never sent (current models reject it), so the setting is left
+  out for a model that thinks only with a budget (Haiku 4.5, Sonnet 4.5,
+  Opus 4.5 and older). Claude Haiku 5.5, Opus 5 and later, Sonnet 5 and
+  later, Fable and Mythos already think adaptively when the field is absent;
+  Opus 4.6 to 4.8 and Sonnet 4.6 think only when asked.
+- `thinking = "off"` sends `{"type": "disabled"}`, and thinking blocks from
+  earlier turns are not sent back. Claude Opus 5.5, Sonnet 5.5, Fable and
+  Mythos reject it: there the setting is left out with a warning, and
+  `reasoning_effort = "low"` is the way to less thinking.
+- `reasoning_effort` is sent as `output_config.effort`. The default when
+  unset is the model's own: `medium` on Claude Haiku 5.5 and Opus 5.5, `high`
+  on the others. Haiku 4.5, Sonnet 4.5 and older models reject the setting:
+  leave it unset for them, or set `[provider.capabilities] reasoning_effort =
+  "none"`.
+- Thinking blocks a model returns are sent back unchanged with the tool
+  results of the same conversation.
 
 ### Response differences the shared parser accepts
 

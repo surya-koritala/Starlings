@@ -336,7 +336,9 @@ pub(crate) fn parse(value: &Value, provider: &str) -> Result<LlmResponse, Connec
         content,
         // Some servers finish with `stop` while returning tool calls; the
         // calls are what decides the next step.
-        finish_reason: if calls.is_empty() {
+        // A reply cut off at the output limit keeps `length`: the executor
+        // does not run its unfinished call.
+        finish_reason: if calls.is_empty() || choice["finish_reason"] == "length" {
             choice["finish_reason"].as_str().map(str::to_string)
         } else {
             Some("tool_calls".to_string())
