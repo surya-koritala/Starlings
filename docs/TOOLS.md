@@ -101,6 +101,8 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `delegate_task` | Delegate a task to another agent by id; returns a task_id you can poll with delegation_status | ipc | none | none | no | no |
 | `delegation_status` | Check a delegated task's status by task_id (pending/in_progress/completed/failed/unknown) | ipc | none | none | yes | no |
 | `delete_file` | Delete a file | delete | CAP_FILE_DELETE | user | no | yes |
+| `discord` | Read and take part in Discord servers as the bot | net | CAP_NET_ACCESS | none | no | no |
+| `discord_admin` | Inspect and administer Discord servers as the bot | net | CAP_NET_ACCESS | none | no | no |
 | `discover_agents` | List the other agents you can address (name, id, state) so you can send_agent_message or delegate_task to them by name or id | ipc | none | none | yes | no |
 | `edit_file` | Replace exact text in a file | write | CAP_FILE_WRITE | none | no | yes |
 | `execute_code` | Run a Python script in the sandbox | exec | CAP_EXEC | user | no | no |
