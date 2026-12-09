@@ -1087,20 +1087,21 @@ pub(crate) struct CallOutcome {
     pub structured: Option<Value>,
 }
 
-/// Call one tool by its server-side name.
+/// Call one tool by its server-side name. `token`, when given, is sent as
+/// the call's progress token, so a request the server makes while serving
+/// the call can name the call it belongs to.
 pub(crate) async fn call_tool(
     channel: &dyn Channel,
     name: &str,
     arguments: Value,
+    token: Option<&str>,
     timeout: Duration,
 ) -> Result<CallOutcome, McpError> {
-    let result = channel
-        .request(
-            "tools/call",
-            json!({"name": name, "arguments": arguments}),
-            timeout,
-        )
-        .await?;
+    let mut params = json!({"name": name, "arguments": arguments});
+    if let Some(token) = token {
+        params["_meta"] = json!({"progressToken": token});
+    }
+    let result = channel.request("tools/call", params, timeout).await?;
     let mut parts = Vec::new();
     for item in result
         .get("content")
@@ -1334,7 +1335,9 @@ mod tests {
         );
         assert_eq!(tools[1].read_only_hint, Some(true));
         assert!(!channel.take_tools_changed());
-        let outcome = call_tool(&channel, "a", json!({}), timeout).await.unwrap();
+        let outcome = call_tool(&channel, "a", json!({}), None, timeout)
+            .await
+            .unwrap();
         assert_eq!(outcome.text, "echo\n[image content omitted]");
         assert!(!outcome.is_error);
         // The list-change notification arrived before the response.

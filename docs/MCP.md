@@ -456,6 +456,18 @@ A question waits inside the tool call that caused it, so the call's own
 timeout (`[mcp] call_timeout_secs`) also bounds the answer; raise it for
 servers that ask.
 
+A question goes only to the turn whose tool call it belongs to. Each
+`tools/call` carries a progress token (`_meta.progressToken`); a request
+that names that token is routed to the agent and turn that made the call.
+A request that names no token is accepted only while exactly one call is
+in flight on that server, and only if that call came from an agent's turn.
+The question is also refused unless the calling agent may see the server
+(its `group` namespace). Otherwise the server is told `cancel` and nobody
+is asked, so on a server with several users or conversations a question
+never reaches another conversation. This holds in every security mode.
+Sampling requests are not routed to any user: they run on the configured
+provider.
+
 ## Events
 
 With `[mcp.events] webhook_url` set, each notification a server sends

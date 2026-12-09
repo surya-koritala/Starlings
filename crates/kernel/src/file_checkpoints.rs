@@ -484,6 +484,8 @@ pub struct StepScope {
     pub conversation_messages: Option<usize>,
     /// `sha256:<hex>` of the turn's user message.
     pub user_message_digest: Option<String>,
+    /// The agent whose turn made the call.
+    pub agent: Option<uuid::Uuid>,
     changes: Arc<Mutex<Vec<FileChange>>>,
 }
 
@@ -530,10 +532,11 @@ fn current_scope() -> Option<StepScope> {
     STEP_SCOPE.try_with(Clone::clone).ok()
 }
 
-/// The conversation and turn of the tool call this task is executing.
-pub(crate) fn current_conversation_turn() -> (Option<String>, Option<String>) {
+/// The agent, conversation and turn of the tool call this task is
+/// executing.
+pub(crate) fn current_caller() -> (Option<uuid::Uuid>, Option<String>, Option<String>) {
     current_scope()
-        .map(|scope| (scope.conversation, scope.turn))
+        .map(|scope| (scope.agent, scope.conversation, scope.turn))
         .unwrap_or_default()
 }
 

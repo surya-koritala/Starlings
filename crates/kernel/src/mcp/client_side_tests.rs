@@ -74,6 +74,9 @@ impl Opener for AskingOpener {
                         continue;
                     }
                     Some("tools/call") => {
+                        // The question names the call it is for, as a
+                        // server serving several calls must.
+                        let token = message["params"]["_meta"]["progressToken"].clone();
                         let mut answers = Vec::new();
                         for (method, params) in [
                             (
@@ -85,7 +88,8 @@ impl Opener for AskingOpener {
                                 "elicitation/create",
                                 json!({"message": "Which branch?", "requestedSchema": {
                                     "type": "object", "required": ["branch"],
-                                    "properties": {"branch": {"type": "string"}}}}),
+                                    "properties": {"branch": {"type": "string"}}},
+                                    "_meta": {"progressToken": token}}),
                             ),
                         ] {
                             let request = json!({"jsonrpc": "2.0", "id": "srv-1",
@@ -148,7 +152,12 @@ struct FixedElicitation(Mutex<Vec<ElicitationRequest>>);
 impl ElicitationHandler for FixedElicitation {
     async fn elicit(&self, request: ElicitationRequest) -> ElicitationOutcome {
         let mut content = serde_json::Map::new();
-        content.insert(request.fields[0].name.clone(), json!("main"));
+        // The answer names the turn it was put to.
+        let answer = match request.turn.as_deref() {
+            Some("turn-a") | None => "main".to_string(),
+            Some(other) => other.to_string(),
+        };
+        content.insert(request.fields[0].name.clone(), json!(answer));
         self.0.lock().unwrap().push(request);
         ElicitationOutcome::Accept(content)
     }
@@ -186,6 +195,14 @@ fn manager(servers: Vec<McpServerConfig>) -> (Arc<McpManager>, Arc<AskingOpener>
     (manager, opener)
 }
 
+/// Run `future` as a tool call of `agent`'s turn `turn`.
+async fn as_turn<F: std::future::Future>(agent: uuid::Uuid, turn: &str, future: F) -> F::Output {
+    let mut scope =
+        crate::file_checkpoints::StepScope::for_tool_call("c", turn, 1, "call-1", "ask");
+    scope.agent = Some(agent);
+    crate::file_checkpoints::with_step_scope(scope, future).await
+}
+
 fn answers(result: &Value) -> Vec<Value> {
     serde_json::from_str(result["content"].as_str().unwrap()).unwrap()
 }
@@ -205,10 +222,14 @@ async fn a_server_samples_the_model_and_asks_the_user_during_a_call() {
         opener.capabilities.lock().unwrap()[0],
         json!({"sampling": {}, "elicitation": {}})
     );
-    let result = manager
-        .call("call", "mcp:asking/ask", json!({}))
-        .await
-        .unwrap();
+    let agent = uuid::Uuid::new_v4();
+    let result = as_turn(
+        agent,
+        "turn-a",
+        manager.call("call", "mcp:asking/ask", json!({})),
+    )
+    .await
+    .unwrap();
     let answers = answers(&result);
     assert_eq!(answers[0]["content"]["text"], "a summary");
     assert_eq!(answers[0]["model"], "test-model");
@@ -224,6 +245,8 @@ async fn a_server_samples_the_model_and_asks_the_user_during_a_call() {
         assert_eq!(sampled[0].messages[0].content, "summarize");
         let asked = elicitation.0.lock().unwrap();
         assert_eq!(asked[0].server, "asking");
+        assert_eq!(asked[0].agent, Some(agent));
+        assert_eq!(asked[0].turn.as_deref(), Some("turn-a"));
         assert_eq!(asked[0].message, "Which branch?");
     }
     manager.shutdown().await;
@@ -361,4 +384,118 @@ async fn a_reload_keeps_unchanged_servers_and_swaps_the_rest() {
     assert_eq!(opener.opened.load(Ordering::SeqCst), 6);
     assert!(manager.restart(Some("missing")).await.is_err());
     manager.shutdown().await;
+}
+
+/// The inbound side of `manager`'s first server with `callers` in flight.
+fn inbound(manager: &Arc<McpManager>, callers: Vec<Caller>) -> ServerInbound {
+    let slot = manager.slots().into_iter().next().unwrap();
+    *slot.callers.lock().unwrap() = callers;
+    ServerInbound {
+        config: slot.config.clone(),
+        manager: Arc::downgrade(manager),
+        callers: slot.callers.clone(),
+    }
+}
+
+fn caller(token: &str, agent: uuid::Uuid, turn: &str) -> Caller {
+    Caller {
+        token: token.into(),
+        scope: (Some(agent), Some("c".into()), Some(turn.into())),
+    }
+}
+
+fn question(meta: Value) -> Value {
+    json!({"message": "Password?", "_meta": meta, "requestedSchema": {"type": "object",
+        "properties": {"password": {"type": "string"}}}})
+}
+
+#[tokio::test]
+async fn a_question_reaches_only_the_turn_whose_call_it_names() {
+    let (manager, _) = manager(vec![asking(|_| {})]);
+    let elicitation = Arc::new(FixedElicitation(Mutex::default()));
+    manager.set_elicitation_handler(elicitation.clone());
+    let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let inbound = inbound(
+        &manager,
+        vec![caller("call-a", a, "turn-a"), caller("call-b", b, "turn-b")],
+    );
+    use channel::Inbound as _;
+    for (token, agent, turn) in [("call-b", b, "turn-b"), ("call-a", a, "turn-a")] {
+        let reply = inbound
+            .request(
+                "elicitation/create",
+                question(json!({"progressToken": token})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["action"], "accept");
+        let asked = elicitation.0.lock().unwrap().pop().unwrap();
+        assert_eq!(asked.agent, Some(agent));
+        assert_eq!(asked.turn.as_deref(), Some(turn));
+    }
+    // With two calls in flight, a question that names none, or names a
+    // call that is not running, is put to nobody.
+    for meta in [json!({}), json!({"progressToken": "call-gone"})] {
+        let reply = inbound
+            .request("elicitation/create", question(meta))
+            .await
+            .unwrap();
+        assert_eq!(reply["action"], "cancel");
+    }
+    assert!(elicitation.0.lock().unwrap().is_empty());
+    // A call made outside any agent's turn has nobody to ask either.
+    let inbound = inbound_with_unscoped(&manager);
+    let reply = inbound
+        .request("elicitation/create", question(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(reply["action"], "cancel");
+    assert!(elicitation.0.lock().unwrap().is_empty());
+}
+
+fn inbound_with_unscoped(manager: &Arc<McpManager>) -> ServerInbound {
+    inbound(
+        manager,
+        vec![Caller {
+            token: "call-x".into(),
+            scope: (None, None, None),
+        }],
+    )
+}
+
+#[test]
+fn a_grouped_server_is_visible_only_to_its_namespace() {
+    let gate = Arc::new(crate::syscall_gate::SyscallGate::unconfined());
+    let manager = McpManager::new(
+        Arc::new(ToolRegistry::new()),
+        gate.clone(),
+        Arc::new(crate::sandbox::SandboxManagerImpl::new()),
+        std::env::temp_dir().join(format!("starlings-mcp-test-{}", uuid::Uuid::new_v4())),
+    );
+    manager
+        .configure(
+            McpConfig {
+                servers: vec![
+                    asking(|server| server.group = Some("team".into())),
+                    McpServerConfig {
+                        name: "open".into(),
+                        command: Some("/opt/open".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            |_| Some(7),
+        )
+        .unwrap();
+    let (member, outsider) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    for agent in [member, outsider] {
+        gate.register_agent(agent, crate::agent_struct::CapabilitySet::none(), None);
+    }
+    gate.set_agent_namespaces(member, vec![7]);
+    assert!(manager.server_visible_to("asking", member));
+    assert!(!manager.server_visible_to("asking", outsider));
+    assert!(!manager.server_visible_to("asking", uuid::Uuid::new_v4()));
+    assert!(manager.server_visible_to("open", outsider));
+    assert!(!manager.server_visible_to("missing", member));
 }

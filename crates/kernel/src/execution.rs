@@ -4739,6 +4739,7 @@ impl AgentExecutor {
         );
         scope.conversation_messages = self.turn_messages_before;
         scope.user_message_digest = self.turn_user_digest.clone();
+        scope.agent = Some(self.agent_id);
         let skill_load = prepared_tool.request.resource_type
             == crate::resources::ResourceType::Memory
             && prepared_tool.request.operation == "skill_load";

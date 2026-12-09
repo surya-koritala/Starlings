@@ -744,33 +744,72 @@ struct ServerSlot {
     config: McpServerConfig,
     namespace: Option<NamespaceId>,
     state: tokio::sync::Mutex<SlotState>,
-    /// The conversation and turn of each tool call in flight on this
-    /// server, oldest first: whom a question from the server is for.
+    /// Each tool call in flight on this server: whom a request from the
+    /// server is for.
     callers: Callers,
 }
 
-type Callers = Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>)>>>;
+/// One tool call in flight: its progress token, and the agent,
+/// conversation and turn that made it.
+#[derive(Clone)]
+struct Caller {
+    token: String,
+    scope: (Option<uuid::Uuid>, Option<String>, Option<String>),
+}
+
+type Callers = Arc<std::sync::Mutex<Vec<Caller>>>;
 
 /// Keeps one caller listed while its call runs.
-struct CallerGuard(Callers, (Option<String>, Option<String>));
+struct CallerGuard(Callers, String);
 
 impl CallerGuard {
     fn enter(callers: &Callers) -> Self {
-        let scope = crate::file_checkpoints::current_conversation_turn();
+        let caller = Caller {
+            token: format!("call-{}", uuid::Uuid::new_v4()),
+            scope: crate::file_checkpoints::current_caller(),
+        };
+        let token = caller.token.clone();
         if let Ok(mut listed) = callers.lock() {
-            listed.push(scope.clone());
+            listed.push(caller);
         }
-        Self(callers.clone(), scope)
+        Self(callers.clone(), token)
     }
 }
 
 impl Drop for CallerGuard {
     fn drop(&mut self) {
         if let Ok(mut listed) = self.0.lock() {
-            if let Some(at) = listed.iter().rposition(|scope| *scope == self.1) {
-                listed.remove(at);
-            }
+            listed.retain(|caller| caller.token != self.1);
         }
+    }
+}
+
+/// The call a server's request belongs to: the one whose progress token it
+/// names (or a related request id equal to one), else the only call in
+/// flight. `None` when it names a token of no running call, or names none
+/// while several calls run: such a request is put to nobody.
+fn caller_of(callers: &[Caller], params: &Value) -> Option<Caller> {
+    let text = |value: Option<&Value>| match value? {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    let meta = params.get("_meta");
+    let progress = text(meta.and_then(|meta| meta.get("progressToken")));
+    let related = text(meta.and_then(|meta| meta.get("relatedRequestId")))
+        .or_else(|| text(params.get("relatedRequestId")));
+    let named = |token: &Option<String>| {
+        token
+            .as_ref()
+            .and_then(|token| callers.iter().find(|caller| caller.token == *token))
+            .cloned()
+    };
+    if let Some(caller) = named(&progress).or_else(|| named(&related)) {
+        return Some(caller);
+    }
+    match (progress, callers) {
+        (None, [only]) => Some(only.clone()),
+        _ => None,
     }
 }
 
@@ -817,14 +856,22 @@ impl channel::Inbound for ServerInbound {
                 let Some(handler) = handler else {
                     return Ok(elicitation::result(elicitation::ElicitationOutcome::Cancel));
                 };
-                let scope = self
+                let caller = self
                     .callers
                     .lock()
                     .ok()
-                    .and_then(|listed| listed.last().cloned())
-                    .unwrap_or_default();
-                let request = elicitation::parse(&self.config.name, scope, &params)
-                    .map_err(|error| (-32602, error))?;
+                    .and_then(|listed| caller_of(&listed, &params));
+                let request = elicitation::parse(
+                    &self.config.name,
+                    caller.map(|caller| caller.scope).unwrap_or_default(),
+                    &params,
+                )
+                .map_err(|error| (-32602, error))?;
+                // A question that cannot be tied to one call's agent and
+                // turn is put to nobody.
+                if request.agent.is_none() || request.turn.is_none() {
+                    return Ok(elicitation::result(elicitation::ElicitationOutcome::Cancel));
+                }
                 Ok(elicitation::result(handler.elicit(request).await))
             }
             "roots/list" => Ok(json!({"roots": []})),
@@ -1053,6 +1100,23 @@ impl McpManager {
     pub fn set_default_sampling_provider(&self, provider: Option<String>) {
         if let Ok(mut current) = self.default_sampling_provider.write() {
             *current = provider;
+        }
+    }
+
+    /// Whether `agent` may see `server`: it is configured, and its group's
+    /// namespace (if it has one) is one of the agent's. This holds in every
+    /// security mode; a question from a server goes only to a user whose
+    /// agent may call it.
+    pub fn server_visible_to(&self, server: &str, agent: uuid::Uuid) -> bool {
+        let Ok(slot) = self.slot_for(server) else {
+            return false;
+        };
+        match slot.namespace {
+            None => true,
+            Some(namespace) => self
+                .gate
+                .namespace_membership(agent)
+                .is_some_and(|(_, namespaces, _)| namespaces.contains(&namespace)),
         }
     }
 
@@ -1683,10 +1747,17 @@ impl McpManager {
             }
             _ => {
                 let channel = self.live_channel(&slot).await?;
-                let _caller = CallerGuard::enter(&slot.callers);
-                let outcome = channel::call_tool(channel.as_ref(), tool, arguments, self.timeout())
-                    .await
-                    .map_err(|error| call_error(&slot.config, error))?;
+                let caller = CallerGuard::enter(&slot.callers);
+                let outcome = channel::call_tool(
+                    channel.as_ref(),
+                    tool,
+                    arguments,
+                    Some(&caller.1),
+                    self.timeout(),
+                )
+                .await
+                .map_err(|error| call_error(&slot.config, error))?;
+                drop(caller);
                 let mut result = json!({
                     "tool": tool,
                     "is_error": outcome.is_error,

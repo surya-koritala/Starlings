@@ -29,20 +29,33 @@ fn refusal(text: &str) -> bool {
 }
 
 impl HubElicitation {
-    /// The running turn the request belongs to: the one it names, else (for
-    /// a request tied to no turn) the only one running. A named turn that is
-    /// no longer running gets no stand-in, so a question never reaches
-    /// another conversation's user.
+    /// The running turn the request belongs to: the turn of the thread
+    /// whose agent made the server's tool call, when that agent may see the
+    /// server. There is no stand-in: a request tied to no call, to a turn
+    /// that is no longer running, or to an agent that cannot see the server
+    /// is put to nobody, so a question never reaches another conversation.
     fn turn(&self, request: &ElicitationRequest) -> Option<Arc<Turn>> {
-        let running = self.0.running_turns();
-        if let Some(named) = &request.turn {
-            return running.iter().find(|turn| turn.id == *named).cloned();
-        }
-        match running.as_slice() {
-            [only] => Some(only.clone()),
-            _ => None,
-        }
+        let kernel = self.0.kernel().ok()?;
+        route(self.0.running_turns(), request, |server, agent| {
+            kernel.mcp().server_visible_to(server, agent)
+        })
     }
+}
+
+/// The turn among `running` that `request` is for, if its agent may see
+/// the server (`visible`).
+fn route(
+    running: Vec<Arc<Turn>>,
+    request: &ElicitationRequest,
+    visible: impl Fn(&str, uuid::Uuid) -> bool,
+) -> Option<Arc<Turn>> {
+    let agent = request.agent?;
+    request.turn.as_ref()?;
+    if !visible(&request.server, agent) {
+        return None;
+    }
+    let thread = agent.to_string();
+    running.into_iter().find(|turn| turn.thread_id == thread)
 }
 
 #[async_trait::async_trait]
@@ -154,6 +167,7 @@ mod tests {
     fn request(fields: Vec<ElicitationField>) -> ElicitationRequest {
         ElicitationRequest {
             server: "git".into(),
+            agent: None,
             conversation: None,
             turn: Some("t1".into()),
             message: "Which branch?".into(),
@@ -260,5 +274,39 @@ mod tests {
             ask_on(&silent, Duration::from_millis(20), &request(branch())).await,
             ElicitationOutcome::Cancel
         );
+    }
+
+    #[test]
+    fn a_question_goes_only_to_the_turn_of_the_calling_agent() {
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let on = |agent: uuid::Uuid, id: &str| {
+            Arc::new(Turn::new(
+                id.into(),
+                agent.to_string(),
+                TurnMode::Direct,
+                TurnOwner::System,
+                ClientCapabilities::default(),
+                64,
+            ))
+        };
+        let running = || vec![on(a, "turn-a"), on(b, "turn-b")];
+        let mut asked = request(Vec::new());
+        asked.agent = Some(a);
+        let routed = route(running(), &asked, |_, _| true).unwrap();
+        assert_eq!(routed.id, "turn-a");
+        asked.agent = Some(b);
+        assert_eq!(route(running(), &asked, |_, _| true).unwrap().id, "turn-b");
+        // Tied to no call: nobody is asked, even with one turn running.
+        asked.agent = None;
+        assert!(route(vec![on(a, "turn-a")], &asked, |_, _| true).is_none());
+        asked.agent = Some(a);
+        asked.turn = None;
+        assert!(route(running(), &asked, |_, _| true).is_none());
+        // An agent that cannot see the server is not asked.
+        asked.turn = Some("t1".into());
+        assert!(route(running(), &asked, |_, agent| agent != a).is_none());
+        // An agent with no running turn has nobody to ask.
+        asked.agent = Some(uuid::Uuid::new_v4());
+        assert!(route(running(), &asked, |_, _| true).is_none());
     }
 }

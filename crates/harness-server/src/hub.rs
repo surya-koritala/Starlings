@@ -252,7 +252,7 @@ impl ConversationHub {
         self.inner.threads.clear();
     }
 
-    fn kernel(&self) -> Result<Arc<AgentKernelImpl>, ConversationError> {
+    pub(crate) fn kernel(&self) -> Result<Arc<AgentKernelImpl>, ConversationError> {
         self.inner
             .kernel
             .upgrade()

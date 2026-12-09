@@ -36,8 +36,10 @@ pub struct ElicitationField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElicitationRequest {
     pub server: String,
-    /// The conversation and turn whose tool call the server is serving,
-    /// when the request arrived during one.
+    /// The agent, conversation and turn whose tool call the server is
+    /// serving. Unset when the request could not be tied to exactly one
+    /// call; such a request is never put to anyone.
+    pub agent: Option<uuid::Uuid>,
     pub conversation: Option<String>,
     pub turn: Option<String>,
     /// The server's message. Untrusted text, made inert for a terminal.
@@ -65,7 +67,7 @@ pub trait ElicitationHandler: Send + Sync {
 /// Read the parameters of `elicitation/create`.
 pub(crate) fn parse(
     server: &str,
-    scope: (Option<String>, Option<String>),
+    scope: (Option<uuid::Uuid>, Option<String>, Option<String>),
     params: &Value,
 ) -> Result<ElicitationRequest, String> {
     let text = |value: Option<&Value>, limit: usize| -> String {
@@ -123,8 +125,9 @@ pub(crate) fn parse(
     }
     Ok(ElicitationRequest {
         server: server.to_string(),
-        conversation: scope.0,
-        turn: scope.1,
+        agent: scope.0,
+        conversation: scope.1,
+        turn: scope.2,
         message: text(params.get("message"), 2000),
         fields,
     })
@@ -206,7 +209,7 @@ mod tests {
                 "ratio": {"type": "number"},
             }},
         });
-        let request = parse("git", (Some("c1".into()), Some("t1".into())), &params).unwrap();
+        let request = parse("git", (None, Some("c1".into()), Some("t1".into())), &params).unwrap();
         assert!(!request.message.contains('\u{1b}'));
         assert_eq!(request.turn.as_deref(), Some("t1"));
         let field = |name: &str| request.fields.iter().find(|f| f.name == name).unwrap();
@@ -221,7 +224,7 @@ mod tests {
         assert!(question(&request, Some(field("depth"))).contains("optional"));
         assert!(parse(
             "git",
-            (None, None),
+            (None, None, None),
             &json!({"requestedSchema": {"properties": {"a": {"type": "object"}}}})
         )
         .is_err());
