@@ -102,6 +102,7 @@ USAGE:
                                      Mixtures of agents (docs/MOA.md); /moa in a conversation
   starlings local hardware|list|download|remove|run
                                      Model files on this machine and a local server for them
+  starlings peer add|list|remove|send   Peer gateways and messages to them (docs/PEERS.md)
   starlings profile list|create|use|delete
                                      Separate configurations, data and keys
 
@@ -300,6 +301,7 @@ async fn run(mut argv: Vec<String>) {
         Some("import") => std::process::exit(starlings_cli::import_cmd::run(&argv[2..]).await),
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
+        Some("peer") => std::process::exit(starlings_cli::peer_cmd::run(&argv[2..]).await),
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
         Some("serve") => {
             logging::init_logging_to_stderr();

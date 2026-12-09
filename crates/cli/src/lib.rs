@@ -74,6 +74,8 @@ pub mod model_switch;
 pub mod models;
 /// Terminal front end for the orchestrator (`--orchestrate`).
 pub mod orchestrate;
+/// `starlings peer`: peer gateways and messages to them.
+pub mod peer_cmd;
 /// `/peripheral`: the trusted local operator surface for peripheral grants.
 pub mod peripheral;
 /// `SOUL.md` and named personalities (`/personality`).

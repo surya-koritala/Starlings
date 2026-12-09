@@ -56,6 +56,7 @@ pub mod observability;
 pub mod operator_control;
 pub mod overlay;
 pub mod package;
+pub mod peers;
 pub mod permissions;
 pub mod policy;
 pub mod prerequisites;
