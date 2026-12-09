@@ -876,6 +876,49 @@ async fn ollama_tool_calls_accept_objects_strings_and_missing_ids() {
     assert_ne!(response.tool_calls[0].id, response.tool_calls[2].id);
 }
 
+/// A reply cut off at the output limit keeps `length` beside its unfinished
+/// call, which is flagged: the executor answers it instead of running it.
+#[tokio::test]
+async fn a_reply_cut_off_in_a_tool_call_keeps_the_length_finish_reason() {
+    let response = reply(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/tm"}}
+        ]}),
+        "length",
+    )
+    .await;
+    assert_eq!(response.finish_reason.as_deref(), Some("length"));
+    assert!(response.tool_calls[0].malformed.is_some());
+
+    let server = MockServer::start().await;
+    let chunks = [
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[
+            {"index":0,"id":"call_s","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/tm"}}
+        ]}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+    ];
+    let body: String = chunks
+        .iter()
+        .map(|chunk| format!("data: {chunk}\n\n"))
+        .chain(["data: [DONE]\n\n".to_string()])
+        .collect();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let streamed = OpenAiCompatibleAdapter::new(base(&server), "m")
+        .create_session()
+        .await
+        .unwrap()
+        .send_streaming(vec![StandardMessage::user("hi")], &[tool()])
+        .await
+        .unwrap();
+    assert_eq!(streamed.finish_reason.as_deref(), Some("length"));
+    assert_eq!(streamed.tool_calls.len(), 1);
+    assert!(streamed.tool_calls[0].malformed.is_some());
+}
+
 /// A strict schema whose property order is not alphabetical.
 const ORDERED_SCHEMA: &str = r#"{"type":"object","properties":{"summary":{"type":"string"},"steps":{"type":"array","minItems":1,"items":{"type":"object","properties":{"title":{"type":"string"},"detail":{"type":"string"}},"required":["title","detail"],"additionalProperties":false}}},"required":["summary","steps"],"additionalProperties":false}"#;
 

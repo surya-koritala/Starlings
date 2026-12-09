@@ -1301,6 +1301,8 @@ pub struct AgentKernelImpl {
     project_instructions: std::sync::RwLock<Option<Arc<crate::execution::ProjectInstructions>>>,
     /// Reasoning effort asked of providers unless an agent has its own.
     reasoning_effort: std::sync::RwLock<Option<crate::connector::ReasoningEffort>>,
+    /// `[provider] max_output_tokens`.
+    provider_output_limit: std::sync::RwLock<Option<u32>>,
     /// Per-agent reasoning effort; an entry (even `None`) overrides the
     /// kernel default.
     agent_reasoning_effort: DashMap<AgentId, Option<crate::connector::ReasoningEffort>>,
@@ -1718,15 +1720,9 @@ impl AgentKernelImpl {
                 "MAC enforcement is DISABLED by local configuration; tool policy is permissive"
             );
         }
-        // `[provider] max_output_tokens` is the per-request output allowance
-        // when set, so admission reserves what the provider may be sent.
-        let mut budgets = config.budgets.clone();
-        if let Some(limit) = config.provider.max_output_tokens {
-            budgets.max_output_tokens_per_request = limit;
-        }
         let kernel = Self::with_context_manager_clock_and_lease(
             context_manager,
-            &budgets,
+            &config.budgets,
             mac_enforcing,
             &mac_rules,
             Arc::new(crate::quota_clock::SystemQuotaClock::new()),
@@ -1790,6 +1786,10 @@ impl AgentKernelImpl {
             .reasoning_effort
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = config.provider.reasoning_effort;
+        *kernel
+            .provider_output_limit
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config.provider.max_output_tokens;
         Ok(kernel)
     }
 
@@ -2123,6 +2123,7 @@ impl AgentKernelImpl {
             provider_request_timeout: std::time::Duration::from_secs(120),
             project_instructions: std::sync::RwLock::new(None),
             reasoning_effort: std::sync::RwLock::new(None),
+            provider_output_limit: std::sync::RwLock::new(None),
             agent_reasoning_effort: DashMap::new(),
             prompt_cache: std::sync::atomic::AtomicBool::new(true),
             auxiliary_provider: std::sync::RwLock::new(None),
@@ -6305,15 +6306,16 @@ impl AgentKernelImpl {
         executor.set_activity_hook(Arc::new(move || activity.record_activity(agent_id)));
         // A model with a smaller window than the configured budget is paged
         // by the executor instead of being truncated by its server.
+        let output_allowance = self.output_allowance(model_info.as_ref());
         executor.set_context_budget(if self.context_budget_tokens == 0 {
-            self.sized_context_budget(&provider_id, model_info.as_ref())
+            self.sized_context_budget(&provider_id, model_info.as_ref(), output_allowance)
         } else {
             self.connector.fit_context_budget(
                 agent_id,
                 &provider_id,
                 self.context_budget_tokens,
                 model_info.as_ref(),
-                self.max_output_tokens_per_request,
+                output_allowance,
             )
         });
         let tenant_id = self
@@ -6327,7 +6329,7 @@ impl AgentKernelImpl {
         executor.set_max_malformed_tool_calls(self.max_malformed_tool_calls_per_turn);
         executor.set_budget_stop_summary(self.summarize_on_budget_stop);
         executor.set_compaction_summary(self.compaction_summary_max_tokens);
-        executor.set_max_output_tokens_per_request(self.max_output_tokens_per_request);
+        executor.set_max_output_tokens_per_request(output_allowance);
         executor.set_provider_request_timeout(self.provider_request_timeout);
         executor.set_reasoning_effort(self.agent_reasoning_effort(agent_id));
         executor.set_prompt_cache(self.prompt_cache.load(std::sync::atomic::Ordering::Relaxed));
@@ -6445,6 +6447,10 @@ impl AgentKernelImpl {
                 .usage
                 .malformed_tool_calls
                 .saturating_sub(baseline_usage.malformed_tool_calls),
+            output_limit_stops: output
+                .usage
+                .output_limit_stops
+                .saturating_sub(baseline_usage.output_limit_stops),
             native_tool_requests: output
                 .usage
                 .native_tool_requests
@@ -6928,17 +6934,31 @@ impl AgentKernelImpl {
     /// output allowance, fit in what the per-agent and provider token rates
     /// admit a minute, since a larger request could never be admitted; the
     /// cap never goes below the unknown-window budget.
+    /// The output-token allowance of one request to `model`
+    /// ([`crate::connector::output_allowance`]).
+    fn output_allowance(&self, model: Option<&crate::connector::ModelInfo>) -> u32 {
+        crate::connector::output_allowance(
+            *self
+                .provider_output_limit
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            self.max_output_tokens_per_request,
+            model.and_then(|model| model.capabilities.max_output_tokens),
+        )
+    }
+
     fn sized_context_budget(
         &self,
         provider: &ProviderId,
         model: Option<&crate::connector::ModelInfo>,
+        output_allowance: u32,
     ) -> u32 {
         let fallback = crate::config::UNKNOWN_WINDOW_CONTEXT_TOKENS;
-        let output = u64::from(self.max_output_tokens_per_request);
+        let output = u64::from(output_allowance);
         let window = crate::connector::clamp_context_budget(
             0,
             model.and_then(|model| model.context_window),
-            self.max_output_tokens_per_request,
+            output_allowance,
             self.connector
                 .tool_settings(provider)
                 .context_bytes_per_token,
@@ -7679,21 +7699,21 @@ mod tests {
             )
         };
         // Unknown window: the earlier fixed budget.
-        assert_eq!(kernel.sized_context_budget(&provider, None), 65_536);
+        assert_eq!(kernel.sized_context_budget(&provider, None, 4_096), 65_536);
         // What the window holds at three bytes per token, the output
         // allowance kept free.
         assert_eq!(
-            kernel.sized_context_budget(&provider, Some(&window(16_384))),
+            kernel.sized_context_budget(&provider, Some(&window(16_384)), 4_096),
             (16_384 - 4_096) * 3
         );
         assert_eq!(
-            kernel.sized_context_budget(&provider, Some(&window(200_000))),
+            kernel.sized_context_budget(&provider, Some(&window(200_000)), 4_096),
             587_712
         );
         // A window larger than two requests a minute can carry is capped at
         // half the per-agent rate, less the output allowance.
         assert_eq!(
-            kernel.sized_context_budget(&provider, Some(&window(1_000_000))),
+            kernel.sized_context_budget(&provider, Some(&window(1_000_000)), 4_096),
             1_200_000 / 2 - 4_096
         );
     }

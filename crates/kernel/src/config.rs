@@ -1130,10 +1130,11 @@ pub struct ProviderSettings {
     /// it can take one. Unset keeps the provider's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<crate::connector::ReasoningEffort>,
-    /// Output-token limit for each model request. Set, it replaces
-    /// `[budgets] max_output_tokens_per_request` as the allowance the kernel
-    /// reserves, and an adapter that knows its model's documented maximum
-    /// sends no more than that. Unset keeps the budget's value.
+    /// Output-token limit for each model request, never above the model's
+    /// known maximum. Unset, the limit is `[budgets]
+    /// max_output_tokens_per_request`, except that the built-in value of
+    /// that budget becomes 16,000 for a model whose maximum is known (see
+    /// [`crate::connector::output_allowance`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     /// Thinking mode (`off` or `adaptive`) asked of a model that has the
@@ -1951,7 +1952,7 @@ fn default_max_concurrent() -> u32 {
 }
 
 fn default_max_output_tokens_per_request() -> u32 {
-    4_096
+    crate::connector::DEFAULT_OUTPUT_TOKENS
 }
 
 impl Config {

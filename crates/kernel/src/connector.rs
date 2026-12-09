@@ -816,6 +816,37 @@ pub struct ContextBudgetClamp {
     pub prompt_tokens: u32,
 }
 
+/// The built-in `[budgets] max_output_tokens_per_request`: the output
+/// allowance of a request to a model whose output maximum is not known.
+pub const DEFAULT_OUTPUT_TOKENS: u32 = 4_096;
+
+/// The default output allowance of a request to a model whose output maximum
+/// is known. 4096 cut replies off in the middle of ordinary tool calls (a
+/// whole file written in one call); 16,000 is the most a request can ask for
+/// and still be answered without streaming inside common HTTP timeouts, so
+/// one default serves the streaming and the unary path alike.
+pub const DEFAULT_MODEL_OUTPUT_TOKENS: u32 = 16_000;
+
+/// The output-token allowance of one request.
+///
+/// `provider_limit` is `[provider] max_output_tokens`, `budget` is `[budgets]
+/// max_output_tokens_per_request` and `model_max` the model's output
+/// maximum, when known. The provider limit wins. Without it, a budget left at
+/// its built-in value becomes [`DEFAULT_MODEL_OUTPUT_TOKENS`] for a model
+/// whose maximum is known, and any other budget is kept. The result never
+/// exceeds a known model maximum.
+pub fn output_allowance(provider_limit: Option<u32>, budget: u32, model_max: Option<u32>) -> u32 {
+    let model_max = model_max.filter(|max| *max > 0);
+    let wanted = match provider_limit {
+        Some(limit) => limit,
+        None if budget == DEFAULT_OUTPUT_TOKENS && model_max.is_some() => {
+            DEFAULT_MODEL_OUTPUT_TOKENS
+        }
+        None => budget,
+    };
+    model_max.map_or(wanted, |max| wanted.min(max))
+}
+
 /// Fit a configured prompt budget inside a model's context window.
 ///
 /// `configured` is the agent's context budget (0 = unbounded). The executor
@@ -3840,6 +3871,36 @@ mod tests {
                 value.get("content")?.as_str()?.to_string(),
             ))
         }
+    }
+
+    #[test]
+    fn output_allowance_follows_the_provider_limit_then_the_model() {
+        // Unknown model: the budget, as before.
+        assert_eq!(output_allowance(None, DEFAULT_OUTPUT_TOKENS, None), 4_096);
+        assert_eq!(output_allowance(None, 2_048, None), 2_048);
+        // Known model and the built-in budget: 16,000, or the model's maximum.
+        assert_eq!(
+            output_allowance(None, DEFAULT_OUTPUT_TOKENS, Some(128_000)),
+            16_000
+        );
+        assert_eq!(
+            output_allowance(None, DEFAULT_OUTPUT_TOKENS, Some(8_192)),
+            8_192
+        );
+        // A budget the operator chose is kept, below the model's maximum.
+        assert_eq!(output_allowance(None, 2_048, Some(128_000)), 2_048);
+        assert_eq!(output_allowance(None, 200_000, Some(128_000)), 128_000);
+        // `[provider] max_output_tokens` wins over both.
+        assert_eq!(
+            output_allowance(Some(32_000), DEFAULT_OUTPUT_TOKENS, Some(128_000)),
+            32_000
+        );
+        assert_eq!(
+            output_allowance(Some(4_096), DEFAULT_OUTPUT_TOKENS, Some(128_000)),
+            4_096
+        );
+        assert_eq!(output_allowance(Some(500_000), 2_048, Some(64_000)), 64_000);
+        assert_eq!(output_allowance(Some(32_000), 2_048, None), 32_000);
     }
 
     #[test]

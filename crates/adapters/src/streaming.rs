@@ -345,7 +345,11 @@ impl StreamState {
             content: self.content,
             // See `openai_chat::parse`: calls decide the next step even when
             // the server finished with `stop`.
-            finish_reason: if tool_calls.is_empty() {
+            // A reply cut off at the output limit keeps `length`: the
+            // executor does not run its unfinished call.
+            finish_reason: if tool_calls.is_empty()
+                || self.finish_reason.as_deref() == Some("length")
+            {
                 self.finish_reason
             } else {
                 Some("tool_calls".to_string())

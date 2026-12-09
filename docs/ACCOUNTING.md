@@ -106,7 +106,9 @@ control to detect.
   structural prompt floor plus reported/fallback output, in the original
   admission epoch even when completion crosses the wall-clock boundary.
 - Output bound: `max_output_tokens_per_request` defaults to 4,096 and must be
-  positive in validated configuration. Built-in adapters translate it to the
+  positive in validated configuration; for a model whose output maximum is
+  known the default allowance is 16,000, and `[provider] max_output_tokens`
+  sets it outright (`docs/PROVIDERS.md`, "Output limit"). Built-in adapters translate it to the
   provider's completion/new-token field. A custom session is rejected before
   quota admission unless it explicitly declares that it enforces the option.
   This contract assumes a declaring provider/session honors the bound; such a

@@ -240,6 +240,9 @@ pub struct ReceiptUsage {
     pub tool_calls: u64,
     /// Tool calls whose arguments were not a JSON object.
     pub malformed_tool_calls: u64,
+    /// Replies the provider cut off at the output-token limit.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub output_limit_stops: u64,
     /// Estimated cost in millionths of a US dollar.
     pub estimated_cost_micro_usd: u64,
 }
@@ -1162,6 +1165,13 @@ pub fn summarize_receipt(receipt: &RunReceipt) -> String {
         receipt.usage.estimated_cost_micro_usd / 1_000_000,
         receipt.usage.estimated_cost_micro_usd % 1_000_000,
     );
+    if receipt.usage.output_limit_stops > 0 {
+        let _ = writeln!(
+            out,
+            "          {} reply(ies) cut off at the output limit",
+            receipt.usage.output_limit_stops
+        );
+    }
     let _ = writeln!(
         out,
         "ended     {}{}{}",
@@ -1751,6 +1761,7 @@ impl<'a> TurnAudit<'a> {
                 retries: u64::from(output.usage.retries),
                 tool_calls: output.tool_calls_made as u64,
                 malformed_tool_calls: u64::from(output.usage.malformed_tool_calls),
+                output_limit_stops: u64::from(output.usage.output_limit_stops),
                 estimated_cost_micro_usd: output.usage.charged_cost_micros,
             })
             .unwrap_or_else(|| ReceiptUsage {
