@@ -14,6 +14,10 @@ from verify_supported_platforms import _matrix
 
 
 EVIDENCE = "RELEASE-EVIDENCE.md"
+EXTRA_REASON = (
+    "The {target} archive and its SBOM: its build did not finish in this release; "
+    "install.sh builds this release from source on such systems."
+)
 INSTALLERS = ("install.sh", "install.ps1")
 LINUX_SIGNING_KEY = "starlings-release-signing-key.asc"
 OMISSION_REASONS = {
@@ -55,7 +59,15 @@ def asset_classes(workflow: str, version: str) -> tuple[dict[str, set[str]], dic
         "evidence": {EVIDENCE, "SHA256SUMS"},
         "installer": set(INSTALLERS),
     }
-    return required, {"desktop": desktop, "linux-signatures": signatures}
+    optional = {"desktop": desktop, "linux-signatures": signatures}
+    for target in extra_targets(workflow):
+        optional[f"cli-{target}"] = {f"starlings-{version}-{target}{ext}" for ext in (".zip", ".cdx.json")}
+    return required, optional
+
+
+def extra_targets(workflow: str) -> list[str]:
+    """The optional musl and Android archive targets of `release-extra-artifacts`."""
+    return [row["target"] for row in _matrix(workflow, "release-extra-artifacts")]
 
 
 def _archive_failures(path: Path) -> list[str]:
@@ -106,7 +118,8 @@ def check(
     for name in sorted(subjects - known):
         failures.append(f"unexpected release asset {name}")
     if dist is not None:
-        for target_zip in sorted(name for name in required["cli"] if name.endswith(".zip")):
+        archives = set(required["cli"]).union(*(members for label, members in optional.items() if label.startswith("cli-")))
+        for target_zip in sorted(name for name in archives if name.endswith(".zip")):
             if (dist / target_zip).is_file():
                 failures += _archive_failures(dist / target_zip)
     return failures, omitted
@@ -116,7 +129,10 @@ def omission_notes(omitted: list[str]) -> str:
     if not omitted:
         return "### Asset classes\n\nEvery asset class is included in this release.\n"
     lines = ["### Omitted asset classes", "", "This release is partial. Not included:", ""]
-    lines += [f"- {OMISSION_REASONS[label]}" for label in omitted]
+    lines += [
+        f"- {OMISSION_REASONS.get(label) or EXTRA_REASON.format(target=label.removeprefix('cli-'))}"
+        for label in omitted
+    ]
     return "\n".join(lines) + "\n"
 
 

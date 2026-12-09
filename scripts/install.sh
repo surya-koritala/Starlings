@@ -51,17 +51,18 @@ assume_yes=0
 workdir=""
 target=""
 os=""
-# Set where no archive is published (Termux, musl, an older glibc): what the release is
-# built from source for.
+# Set for platforms whose archive a release may lack (Termux, musl, an older glibc): what
+# the release is built from source for when SHA256SUMS does not list the archive.
 source_build=""
 
 usage() {
     cat <<EOF
 Usage: $PROGRAM [OPTIONS]
 
-Install the prebuilt Starlings command-line binaries for Linux or macOS. Where no
-archive is published (Android in Termux, musl Linux such as Alpine, glibc older than
-$MIN_GLIBC), the same release is built from source with cargo.
+Install the prebuilt Starlings command-line binaries for Linux or macOS. Android in
+Termux gets the Android archive; musl Linux such as Alpine and glibc older than
+$MIN_GLIBC get the static musl archive. Where a release has no such archive, the same
+release is built from source with cargo.
 
 OPTIONS:
   --channel <NAME>      stable (default): the newest release;
@@ -224,8 +225,12 @@ detect_linux() {
     libc="${STARLINGS_INSTALL_TEST_LIBC:-$(detect_libc)}"
     case "$libc" in
         glibc-*)
-            version_at_least "${libc#glibc-}" "$MIN_GLIBC" ||
-                source_build="glibc ${libc#glibc-} (the prebuilt binaries need glibc $MIN_GLIBC or newer)"
+            if ! version_at_least "${libc#glibc-}" "$MIN_GLIBC"; then
+                # The static musl build needs no glibc at all.
+                source_build="glibc ${libc#glibc-} (the glibc binaries need glibc $MIN_GLIBC or newer)"
+                target="${arch}-unknown-linux-musl"
+                return 0
+            fi
             ;;
         musl)
             source_build="the musl C library (for example Alpine)"
@@ -346,6 +351,18 @@ resolve_channel() {
 }
 
 # expected_sha256 <manifest> <file name>: the one digest listed for the name.
+# Whether the SHA256SUMS file $1 has a row for $2.
+lists_file() {
+    while IFS= read -r line || [ -n "$line" ]; do
+        listed="${line#* }"
+        listed="${listed# }"
+        listed="${listed#\*}"
+        listed="${listed#./}"
+        [ "$listed" != "$2" ] || return 0
+    done <"$1"
+    return 1
+}
+
 expected_sha256() {
     found=""
     while IFS= read -r line || [ -n "$line" ]; do
@@ -615,15 +632,16 @@ install_release() {
         say "Update available: $installed -> $version ($channel channel). Run: starlings update"
         return 0
     fi
-    if [ -n "$source_build" ]; then
-        install_from_git
-        return 0
-    fi
     archive_name="starlings-${version}-${target}.zip"
     if [ -n "$base_url" ]; then
         release_url="${base_url%/}/$version"
     else
         release_url="https://github.com/$STARLINGS_REPO/releases/download/$version"
+    fi
+    if [ "$dry_run" -eq 1 ] && [ -n "$source_build" ]; then
+        say "would download $release_url/$archive_name when the release lists it in SHA256SUMS; otherwise:"
+        install_from_git
+        return 0
     fi
     if [ "$dry_run" -eq 1 ]; then
         say "Dry run: nothing will be downloaded or written."
@@ -642,6 +660,11 @@ install_release() {
             say "Try the preview channel: curl -fsSL <installer URL> | sh -s -- --channel preview" >&2
         die "could not download $release_url/SHA256SUMS
   Release $version may publish no binaries (releases before v0.4.0 have none). $(source_hint)"
+    fi
+    if [ -n "$source_build" ] && ! lists_file "$workdir/SHA256SUMS" "$archive_name"; then
+        say "Release $version publishes no archive for $target."
+        install_from_git
+        return 0
     fi
     fetch "$release_url/$archive_name" "$workdir/$archive_name" ||
         die "could not download $release_url/$archive_name
@@ -703,7 +726,7 @@ ensure_build_tools() {
 # HTTPS; the build is recorded like an archive install, so 'starlings update' and
 # 'starlings uninstall' work on it.
 install_from_git() {
-    say "There is no prebuilt archive for $source_build: Starlings $version is built from source."
+    say "There is no prebuilt archive for $source_build here: Starlings $version is built from source."
     if [ "$dry_run" -eq 1 ]; then
         say "Dry run: nothing will be built or written."
         missing="$(missing_build_tools)"
