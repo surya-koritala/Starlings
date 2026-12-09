@@ -231,14 +231,18 @@ These `[provider]` keys apply to the configured provider:
 ### Reasoning shown apart from the answer
 
 Reasoning text a provider streams is shown apart from the answer: Anthropic
-thinking, OpenAI and Responses reasoning summaries (asked for when a
+thinking (summarized thinking is asked for when the model thinks, for example
+with `[provider] thinking = "adaptive"`; `[provider] show_thinking = false`
+asks for none), OpenAI and Responses reasoning summaries (asked for when a
 reasoning effort is set), Gemini thought summaries (asked for on Gemini 2.5
 and later), `reasoning_content` or `reasoning` of chat-completions services
 (DeepSeek, vLLM, OpenRouter and others), Ollama's `thinking` and Bedrock's
 reasoning content. It reaches clients as `reasoning` turn items, a paragraph
 at a time; `/reasoning show|hide|full` sets how much the chat shows, and the
 line REPL shows the first line of each. It never counts as answer text, and a
-retry or failover after reasoning alone is still allowed.
+retry or failover after reasoning alone is still allowed. Live-tested on 2026-12-09 with
+claude-haiku-5-5 (adaptive thinking, high effort): one turn gave one
+`reasoning` item (266 characters) before the answer, in about 7.6 s.
 
 ### An external ACP agent as the model
 

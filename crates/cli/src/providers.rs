@@ -1038,6 +1038,7 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
                 .with_model(model(config))
                 .with_thinking(config.provider.thinking)
                 .with_speed(config.provider.service_tier.clone())
+                .with_thinking_shown(config.provider.show_thinking)
                 .with_headers(headers(config));
             if signed_in {
                 adapter = adapter.with_bearer_token();

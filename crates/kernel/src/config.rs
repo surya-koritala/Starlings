@@ -1157,6 +1157,10 @@ pub struct ProviderSettings {
     /// providers). They never replace `messages`, `tools` or `model`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extra_body: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Show the model's thinking as reasoning (Anthropic: summarized
+    /// thinking is asked for). On by default; `false` asks for none.
+    #[serde(default = "default_true")]
+    pub show_thinking: bool,
     /// Bedrock guardrail applied to every request (`bedrock`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardrail_id: Option<String>,
@@ -1370,6 +1374,7 @@ impl Default for ProviderSettings {
             service_tier: None,
             headers: std::collections::BTreeMap::new(),
             extra_body: std::collections::BTreeMap::new(),
+            show_thinking: true,
             guardrail_id: None,
             guardrail_version: None,
             acp_command: Vec::new(),

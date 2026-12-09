@@ -139,6 +139,9 @@ struct Extras {
     guardrail: Option<(String, String)>,
     /// Headers added to every request.
     headers: Vec<(String, String)>,
+    /// Ask for no thinking text (`display: omitted`); by default the
+    /// summarized thinking is asked for, to be shown as reasoning.
+    omit_thinking: bool,
 }
 
 /// Beta that lets an OAuth access token call the Messages API.
@@ -200,6 +203,13 @@ impl AnthropicAdapter {
     /// Apply a Bedrock guardrail to every request.
     pub fn with_guardrail(mut self, id: impl Into<String>, version: impl Into<String>) -> Self {
         self.extras.guardrail = Some((id.into(), version.into()));
+        self
+    }
+
+    /// `false` asks the API to leave thinking text out of replies; the
+    /// default asks for summarized thinking, shown as reasoning.
+    pub fn with_thinking_shown(mut self, shown: bool) -> Self {
+        self.extras.omit_thinking = !shown;
         self
     }
 
@@ -293,6 +303,21 @@ impl AnthropicSession {
         }
         if self.extras.bearer && matches!(self.platform, Platform::Direct) {
             betas.push(OAUTH_BETA);
+        }
+        // Thinking text is left out unless asked for; it is shown as
+        // reasoning. Only Anthropic's own API is sent the setting.
+        if matches!(self.platform, Platform::Direct)
+            && matches!(
+                body["thinking"]["type"].as_str(),
+                Some("adaptive" | "enabled")
+            )
+        {
+            body.to_mut()["thinking"]["display"] = if self.extras.omit_thinking {
+                "omitted"
+            } else {
+                "summarized"
+            }
+            .into();
         }
         let beta = (!betas.is_empty()).then(|| betas.join(","));
         let body: &serde_json::Value = &body;

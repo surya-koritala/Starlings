@@ -56,11 +56,24 @@ async fn anthropic_thinking_deltas_are_reasoning() {
     let server = server_with(body).await;
     let adapter = crate::anthropic::AnthropicAdapter::new("key".into())
         .with_base_url(server.uri())
-        .with_model("fixture".into());
+        .with_model("fixture".into())
+        .with_thinking(Some(ThinkingMode::Adaptive));
     assert_eq!(
         split(events_of(&adapter).await),
         ("Let me think.".into(), "Answer".into())
     );
+    // Summarized thinking is asked for, unless turned off.
+    let sent = |index: usize| {
+        let server = &server;
+        async move {
+            let requests = server.received_requests().await.unwrap();
+            serde_json::from_slice::<Value>(&requests[index].body).unwrap()
+        }
+    };
+    assert_eq!(sent(0).await["thinking"]["display"], "summarized");
+    let quiet = adapter.with_thinking_shown(false);
+    let _ = events_of(&quiet).await;
+    assert_eq!(sent(1).await["thinking"]["display"], "omitted");
 }
 
 #[tokio::test]
