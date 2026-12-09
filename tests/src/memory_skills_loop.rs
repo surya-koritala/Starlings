@@ -270,8 +270,8 @@ async fn memory_and_skills_add_a_fixed_block_once_and_keep_the_prefix_stable() {
     let started = std::time::Instant::now();
     assert_eq!(rig.kernel.maintain_skills().unwrap().0, 0);
     let later_start = started.elapsed();
-    assert_eq!(installed, 20);
-    eprintln!("start-up skill maintenance: first run {first_start:?} (20 installed), later runs {later_start:?}");
+    assert_eq!(installed, kernel::skills::starter::STARTER_SKILLS.len());
+    eprintln!("start-up skill maintenance: first run {first_start:?} ({installed} installed), later runs {later_start:?}");
     let agent = rig.agent("measure", "/work/app").await;
     for index in 0..10 {
         rig.kernel

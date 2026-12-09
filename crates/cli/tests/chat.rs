@@ -57,6 +57,7 @@ fn chat_for(rig: &Rig) -> Chat {
         orchestrated: false,
         dry_run: false,
         workspace: Some(rig.workspace.clone()),
+        session: Default::default(),
     }
 }
 
@@ -395,6 +396,74 @@ async fn slash_commands_report_switch_models_retry_and_resume() {
     let remembered = std::fs::read_to_string(&history).unwrap();
     assert!(remembered.contains("\"first question\""), "{remembered}");
     assert!(remembered.contains("\"/retry\""), "{remembered}");
+}
+
+#[tokio::test]
+async fn the_goal_the_queue_and_shell_commands_drive_turns() {
+    let rig = Rig::new(|call| {
+        if call.prompt.contains("reach the summit") {
+            // The goal's first turn works; its next one finishes.
+            return if call.transcript.iter().any(|(_, text)| text == "climbing") {
+                Reply::Text("GOAL ACHIEVED\nat the top".into())
+            } else {
+                Reply::Text("climbing".into())
+            };
+        }
+        if call.prompt.contains("slow question") {
+            return Reply::After(
+                Duration::from_millis(600),
+                Box::new(Reply::Text("slow done".into())),
+            );
+        }
+        Reply::Text(format!("saw {}", call.prompt.lines().last().unwrap_or("")))
+    })
+    .await;
+    let term = start(chat_for(&rig), None);
+
+    // A goal runs turn after turn until the agent says it is reached.
+    term.type_text("/goal reach the summit\n");
+    let screen = term.wait_for("Goal achieved after").await;
+    assert!(screen.contains("● climbing"), "{screen}");
+    assert_eq!(rig.recorder.prompts.lock().unwrap().len(), 2);
+
+    // `!command` output is shown, and goes to the agent with the next message.
+    term.type_text("!echo shell-output-42\n");
+    term.wait_for("shell-output-42").await;
+
+    // A prompt queued during a turn runs when it ends.
+    term.type_text("slow question\n");
+    term.wait_for("slow question").await;
+    term.type_text("/queue queued prompt\n");
+    let screen = term.wait_for("● saw queued prompt").await;
+    assert!(screen.contains("● slow done"), "{screen}");
+    let prompts = rig.recorder.prompts.lock().unwrap().clone();
+    assert!(
+        prompts[2].contains("shell-output-42") && prompts[2].contains("slow question"),
+        "{prompts:?}"
+    );
+    assert!(prompts[3].ends_with("queued prompt"), "{prompts:?}");
+
+    // The conversation gets a title and is saved to a file.
+    term.type_text("/title Summit work\n");
+    term.wait_for("Title: Summit work").await;
+    term.type_text("/save notes.md\n");
+    term.wait_for("Saved ").await;
+    let saved = std::fs::read_to_string(rig.workspace.join("notes.md")).unwrap();
+    assert!(
+        saved.contains("slow question") && saved.contains("slow done"),
+        "{saved}"
+    );
+
+    // A feature this build lacks says so.
+    term.type_text("/voice on\n");
+    term.wait_for("voice is not available in this build").await;
+
+    // A shell command's escape sequences are shown inert: the screen is
+    // not cleared.
+    term.type_text("!printf '\\033[2J\\033[Hwiped'\n");
+    let screen = term.wait_for("wiped").await;
+    assert!(screen.contains("Title: Summit work"), "{screen}");
+    term.quit().await;
 }
 
 #[tokio::test]

@@ -302,7 +302,7 @@ async fn main() {
         &kernel,
         config.project_instructions.enabled,
         Some(workspace.as_path()),
-        config.project_instructions.max_bytes,
+        &config.project_instructions,
     )
     .await
     {

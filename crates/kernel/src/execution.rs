@@ -951,6 +951,8 @@ pub struct AgentExecutor {
     /// Prompt tokens the provider reported for the latest request (0 before
     /// the first), for the client's context read-out.
     last_prompt_tokens: std::sync::atomic::AtomicU32,
+    /// How many of the newest exchanges a manual compaction keeps verbatim.
+    manual_keep_exchanges: usize,
     /// Maximum cumulative tool calls in one logical turn. Unlike the cgroup
     /// slot limit, this is not a concurrency control: it counts calls across
     /// response batches and LLM rounds, and is carried by checkpoints. 0 means
@@ -1129,6 +1131,7 @@ impl AgentExecutor {
             context_admission: None,
             context_budget_tokens: 0,
             last_prompt_tokens: std::sync::atomic::AtomicU32::new(0),
+            manual_keep_exchanges: 1,
             max_tool_calls_per_turn: 0,
             max_output_tokens_per_request: 0,
             provider_request_timeout: None,
@@ -1499,6 +1502,54 @@ impl AgentExecutor {
         self.page_out(tools, 0, false).await.map(|_| ())
     }
 
+    /// Where the newest `exchanges` exchanges start: the index of the user
+    /// message that opens the oldest of them. With fewer exchanges than
+    /// that, the first user message; with none, the end.
+    fn newest_exchanges_start(&self, exchanges: usize) -> usize {
+        let users: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.role == "user")
+            .map(|(index, _)| index)
+            .collect();
+        users
+            .len()
+            .checked_sub(exchanges.max(1))
+            .map(|at| users[at])
+            .or(users.first().copied())
+            .unwrap_or(self.messages.len())
+    }
+
+    /// What a manual compaction that keeps the newest `keep_exchanges`
+    /// exchanges would summarise: how many messages, and their estimated
+    /// tokens. Nothing is changed.
+    pub fn compaction_preview(&self, keep_exchanges: usize) -> (usize, u32) {
+        let pinned = compaction::pinned_messages(&self.messages, false);
+        let start = self.newest_exchanges_start(keep_exchanges);
+        let taken: Vec<StandardMessage> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index < start && !pinned[*index])
+            .map(|(_, message)| message.clone())
+            .collect();
+        (taken.len(), self.estimate_prompt_tokens(&taken))
+    }
+
+    /// [`compact_now`](Self::compact_now), keeping the newest
+    /// `keep_exchanges` exchanges verbatim instead of one.
+    pub async fn compact_now_keeping(
+        &mut self,
+        focus: Option<&str>,
+        keep_exchanges: usize,
+    ) -> Result<compaction::CompactionReport, KernelError> {
+        self.manual_keep_exchanges = keep_exchanges.max(1);
+        let report = self.compact_now(focus).await;
+        self.manual_keep_exchanges = 1;
+        report
+    }
+
     /// Bound the active prompt without silently discarding state. The root
     /// system instructions, the current turn's context blocks and the latest
     /// tool-call state are pinned. Evicted messages are serialized into the
@@ -1606,13 +1657,10 @@ impl AgentExecutor {
 
         let mut keep = pinned.clone();
         if manual {
-            // Keep the newest exchange verbatim; a completed tool transaction
-            // before it is spilled whole.
-            let newest = self
-                .messages
-                .iter()
-                .rposition(|message| message.role == "user")
-                .unwrap_or(self.messages.len());
+            // Keep the newest exchange (or the newest few a caller asked
+            // for) verbatim; a completed tool transaction before it is
+            // spilled whole.
+            let newest = self.newest_exchanges_start(self.manual_keep_exchanges);
             for flag in keep.iter_mut().skip(newest) {
                 *flag = true;
             }
@@ -2364,6 +2412,11 @@ impl AgentExecutor {
         // prefix stays the same and provider prompt caches keep hitting.
         let settings = self.context_manager.memory_config();
         let first_turn = !self.messages.iter().any(|message| message.role == "user");
+        let recall_query = if settings.query_rewrite {
+            crate::context::rewrite_query(user_message, &self.messages)
+        } else {
+            user_message.to_string()
+        };
         if first_turn {
             if let Ok(Some(block)) = self
                 .context_manager
@@ -2376,7 +2429,7 @@ impl AgentExecutor {
             && settings.prompt_max_entries > 0
             && settings.prompt_token_budget > 0
         {
-            let mut query = crate::context::MemoryQuery::new(user_message);
+            let mut query = crate::context::MemoryQuery::new(recall_query.as_str());
             query.limit = settings.prompt_max_entries;
             // A pinned skill carries the entries it was written from: they
             // are not given a second time.
@@ -2401,6 +2454,16 @@ impl AgentExecutor {
                     self.messages.push(StandardMessage::system(block));
                 }
             }
+        }
+
+        // An external memory provider is asked on every turn; its answer is
+        // a new delimited block, so the prefix before it stays unchanged.
+        if let Some(block) = self
+            .context_manager
+            .external_memory_block(&self.conversation_id, &recall_query)
+            .await
+        {
+            self.messages.push(StandardMessage::system(block));
         }
 
         // List the agent's enabled skills by name and description only; the

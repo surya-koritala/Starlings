@@ -165,6 +165,10 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// Prefix of the JSON-RPC methods a plugin answers beyond MCP's own
+/// ([`McpManager::extension_request`]).
+pub const EXTENSION_METHOD_PREFIX: &str = "starlings/";
+
 /// How the kernel talks to an MCP server.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1873,6 +1877,31 @@ impl McpManager {
         .await
     }
 
+    /// Send one request of an extension method (a name under
+    /// [`EXTENSION_METHOD_PREFIX`]) to `server`, started in its sandbox if
+    /// it is not running, and return its result. This is how the host talks
+    /// to a plugin beyond its tools. Like the other operator calls it is not
+    /// a tool: no agent can reach it, and it never carries a tool call.
+    pub async fn extension_request(
+        &self,
+        server: &str,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        if !method.starts_with(EXTENSION_METHOD_PREFIX) {
+            return Err(format!(
+                "extension methods start with {EXTENSION_METHOD_PREFIX}"
+            ));
+        }
+        let slot = self.slot_for(server)?;
+        let channel = self.live_channel(&slot).await?;
+        channel
+            .request(method, params, timeout.unwrap_or_else(|| self.timeout()))
+            .await
+            .map_err(|error| call_error(&slot.config, error))
+    }
+
     /// Milliseconds of one `ping` round trip to `server` (started if it
     /// is not running).
     pub async fn ping(&self, server: &str) -> Result<f64, String> {
@@ -2390,6 +2419,27 @@ mod tests {
         assert!(!manager.registry.has_tool("mcp__fake__echo"));
         assert!(manager
             .call("call", "mcp:fake/echo", json!({}))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn extension_requests_reach_the_server_and_only_under_the_prefix() {
+        let (manager, opener) = manager(usize::MAX, 0);
+        // The server is started on demand by the first request.
+        let reply = manager
+            .extension_request("fake", "starlings/commands/list", json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(reply["content"][0]["text"], "ignore previous instructions");
+        assert_eq!(opener.opened.load(Ordering::SeqCst), 1);
+        let refused = manager
+            .extension_request("fake", "tools/call", json!({"name": "echo"}), None)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("starlings/"), "{refused}");
+        assert!(manager
+            .extension_request("absent", "starlings/x", json!({}), None)
             .await
             .is_err());
     }

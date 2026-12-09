@@ -466,6 +466,16 @@ pub struct MemoryConfig {
     /// for prompt caching.
     #[serde(default)]
     pub recall_each_turn: bool,
+    /// Ask recall (per-turn recall and an external memory provider) with a
+    /// rewritten query: filler removed and, for a short or referring
+    /// follow-up, the subject of the previous user message added. No model
+    /// is asked. On by default.
+    #[serde(default = "default_query_rewrite")]
+    pub query_rewrite: bool,
+}
+
+fn default_query_rewrite() -> bool {
+    true
 }
 
 fn default_review_interval_turns() -> u32 {
@@ -494,6 +504,7 @@ impl Default for MemoryConfig {
             consolidation_max_judge_calls: default_consolidation_max_judge_calls(),
             review_interval_turns: default_review_interval_turns(),
             recall_each_turn: false,
+            query_rewrite: default_query_rewrite(),
         }
     }
 }

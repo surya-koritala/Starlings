@@ -56,6 +56,9 @@ pub struct HubConfig {
     pub retained_frames: usize,
     /// Orchestrator settings (`[orchestrator]` in the configuration file).
     pub harness: HarnessConfig,
+    /// Who answers approval requests (`[approvals]`); `/approvals` changes
+    /// the mode while the hub runs.
+    pub approvals: Arc<std::sync::RwLock<kernel::approvals::ApprovalSettings>>,
 }
 
 impl Default for HubConfig {
@@ -68,6 +71,7 @@ impl Default for HubConfig {
             plan_approval_timeout: Duration::from_secs(60 * 60),
             retained_frames: 8192,
             harness: HarnessConfig::default(),
+            approvals: Default::default(),
         }
     }
 }
@@ -86,6 +90,7 @@ impl HubConfig {
             default_provider: config.llm_provider.clone(),
             default_profile: config.permission_profile.clone(),
             harness,
+            approvals: Arc::new(std::sync::RwLock::new(config.approvals.clone())),
             ..Self::default()
         })
     }
@@ -213,6 +218,38 @@ impl ConversationHub {
     /// How long a `user_question` waits.
     pub(crate) fn question_timeout(&self) -> Duration {
         self.inner.config.question_timeout
+    }
+
+    /// The approval settings in force.
+    pub fn approvals(&self) -> kernel::approvals::ApprovalSettings {
+        self.inner
+            .config
+            .approvals
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Change the approval settings in force (mode, allow rules).
+    pub fn update_approvals(&self, change: impl FnOnce(&mut kernel::approvals::ApprovalSettings)) {
+        change(
+            &mut self
+                .inner
+                .config
+                .approvals
+                .write()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+    }
+
+    /// Change who answers approval requests from the next request on.
+    pub fn set_approval_mode(&self, mode: kernel::approvals::ApprovalMode) {
+        self.inner
+            .config
+            .approvals
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .mode = mode;
     }
 
     /// Stop every turn and drop the per-thread state, including each
@@ -1507,7 +1544,9 @@ impl TurnDriver {
             self.thread,
             AgentInteraction {
                 user_questions: self.turn.client.user_questions,
-                tool_approvals: self.turn.client.tool_approvals,
+                // Allow rules, `off` and `smart` answer without a person.
+                tool_approvals: self.turn.client.tool_approvals
+                    || approval_settings(config).answers_without_a_person(),
                 // A turn waits out an exhausted quota window, as an
                 // orchestrated run does, instead of failing part-way.
                 quota_wait: Some(config.harness.max_rate_limit_wait).filter(|wait| !wait.is_zero()),
@@ -1601,11 +1640,32 @@ impl TurnDriver {
                         .approval_rule_offer(self.thread, &question.id)
                         .await;
                 }
-                match self
-                    .turn
-                    .ask(body, config.tool_approval_timeout, TimeoutPolicy::Deny)
-                    .await
-                {
+                let screened = screen_request(
+                    &self.kernel,
+                    config,
+                    self.thread,
+                    &question.arguments,
+                    &mut body,
+                    policy,
+                )
+                .await;
+                let resolution = match screened {
+                    Some(resolution) => resolution,
+                    None if !self.turn.client.tool_approvals => Resolution::Answered(
+                        ServerRequestAnswer::Deny {
+                            reason: Some(
+                                "this call needs a person's approval and none can be asked".into(),
+                            ),
+                        },
+                        ApprovalPolicy::User,
+                    ),
+                    None => {
+                        self.turn
+                            .ask(body, config.tool_approval_timeout, TimeoutPolicy::Deny)
+                            .await
+                    }
+                };
+                match resolution {
                     Resolution::Answered(ServerRequestAnswer::Approve, level) => {
                         Segment::Approval {
                             call_id: question.id.clone(),
@@ -1832,12 +1892,15 @@ impl TurnDriver {
         };
         // A sub-agent's call that needs approval is put to this turn's
         // client when it can answer; otherwise the kernel refuses the call.
-        orchestrator.set_tool_approver(self.turn.client.tool_approvals.then(|| {
+        let answers = approval_settings(config).answers_without_a_person();
+        orchestrator.set_tool_approver((self.turn.client.tool_approvals || answers).then(|| {
             Arc::new(TurnApprover {
                 kernel: Arc::clone(&self.kernel),
                 turn: Arc::clone(&self.turn),
                 timeout: config.tool_approval_timeout,
                 serial: tokio::sync::Mutex::new(()),
+                config: config.clone(),
+                person: self.turn.client.tool_approvals,
             }) as Arc<dyn ToolApprover>
         }));
         // `orchestrate` always plans; `auto` lets triage answer directly.
@@ -2033,13 +2096,16 @@ struct TurnApprover {
     /// A turn has one request open at a time; sub-agents that run side by
     /// side ask in turn.
     serial: tokio::sync::Mutex<()>,
+    config: HubConfig,
+    /// Whether the turn's client shows requests to a person.
+    person: bool,
 }
 
 #[async_trait::async_trait]
 impl ToolApprover for TurnApprover {
     async fn decide(&self, request: &ToolApprovalRequest) -> ApprovalDecision {
         let _serial = self.serial.lock().await;
-        let body = tool_approval_body(
+        let mut body = tool_approval_body(
             &self.kernel,
             request.agent,
             &request.call_id,
@@ -2052,7 +2118,25 @@ impl ToolApprover for TurnApprover {
                 role: request.role.clone(),
             }),
         );
-        match self.turn.ask(body, self.timeout, TimeoutPolicy::Deny).await {
+        let resolution = match screen_request(
+            &self.kernel,
+            &self.config,
+            request.agent,
+            &request.arguments,
+            &mut body,
+            request.policy,
+        )
+        .await
+        {
+            Some(resolution) => resolution,
+            None if !self.person => {
+                return ApprovalDecision::Denied {
+                    reason: "this call needs a person's approval and none can be asked".into(),
+                }
+            }
+            None => self.turn.ask(body, self.timeout, TimeoutPolicy::Deny).await,
+        };
+        match resolution {
             Resolution::Answered(ServerRequestAnswer::Approve, level) => {
                 ApprovalDecision::Approved { level }
             }
@@ -2069,6 +2153,89 @@ impl ToolApprover for TurnApprover {
             Resolution::Interrupted | Resolution::Answered(..) => ApprovalDecision::Denied {
                 reason: "the turn was interrupted before the call was decided".into(),
             },
+        }
+    }
+}
+
+/// How an allow rule names a workspace: its canonical path where there is
+/// one.
+pub fn approval_workspace_key(workspace: &std::path::Path) -> String {
+    std::fs::canonicalize(workspace)
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn approval_settings(config: &HubConfig) -> kernel::approvals::ApprovalSettings {
+    config
+        .approvals
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Answer a `tool_approval` request without a person when `[approvals]`
+/// allows it. `None` leaves it to the person; a note from the screen is
+/// added to what the person sees.
+async fn screen_request(
+    kernel: &Arc<AgentKernelImpl>,
+    config: &HubConfig,
+    agent: AgentId,
+    arguments: &str,
+    body: &mut ServerRequestBody,
+    policy: ApprovalPolicy,
+) -> Option<Resolution> {
+    let ServerRequestBody::ToolApproval {
+        tool,
+        arguments_summary,
+        arguments_digest,
+        action,
+        origin,
+        ..
+    } = body
+    else {
+        return None;
+    };
+    let settings = approval_settings(config);
+    let workspace = kernel
+        .sandbox_manager
+        .workspace_dir_for_agent(agent)
+        .map(|dir| approval_workspace_key(&dir));
+    let screened = crate::approval_screen::screen(
+        kernel,
+        &settings,
+        &config.default_provider,
+        crate::approval_screen::Call {
+            agent,
+            tool,
+            arguments,
+            summary: arguments_summary,
+            action: action.as_deref(),
+            policy,
+            digest: arguments_digest,
+            workspace: workspace.as_deref(),
+            delegated: origin.is_some(),
+        },
+    )
+    .await;
+    match screened {
+        crate::approval_screen::Screened::Approve(reason) => {
+            tracing::info!(%agent, %tool, %reason, "approval answered without a person");
+            Some(Resolution::Answered(
+                ServerRequestAnswer::Approve,
+                ApprovalPolicy::User,
+            ))
+        }
+        crate::approval_screen::Screened::Deny(reason) => Some(Resolution::Answered(
+            ServerRequestAnswer::Deny {
+                reason: Some(reason),
+            },
+            ApprovalPolicy::User,
+        )),
+        crate::approval_screen::Screened::Ask(note) => {
+            *arguments_summary =
+                crate::approval_screen::with_note(arguments_summary, note.as_deref());
+            None
         }
     }
 }

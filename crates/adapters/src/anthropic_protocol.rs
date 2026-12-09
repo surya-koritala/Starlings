@@ -87,6 +87,19 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// that long outlives HTTP timeouts.
 pub(super) const UNARY_MAX_TOKENS: u64 = 16_000;
 
+/// The Messages API spelling of `effort` for `model`: a level the model
+/// does not have becomes the nearest one it has.
+fn anthropic_effort(model: &str, effort: ReasoningEffort) -> &'static str {
+    let id = model.to_ascii_lowercase();
+    let adaptive = model_rules(model).adaptive;
+    let no_xhigh = id.contains("opus-4-6") || id.contains("sonnet-4-6");
+    match effort {
+        ReasoningEffort::Max if adaptive => "max",
+        ReasoningEffort::Xhigh if adaptive && !no_xhigh => "xhigh",
+        other => other.basic(),
+    }
+}
+
 /// What the Messages API documents for a model id, where the request shape
 /// depends on it. An id this table does not know gets the current rules and
 /// no output ceiling of its own.
@@ -355,7 +368,7 @@ pub(super) fn request(
     if let (Some(effort), ReasoningEffortParameter::Native) =
         (options.reasoning_effort, options.reasoning_parameter)
     {
-        body["output_config"] = json!({"effort": effort.as_str()});
+        body["output_config"] = json!({"effort": anthropic_effort(model, effort)});
     }
     Ok(body)
 }

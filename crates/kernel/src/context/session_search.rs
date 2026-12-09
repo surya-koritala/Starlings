@@ -194,9 +194,87 @@ impl SqliteContextManager {
     }
 }
 
+/// Longest summary of one conversation.
+pub const MAX_SESSION_SUMMARY_CHARS: usize = 700;
+
+fn clip_chars(text: &str, limit: usize) -> String {
+    let mut clipped: String = text.chars().take(limit).collect();
+    if clipped.len() < text.len() {
+        clipped.push('…');
+    }
+    clipped
+}
+
+/// A short extractive summary of a conversation's `(role, text)` messages
+/// for someone who searched for `query`: what was asked first, the passages
+/// that mention the query's words, and how it ended. It quotes the
+/// conversation and asks no model.
+pub fn summarize_conversation(messages: &[(String, String)], query: &str) -> String {
+    let terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|term| term.chars().count() >= 3)
+        .take(MAX_QUERY_TERMS)
+        .map(str::to_lowercase)
+        .collect();
+    let first = messages.iter().position(|(role, _)| role == "user");
+    let last = messages.iter().rposition(|(role, _)| role == "assistant");
+    let mut scored: Vec<(usize, usize)> = messages
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != first && Some(*index) != last)
+        .map(|(index, (_, text))| {
+            let lower = text.to_lowercase();
+            (
+                terms.iter().filter(|term| lower.contains(*term)).count(),
+                index,
+            )
+        })
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    scored.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    let mut matching: Vec<usize> = scored.into_iter().take(2).map(|(_, index)| index).collect();
+    matching.sort_unstable();
+    let mut parts = Vec::new();
+    if let Some(index) = first {
+        parts.push(format!("Asked: {}", clip_chars(&messages[index].1, 180)));
+    }
+    for index in matching {
+        let (role, text) = &messages[index];
+        parts.push(format!("{role}: {}", clip_chars(text, 160)));
+    }
+    if let Some(index) = last {
+        parts.push(format!("Ended: {}", clip_chars(&messages[index].1, 180)));
+    }
+    let turns = messages.iter().filter(|(role, _)| role == "user").count();
+    parts.push(format!("({turns} user turns)"));
+    clip_chars(&parts.join(" | "), MAX_SESSION_SUMMARY_CHARS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::fts_query;
+
+    #[test]
+    fn a_summary_quotes_the_request_the_matching_passages_and_the_end() {
+        let message = |role: &str, text: &str| (role.to_string(), text.to_string());
+        let messages = vec![
+            message("user", "Help me plan the database migration"),
+            message("assistant", "Which engine?"),
+            message("user", "Postgres, and the rollback must be tested"),
+            message("assistant", "Here is the plan with a tested rollback step."),
+        ];
+        let summary = super::summarize_conversation(&messages, "rollback");
+        assert!(summary.starts_with("Asked: Help me plan the database migration"));
+        assert!(summary.contains("user: Postgres, and the rollback must be tested"));
+        assert!(summary.contains("Ended: Here is the plan"));
+        assert!(summary.ends_with("(2 user turns)"));
+        assert!(!summary.contains("Which engine?"));
+        let long = vec![message("user", &"x".repeat(5000)); 2];
+        assert!(
+            super::summarize_conversation(&long, "x").chars().count()
+                <= super::MAX_SESSION_SUMMARY_CHARS + 1
+        );
+    }
 
     #[test]
     fn free_text_becomes_quoted_terms_without_fts_syntax() {

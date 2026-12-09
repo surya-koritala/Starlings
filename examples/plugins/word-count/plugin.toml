@@ -1,0 +1,8 @@
+name = "word-count"
+version = "1.0.0"
+description = "Tools: count words, lines and characters of a text"
+license = "Apache-2.0"
+
+[run]
+command = "python3"
+args = ["{plugin_dir}/main.py"]

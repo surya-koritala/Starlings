@@ -191,7 +191,9 @@ pub fn cost(usage: &[ModelUsageTotal]) -> Option<(f64, bool)> {
         if row.cost_usd > 0.0 {
             total += row.cost_usd;
             known = true;
-        } else if let Some(price) = list_price(&row.model) {
+        } else if let Some(price) =
+            list_price(&row.model).or_else(|| crate::catalog::price(&row.model))
+        {
             let cached = row.cached_tokens.min(row.input_tokens);
             total += ((row.input_tokens - cached) as f64 * price.input
                 + cached as f64 * price.cached

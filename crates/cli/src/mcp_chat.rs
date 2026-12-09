@@ -12,7 +12,8 @@ use crate::mcp::ConfigFile;
 pub const MCP_USAGE: &str =
     "/mcp [tools NAME | enable NAME | disable NAME | restart [NAME] | reload]";
 
-fn reloaded(report: Option<kernel::mcp::McpReloadReport>) -> String {
+/// One line saying what a reload changed.
+pub fn reloaded(report: Option<kernel::mcp::McpReloadReport>) -> String {
     match report {
         None => "MCP servers are up to date with the configuration.".into(),
         Some(report) => {

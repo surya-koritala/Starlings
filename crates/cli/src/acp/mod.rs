@@ -295,7 +295,7 @@ pub fn tool_kind(name: &str) -> ToolKind {
         | "memory_store" | "git_commit" => ToolKind::Edit,
         "delete_file" => ToolKind::Delete,
         "grep" | "glob" | "web_search" | "discover_agents" | "tool_search" => ToolKind::Search,
-        "run_command" | "process_kill" => ToolKind::Execute,
+        "run_command" | "process_kill" | "process_input" => ToolKind::Execute,
         "web_fetch" | "browse_url" | "http_get" => ToolKind::Fetch,
         "ask_user" => ToolKind::Think,
         _ => ToolKind::Other,
@@ -590,6 +590,7 @@ impl Shared {
             .map(|sandbox| sandbox.workspace_dir);
         let config = self.config.config.clone();
         let (base, dry_run) = self.default_mode();
+        let chat_session = crate::slash::Session::new(&config);
         lock(&self.sessions)
             .entry(session_id.to_string())
             .or_insert_with(|| Session {
@@ -611,6 +612,7 @@ impl Shared {
                     orchestrated: base != TurnMode::Direct,
                     dry_run,
                     workspace,
+                    session: chat_session,
                 })),
             });
     }
@@ -1244,7 +1246,7 @@ impl Shared {
         };
         let mut turn = self
             .hub
-            .start_local_turn_with_images(thread, text, attachments, mode, client, dry_run)
+            .start_local_turn_images(thread, text, mode, client, dry_run, attachments)
             .await
             .map_err(|error| RpcError::new(error_code::INVALID_REQUEST, error.to_string()))?;
         if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
@@ -1464,7 +1466,9 @@ impl Shared {
                     .map(|session| format!("{} {}\n", session.thread, session.title))
                     .collect(),
             ),
-            Effect::None | Effect::Exit | Effect::Switched { .. } => Served::Reply(shown),
+            Effect::None | Effect::Exit | Effect::Switched { .. } | Effect::Client(_) => {
+                Served::Reply(shown)
+            }
         })
     }
 
