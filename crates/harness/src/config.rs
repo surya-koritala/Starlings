@@ -51,7 +51,7 @@ pub struct ChildBudget {
 }
 
 /// The independent verifier.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifierConfig {
     /// Provider the verifier runs on; the worker's when `None`.
     pub provider: Option<String>,
@@ -62,17 +62,6 @@ pub struct VerifierConfig {
     pub allow_commands: bool,
     /// The verifier's own budget.
     pub budget: ChildBudget,
-}
-
-impl Default for VerifierConfig {
-    fn default() -> Self {
-        Self {
-            provider: None,
-            model: None,
-            allow_commands: false,
-            budget: ChildBudget::default(),
-        }
-    }
 }
 
 /// Orchestrator policy knobs.
