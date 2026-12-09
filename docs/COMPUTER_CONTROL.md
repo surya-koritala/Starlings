@@ -47,7 +47,9 @@ returns `browser unavailable: <reason>` and none is offered to models.
 2. `[browser] enabled = true` in the configuration.
 3. A Chromium or Chrome executable is named by `[browser] executable` or the
    `STARLINGS_BROWSER_EXECUTABLE` environment variable, and exists. Starlings
-   never downloads a browser.
+   never downloads a browser by itself; `starlings acp --setup-browser` finds
+   one, or installs Chromium with the system package manager when you agree,
+   and writes these settings (docs/ACP.md).
 4. The MAC policy allows the `browser` action for the agent's profile. The
    default policy has no such rule, so add one per profile (see
    [POLICY.md](POLICY.md)); `kernel::browser::mac_allow_rules` builds the same

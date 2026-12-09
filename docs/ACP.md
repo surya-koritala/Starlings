@@ -20,6 +20,7 @@ starlings acp                # direct turns
 starlings acp --orchestrate  # prompts go through the orchestrator
 starlings acp --check        # is it ready for an editor? (exit 0 when it is)
 starlings acp --setup        # add it to the editors' agent lists
+starlings acp --setup-browser # find or install Chromium, turn on the browser tools
 ```
 
 Logs go to stderr; stdout carries only protocol messages.
@@ -133,6 +134,26 @@ else in the file as it is:
 not plain JSON (comments, trailing commas) is not rewritten: the entry is
 printed to paste. `--print` writes nothing. The entries are checked by unit
 tests against temporary directories, not against the editors.
+
+### Browser
+
+`starlings acp --setup-browser [--yes] [--no-install] [--no-policy] [--executable PATH]`
+gets the browser tools ready for editor sessions:
+
+1. It finds Chrome, Chromium or Edge (`--executable`, `[browser] executable`,
+   `STARLINGS_BROWSER_EXECUTABLE`, then `PATH` and the usual install folders).
+2. With none found it offers the system's install command (`brew install
+   --cask chromium`, `apt-get`, `dnf`, `pacman`, `zypper` or `winget`) and
+   runs it after you say yes, or straight away with `--yes`. `--no-install`
+   only looks.
+3. It writes `[browser] enabled = true` and `executable` to the
+   configuration and, unless `--no-policy` or a `policy_file` is set, a
+   `mac_rules` entry letting the `standard` and `elevated` profiles use the
+   `browser` action. The built-in rules are written out with it, since a
+   `mac_rules` list in the file replaces them.
+
+The browser tools also need a build with the `browser` feature
+(docs/COMPUTER_CONTROL.md); the command says so when this one has none.
 
 The `vscode-extension/` folder in the repository is a separate, older
 integration that runs `starlings -c`; it does not speak ACP.

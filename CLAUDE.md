@@ -124,7 +124,7 @@ cargo test --package starlings-cli --test acp
 | `ipc` | Inter-agent messaging + delegation, broker-routed; agent discovery is via the agent directory (`discover_agents`). (Raw socket/pipe primitives were unwired scaffold and removed — `IpcManager` is the live path.) |
 | `mac`, `permissions`, `namespaces`, `sandbox`, `cgroups` | Security: SELinux-style MAC, capabilities, isolation |
 | `overlay` | Overlay mount in a private mount namespace: a write-capable sub-agent's private workspace copy (`SubagentSpec::private_workspace`), returned to the parent as an `apply_patch` envelope, never merged by the kernel |
-| `hooks` | LSM/audit hooks in the syscall path (decided in user space like `seccomp` user notification): operator programs (or HTTP endpoints) run at 48 events: tool calls, model calls, turns, sessions, compaction, approvals, sub-agents, gateway; only `pre_tool_use` is on the gate and a hook can only deny or add marked context (`docs/HOOKS.md`) |
+| `hooks` | LSM/audit hooks in the syscall path (decided in user space like `seccomp` user notification): operator programs (or HTTP endpoints) run at 48 events: tool calls, model calls, turns, sessions, compaction, approvals, sub-agents, gateway; only `pre_tool_use` is on the gate and a hook can only deny or add marked context; a `rewrite` hook may change a model call's arguments (the rewritten call goes through the whole gate again) or its result (`docs/HOOKS.md`) |
 | `init_system`, `starlingsctl`, `agentps` | systemd-style service files + dependency ordering |
 | `syscall_interface` | Numbered syscalls with errno + capability checks |
 | `procfs`, `observability`, `event_loop` | /proc filesystem + audit logging |

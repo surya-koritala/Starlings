@@ -24,7 +24,9 @@ language its author already uses. A separate process does all of that and is
 contained by the process sandbox Starlings already has. Every plugin program
 is started as an MCP server, so it runs in the sandbox with only the network,
 variables and paths it was granted; its tools go through the syscall gate
-like any other tool; a hook it declares can only deny, never approve.
+like any other tool; a hook it declares can deny but never approve, and one
+declared with `rewrite = true` may change a call's arguments or result, the
+rewritten call going through the whole gate again (docs/HOOKS.md).
 
 ## Commands
 
@@ -83,6 +85,7 @@ event = "pre_tool_use"      # pre_tool_use, post_tool_use, turn_end, session_sta
 tool = "run_command"
 command = ["python3", "{plugin_dir}/hook.py"]
 timeout_ms = 2000
+# rewrite = true            # may reply with changed arguments (pre) or result (post)
 
 [provider]                  # llm_provider = "plugin:weather"
 models = ["weather-1"]

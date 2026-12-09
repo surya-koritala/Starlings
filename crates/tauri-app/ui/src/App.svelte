@@ -84,7 +84,7 @@
     <main class="content failure" id="main-content">
       <h1>Starlings</h1>
       <p role="alert">The chat backend is unreachable: {failure}</p>
-      {#if !desktop}<p>Open the dashboard with the address <code>starlings-server</code> printed, including its <code>#token=…</code> part.</p>{/if}
+      {#if !desktop}<p>Open the dashboard with the address <code>starlings dashboard</code> printed, including its <code>#token=…</code> part, or <a href="/login">sign in</a> with an account.</p>{/if}
     </main>
   {:else if showSetup}
     <SetupModal on:complete={onSetupComplete} />
