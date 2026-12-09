@@ -5,10 +5,8 @@
 
 use std::time::Duration;
 
-use starlings_tui::chat::{truncate, Choice, ChoiceRun};
-
 use super::ext::{self, Feature};
-use super::{client, host, lines, text, turn, ClientEffect};
+use super::{host, lines, text, turn};
 use crate::commands::{Chat, Effect, Outcome};
 
 /// Run `starlings ARGS` and return what it printed.
