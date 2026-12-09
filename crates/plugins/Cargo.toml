@@ -4,7 +4,7 @@ version = "0.4.0-rc.1"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
-description = "Plugins of the Starlings agent runtime: out-of-process programs that add tools, slash commands, hooks, model providers, chat platforms and memory providers, with a store and an index."
+description = "Plugins of the Starlings agent runtime: out-of-process programs that add tools, slash commands, hooks, model providers, chat platforms, memory providers and voice providers, with a store and an index."
 
 [lib]
 name = "plugins"
@@ -34,6 +34,7 @@ tempfile = { workspace = true }
 tracing = { workspace = true }
 dirs = { workspace = true }
 tokio-util = { workspace = true }
+base64 = { workspace = true }
 
 [dev-dependencies]
 wiremock = { workspace = true }

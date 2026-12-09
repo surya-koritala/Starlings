@@ -41,6 +41,7 @@ pub use external_memory::{
 };
 #[path = "context/shared_spills.rs"]
 mod shared_spills;
+mod task_board;
 mod usage_insights;
 pub use branching::{
     ExecutionSnapshotMetadata, EXECUTION_SNAPSHOT_VERSION, MAX_EXECUTION_SNAPSHOT_BYTES,
@@ -61,6 +62,10 @@ pub use scheduled_jobs::{ScheduledJob, MAX_JOB_OUTPUT_BYTES};
 pub use session_search::{
     summarize_conversation, ConversationHit, MAX_SESSION_HITS, MAX_SESSION_READ_BYTES,
     MAX_SESSION_SUMMARY_CHARS,
+};
+pub use task_board::{
+    BoardAttachment, BoardChange, BoardEvent, BoardFilter, BoardTask, NewBoardTask,
+    BOARD_BLOCK_KINDS, BOARD_STATUSES, MAX_BOARD_TEXT_BYTES, MAX_BOARD_TITLE_BYTES,
 };
 pub use usage_insights::DailyUsage;
 
@@ -635,6 +640,26 @@ pub const DURABLE_DATA_CATALOG: &[DurableDataClassification] = &[
     },
     DurableDataClassification {
         table: "scheduled_jobs",
+        owner: "tenant",
+        deletion: "erase with tenant",
+    },
+    DurableDataClassification {
+        table: "board_tasks",
+        owner: "tenant",
+        deletion: "erase with tenant",
+    },
+    DurableDataClassification {
+        table: "board_links",
+        owner: "tenant",
+        deletion: "erase with tenant",
+    },
+    DurableDataClassification {
+        table: "board_events",
+        owner: "tenant",
+        deletion: "erase with tenant",
+    },
+    DurableDataClassification {
+        table: "board_attachments",
         owner: "tenant",
         deletion: "erase with tenant",
     },
@@ -2701,6 +2726,7 @@ impl SqliteContextManager {
         run_receipts::init_schema(conn)?;
         approval_rules::init_schema(conn)?;
         scheduled_jobs::init_schema(conn)?;
+        task_board::init_schema(conn)?;
         memory_store::init_schema(conn)?;
         consolidation::init_schema(conn)?;
         crate::schema::complete_migration(conn, schema_version)?;
@@ -7994,6 +8020,15 @@ impl SqliteContextManager {
             )
             .map_err(|error| ContextError::StorageError(error.to_string()))?;
         record_deleted_rows(&mut deleted_rows, "scheduled_jobs", deleted);
+        for table in task_board::TABLES {
+            let deleted = transaction
+                .execute(
+                    &format!("DELETE FROM {table} WHERE tenant_id = ?1"),
+                    [tenant_id],
+                )
+                .map_err(|error| ContextError::StorageError(error.to_string()))?;
+            record_deleted_rows(&mut deleted_rows, table, deleted);
+        }
         for table in ["context_spills", "generation_checkpoints"] {
             let deleted = transaction
                 .execute(

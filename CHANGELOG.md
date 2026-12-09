@@ -15,6 +15,14 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   against the issuer's keys (RS256/ES256 and more), an allow-list of emails,
   domains, subjects and groups, and an HttpOnly session cookie whose calls
   need the dashboard's origin or its CSRF header.
+- Voice: `text_to_speech` and `transcribe_audio` with cloud and local providers, `/voice` mode in the chat, voice messages in and out on the gateway (`docs/VOICE.md`).
+- Voice: realtime speech and transcription (`streaming = "realtime"`: ElevenLabs stream input, chunked OpenAI speech, Deepgram live, local streaming engines), built-in openWakeWord and sherpa-onnx wake word adapters with `starlings voice models`, voice plugins (`plugin:<name>`), and one speech service for gateway voice notes.
+- Media: `image_generate`, `video_generate`, `video_edit`, `video_extend`, `vision_analyze`, `video_analyze`, and `[media.vision]` image limits with automatic shrinking.
+- Web: more search backends with a keyless default and fallback chain, a result cache, `web_extract`, `x_search` and `session_summary`.
+- Browser: attach to a running browser, cloud browsers and Lightpanda; `browser_dialog`, `browser_cdp`, `browser_exec` and `browser_vault` (saved logins).
+- Browser: the `camofox` backend is driven (REST driver; element actions need approval), and iframes are in snapshots and drivable, with a `frame` argument for `browser_read`, `browser_exec` and `browser_cdp` and the domain policy applied to each frame's host.
+- `execute_code`: a Python script that calls tools through the gate, with persistent sessions; `process_wait`, `close` for `process_input`, and `shell` and `stdin` on `run_command`.
+- Tools: built-in named toolsets (`/toolsets` lists them), the task board (`kanban_*` tools, `starlings board`), `discord` and `discord_admin`, and the `[tools]` guards (repeat detector, read de-duplication, stale-write guard, fuzzy matching, checks after a write).
 - Web dashboard and desktop pages for sessions, analytics (with
   achievements and a map of learned skills and memories), jobs (add, edit,
   run now, last result), models, every configuration key, provider keys,

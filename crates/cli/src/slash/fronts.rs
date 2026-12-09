@@ -302,9 +302,9 @@ pub async fn voice(chat: &mut Chat, name: &str, words: &[&str], argument: &str) 
 pub async fn browser(chat: &mut Chat, words: &[&str], argument: &str) -> Outcome {
     match words {
         [] | ["status"] => text(match chat.kernel.browser().availability() {
-            Ok(program) => format!(
-                "The browser tools start {} in a profile of their own when the agent first uses them.",
-                program.display()
+            Ok(()) => format!(
+                "The browser tools use the `{}` backend ([browser] in the configuration) when the agent first needs them.",
+                chat.config.browser.backend.as_str()
             ),
             Err(reason) => format!("The browser tools are not available: {reason}"),
         }),

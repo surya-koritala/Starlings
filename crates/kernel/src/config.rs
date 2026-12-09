@@ -1464,10 +1464,9 @@ pub struct Config {
     /// in the agent's sandbox network allowlist.
     #[serde(default)]
     pub web_search_url: Option<String>,
-    /// Search provider for the `web_search` tool (`[web_search]` table:
-    /// `provider`, `endpoint`, `api_key_env`, `max_results`, `timeout_secs`).
-    /// Unset (the default) leaves `web_search` unconfigured; no provider is
-    /// the default. See `docs/TOOLS.md`.
+    /// Search provider, fallback chain and result cache of the `web_search`
+    /// tool (`[web_search]` table). Unset (the default) searches through the
+    /// keyless provider. See `docs/WEB.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<crate::web::WebSearchSettings>,
     /// Browser use (`browser_*` tools): off unless enabled here, with the
@@ -1582,6 +1581,13 @@ pub struct Config {
         skip_serializing_if = "crate::privacy::PrivacySettings::is_default"
     )]
     pub privacy: crate::privacy::PrivacySettings,
+    /// `[terminal]`: the shell of `run_command` with `shell`, the sudo
+    /// password variable and background command limits.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::process_sandbox::TerminalSettings::is_default"
+    )]
+    pub terminal: crate::process_sandbox::TerminalSettings,
     /// `[secrets]`: keys read from 1Password (`op://`) or Bitwarden
     /// (`bw://`) at start. See `docs/APPROVALS.md`.
     #[serde(default, skip_serializing_if = "SecretsSettings::is_default")]
@@ -1638,6 +1644,57 @@ pub struct Config {
     /// `[agent]`: what an agent starts with when nothing sets its own.
     #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
     pub agent: AgentSettings,
+    /// `[voice]`: text to speech, speech to text and voice mode.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::sound::VoiceSettings::is_default"
+    )]
+    pub voice: crate::drivers::sound::VoiceSettings,
+    /// `[media]`: image and video generation and analysis.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::media::MediaSettings::is_default"
+    )]
+    pub media: crate::drivers::media::MediaSettings,
+    /// `[code_execution]`: the `execute_code` tool.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::code::CodeSettings::is_default"
+    )]
+    pub code_execution: crate::drivers::code::CodeSettings,
+    /// `[web_extract]`: page extraction backends and the extra search tools.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::webx::WebExtSettings::is_default"
+    )]
+    pub web_extract: crate::drivers::webx::WebExtSettings,
+    /// `[task_board]`: the task board of the `kanban_*` tools.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::board::BoardSettings::is_default"
+    )]
+    pub task_board: crate::drivers::board::BoardSettings,
+    /// `[tools]`: the repeat detector of the agent loop and the file guards
+    /// (read de-duplication, stale-write guard, fuzzy matching, checks
+    /// after a write). See `docs/TOOLS.md`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::tool_guard::ToolBehaviourSettings::is_default"
+    )]
+    pub tools: crate::tool_guard::ToolBehaviourSettings,
+    /// `[integrations]`: connections and chat-platform tools.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::misc::IntegrationSettings::is_default"
+    )]
+    pub integrations: crate::drivers::misc::IntegrationSettings,
+    /// `[desktop_ui]`: the tools that act on the desktop app or web
+    /// dashboard window showing a conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::console::UiSettings::is_default"
+    )]
+    pub desktop_ui: crate::drivers::console::UiSettings,
     /// `[display]`: what the terminal clients show.
     #[serde(default)]
     pub display: client::DisplaySettings,
@@ -1936,6 +1993,22 @@ pub fn resolve_security_mode(file: Option<SecurityMode>) -> (SecurityMode, Secur
         surface.map_or(SecurityMode::Guarded, |(default, _)| *default),
         SecurityModeSource::Default,
     )
+}
+
+impl Config {
+    /// The driver families' settings ([`crate::drivers::DriverSettings`]).
+    pub fn driver_settings(&self) -> crate::drivers::DriverSettings {
+        crate::drivers::DriverSettings {
+            voice: self.voice.clone(),
+            media: self.media.clone(),
+            code: self.code_execution.clone(),
+            web: self.web_extract.clone(),
+            board: self.task_board.clone(),
+            misc: self.integrations.clone(),
+            ui: self.desktop_ui.clone(),
+            data_dir: self.data_dir.clone(),
+        }
+    }
 }
 
 /// `[agent]`: the defaults of an agent's prompt and tool list.
@@ -2523,6 +2596,7 @@ impl Default for Config {
             storage_encryption: StorageEncryptionConfig::default(),
             cluster_raft: ClusterRaftConfig::default(),
             sandbox: crate::process_sandbox::ProcessSandboxSettings::default(),
+            terminal: Default::default(),
             approvals: crate::approvals::ApprovalSettings::default(),
             secrets: SecretsSettings::default(),
             privacy: crate::privacy::PrivacySettings::default(),
@@ -2540,6 +2614,14 @@ impl Default for Config {
             local_models: provider_ext::LocalModelSettings::default(),
             project_instructions: ProjectInstructionSettings::default(),
             agent: AgentSettings::default(),
+            voice: Default::default(),
+            media: Default::default(),
+            code_execution: Default::default(),
+            web_extract: Default::default(),
+            task_board: Default::default(),
+            tools: Default::default(),
+            integrations: Default::default(),
+            desktop_ui: Default::default(),
             display: client::DisplaySettings::default(),
             sessions: client::SessionSettings::default(),
             logging: client::LoggingSettings::default(),

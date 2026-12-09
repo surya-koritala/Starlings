@@ -45,6 +45,9 @@ pub enum ResourceType {
     /// Screen capture, pointer and keyboard on an isolated display the
     /// kernel's `computer_use` subsystem opens for one agent.
     ComputerUse,
+    /// Tools served by a driver family built into the kernel
+    /// ([`crate::drivers`]): speech, media, code execution and the like.
+    Driver,
 }
 
 impl ResourceType {
@@ -136,10 +139,18 @@ pub(crate) fn provider_target_spec(
         (ResourceType::Mcp, operation) if crate::mcp::MCP_OPERATIONS.contains(&operation) => {
             Some(ProviderTargetSpec::Bound(crate::mcp::MCP_TARGET_PREFIX))
         }
-        (ResourceType::Application, "launch") => Some(ProviderTargetSpec::Argument("command")),
-        (ResourceType::Application, "process_list" | "process_kill" | "process_input") => {
-            Some(ProviderTargetSpec::Constant("process:self"))
+        (ResourceType::Driver, operation)
+            if crate::drivers::DRIVER_OPERATIONS.contains(&operation) =>
+        {
+            Some(ProviderTargetSpec::Bound(
+                crate::drivers::DRIVER_TARGET_PREFIX,
+            ))
         }
+        (ResourceType::Application, "launch") => Some(ProviderTargetSpec::Argument("command")),
+        (
+            ResourceType::Application,
+            "process_list" | "process_kill" | "process_wait" | "process_input",
+        ) => Some(ProviderTargetSpec::Constant("process:self")),
         (ResourceType::Application, "install" | "uninstall") => {
             Some(ProviderTargetSpec::Argument("package"))
         }
@@ -548,6 +559,10 @@ pub trait ResourceBroker: Send + Sync {
     async fn execute(&self, request: ResourceRequest) -> Result<ResourceResponse, ResourceError>;
     fn list_capabilities(&self) -> Vec<ResourceCapability>;
     fn register_provider(&self, provider: Box<dyn ResourceProvider>) -> Result<(), ResourceError>;
+    /// The tool guards ([`crate::tool_guard`]) this broker applies, if any.
+    fn tool_guard(&self) -> Option<Arc<crate::tool_guard::ToolGuard>> {
+        None
+    }
 }
 
 /// Concrete resource broker implementation with permission validation.
@@ -564,6 +579,8 @@ pub struct ResourceBrokerImpl {
     path_policy: std::sync::OnceLock<Arc<dyn crate::vfs::fileops::PathPolicy>>,
     /// Operator configuration for `web_search` / `web_fetch`.
     web: Arc<crate::web::WebToolsConfig>,
+    drivers: Arc<crate::drivers::DriverHost>,
+    tool_guard: Arc<crate::tool_guard::ToolGuard>,
     /// File checkpoint store. When installed, the prior state of every
     /// workspace path a changing operation touches is recorded before it runs.
     checkpoints: std::sync::OnceLock<Arc<crate::file_checkpoints::CheckpointStore>>,
@@ -575,6 +592,8 @@ pub struct ResourceBrokerImpl {
 /// Longest a `run_command` may run; also the default. The container backend
 /// enforces the same ceiling itself.
 pub const MAX_PROCESS_TIMEOUT_SECS: u64 = 30;
+/// Longest `process_wait` may block on one background process.
+pub const MAX_PROCESS_WAIT_SECS: u64 = 3600;
 /// Largest stdout or stderr text returned from one command.
 pub const MAX_PROCESS_OUTPUT_BYTES: usize = 256 * 1024;
 
@@ -753,6 +772,16 @@ fn provider_join_result(result: ProviderJoinResult) -> Result<serde_json::Value,
 }
 
 /// What a composite filesystem operation needs beyond the sandbox handle.
+/// The tool guards of one file operation: the stale-write check before it,
+/// the record of what the agent now knows and the built-in checks after it.
+struct GuardedFile {
+    guard: Arc<crate::tool_guard::ToolGuard>,
+    agent: AgentId,
+    /// The path argument as the gate authorized it.
+    path: String,
+    policy: Option<Arc<dyn crate::vfs::fileops::PathPolicy>>,
+}
+
 struct CompositeFilesystem {
     agent: AgentId,
     /// The path argument exactly as the gate authorized it, before the
@@ -774,6 +803,7 @@ struct FilesystemTaskGuard {
 }
 
 impl FilesystemTaskGuard {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         manager: Arc<dyn SandboxManager>,
         sandbox_id: SandboxId,
@@ -782,26 +812,106 @@ impl FilesystemTaskGuard {
         permit: OwnedSemaphorePermit,
         context: Option<WorkspaceRequest>,
         composite: Option<CompositeFilesystem>,
+        guard: Option<GuardedFile>,
     ) -> Self {
         let cancellation = CancellationToken::new();
         let worker_cancellation = cancellation.clone();
         let handle = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let Some(guard) = guard else {
+                return Self::run(
+                    manager.as_ref(),
+                    sandbox_id,
+                    &operation,
+                    &parameters,
+                    context.as_ref(),
+                    composite,
+                    false,
+                    &worker_cancellation,
+                );
+            };
+            let settings = guard.guard.settings();
+            let fs = crate::vfs::fileops::SandboxFs::new(
+                manager.as_ref(),
+                sandbox_id,
+                guard.agent,
+                guard.policy.as_deref(),
+                &worker_cancellation,
+            );
+            let resolve = |path: &str| {
+                manager
+                    .resolve_file_path(sandbox_id, std::path::Path::new(path))
+                    .ok()
+            };
+            guard
+                .guard
+                .files
+                .check_write(
+                    &settings.files,
+                    &fs,
+                    &resolve,
+                    guard.agent,
+                    &operation,
+                    &guard.path,
+                    &parameters,
+                )
+                .map_err(ResourceError::OperationFailed)?;
+            let mut execution = Self::run(
+                manager.as_ref(),
+                sandbox_id,
+                &operation,
+                &parameters,
+                context.as_ref(),
+                composite,
+                settings.files.fuzzy_match,
+                &worker_cancellation,
+            )?;
+            guard.guard.files.record(
+                &settings.files,
+                &fs,
+                &resolve,
+                guard.agent,
+                &operation,
+                &guard.path,
+                &parameters,
+                &mut execution.data,
+            );
+            Ok(execution)
+        });
+        Self {
+            cancellation,
+            handle: Some(handle),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        manager: &dyn SandboxManager,
+        sandbox_id: SandboxId,
+        operation: &str,
+        parameters: &serde_json::Value,
+        context: Option<&WorkspaceRequest>,
+        composite: Option<CompositeFilesystem>,
+        fuzzy: bool,
+        worker_cancellation: &CancellationToken,
+    ) -> Result<WorkspaceExecution, ResourceError> {
+        {
             if let Some(composite) = composite {
                 // Multi-file operations are composed from the sandbox's
                 // single-file primitives; see `vfs::fileops`.
                 let fs = crate::vfs::fileops::SandboxFs::new(
-                    manager.as_ref(),
+                    manager,
                     sandbox_id,
                     composite.agent,
                     composite.policy.as_deref(),
-                    &worker_cancellation,
+                    worker_cancellation,
                 );
-                return crate::vfs::fileops::execute(
+                return crate::vfs::fileops::execute_with(
                     &fs,
-                    &operation,
+                    operation,
                     &composite.authorized_path,
-                    &parameters,
+                    parameters,
+                    fuzzy,
                 )
                 .map(|data| WorkspaceExecution { data, opened: None })
                 .map_err(ResourceError::OperationFailed);
@@ -809,16 +919,12 @@ impl FilesystemTaskGuard {
             manager
                 .execute_filesystem_scoped(
                     sandbox_id,
-                    &operation,
-                    &parameters,
-                    context.as_ref(),
-                    &worker_cancellation,
+                    operation,
+                    parameters,
+                    context,
+                    worker_cancellation,
                 )
                 .map_err(|error| ResourceError::OperationFailed(error.to_string()))
-        });
-        Self {
-            cancellation,
-            handle: Some(handle),
         }
     }
 
@@ -898,6 +1004,7 @@ impl ResourceBrokerImpl {
             (ResourceType::Browser, 16),
             (ResourceType::Desktop, 4),
             (ResourceType::Mcp, 16),
+            (ResourceType::Driver, 32),
             (ResourceType::Peripheral, 8),
             // A pointer and keyboard stream is serial.
             (ResourceType::ComputerUse, 1),
@@ -917,6 +1024,8 @@ impl ResourceBrokerImpl {
             require_gate_admission,
             path_policy: std::sync::OnceLock::new(),
             web: Arc::new(crate::web::WebToolsConfig::default()),
+            drivers: Arc::new(crate::drivers::DriverHost::default()),
+            tool_guard: Arc::default(),
             checkpoints: std::sync::OnceLock::new(),
             confined_browser: std::sync::atomic::AtomicBool::new(false),
         }
@@ -943,6 +1052,17 @@ impl ResourceBrokerImpl {
     /// Only the first installation takes effect.
     pub(crate) fn set_path_policy(&self, policy: Arc<dyn crate::vfs::fileops::PathPolicy>) {
         let _ = self.path_policy.set(policy);
+    }
+
+    /// The driver host that serves [`ResourceType::Driver`] calls.
+    pub fn drivers(&self) -> &Arc<crate::drivers::DriverHost> {
+        &self.drivers
+    }
+
+    /// The tool guards applied to file operations and the agent loop
+    /// (`[tools]`).
+    pub fn tool_guards(&self) -> &Arc<crate::tool_guard::ToolGuard> {
+        &self.tool_guard
     }
 
     /// Operator configuration for the web tools served by this broker.
@@ -976,6 +1096,9 @@ impl ResourceBrokerImpl {
             // Never reached: MCP requests are confined by the MCP subsystem
             // (see `enforce_sandbox`), not by a sandbox action.
             ResourceType::Mcp => Ok(SandboxAction::ProcessExec(target)),
+            // Never reached: driver requests are confined by the driver
+            // transport and nested tool calls (see `enforce_sandbox`).
+            ResourceType::Driver => Ok(SandboxAction::AgentData),
         }
     }
 
@@ -1029,6 +1152,12 @@ impl ResourceBrokerImpl {
             // capability, MAC and approval stages.
             let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
             Ok(Some((actual, isolation)))
+        } else if request.resource_type == ResourceType::Driver {
+            // A driver reaches the network only through the sandbox-checked
+            // transport, and the agent's files and commands only through
+            // nested tool calls that pass the gate and this broker again.
+            let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
+            Ok(Some((actual, isolation)))
         } else if request.resource_type == ResourceType::Desktop {
             // Desktop control is by definition outside the agent's sandbox.
             // It is confined by the desktop subsystem: the application
@@ -1048,17 +1177,22 @@ impl ResourceBrokerImpl {
             let action = if request.resource_type == ResourceType::Network
                 && request.operation == "search"
             {
-                // `web_search` names no URL; the destination the sandbox must
-                // admit is the operator-configured search endpoint.
-                use crate::web::SearchBackend as _;
+                // `web_search` names no URL; the destinations are the
+                // operator-configured search endpoints. The call is admitted
+                // when the sandbox admits one of them; the transport then
+                // asks the sandbox again for each attempt of the chain.
                 let (query, max_results) = crate::web::search_request(&request.parameters)
                     .map_err(ResourceError::OperationFailed)?;
-                let url = self
+                let mut urls = self
                     .web
-                    .search_backend()
-                    .and_then(|backend| backend.request_url(&query, max_results))
+                    .search_urls(&query, max_results)
                     .map_err(ResourceError::OperationFailed)?;
-                SandboxAction::NetworkAccess(url)
+                let admitted = urls.iter().position(|url| {
+                    manager
+                        .intercept_action(actual, &SandboxAction::NetworkAccess(url.clone()))
+                        .is_ok()
+                });
+                SandboxAction::NetworkAccess(urls.swap_remove(admitted.unwrap_or(0)))
             } else {
                 Self::sandbox_action(request)?
             };
@@ -1079,6 +1213,11 @@ impl ResourceBrokerImpl {
 
 impl crate::tools::SandboxView for ResourceBrokerImpl {
     fn available(&self, agent: AgentId, binding: &crate::tools::ToolBinding) -> bool {
+        if binding.resource_type == ResourceType::Driver
+            && !self.drivers.reachable(agent, &binding.name)
+        {
+            return false;
+        }
         let Some(manager) = &self.sandbox_manager else {
             return true;
         };
@@ -1098,17 +1237,19 @@ impl crate::tools::SandboxView for ResourceBrokerImpl {
                     && (!git || manager.holds_git_repository(sandbox))
             }
             (ResourceType::Network, "search") => {
-                use crate::web::SearchBackend as _;
-                self.web
-                    .search_backend()
-                    .and_then(|backend| backend.request_url("probe", 1))
-                    .is_ok_and(|url| {
+                self.web.search_urls("probe", 1).is_ok_and(|urls| {
+                    urls.into_iter().any(|url| {
                         manager
                             .intercept_action(sandbox, &SandboxAction::NetworkAccess(url))
                             .is_ok()
                     })
+                })
             }
             (ResourceType::Network, _) => manager.reaches_network(sandbox),
+            (ResourceType::Driver, "net") => {
+                manager.reaches_network(sandbox) && self.drivers.available(&binding.name)
+            }
+            (ResourceType::Driver, _) => self.drivers.available(&binding.name),
             _ => true,
         }
     }
@@ -1422,14 +1563,40 @@ impl ResourceBrokerImpl {
                     authorized_path: target.clone(),
                     policy: self.path_policy.get().cloned(),
                 }),
+                Some(GuardedFile {
+                    guard: Arc::clone(&self.tool_guard),
+                    agent: request.agent_id,
+                    path: target.clone(),
+                    policy: self.path_policy.get().cloned(),
+                }),
             );
             match tokio::time::timeout(PROVIDER_EXECUTION_TIMEOUT, task.join()).await {
                 Ok(result) => {
                     task.handle.take();
-                    filesystem_join_result(result).map(|result| {
+                    let result = filesystem_join_result(result).map(|result| {
                         opened_scope = result.opened;
                         result.data
-                    })
+                    });
+                    match result {
+                        Ok(mut data) => {
+                            let settings = self.tool_guard.settings();
+                            let runs = crate::tool_guard::FileGuard::configured_lint(
+                                &settings.files,
+                                &|path: &str| {
+                                    Some(std::path::PathBuf::from(path.trim_start_matches("./")))
+                                },
+                                &request.operation,
+                                &target,
+                                &request.parameters,
+                            );
+                            self.tool_guard
+                                .files
+                                .run_configured_lint(request.agent_id, runs, &mut data)
+                                .await;
+                            Ok(data)
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(_) => {
                     task.cancel_and_drain().await;
@@ -1446,18 +1613,41 @@ impl ResourceBrokerImpl {
                 sandbox: sandbox.clone(),
             };
             let web = Arc::clone(&self.web);
+            let scope = sandbox
+                .as_ref()
+                .map(|(sandbox, _)| format!("{sandbox:?}"))
+                .unwrap_or_default();
             let work = async {
                 if request.operation == "search" {
-                    let backend = web.search_backend()?;
-                    crate::web::search(&backend, &transport, &request.parameters).await
+                    crate::web::search_chain(&web, &transport, &scope, &request.parameters).await
                 } else {
-                    crate::web::fetch(&transport, &request.parameters).await
+                    crate::web::fetch_cached(&web, &transport, &scope, &request.parameters).await
                 }
             };
             tokio::time::timeout(PROVIDER_EXECUTION_TIMEOUT, work)
                 .await
                 .unwrap_or_else(|_| Err("web request timed out".into()))
                 .map_err(ResourceError::OperationFailed)
+        } else if request.resource_type == ResourceType::Driver {
+            let _permit = permit.take();
+            let timeout = crate::drivers::DriverHost::tool_of(&request.parameters)
+                .map(|tool| self.drivers.timeout(tool))?
+                + std::time::Duration::from_secs(5);
+            tokio::time::timeout(
+                timeout,
+                self.drivers.execute(
+                    &request.operation,
+                    &request.parameters,
+                    self.sandbox_manager.clone(),
+                    sandbox.clone(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ResourceError::OperationFailed(
+                    "driver call timed out".into(),
+                ))
+            })
         } else if let Some(sandbox_id) = capability_network {
             let manager = Arc::clone(
                 self.sandbox_manager
@@ -1486,6 +1676,10 @@ impl ResourceBrokerImpl {
                     .map_err(|error| ResourceError::OperationFailed(error.to_string())),
                 "process_kill" => manager
                     .kill_process(sandbox_id, &request.parameters)
+                    .await
+                    .map_err(|error| ResourceError::OperationFailed(error.to_string())),
+                "process_wait" => manager
+                    .wait_process(sandbox_id, &request.parameters)
                     .await
                     .map_err(|error| ResourceError::OperationFailed(error.to_string())),
                 "process_input" => manager
@@ -1630,6 +1824,10 @@ impl ResourceBroker for ResourceBrokerImpl {
                 .flatten()
             })
             .collect()
+    }
+
+    fn tool_guard(&self) -> Option<Arc<crate::tool_guard::ToolGuard>> {
+        Some(Arc::clone(&self.tool_guard))
     }
 
     fn register_provider(&self, provider: Box<dyn ResourceProvider>) -> Result<(), ResourceError> {

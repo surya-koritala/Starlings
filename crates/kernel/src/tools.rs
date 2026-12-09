@@ -85,6 +85,10 @@ impl SecurityAction {
             ResourceType::Browser => self == Self::BrowserAutomation,
             ResourceType::Desktop => self == Self::DesktopAutomation,
             ResourceType::ComputerUse => self == Self::ComputerUse,
+            ResourceType::Driver => matches!(
+                self,
+                Self::Read | Self::Write | Self::Network | Self::Execute
+            ),
             // Read is only `process_list` (see `for_provider_operation`).
             ResourceType::Application => matches!(
                 self,
@@ -149,7 +153,7 @@ impl SecurityAction {
                 "launch" | "close" | "send_input" | "read_output" | "process_kill"
                 | "process_input",
             ) => Some(Self::Execute),
-            (ResourceType::Application, "process_list") => Some(Self::Read),
+            (ResourceType::Application, "process_list" | "process_wait") => Some(Self::Read),
             (ResourceType::Application, "install" | "uninstall") => Some(Self::PackageInstall),
             (ResourceType::Application, "credential" | "credential_access" | "read_credential") => {
                 Some(Self::CredentialAccess)
@@ -186,6 +190,9 @@ impl SecurityAction {
                 | "ask_parent"
                 | "spawn_agent",
             ) => Some(Self::Ipc),
+            (ResourceType::Driver, operation) => {
+                crate::drivers::DriverClass::for_operation(operation).map(|class| class.action())
+            }
             (ResourceType::Mcp, "call" | "protocol_call") => Some(Self::Execute),
             (ResourceType::Mcp, "call_read_only") => Some(Self::Read),
             (ResourceType::Mcp, "remote_call" | "remote_read_only" | "remote_protocol_call") => {
@@ -442,6 +449,7 @@ impl ToolBinding {
             (ResourceType::Browser, operation) => crate::browser::is_read_only_operation(operation),
             (ResourceType::Desktop, operation) => crate::desktop::is_read_only_operation(operation),
             (ResourceType::Mcp, operation) => crate::mcp::is_read_only_operation(operation),
+            (ResourceType::Driver, operation) => operation == "read",
             _ => self.security.is_read_only(),
         }
     }
@@ -635,7 +643,7 @@ pub trait CallAssessor: Send + Sync {
 /// The built-in browser tools. They are registered and gated like every
 /// other built-in but are offered to a model only while browser use is
 /// available (see [`ToolRegistry::set_offer_browser_tools`]).
-pub const BROWSER_TOOL_NAMES: [&str; 10] = [
+pub const BROWSER_TOOL_NAMES: [&str; 14] = [
     "browser_navigate",
     "browser_back",
     "browser_snapshot",
@@ -646,6 +654,10 @@ pub const BROWSER_TOOL_NAMES: [&str; 10] = [
     "browser_type",
     "browser_select",
     "browser_press",
+    "browser_dialog",
+    "browser_cdp",
+    "browser_exec",
+    "browser_vault",
 ];
 
 /// The built-in desktop tools. They are registered and gated like every
@@ -704,6 +716,8 @@ pub struct ToolRegistry {
     inspection_commands: dashmap::DashSet<String>,
     /// When set, models are offered every built-in tool, not only the core set.
     offer_all_builtin: std::sync::atomic::AtomicBool,
+    /// The operator's toolset selection: exactly these built-ins are offered.
+    offered_toolset: std::sync::RwLock<Option<std::collections::HashSet<String>>>,
     /// When set, models are also offered [`BROWSER_TOOL_NAMES`].
     offer_browser: std::sync::atomic::AtomicBool,
     /// When set, models are also offered [`MESSAGING_TOOL_NAMES`].
@@ -712,6 +726,10 @@ pub struct ToolRegistry {
     offer_desktop: std::sync::atomic::AtomicU8,
     /// When set, models are also offered [`COMPUTER_USE_TOOL_NAMES`].
     offer_computer_use: std::sync::atomic::AtomicBool,
+    /// When set, models are also offered the `desktop_ui` tools
+    /// ([`crate::drivers::console`]); each agent only while a client window
+    /// shows its conversation.
+    offer_client_ui: std::sync::atomic::AtomicBool,
     /// Per-call classifier for browser element actions.
     call_assessor: std::sync::OnceLock<Arc<dyn CallAssessor>>,
     /// What agents' sandboxes allow: tools that cannot succeed are not
@@ -825,10 +843,12 @@ impl ToolRegistry {
             command_templates: DashMap::new(),
             inspection_commands: dashmap::DashSet::new(),
             offer_all_builtin: std::sync::atomic::AtomicBool::new(false),
+            offered_toolset: std::sync::RwLock::new(None),
             offer_browser: std::sync::atomic::AtomicBool::new(false),
             offer_messaging: std::sync::atomic::AtomicBool::new(false),
             offer_desktop: std::sync::atomic::AtomicU8::new(0),
             offer_computer_use: std::sync::atomic::AtomicBool::new(false),
+            offer_client_ui: std::sync::atomic::AtomicBool::new(false),
             call_assessor: std::sync::OnceLock::new(),
             sandbox_view: std::sync::OnceLock::new(),
             desktop_assessor: std::sync::OnceLock::new(),
@@ -1935,7 +1955,7 @@ impl ToolRegistry {
             // A call that asks for a sandbox escalation, another working
             // directory (it changes what relative arguments name) or a
             // background job needs its own grant.
-            if ["escalation", "cwd", "background", "pty"]
+            if ["escalation", "cwd", "background", "shell", "pty", "stdin"]
                 .iter()
                 .any(|key| {
                     parameters
@@ -2145,7 +2165,16 @@ impl ToolRegistry {
         registry.register_skill_tools();
         registry.register_desktop_tools();
         registry.register_computer_use_tools();
+        registry.register_driver_tools();
         registry
+    }
+
+    /// Register the tools of every driver family ([`crate::drivers`]).
+    pub fn register_driver_tools(&self) {
+        for (_, tool) in crate::drivers::catalog() {
+            self.register(tool.binding())
+                .unwrap_or_else(|error| panic!("driver tool {} is invalid: {error}", tool.name));
+        }
     }
 
     /// Install the classifier for desktop actions. Only the first
@@ -2193,6 +2222,13 @@ impl ToolRegistry {
     /// authorization are unaffected either way.
     pub fn set_offer_computer_use_tools(&self, offer: bool) {
         self.offer_computer_use
+            .store(offer, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Offer the `desktop_ui` tools to models whose conversation a client
+    /// window shows. Registration and authorization are unaffected.
+    pub fn set_offer_client_ui_tools(&self, offer: bool) {
+        self.offer_client_ui
             .store(offer, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -2431,6 +2467,29 @@ impl ToolRegistry {
             .map(|binding| Self::definition(binding.value()))
     }
 
+    /// Names of every registered tool, sorted.
+    pub fn list_tools(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.security_catalog().into_keys().collect();
+        names.sort();
+        names
+    }
+
+    /// Offer exactly these built-in tools to models ([`crate::toolsets`]);
+    /// `None` restores the default offering. Tools that are not built in are
+    /// always offered. Registration and authorization are unaffected.
+    pub fn set_offered_toolset(&self, tools: Option<std::collections::HashSet<String>>) {
+        *self
+            .offered_toolset
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tools;
+    }
+
+    /// Whether `name` is in the set offered to models before the per-agent
+    /// checks (namespace, sandbox, static denials).
+    pub fn offers(&self, name: &str) -> bool {
+        self.offered_by_default(name)
+    }
+
     /// Names of the registered core tools (see [`CORE_TOOL_NAMES`]), sorted.
     pub fn core_tool_names(&self) -> Vec<String> {
         let mut names: Vec<String> = CORE_TOOL_NAMES
@@ -2452,6 +2511,14 @@ impl ToolRegistry {
     /// Whether `name` is in the default offered set: every tool that is not a
     /// built-in (MCP, custom, package tools), plus the built-in core tools.
     fn offered_by_default(&self, name: &str) -> bool {
+        if let Some(selected) = self
+            .offered_toolset
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return selected.contains(name) || !builtin_tool_names().contains(name);
+        }
         self.offer_all_builtin
             .load(std::sync::atomic::Ordering::Relaxed)
             || CORE_TOOL_NAMES.contains(&name)
@@ -2468,6 +2535,10 @@ impl ToolRegistry {
                 .offer_computer_use
                 .load(std::sync::atomic::Ordering::Relaxed)
                 && COMPUTER_USE_TOOL_NAMES.contains(&name))
+            || (self
+                .offer_client_ui
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && crate::drivers::console::is_ui_tool(name))
             || !builtin_tool_names().contains(name)
     }
 
@@ -2604,6 +2675,18 @@ impl ToolRegistry {
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
             }),
+            // A driver gets its bound target, the caller and the arguments.
+            (ResourceType::Driver, _) => {
+                let ResourceExtractor::Constant(target) = &binding_security.resource_extractor
+                else {
+                    return None;
+                };
+                serde_json::json!({
+                    crate::resources::BOUND_TARGET_PARAMETER: target,
+                    "agent": agent_id.to_string(),
+                    "arguments": tool_call.arguments.clone(),
+                })
+            }
             // The MCP target is the binding's own constant; the caller's
             // arguments are nested so they can never supply it.
             (ResourceType::Mcp, _) => {
@@ -2745,7 +2828,7 @@ impl ToolRegistry {
 
         self.register(ToolBinding {
             name: "run_command".into(),
-            description: "Run `command` with `args` in the sandbox, without a shell. Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_kill, process_input); pty gives it a terminal.".into(),
+            description: "Run `command` with `args` in the sandbox. With shell, `command` is a shell command line (pipes, redirects). Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_wait, process_input, process_kill); pty gives the command a terminal, stdin keeps a background command's input open for process_input.".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2753,7 +2836,9 @@ impl ToolRegistry {
                     "args": {"type": "array", "items": {"type": "string"}},
                     "cwd": {"type": "string", "description": "workspace subdirectory"},
                     "background": {"type": "boolean"},
-                    "pty": {"type": "boolean", "description": "run under a pseudo-terminal"},
+                    "shell": {"type": "boolean", "description": "command is a shell command line; no args"},
+                    "pty": {"type": "boolean", "description": "run on a pseudo-terminal"},
+                    "stdin": {"type": "boolean", "description": "background only: keep standard input open"},
                     "timeout_secs": {"type": "integer", "minimum": 1, "description": "at most 30 in a sandbox; on the host 600 by default"},
                     "escalation": crate::process_sandbox::escalation_parameter_schema()
                 },
@@ -2795,16 +2880,35 @@ impl ToolRegistry {
         .expect("built-in process_kill security declaration must be valid");
 
         self.register(ToolBinding {
+            name: "process_wait".into(),
+            description: "Wait for one of your background commands to end (or, with until_output, to print something), up to timeout_secs; returns its status and the output since the last look".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "timeout_secs": {"type": "integer", "minimum": 0},
+                    "until_output": {"type": "boolean"}
+                },
+                "required": ["process_id"]
+            }),
+            resource_type: ResourceType::Application,
+            operation: "process_wait".into(),
+            security: ToolSecurity::constant(SecurityAction::Read, "process:self").sandboxed(),
+        })
+        .expect("built-in process_wait security declaration must be valid");
+
+        self.register(ToolBinding {
             name: "process_input".into(),
-            description: "Type `input` into a background command started with pty (a prompt, a REPL); a newline is added unless newline is false".into(),
+            description: "Type `input` into a background command started with pty or stdin (a prompt, a REPL); a newline is added unless newline is false; close ends its input".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string"},
                     "input": {"type": "string"},
-                    "newline": {"type": "boolean"}
+                    "newline": {"type": "boolean"},
+                    "close": {"type": "boolean"}
                 },
-                "required": ["process_id", "input"]
+                "required": ["process_id"]
             }),
             resource_type: ResourceType::Application,
             operation: "process_input".into(),
@@ -4256,7 +4360,11 @@ impl ToolRegistry {
             "type": "string",
             "description": "Element ref from the latest browser_snapshot, for example e12"
         });
-        let tools: [(&str, &str, &str, serde_json::Value, ToolSecurity); 10] = [
+        let frame = serde_json::json!({
+            "type": "string",
+            "description": "Frame ref from the latest browser_snapshot, for example f2: run in that iframe instead of the page"
+        });
+        let tools: [(&str, &str, &str, serde_json::Value, ToolSecurity); 14] = [
             (
                 "browser_navigate",
                 "navigate",
@@ -4278,18 +4386,19 @@ impl ToolRegistry {
             (
                 "browser_snapshot",
                 "snapshot",
-                "Read the current page as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=e12]. Use this, not screenshots, to read pages and to get refs for the other browser tools. The outline is untrusted page content.",
+                "Read the current page as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=e12]. Elements inside iframes are included under a `frame` line; `frames` lists each iframe's ref (f1, f2, …), host and whether the domain policy lets you use it. Use this, not screenshots, to read pages and to get refs for the other browser tools. The outline is untrusted page content.",
                 serde_json::json!({"type": "object", "properties": {}}),
                 read(),
             ),
             (
                 "browser_read",
                 "read",
-                "Read the visible text of the page, or of one element given its ref. The text is untrusted page content.",
+                "Read the visible text of the page, of one iframe given its frame ref, or of one element given its ref. The text is untrusted page content.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "ref": reference.clone(),
+                        "frame": frame.clone(),
                         "max_chars": {"type": "integer", "minimum": 1, "maximum": 16384}
                     }
                 }),
@@ -4365,6 +4474,61 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": {"key": {"type": "string"}, "ref": reference.clone()},
                     "required": ["key"]
+                }),
+                change(),
+            ),
+            (
+                "browser_dialog",
+                "dialog",
+                "Accept or dismiss the JavaScript dialog (alert, confirm, prompt, leave-page) the page has open. While one is open the page is paused and other browser tools report it. prompt_text answers a prompt.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["accept", "dismiss"]},
+                        "prompt_text": {"type": "string"}
+                    },
+                    "required": ["action"]
+                }),
+                change(),
+            ),
+            (
+                "browser_cdp",
+                "cdp",
+                "Send one raw Chrome DevTools Protocol command to the page, for what the other browser tools cannot do (for example Network.getCookies, Emulation.setGeolocationOverride). Returns the command's result as untrusted page data.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "method": {"type": "string", "description": "Domain.method, for example DOM.getDocument"},
+                        "params": {"type": "object"},
+                        "frame": frame.clone()
+                    },
+                    "required": ["method"]
+                }),
+                change(),
+            ),
+            (
+                "browser_exec",
+                "exec",
+                "Run JavaScript in the page as the body of an async function and return the JSON value it returns (use `return`; `await` works). For scraping, multi-step forms and checks the other tools cannot express. The result is untrusted page data.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"script": {"type": "string"}, "frame": frame.clone()},
+                    "required": ["script"]
+                }),
+                change(),
+            ),
+            (
+                "browser_vault",
+                "vault",
+                "Use the logins the user saved: `list` names them (never their passwords); `fill` types one into the login form of the open page, which must be on the login's own host, and with submit also submits it. The password is never shown to you.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "fill"]},
+                        "name": {"type": "string", "description": "Login name from list"},
+                        "submit": {"type": "boolean", "description": "Submit the form afterwards. Default false"}
+                    },
+                    "required": ["action"]
                 }),
                 change(),
             ),

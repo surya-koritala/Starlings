@@ -4,7 +4,24 @@
   // steering and stop, the terminal's slash commands with a palette, image
   // attachments, cost and context in the header, and the side panels.
   import { onMount, tick } from 'svelte';
-  import { call } from './backend.js';
+  import { get } from 'svelte/store';
+  import { invoke } from '@tauri-apps/api/core';
+  import { call, isDesktop } from './backend.js';
+  import UiOverlay from './UiOverlay.svelte';
+  import { appearance } from './theme.js';
+  import { askFrame } from './previewAgent.js';
+  import { preview, previewFrame, terminals, tip, tourState } from './workbench.js';
+  import {
+    DEFAULT_THEME,
+    TOUR_TARGETS,
+    changeTheme,
+    closeTerminal,
+    mirrorTerminal,
+    react,
+    readTerminal,
+    runUiAction,
+    tour,
+  } from './uiActions.js';
   import TurnView from './TurnView.svelte';
   import CommandPalette from './CommandPalette.svelte';
   import SidePanels from './SidePanels.svelte';
@@ -48,6 +65,9 @@
   let messagesEl;
   let composer;
   let fileInput;
+  let afterTurn = null;
+  const THEME_KEY = 'starlings-theme';
+  let theme = loadTheme();
   let stopListening = null;
   let requested = false;
 
@@ -191,7 +211,11 @@
           mode,
           images: attached.map(image => ({ media_type: image.media_type, data: image.data })),
         },
-        item => batcher.push([turnId, item]),
+        item => {
+          if (item.item === 'ui_action') { answerUi(item); return; }
+          terminals.update(list => mirrorTerminal(list, item));
+          batcher.push([turnId, item]);
+        },
       );
       batcher.flush();
       updateTurn(turnId, turn => (turn.running ? applyItem(turn, { item: 'turn_completed', ...outcome }) : turn));
@@ -212,7 +236,106 @@
       interruptPending = false;
       answering = false;
       loadSessions();
+      const next = afterTurn;
+      afterTurn = null;
+      if (next) await next();
     }
+  }
+
+  // --- the agent's `desktop_ui` tools (see uiActions.js) ---
+
+  function loadTheme() {
+    try { return { ...DEFAULT_THEME, ...JSON.parse(localStorage.getItem(THEME_KEY) ?? '{}') }; } catch { return DEFAULT_THEME; }
+  }
+
+  async function showPanel(pane) {
+    panelsOpen = true;
+    panelTab = pane;
+    await tick();
+    document.getElementById(`tab-${pane}`)?.focus();
+  }
+
+  // The frame of a file preview, once its page answers.
+  async function pageFrame() {
+    const shown = get(preview);
+    if (!shown) throw new Error('the preview pane shows no page; open one with desktop_preview');
+    if (shown.kind !== 'html') throw new Error('this works on file previews; for a served page use the browser tools');
+    if (!panelsOpen || panelTab !== 'preview') await showPanel('preview');
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await askFrame(previewFrame(), 'read', { count: 0 }, 300);
+        return previewFrame();
+      } catch {}
+    }
+    throw new Error('the page in the preview pane does not answer');
+  }
+
+  const uiHandlers = {
+    read_terminal: args => readTerminal(get(terminals), args),
+    close_terminal: ({ terminal }) => {
+      terminals.set(closeTerminal(get(terminals), terminal));
+      return { closed: terminal };
+    },
+    desktop_preview: async args => {
+      if (args.action === 'open') {
+        preview.set({ kind: args.kind, target: args.target, content: args.content, label: args.label });
+        await showPanel('preview');
+        return { opened: args.target, kind: args.kind };
+      }
+      if (args.action === 'close') { preview.set(null); return { closed: true }; }
+      return askFrame(await pageFrame(), 'read', args);
+    },
+    drive_preview: async args => {
+      if (args.action !== 'reload') return askFrame(await pageFrame(), 'drive', args);
+      preview.update(shown => (shown ? { ...shown } : shown));
+      return { done: 'reload' };
+    },
+    annotate_preview: async args => askFrame(await pageFrame(), 'annotate', args),
+    read_window_below: () => {
+      if (!isDesktop()) throw new Error('read_window_below works in the desktop app only');
+      return invoke('desktop_window_below');
+    },
+    focus_pane: async ({ pane }) => {
+      if (pane === 'chat') composer?.focus();
+      else if (pane === 'conversations') document.querySelector('.sessions button')?.focus();
+      else await showPanel(pane);
+      return { focused: pane };
+    },
+    react_to_message: args => {
+      const reacted = react(turns, args);
+      turns = reacted.turns;
+      return reacted.result;
+    },
+    gui_tour: args => {
+      if (args.action === 'targets') {
+        return { targets: Object.entries(TOUR_TARGETS).filter(([, selector]) => document.querySelector(selector)).map(([name, selector]) => ({ name, selector })) };
+      }
+      const next = tour(get(tourState), args);
+      tourState.set(next);
+      return { step: next.at, steps: next.steps.length };
+    },
+    show_tip: args => { tip.set(args); return { shown: true }; },
+    set_theme: args => {
+      theme = changeTheme(theme, args);
+      if (args.mode) appearance.update(value => ({ ...value, theme: args.mode }));
+      try { localStorage.setItem(THEME_KEY, JSON.stringify(theme)); } catch {}
+      return { theme };
+    },
+    desktop_project: args => {
+      if (args.action === 'open') {
+        afterTurn = newSession;
+        status = `Project folder is now ${args.path}; a new conversation opens there when this turn ends.`;
+        return { project: args.path, opens: 'when this turn ends' };
+      }
+      afterTurn = () => openSession(args.thread);
+      status = `Switching to “${args.title}” when this turn ends.`;
+      return { conversation: args.thread, opens: 'when this turn ends' };
+    },
+  };
+
+  async function answerUi(item) {
+    const answer = await runUiAction(item.tool, item.arguments, uiHandlers);
+    try { await call('ui_answer', { id: item.id, ...answer }); } catch (error) { status = `Could not answer the agent: ${error}`; }
   }
 
   async function runCommand(line) {
@@ -365,6 +488,7 @@
 </script>
 
 <h1 class="visually-hidden">{$t('Chat')}</h1>
+<UiOverlay {theme} />
 <div class="chat-window" class:with-panels={panelsOpen}>
   <aside class="sessions" aria-labelledby="sessions-heading">
     <div class="sessions-head">
@@ -493,7 +617,7 @@
   </section>
 
   {#if panelsOpen}
-    <aside class="side" aria-label={$t('Memory, skills and MCP')}>
+    <aside class="side" aria-label={$t('Memory, skills, MCP, terminal and preview')}>
       <SidePanels {thread} bind:tab={panelTab} />
     </aside>
   {/if}

@@ -20,6 +20,10 @@ pub mod app;
 pub mod approvals_suggest;
 /// `starlings login`, `logout` and `auth`: provider sign-in and stored keys.
 pub mod auth;
+/// `starlings board`: the task board of the `kanban_*` tools.
+pub mod board_cmd;
+/// `starlings browser`: attach to a running browser, saved logins.
+pub mod browser_cmd;
 /// The model catalog: context windows and list prices (`[model_catalog]`).
 pub mod catalog;
 /// The full-screen chat, the interactive client on a terminal.
@@ -147,6 +151,8 @@ pub mod vault_cmd;
 
 /// Dispatch of the subcommands in this library; completion and console.
 pub mod subcommands;
+/// `/voice`: voice mode of the interactive chat.
+pub mod voice_cmd;
 /// `starlings project`, `verify`, `clipboard`, `checkpoints` and `tools`.
 pub mod workspace_cmd;
 /// `-w/--worktree` and `starlings worktree`.

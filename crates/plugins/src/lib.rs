@@ -1,5 +1,6 @@
 //! Plugins: programs outside the kernel that add tools, slash commands,
-//! hooks, model providers, chat platforms, memory providers and skills.
+//! hooks, model providers, chat platforms, memory providers, voice
+//! providers and skills.
 //!
 //! Linux analogue: user-space drivers and filesystems (FUSE, CUSE, UIO).
 //! The driver is an ordinary process; the kernel keeps the policy and talks
@@ -24,7 +25,7 @@
 //! ([`index`]), scans content before install ([`scan`]), turns enabled
 //! plugins into configuration the kernel already understands ([`host`]) and
 //! adapts the extension methods to the kernel's and the gateway's traits
-//! ([`provider`], [`platform`], [`memory`]).
+//! ([`provider`], [`platform`], [`memory`], [`voice`]).
 
 pub mod example;
 pub mod grant;
@@ -37,6 +38,7 @@ pub mod provider;
 pub mod scan;
 pub mod source;
 pub mod store;
+pub mod voice;
 
 use std::path::PathBuf;
 

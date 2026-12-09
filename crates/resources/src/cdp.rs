@@ -11,18 +11,29 @@
 //! Protocol messages are sent as raw JSON rather than through generated
 //! types, so a newer Chromium that adds fields or enum values does not break
 //! decoding.
+//!
+//! Iframes, same-process and out-of-process, are part of the page: see
+//! [`frames`].
+
+mod frames;
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::browser_js::{FACTS_FUNCTION, TEXT_FUNCTION};
 use base64::Engine;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::page::{
+    EventJavascriptDialogClosed, EventJavascriptDialogOpening,
+};
 use chromiumoxide::types::MethodId;
 use chromiumoxide::{Command, Method, Page};
+use frames::{FrameInfo, FrameLink};
 use futures::StreamExt;
 use kernel::browser::{
-    AxNode, BrowserDriver, BrowserLaunch, BrowserPage, ElementFacts, LiveElement, PageLocation,
+    AxNode, BrowserConnect, BrowserDriver, BrowserLaunch, BrowserPage, ElementFacts, LiveElement,
+    LoginFill, PageDialog, PageFrame, PageLocation,
 };
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -38,7 +49,7 @@ const OBJECT_GROUP: &str = "starlings";
 /// One CDP command with untyped parameters and result.
 #[derive(Debug, Clone)]
 struct RawCommand {
-    method: &'static str,
+    method: Cow<'static, str>,
     params: Value,
 }
 
@@ -50,77 +61,13 @@ impl serde::Serialize for RawCommand {
 
 impl Method for RawCommand {
     fn identifier(&self) -> MethodId {
-        Cow::Borrowed(self.method)
+        self.method.clone()
     }
 }
 
 impl Command for RawCommand {
     type Response = Value;
 }
-
-/// Reads the DOM facts the kernel's action classifier needs. Runs with the
-/// element as `this`.
-const FACTS_FUNCTION: &str = r#"function() {
-  const el = this;
-  const attr = (node, name) => (node && node.getAttribute && node.getAttribute(name)) || '';
-  const cut = (text, n) => String(text || '').replace(/\s+/g, ' ').trim().slice(0, n);
-  const tag = (el.tagName || '').toLowerCase();
-  const form = el.form || (el.closest ? el.closest('form') : null);
-  const type = (attr(el, 'type') || (tag === 'button' ? 'submit' : '')).toLowerCase();
-  const submitTypes = ['submit', 'image'];
-  const isSubmitControl = !!form && (
-    (tag === 'button' && submitTypes.concat(['']).includes((attr(el, 'type') || '').toLowerCase())) ||
-    (tag === 'input' && submitTypes.includes(type)));
-  let method = '';
-  let action = '';
-  let hasPassword = false;
-  let hasPayment = false;
-  let submitLabel = '';
-  if (form) {
-    method = (attr(el, 'formmethod') || attr(form, 'method') || 'get').toLowerCase();
-    try {
-      action = new URL(attr(el, 'formaction') || attr(form, 'action') || '', document.baseURI).href;
-    } catch (_) { action = ''; }
-    const fields = Array.from(form.elements || []).slice(0, 200);
-    hasPassword = fields.some(f => (attr(f, 'type') || '').toLowerCase() === 'password');
-    hasPayment = fields.some(f => /(^|\s)cc-(number|csc|exp|exp-month|exp-year)(\s|$)/
-      .test((attr(f, 'autocomplete') || '').toLowerCase()));
-    submitLabel = cut(fields
-      .filter(f => {
-        const t = (attr(f, 'type') || '').toLowerCase();
-        const n = (f.tagName || '').toLowerCase();
-        return (n === 'button' && (t === '' || t === 'submit')) || (n === 'input' && submitTypes.includes(t));
-      })
-      .map(f => [f.innerText, f.value, attr(f, 'aria-label'), attr(f, 'name'), attr(f, 'id')].join(' '))
-      .join(' | '), 400);
-  }
-  let href = '';
-  if (tag === 'a' || tag === 'area') {
-    try { href = attr(el, 'href') ? new URL(attr(el, 'href'), document.baseURI).href : ''; }
-    catch (_) { href = ''; }
-  }
-  return {
-    tag: tag,
-    input_type: tag === 'input' || tag === 'button' ? type : '',
-    name_attr: cut(attr(el, 'name'), 120),
-    id_attr: cut(attr(el, 'id'), 120),
-    autocomplete: cut(attr(el, 'autocomplete'), 120).toLowerCase(),
-    placeholder: cut(attr(el, 'placeholder'), 200),
-    label_text: cut([attr(el, 'aria-label'), attr(el, 'title'),
-      (tag === 'input' && ['submit', 'button', 'reset'].includes(type)) ? el.value : '',
-      (tag === 'input' || tag === 'textarea' || tag === 'select') ? '' : el.innerText].join(' | '), 400),
-    href: href.slice(0, 2048),
-    download: (tag === 'a' || tag === 'area') && el.hasAttribute('download'),
-    in_form: !!form,
-    form_action: action.slice(0, 2048),
-    form_method: method,
-    submits_form: isSubmitControl,
-    form_has_password: hasPassword,
-    form_has_payment: hasPayment,
-    form_submit_label: submitLabel,
-    editable: !!el.isContentEditable
-  };
-}"#;
 
 const CLICK_FUNCTION: &str = r#"function() {
   if (this.scrollIntoView) this.scrollIntoView({block: 'center', inline: 'center'});
@@ -177,14 +124,6 @@ const SELECT_FUNCTION: &str = r#"function(wanted) {
   return (option.label || option.text || '').trim().slice(0, 200);
 }"#;
 
-const TEXT_FUNCTION: &str = r#"function(limit) {
-  let text = this.innerText;
-  if (!text && 'value' in this && typeof this.value === 'string' &&
-      (this.getAttribute('type') || '').toLowerCase() !== 'password') text = this.value;
-  if (!text) text = this.textContent || '';
-  return String(text).slice(0, limit);
-}"#;
-
 /// Starts Chromium processes for the kernel's browser subsystem.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ChromiumDriver;
@@ -200,6 +139,13 @@ impl ChromiumDriver {
 #[async_trait::async_trait]
 impl BrowserDriver for ChromiumDriver {
     async fn launch(&self, launch: BrowserLaunch) -> Result<Arc<dyn BrowserPage>, String> {
+        match launch.connect {
+            Some(BrowserConnect::Cdp { ws_url }) => return connect(&ws_url).await,
+            Some(BrowserConnect::Rest { endpoint, api_key }) => {
+                return crate::camofox::open(&endpoint, api_key).await
+            }
+            None => {}
+        }
         let mut builder = BrowserConfig::builder()
             .new_headless_mode()
             .respect_https_errors()
@@ -250,7 +196,7 @@ impl BrowserDriver for ChromiumDriver {
 
         let opened = async {
             let deny_downloads = RawCommand {
-                method: "Browser.setDownloadBehavior",
+                method: Cow::Borrowed("Browser.setDownloadBehavior"),
                 params: json!({"behavior": "deny"}),
             };
             tokio::time::timeout(COMMAND_TIMEOUT, browser.execute(deny_downloads))
@@ -264,16 +210,37 @@ impl BrowserDriver for ChromiumDriver {
         }
         .await;
         match opened {
-            Ok(page) => Ok(Arc::new(ChromiumPage {
-                browser: Mutex::new(Some(browser)),
-                page,
-                handler,
-            })),
+            Ok(page) => {
+                let ws_url = browser.websocket_address().clone();
+                Ok(Arc::new(
+                    ChromiumPage::new(browser, page, handler, true, &ws_url).await,
+                ))
+            }
             Err(error) => {
                 shutdown(&mut browser).await;
                 handler.abort();
                 Err(error)
             }
+        }
+    }
+}
+
+/// Attach to a browser that already runs. The kernel works in a tab of its
+/// own and closes only that tab: the browser stays up.
+async fn connect(ws_url: &str) -> Result<Arc<dyn BrowserPage>, String> {
+    let (browser, mut handler) = tokio::time::timeout(LAUNCH_TIMEOUT, Browser::connect(ws_url))
+        .await
+        .map_err(|_| "connecting to the browser timed out".to_string())?
+        // The address may carry a session credential: never quote it.
+        .map_err(|_| "the browser's DevTools address refused the connection".to_string())?;
+    let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
+    match tokio::time::timeout(COMMAND_TIMEOUT, browser.new_page("about:blank")).await {
+        Ok(Ok(page)) => Ok(Arc::new(
+            ChromiumPage::new(browser, page, handler, false, ws_url).await,
+        )),
+        _ => {
+            handler.abort();
+            Err("the browser did not open a tab".into())
         }
     }
 }
@@ -290,19 +257,151 @@ struct ChromiumPage {
     browser: Mutex<Option<Browser>>,
     page: Page,
     handler: JoinHandle<()>,
+    /// Whether the kernel started the browser (and so closes it) rather than
+    /// attaching to one that runs on.
+    owned: bool,
+    dialog: Arc<std::sync::Mutex<Option<PageDialog>>>,
+    dialog_watch: Option<JoinHandle<()>>,
+    /// Sessions of the page's out-of-process iframes; `None` when the
+    /// browser's DevTools address cannot be reached a second time.
+    link: Option<FrameLink>,
 }
 
 impl Drop for ChromiumPage {
     fn drop(&mut self) {
         self.handler.abort();
+        if let Some(watch) = &self.dialog_watch {
+            watch.abort();
+        }
     }
 }
 
+fn dialog_slot(
+    slot: &std::sync::Mutex<Option<PageDialog>>,
+) -> std::sync::MutexGuard<'_, Option<PageDialog>> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Finds the login form of the main document and focuses one of its fields:
+/// `user` or `password`. Returns whether the field exists.
+const LOGIN_FOCUS_FUNCTION: &str = r#"(field) => {
+  const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const passwords = Array.from(document.querySelectorAll('input[type=password]')).filter(visible);
+  const password = passwords[0];
+  const scope = (password && password.form) || document;
+  const users = Array.from(scope.querySelectorAll('input')).filter(el => visible(el) && (
+    /username|email/.test((el.getAttribute('autocomplete') || '').toLowerCase()) ||
+    ['email', 'text', 'tel'].includes((el.getAttribute('type') || 'text').toLowerCase())));
+  const target = field === 'password' ? password :
+    (password ? users.filter(el => el.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING).pop() : null) || users[0];
+  if (!target) return false;
+  target.scrollIntoView({block: 'center'});
+  target.focus();
+  if (typeof target.select === 'function') target.select();
+  return true;
+}"#;
+
+/// Submits the form of the focused login field.
+const LOGIN_SUBMIT_FUNCTION: &str = r#"() => {
+  const field = document.activeElement;
+  const form = field && field.form;
+  if (!form) return false;
+  if (form.target && form.target !== '_self') form.target = '_self';
+  if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
+  return true;
+}"#;
+
+/// A DevTools method name: `Domain.method`.
+fn valid_method(method: &str) -> bool {
+    let mut parts = method.split('.');
+    let valid = |part: Option<&str>| {
+        part.is_some_and(|part| {
+            !part.is_empty() && part.len() <= 64 && part.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    };
+    valid(parts.next()) && valid(parts.next()) && parts.next().is_none()
+}
+
 impl ChromiumPage {
+    async fn new(
+        browser: Browser,
+        page: Page,
+        handler: JoinHandle<()>,
+        owned: bool,
+        ws_url: &str,
+    ) -> Self {
+        let link = FrameLink::connect(ws_url, page.target_id().as_ref())
+            .await
+            .ok();
+        let dialog = Arc::new(std::sync::Mutex::new(None));
+        let opening = page.event_listener::<EventJavascriptDialogOpening>().await;
+        let closed = page.event_listener::<EventJavascriptDialogClosed>().await;
+        let dialog_watch = match (opening, closed) {
+            (Ok(mut opening), Ok(mut closed)) => {
+                let slot = Arc::clone(&dialog);
+                Some(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            Some(event) = opening.next() => {
+                                *dialog_slot(&slot) = Some(PageDialog {
+                                    kind: event.r#type.as_ref().to_string(),
+                                    message: event.message.chars().take(2000).collect(),
+                                    default_prompt: event.default_prompt.clone().unwrap_or_default(),
+                                });
+                            }
+                            Some(_) = closed.next() => *dialog_slot(&slot) = None,
+                            else => break,
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
+        Self {
+            browser: Mutex::new(Some(browser)),
+            page,
+            handler,
+            owned,
+            dialog,
+            dialog_watch,
+            link,
+        }
+    }
+
     async fn command(&self, method: &'static str, params: Value) -> Result<Value, String> {
+        self.command_within(None, Cow::Borrowed(method), params, COMMAND_TIMEOUT)
+            .await
+    }
+
+    /// `method` on `session` (the page's own when `None`).
+    async fn command_on(
+        &self,
+        session: Option<&str>,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, String> {
+        self.command_within(session, Cow::Borrowed(method), params, COMMAND_TIMEOUT)
+            .await
+    }
+
+    async fn command_within(
+        &self,
+        session: Option<&str>,
+        method: Cow<'static, str>,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        if let Some(session) = session {
+            let link = self.link.as_ref().ok_or("the frame is not reachable")?;
+            return link.call(Some(session), &method, params, timeout).await;
+        }
         let response = tokio::time::timeout(
-            COMMAND_TIMEOUT,
-            self.page.execute(RawCommand { method, params }),
+            timeout,
+            self.page.execute(RawCommand {
+                method: method.clone(),
+                params,
+            }),
         )
         .await
         .map_err(|_| format!("browser command {method} timed out"))?
@@ -332,8 +431,11 @@ impl ChromiumPage {
         arguments: Vec<Value>,
         user_gesture: bool,
     ) -> Result<Value, String> {
+        let (session, node) = self.node_session(node)?;
+        let session = session.as_deref();
         let resolved = self
-            .command(
+            .command_on(
+                session,
                 "DOM.resolveNode",
                 json!({"backendNodeId": node, "objectGroup": OBJECT_GROUP}),
             )
@@ -344,7 +446,8 @@ impl ChromiumPage {
             .ok_or_else(|| "the element no longer exists".to_string())?
             .to_string();
         let result = self
-            .command(
+            .command_on(
+                session,
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": object_id,
@@ -356,7 +459,8 @@ impl ChromiumPage {
             )
             .await;
         let _ = self
-            .command(
+            .command_on(
+                session,
                 "Runtime.releaseObjectGroup",
                 json!({"objectGroup": OBJECT_GROUP}),
             )
@@ -368,6 +472,159 @@ impl ChromiumPage {
                 .and_then(|description| description.lines().next())
                 .unwrap_or("page script failed");
             return Err(reason.chars().take(120).collect());
+        }
+        Ok(result["result"]["value"].clone())
+    }
+
+    /// The session (`None`: the page's own) and backend node id of `node`.
+    fn node_session(&self, node: i64) -> Result<(Option<String>, i64), String> {
+        match frames::decode(node) {
+            (0, backend) => Ok((None, backend)),
+            (index, backend) => self
+                .link
+                .as_ref()
+                .and_then(|link| link.session_at(index))
+                .map(|session| (Some(session), backend))
+                .ok_or_else(|| "the element no longer exists".to_string()),
+        }
+    }
+
+    /// Node prefix of a frame's session.
+    fn session_index(&self, session: Option<&str>) -> Option<usize> {
+        match session {
+            None => Some(0),
+            Some(session) => self.link.as_ref()?.index_of(session),
+        }
+    }
+
+    /// Every frame of the page but the main one, with its session.
+    async fn frame_infos(&self) -> Result<Vec<FrameInfo>, String> {
+        let main = self.command("Page.getFrameTree", json!({})).await?;
+        let mut children = Vec::new();
+        if let Some(link) = &self.link {
+            for (session, _) in link.children().into_iter().take(frames::MAX_FRAMES) {
+                if let Ok(tree) = link
+                    .call(
+                        Some(&session),
+                        "Page.getFrameTree",
+                        json!({}),
+                        COMMAND_TIMEOUT,
+                    )
+                    .await
+                {
+                    children.push((session, tree["frameTree"].clone()));
+                }
+            }
+        }
+        Ok(frames::merge(&main["frameTree"], &children))
+    }
+
+    /// Session of the frame that holds `info`'s `<iframe>` element.
+    fn parent_session(info: &FrameInfo, infos: &[FrameInfo]) -> Option<String> {
+        let parent = info.frame.parent.as_ref()?;
+        infos
+            .iter()
+            .find(|known| &known.frame.id == parent)
+            .and_then(|known| known.session.clone())
+    }
+
+    /// Node id of `info`'s `<iframe>` element.
+    async fn frame_owner(&self, info: &FrameInfo, infos: &[FrameInfo]) -> Option<i64> {
+        let session = Self::parent_session(info, infos);
+        let owner = self
+            .command_on(
+                session.as_deref(),
+                "DOM.getFrameOwner",
+                json!({"frameId": info.frame.id}),
+            )
+            .await
+            .ok()?;
+        Some(frames::encode(
+            self.session_index(session.as_deref())?,
+            owner["backendNodeId"].as_i64()?,
+        ))
+    }
+
+    /// Session and isolated world of `frame`, where frame-scoped text reads
+    /// and scripts run.
+    async fn frame_world(&self, frame: &str) -> Result<(Option<String>, i64), String> {
+        let info = self
+            .frame_infos()
+            .await?
+            .into_iter()
+            .find(|info| info.frame.id == frame)
+            .ok_or("the frame is no longer part of the page")?;
+        let world = self
+            .command_on(
+                info.session.as_deref(),
+                "Page.createIsolatedWorld",
+                json!({"frameId": frame, "worldName": "starlings"}),
+            )
+            .await?;
+        let context = world["executionContextId"]
+            .as_i64()
+            .ok_or("the frame has no document")?;
+        Ok((info.session, context))
+    }
+
+    /// Offset of an out-of-process frame's viewport in the page's viewport.
+    async fn frame_offset(&self, mut session: Option<String>) -> Result<(f64, f64), String> {
+        let (mut dx, mut dy) = (0.0, 0.0);
+        let infos = if session.is_some() {
+            self.frame_infos().await?
+        } else {
+            Vec::new()
+        };
+        for _ in 0..frames::MAX_FRAMES {
+            let Some(current) = session.take() else { break };
+            let info = infos
+                .iter()
+                .find(|info| {
+                    info.session.as_deref() == Some(current.as_str()) && {
+                        let parent = Self::parent_session(info, &infos);
+                        parent.as_deref() != Some(current.as_str())
+                    }
+                })
+                .ok_or("the element is not visible")?;
+            let owner = self
+                .frame_owner(info, &infos)
+                .await
+                .ok_or("the element is not visible")?;
+            let (parent, backend) = self.node_session(owner)?;
+            let model = self
+                .command_on(
+                    parent.as_deref(),
+                    "DOM.getBoxModel",
+                    json!({"backendNodeId": backend}),
+                )
+                .await
+                .map_err(|_| "the element is not visible".to_string())?;
+            let quad = quad_of(&model["model"]["content"])?;
+            dx += quad[0];
+            dy += quad[1];
+            session = parent;
+        }
+        Ok((dx, dy))
+    }
+
+    async fn evaluate_in(
+        &self,
+        session: Option<&str>,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let result = self
+            .command_within(session, Cow::Borrowed("Runtime.evaluate"), params, timeout)
+            .await?;
+        if let Some(details) = result.get("exceptionDetails") {
+            let reason = details["exception"]["description"]
+                .as_str()
+                .or_else(|| details["text"].as_str())
+                .unwrap_or("script failed");
+            return Err(format!(
+                "script failed: {}",
+                reason.chars().take(500).collect::<String>()
+            ));
         }
         Ok(result["result"]["value"].clone())
     }
@@ -438,6 +695,35 @@ fn ax_text(value: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+fn ax_nodes(tree: &Value) -> Vec<AxNode> {
+    tree["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(ax_node)
+        .collect()
+}
+
+/// The top-left corner and the rest of a box-model quad.
+fn quad_of(value: &Value) -> Result<Vec<f64>, String> {
+    let quad: Vec<f64> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_f64)
+        .collect();
+    if quad.len() != 8 {
+        return Err("the element is not visible".into());
+    }
+    let left = [quad[0], quad[2], quad[4], quad[6]]
+        .into_iter()
+        .fold(f64::INFINITY, f64::min);
+    let top = [quad[1], quad[3], quad[5], quad[7]]
+        .into_iter()
+        .fold(f64::INFINITY, f64::min);
+    Ok([vec![left, top], quad].concat())
 }
 
 fn ax_node(raw: &Value) -> AxNode {
@@ -517,11 +803,46 @@ impl BrowserPage for ChromiumPage {
         let tree = self
             .command("Accessibility.getFullAXTree", json!({}))
             .await?;
-        Ok(tree["nodes"]
-            .as_array()
+        let mut nodes: Vec<AxNode> = ax_nodes(&tree);
+        let infos = self.frame_infos().await.unwrap_or_default();
+        for info in &infos {
+            let Some(index) = self.session_index(info.session.as_deref()) else {
+                continue;
+            };
+            let Ok(tree) = self
+                .command_on(
+                    info.session.as_deref(),
+                    "Accessibility.getFullAXTree",
+                    json!({"frameId": info.frame.id}),
+                )
+                .await
+            else {
+                continue;
+            };
+            let owner = match self.frame_owner(info, &infos).await {
+                Some(owner) => nodes
+                    .iter()
+                    .find(|node| node.dom_node == Some(owner))
+                    .map(|node| node.id.clone()),
+                None => None,
+            };
+            let seen: std::collections::HashSet<i64> =
+                nodes.iter().filter_map(|node| node.dom_node).collect();
+            nodes.extend(
+                frames::frame_nodes(ax_nodes(&tree), &info.frame.id, index, owner.as_deref())
+                    .into_iter()
+                    .filter(|node| node.dom_node.is_none_or(|dom| !seen.contains(&dom))),
+            );
+        }
+        Ok(nodes)
+    }
+
+    async fn frames(&self) -> Result<Vec<PageFrame>, String> {
+        Ok(self
+            .frame_infos()
+            .await?
             .into_iter()
-            .flatten()
-            .map(ax_node)
+            .map(|info| info.frame)
             .collect())
     }
 
@@ -534,10 +855,12 @@ impl BrowserPage for ChromiumPage {
 
     async fn element(&self, node: i64) -> Result<LiveElement, String> {
         let facts = self.element_facts(node).await?;
+        let (session, backend) = self.node_session(node)?;
         let partial = self
-            .command(
+            .command_on(
+                session.as_deref(),
                 "Accessibility.getPartialAXTree",
-                json!({"backendNodeId": node, "fetchRelatives": false}),
+                json!({"backendNodeId": backend, "fetchRelatives": false}),
             )
             .await?;
         let described = partial["nodes"]
@@ -603,18 +926,28 @@ impl BrowserPage for ChromiumPage {
         Ok(())
     }
 
-    async fn text(&self, node: Option<i64>, max_chars: usize) -> Result<String, String> {
-        let value = match node {
-            Some(node) => {
+    async fn text(
+        &self,
+        node: Option<i64>,
+        frame: Option<&str>,
+        max_chars: usize,
+    ) -> Result<String, String> {
+        let body = format!("(document.body ? document.body.innerText : '').slice(0, {max_chars})");
+        let value = match (node, frame) {
+            (Some(node), _) => {
                 self.call_on(node, TEXT_FUNCTION, vec![json!(max_chars)], false)
                     .await?
             }
-            None => {
-                self.evaluate(&format!(
-                    "(document.body ? document.body.innerText : '').slice(0, {max_chars})"
-                ))
+            (None, Some(frame)) => {
+                let (session, context) = self.frame_world(frame).await?;
+                self.evaluate_in(
+                    session.as_deref(),
+                    json!({"expression": body, "contextId": context, "returnByValue": true}),
+                    COMMAND_TIMEOUT,
+                )
                 .await?
             }
+            (None, None) => self.evaluate(&body).await?,
         };
         Ok(value.as_str().unwrap_or_default().to_string())
     }
@@ -624,21 +957,20 @@ impl BrowserPage for ChromiumPage {
         if let Some(node) = node {
             self.call_on(node, SCROLL_FUNCTION, Vec::new(), false)
                 .await?;
+            let (session, backend) = self.node_session(node)?;
             let model = self
-                .command("DOM.getBoxModel", json!({"backendNodeId": node}))
+                .command_on(
+                    session.as_deref(),
+                    "DOM.getBoxModel",
+                    json!({"backendNodeId": backend}),
+                )
                 .await
                 .map_err(|_| "the element is not visible".to_string())?;
-            let quad: Vec<f64> = model["model"]["border"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_f64)
-                .collect();
-            if quad.len() != 8 {
-                return Err("the element is not visible".into());
-            }
-            let xs = [quad[0], quad[2], quad[4], quad[6]];
-            let ys = [quad[1], quad[3], quad[5], quad[7]];
+            let quad = quad_of(&model["model"]["border"])?;
+            // An out-of-process frame reports its own viewport's coordinates.
+            let (dx, dy) = self.frame_offset(session).await?;
+            let xs = [quad[2], quad[4], quad[6], quad[8]].map(|x| x + dx);
+            let ys = [quad[3], quad[5], quad[7], quad[9]].map(|y| y + dy);
             let left = xs.iter().copied().fold(f64::INFINITY, f64::min).max(0.0);
             let top = ys.iter().copied().fold(f64::INFINITY, f64::min).max(0.0);
             let right = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -662,8 +994,117 @@ impl BrowserPage for ChromiumPage {
 
     async fn close(&self) {
         if let Some(mut browser) = self.browser.lock().await.take() {
-            shutdown(&mut browser).await;
+            if self.owned {
+                shutdown(&mut browser).await;
+            } else {
+                let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.page.clone().close()).await;
+            }
         }
         self.handler.abort();
+    }
+
+    fn dialog(&self) -> Option<PageDialog> {
+        dialog_slot(&self.dialog).clone()
+    }
+
+    async fn handle_dialog(&self, accept: bool, prompt_text: Option<&str>) -> Result<(), String> {
+        let mut params = json!({"accept": accept});
+        if let Some(text) = prompt_text {
+            params["promptText"] = text.into();
+        }
+        self.command("Page.handleJavaScriptDialog", params).await?;
+        *dialog_slot(&self.dialog) = None;
+        self.settle().await;
+        Ok(())
+    }
+
+    async fn cdp(
+        &self,
+        frame: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        if !valid_method(method) {
+            return Err("'method' must be a DevTools method such as DOM.getDocument".into());
+        }
+        let params = if params.is_null() { json!({}) } else { params };
+        // A same-process frame shares the page's session; an
+        // out-of-process one has its own.
+        let session = match frame {
+            None => None,
+            Some(frame) => {
+                self.frame_infos()
+                    .await?
+                    .into_iter()
+                    .find(|info| info.frame.id == frame)
+                    .ok_or("the frame is no longer part of the page")?
+                    .session
+            }
+        };
+        self.command_within(
+            session.as_deref(),
+            Cow::Owned(method.to_string()),
+            params,
+            timeout,
+        )
+        .await
+    }
+
+    async fn run_script(
+        &self,
+        frame: Option<&str>,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let mut params = json!({
+            "expression": format!("(async () => {{\n{script}\n}})()"),
+            "awaitPromise": true,
+            "returnByValue": true,
+            "userGesture": true,
+            "timeout": timeout.as_millis() as u64,
+        });
+        let session = match frame {
+            None => None,
+            Some(frame) => {
+                let (session, context) = self.frame_world(frame).await?;
+                params["contextId"] = context.into();
+                session
+            }
+        };
+        self.evaluate_in(session.as_deref(), params, timeout).await
+    }
+
+    async fn fill_login(
+        &self,
+        username: &str,
+        secret: &str,
+        submit: bool,
+    ) -> Result<LoginFill, String> {
+        let focus = |field: &str| {
+            let expression = format!("({LOGIN_FOCUS_FUNCTION})({})", json!(field));
+            async move { self.evaluate(&expression).await }
+        };
+        let mut filled = LoginFill::default();
+        if !username.is_empty() && focus("user").await? == Value::Bool(true) {
+            self.command("Input.insertText", json!({"text": username}))
+                .await?;
+            filled.username = true;
+        }
+        if focus("password").await? == Value::Bool(true) {
+            // The secret travels only as input; a failure reports the
+            // method, never the parameters.
+            self.command("Input.insertText", json!({"text": secret}))
+                .await?;
+            filled.password = true;
+        }
+        if submit && filled.password {
+            filled.submitted = self
+                .evaluate(&format!("({LOGIN_SUBMIT_FUNCTION})()"))
+                .await?
+                == Value::Bool(true);
+            self.settle().await;
+        }
+        Ok(filled)
     }
 }

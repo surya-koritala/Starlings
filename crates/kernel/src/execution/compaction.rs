@@ -661,6 +661,7 @@ impl AgentExecutor {
                     total_tokens: 0,
                     usage: UsageTelemetry::default(),
                     started: std::time::Instant::now(),
+                    loop_guard: Default::default(),
                     malformed_in_a_row: 0,
                     repeated_failure: None,
                 };

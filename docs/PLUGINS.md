@@ -10,6 +10,7 @@ A plugin is a program that runs beside Starlings and adds one or more of:
 | `provider` | A model provider | `llm_provider = "plugin:<name>"` |
 | `platform` | A chat platform of the gateway ([GATEWAY.md](GATEWAY.md)), named `plugin:<name>` | `starlings gateway`; pair with `starlings gateway pair plugin:<name>` |
 | `memory` | An external memory provider ([MEMORY.md](MEMORY.md#external-memory-providers)) | `[external_memory] provider = "plugin:<name>"` |
+| `voice` | Text to speech and/or speech to text ([VOICE.md](VOICE.md#voice-plugins)) | `[voice.tts] provider = "plugin:<name>"`, `[voice.stt] provider = "plugin:<name>"` |
 | `skills` | Skills in the plugin's `skills/` directory | enabling the plugin |
 
 The program speaks JSON-RPC 2.0 on its standard input and output, one
@@ -96,6 +97,12 @@ max_len = 4000
 
 [memory]                    # [external_memory] provider = "plugin:weather"
 description = "What it remembers and where"
+
+[voice]                     # [voice.tts] / [voice.stt] provider = "plugin:weather"
+tts = true                  # answers starlings/voice/speak
+stt = true                  # answers starlings/voice/transcribe
+max_chars = 4000            # longest text of one speak request
+timeout_secs = 120
 ```
 
 ## What a plugin may use: request and grant
@@ -154,9 +161,13 @@ Requests the program answers, besides MCP's `initialize`, `ping`,
 | `starlings/platform/edit` | `chat`, `id`, `text`, `buttons` | `{}` |
 | `starlings/memory/prefetch` | `session`, `query`, `user_id`, `top_k` | `{"text": ...}` or `{"text": null}` |
 | `starlings/memory/sync` | `session`, `user`, `assistant`, `user_id` | `{}` |
+| `starlings/voice/speak` | `text`, `voice`, `model`, `format`, `speed_percent` | `audio` (base64), `format` |
+| `starlings/voice/transcribe` | `audio` (base64), `file_name`, `mime`, `model`, `language`, `prompt` | `text`; optionally `language`, `duration` (seconds), `segments` (`start`, `end`, `text`) |
 
 The kernel sends these only to plugins, never on behalf of an agent: an
-agent reaches a plugin only through its tools and the gate. Text a plugin
+agent reaches a plugin only through its tools and the gate (an agent's
+`text_to_speech` or `transcribe_audio` call that names a voice plugin is
+served by it after the gate admitted that call). Text a plugin
 returns is shown as inert data (escape sequences are made visible), and a
 provider's replies are checked like any adapter's: a reply with neither text
 nor tool calls is an error, not an empty answer.
@@ -212,7 +223,8 @@ grant, the sandbox and the gate are.
 `examples/plugins/` has one plugin of each kind, each small enough to read in
 a minute: `word-count` (tools), `standup` (commands, prompt templates with no
 program), `no-force-push` (hooks), `echo-model` (provider), `loopback-chat`
-(platform), `recall-notes` (memory) and `writing-kit` (skills). They are
+(platform), `recall-notes` (memory), `beep-voice` (voice) and `writing-kit`
+(skills). They are
 listed in the repository's `index.json`, so `starlings plugin search` finds
 them and `starlings plugin install word-count` installs one.
 

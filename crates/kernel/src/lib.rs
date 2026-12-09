@@ -32,6 +32,7 @@ pub mod data_inventory;
 pub mod database;
 pub mod desktop;
 pub mod docker_sandbox;
+pub mod drivers;
 pub mod editing;
 pub mod estop;
 pub mod execution;
@@ -87,8 +88,10 @@ pub mod syscall_server;
 pub mod sysctl;
 pub mod telemetry;
 pub mod timers;
+pub mod tool_guard;
 pub mod tool_registry_share;
 pub mod tools;
+pub mod toolsets;
 pub mod tracepoints;
 pub mod vault;
 pub mod vfs;
@@ -1170,6 +1173,7 @@ impl ResourceProvider for BuiltinAppProvider {
             "launch".into(),
             "process_list".into(),
             "process_kill".into(),
+            "process_wait".into(),
             "process_input".into(),
         ]
     }
@@ -1178,7 +1182,10 @@ impl ResourceProvider for BuiltinAppProvider {
         operation: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ResourceError> {
-        if matches!(operation, "process_list" | "process_kill" | "process_input") {
+        if matches!(
+            operation,
+            "process_list" | "process_kill" | "process_wait" | "process_input"
+        ) {
             return Err(ResourceError::OperationFailed(
                 "background commands exist only in the native process sandbox".into(),
             ));
@@ -1674,7 +1681,7 @@ impl AgentKernelImpl {
         config.storage_encryption.validate().map_err(|error| {
             KernelError::Policy(format!("invalid storage-encryption configuration: {error}"))
         })?;
-        crate::web::resolve_search_config(
+        crate::web::resolve_search_plan(
             config.web_search.as_ref(),
             config.web_search_url.as_deref(),
         )
@@ -1697,7 +1704,7 @@ impl AgentKernelImpl {
         storage_lease: crate::storage::StorageLease,
     ) -> Result<Self, KernelError> {
         set_max_browse_chars(config.max_browse_chars);
-        let web_search = crate::web::resolve_search_config(
+        let web_search = crate::web::resolve_search_plan(
             config.web_search.as_ref(),
             config.web_search_url.as_deref(),
         )
@@ -1787,6 +1794,9 @@ impl AgentKernelImpl {
             .configure_process_sandbox(config.sandbox.resolved(&config.data_dir));
         kernel
             .sandbox_manager
+            .configure_terminal(config.terminal.clone());
+        kernel
+            .sandbox_manager
             .set_workspace_root(&config.sandbox.workspace_root_for(&config.data_dir))
             .map_err(KernelError::Sandbox)?;
         kernel.turn_audit.configure(config);
@@ -1821,7 +1831,7 @@ impl AgentKernelImpl {
         // restart restores the full registry (and re-arms enforcement).
         kernel.rehydrate_agents_blocking();
         kernel.restore_service_runtime_from_store()?;
-        kernel.resource_broker.web_config().set_search(web_search);
+        kernel.resource_broker.web_config().set_plan(web_search);
         kernel.configure_browser(config.browser.clone());
         kernel.configure_desktop(config.desktop.clone());
         kernel.set_computer_use_enabled(config.computer_use.enabled);
@@ -1874,6 +1884,15 @@ impl AgentKernelImpl {
         kernel
             .tool_registry
             .set_offer_messaging_tools(config.agent.messaging_tools);
+        kernel
+            .resource_broker
+            .drivers()
+            .configure(config.driver_settings());
+        kernel
+            .resource_broker
+            .tool_guards()
+            .configure(config.tools.clone());
+        crate::vision::configure(config.media.vision.limits());
         Ok(kernel)
     }
 
@@ -2158,6 +2177,14 @@ impl AgentKernelImpl {
         resource_broker
             .register_provider(Box::new(crate::mcp::McpResourceProvider::new(mcp.clone())))
             .expect("built-in MCP provider registration must be unique");
+        // Saved browser logins live in the same credential store as MCP keys.
+        let vault_store = Arc::downgrade(&mcp);
+        browser.set_vault(Arc::new(crate::browser::BrowserVault::new(move || {
+            vault_store.upgrade().map(|mcp| mcp.secret_store())
+        })));
+        resource_broker
+            .register_provider(Box::new(crate::drivers::DriverResourceProvider))
+            .expect("built-in driver provider registration must be unique");
         // Composite filesystem tools (grep/glob/apply_patch) ask the gate's
         // MAC engine about every file they touch below the authorized root.
         resource_broker.set_path_policy(syscall_gate.clone());
@@ -8010,6 +8037,8 @@ impl AgentKernelImpl {
             Err(error) => tracing::warn!(%error, "could not mark earlier session rules revoked"),
         }
         self.enable_background_review();
+        self.resource_broker.drivers().attach(self);
+        self.resource_broker.tool_guards().files.attach(self);
         crate::run_backend::install_exit_notifier(self);
         let runtime = crate::runtime::KernelRuntime::new(self.clone());
         let _handles = runtime.start();
@@ -10897,9 +10926,20 @@ mod tests {
         let provider = BuiltinAppProvider;
         assert_eq!(
             provider.supported_operations(),
-            vec!["launch", "process_list", "process_kill", "process_input"]
+            vec![
+                "launch",
+                "process_list",
+                "process_kill",
+                "process_wait",
+                "process_input"
+            ]
         );
-        for operation in ["process_list", "process_kill", "process_input"] {
+        for operation in [
+            "process_list",
+            "process_kill",
+            "process_wait",
+            "process_input",
+        ] {
             let error = provider
                 .execute(operation, &serde_json::json!({}))
                 .await

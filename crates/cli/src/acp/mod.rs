@@ -612,6 +612,7 @@ impl Shared {
                     orchestrated: base != TurnMode::Direct,
                     dry_run,
                     workspace,
+                    voice: Default::default(),
                     session: chat_session,
                 })),
             });

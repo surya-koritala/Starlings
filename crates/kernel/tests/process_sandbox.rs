@@ -1039,3 +1039,101 @@ async fn commands_run_in_a_working_directory_inside_the_workspace() {
         assert!(refused.contains("cwd"), "{cwd}: {refused}");
     }
 }
+
+/// `execute_code` end to end: the interpreter runs in the bubblewrap
+/// sandbox, its tool calls go through the gate as the same agent (a denied
+/// call raises in the script), a session keeps its variables, and the
+/// interpreter needs the approval `run_command` needs.
+#[tokio::test]
+async fn execute_code_runs_a_script_that_calls_tools_through_the_gate() {
+    let test = "execute_code_runs_a_script_that_calls_tools_through_the_gate";
+    let Some(_) = backend(test) else {
+        return;
+    };
+    if !have(test, "python3") {
+        return;
+    }
+    let scratch = Scratch::new();
+    let workspace = scratch.dir("ws");
+    std::fs::write(workspace.join("in.txt"), "hello from the workspace").unwrap();
+    let kernel = Arc::new(kernel::AgentKernelImpl::new().unwrap());
+    kernel.resource_broker.drivers().attach(&kernel);
+    let agent = kernel
+        .create_agent_full(agent_config(&workspace))
+        .await
+        .unwrap()
+        .id;
+    let approve = |arguments: &serde_json::Value| {
+        kernel
+            .approve_tool_call(
+                agent,
+                "execute_code",
+                arguments,
+                kernel::tools::ApprovalPolicy::User,
+            )
+            .unwrap()
+    };
+    let script = serde_json::json!({"code": r#"
+text = tools.read_file(path="in.txt")
+print("read:", text if isinstance(text, str) else text.get("content", text))
+tools.write_file(path="out.txt", content="written by the script")
+try:
+    tools.delete_file(path="in.txt")
+except tools.ToolError as error:
+    print("denied:", "approval" in str(error))
+"#});
+    assert!(call_tool(&kernel, agent, "execute_code", &script)
+        .await
+        .unwrap_err()
+        .contains("approval"));
+    approve(&script);
+    let result = call_tool(&kernel, agent, "execute_code", &script)
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    let output = result["output"].as_str().unwrap();
+    assert!(
+        output.contains("read:") && output.contains("hello from the workspace"),
+        "{result}"
+    );
+    assert!(output.contains("denied: True"), "{result}");
+    assert_eq!(result["tool_calls"], 3, "{result}");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("out.txt")).unwrap(),
+        "written by the script"
+    );
+    assert!(workspace.join("in.txt").exists());
+
+    // A session keeps its state; an exception comes back as the error.
+    let first = serde_json::json!({"code": "counter = 41", "session": "s"});
+    approve(&first);
+    assert_eq!(
+        call_tool(&kernel, agent, "execute_code", &first)
+            .await
+            .unwrap()["status"],
+        "ok"
+    );
+    let second = serde_json::json!({"code": "counter += 1\nprint(counter)\n1/0", "session": "s"});
+    approve(&second);
+    let result = call_tool(&kernel, agent, "execute_code", &second)
+        .await
+        .unwrap();
+    assert_eq!(result["output"], "42\n", "{result}");
+    assert!(result["error"]
+        .as_str()
+        .unwrap()
+        .contains("ZeroDivisionError"));
+
+    // A script past its timeout is stopped.
+    let slow = serde_json::json!({"code": "import time\ntime.sleep(30)", "timeout_secs": 1});
+    approve(&slow);
+    let started = Instant::now();
+    let result = call_tool(&kernel, agent, "execute_code", &slow)
+        .await
+        .unwrap();
+    assert!(
+        result["error"].as_str().unwrap().contains("timed out"),
+        "{result}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+}

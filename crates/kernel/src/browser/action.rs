@@ -178,6 +178,11 @@ pub struct ElementFacts {
     pub form_submit_label: String,
     /// Whether the element is `contenteditable`.
     pub editable: bool,
+    /// The driver cannot prove these facts were read from the element it
+    /// acts on (they were matched to it heuristically). Every action on the
+    /// element is then [`ActionClass::Unknown`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 /// Everything the classifier and an approving operator see about one action.
@@ -202,6 +207,9 @@ pub struct ActionContext {
     pub form_method: String,
     /// Host a link points at (empty for non-links).
     pub link_host: String,
+    /// Host of the frame the element is in (empty in the main frame).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub frame_host: String,
     /// DOM facts the rules read.
     pub facts: ElementFacts,
 }
@@ -700,6 +708,12 @@ fn rule_matches(rule: &ActionRule, context: &ActionContext) -> bool {
 /// Classify one element action. Never returns a class below
 /// [`ActionClass::Input`]: acting on an element is at least local input.
 pub fn classify(context: &ActionContext) -> Classification {
+    if context.facts.unverified {
+        return Classification {
+            class: ActionClass::Unknown,
+            rule: "unknown.unverified-element-facts".into(),
+        };
+    }
     let mut best = Classification {
         class: ActionClass::Input,
         rule: "default.input".into(),
@@ -777,6 +791,20 @@ mod tests {
 
     /// The rule table in the documentation is the table the classifier uses.
     #[test]
+    fn unverified_facts_fail_closed() {
+        let mut harmless = context(ActionVerb::Activate, "button", "Show more");
+        assert_eq!(classify(&harmless).class, ActionClass::Input);
+        harmless.facts.unverified = true;
+        let classification = classify(&harmless);
+        assert_eq!(classification.class, ActionClass::Unknown);
+        assert_eq!(classification.rule, "unknown.unverified-element-facts");
+        assert!(classification.class.is_consequential());
+        // Facts without the flag serialize as before.
+        let facts = serde_json::to_value(ElementFacts::default()).unwrap();
+        assert!(facts.get("unverified").is_none());
+    }
+
+    #[test]
     fn action_rule_doc_matches_the_table() {
         let table = rules_markdown();
         let document = std::fs::read_to_string(DOC_PATH).expect("docs/COMPUTER_CONTROL.md exists");
@@ -804,6 +832,7 @@ mod tests {
             form_action_host: String::new(),
             form_method: String::new(),
             link_host: String::new(),
+            frame_host: String::new(),
             facts: ElementFacts::default(),
         }
     }

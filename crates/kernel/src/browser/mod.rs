@@ -24,7 +24,11 @@
 //!    action is performed.
 
 pub mod action;
+pub mod backend;
+mod frames;
 pub mod outline;
+mod script;
+pub mod vault;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -35,7 +39,9 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 
 pub use action::{classify, ActionClass, ActionContext, ActionVerb, Classification, ElementFacts};
+pub use backend::{BrowserBackend, BrowserConnect};
 pub use outline::AxNode;
+pub use vault::{BrowserVault, VaultLogin};
 
 use crate::netfilter::{
     EgressDecision, EgressPolicy, EgressProxyContext, EgressResolver, LoopbackEgressProxy,
@@ -81,13 +87,22 @@ pub const BROWSER_OPERATIONS: &[(&str, bool)] = &[
     ("type", false),
     ("select", false),
     ("press", false),
+    ("dialog", false),
+    ("cdp", false),
+    ("exec", false),
+    ("vault", false),
 ];
 
-/// Whether `operation` acts on a page element and is therefore classified per
-/// call: the gate asks for an approval exactly when the action is
-/// consequential.
+/// Operations classified from an element of the latest snapshot.
+const ELEMENT_OPERATIONS: &[&str] = &["click", "type", "select", "press"];
+
+/// Whether `operation` changes a page and is therefore classified per call:
+/// the gate asks for an approval exactly when the kernel's assessment of
+/// this call (the element, the dialog, the script policy) demands one.
 pub fn is_classified_operation(operation: &str) -> bool {
-    matches!(operation, "click" | "type" | "select" | "press")
+    BROWSER_OPERATIONS
+        .iter()
+        .any(|(name, read_only)| *name == operation && !*read_only)
 }
 
 /// Whether `operation` neither changes page state nor sends anything beyond
@@ -160,6 +175,84 @@ pub struct BrowserSettings {
     /// Chromium cannot create one (for example as root in a container);
     /// leave off elsewhere.
     pub no_sandbox: bool,
+    /// Where the browser runs: `local` (a private headless Chromium, the
+    /// default), `attach` (a browser that is already running, with the
+    /// user's profile), `browserbase`, `browser_use`, `firecrawl` (cloud
+    /// browsers), `lightpanda` or `camofox` (other engines).
+    pub backend: BrowserBackend,
+    /// `attach`: the DevTools address of the running browser
+    /// (`http://127.0.0.1:9222` or a `ws://`/`wss://` address).
+    pub cdp_url: Option<String>,
+    /// `attach` with `attach_launch`: the profile directory the browser is
+    /// started on (the user's own profile keeps their sign-ins).
+    pub profile_dir: Option<PathBuf>,
+    /// `attach`: start `executable` with remote debugging on `attach_port`
+    /// when nothing answers at `cdp_url`.
+    pub attach_launch: bool,
+    /// `attach` with `attach_launch`: the remote-debugging port.
+    pub attach_port: u16,
+    /// Cloud backends: name of the environment variable holding the API
+    /// key. Empty selects the provider's usual variable.
+    pub api_key_env: Option<String>,
+    /// `browserbase`: the project id, or the environment variable holding
+    /// it in `project_id_env` (default `BROWSERBASE_PROJECT_ID`).
+    pub project_id: Option<String>,
+    /// `browserbase`: environment variable holding the project id.
+    pub project_id_env: Option<String>,
+    /// Cloud backends: base address of the provider's API, when it is not
+    /// the public one.
+    pub api_url: Option<String>,
+    /// Cloud backends: seconds a session may live (`0` leaves the
+    /// provider's default).
+    pub session_timeout_secs: u64,
+    /// Cloud backends: further fields of the session-creation request
+    /// (for example `{ proxies = true }`).
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    pub session_options: serde_json::Value,
+    /// `camofox`: address of the server (default `http://127.0.0.1:9377`).
+    /// `lightpanda`: address of an engine that is already running, instead
+    /// of starting `executable`.
+    pub endpoint: Option<String>,
+    /// `camofox`: environment variable holding the server's API key, if it
+    /// needs one.
+    pub endpoint_key_env: Option<String>,
+    /// `lightpanda`: further arguments of `serve`.
+    pub engine_args: Vec<String>,
+    /// `lightpanda`: send the engine's traffic through the kernel's egress
+    /// proxy (`--http_proxy`).
+    pub engine_proxy: bool,
+    /// Whether `browser_exec` and state-changing `browser_cdp` calls need
+    /// the user's approval: `none` (default) or `user`.
+    pub script_approval: BrowserApproval,
+    /// Whether `browser_vault` filling a saved login needs the user's
+    /// approval: `none` (default) or `user`.
+    pub vault_approval: BrowserApproval,
+    /// Seconds one `browser_exec` script or `browser_cdp` call may take
+    /// (1 to 25).
+    pub script_timeout_secs: u64,
+    /// Most bytes of a `browser_exec` or `browser_cdp` result returned to
+    /// the model.
+    pub script_max_result_bytes: usize,
+}
+
+/// Whether a class of browser call stops at the gate for an approval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserApproval {
+    /// No approval.
+    #[default]
+    None,
+    /// An exact, single-use approval by the user.
+    User,
+}
+
+impl BrowserApproval {
+    fn policy(self) -> ApprovalPolicy {
+        match self {
+            Self::None => ApprovalPolicy::None,
+            Self::User => ApprovalPolicy::User,
+        }
+    }
 }
 
 impl Default for BrowserSettings {
@@ -172,6 +265,25 @@ impl Default for BrowserSettings {
             allowed_ports: Vec::new(),
             idle_timeout_secs: 300,
             no_sandbox: false,
+            backend: BrowserBackend::Local,
+            cdp_url: None,
+            profile_dir: None,
+            attach_launch: false,
+            attach_port: 9222,
+            api_key_env: None,
+            project_id: None,
+            project_id_env: None,
+            api_url: None,
+            session_timeout_secs: 0,
+            session_options: serde_json::Value::Null,
+            endpoint: None,
+            endpoint_key_env: None,
+            engine_args: Vec::new(),
+            engine_proxy: true,
+            script_approval: BrowserApproval::None,
+            vault_approval: BrowserApproval::None,
+            script_timeout_secs: 20,
+            script_max_result_bytes: 64 * 1024,
         }
     }
 }
@@ -186,7 +298,7 @@ impl BrowserSettings {
         )
     }
 
-    fn resolved_executable(&self) -> Option<PathBuf> {
+    pub(crate) fn resolved_executable(&self) -> Option<PathBuf> {
         self.executable.clone().or_else(|| {
             std::env::var_os(BROWSER_EXECUTABLE_ENV)
                 .filter(|value| !value.is_empty())
@@ -207,6 +319,33 @@ pub struct BrowserLaunch {
     pub proxy: std::net::SocketAddr,
     /// Disable Chromium's own OS sandbox (see [`BrowserSettings::no_sandbox`]).
     pub no_sandbox: bool,
+    /// A browser that already runs (attached, cloud or another engine):
+    /// connect to it instead of starting `executable`. Its traffic does not
+    /// pass through `proxy` unless the backend was started with it.
+    pub connect: Option<BrowserConnect>,
+}
+
+/// A JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`) a page
+/// has open. While one is open the page runs no script.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageDialog {
+    /// `alert`, `confirm`, `prompt` or `beforeunload`.
+    pub kind: String,
+    /// The dialog's text (page-controlled).
+    pub message: String,
+    /// The default answer of a `prompt`.
+    pub default_prompt: String,
+}
+
+/// What filling a saved login did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoginFill {
+    /// A user-name field was found and filled.
+    pub username: bool,
+    /// A password field was found and filled.
+    pub password: bool,
+    /// The form was submitted.
+    pub submitted: bool,
 }
 
 /// Where a page is.
@@ -231,6 +370,21 @@ pub struct LiveElement {
     pub facts: ElementFacts,
 }
 
+/// One frame (iframe) of a page other than its main frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageFrame {
+    /// Driver frame id; the `frame` of the frame's [`AxNode`]s.
+    pub id: String,
+    /// Driver id of the parent frame; `None` for a child of the main frame.
+    pub parent: Option<String>,
+    /// Frame URL.
+    pub url: String,
+    /// The frame's `name`.
+    pub name: String,
+    /// Whether the driver can read and drive the frame's content.
+    pub reachable: bool,
+}
+
 /// Low-level browser driver. Implementations speak to a real browser; the
 /// kernel never does.
 #[async_trait::async_trait]
@@ -239,8 +393,9 @@ pub trait BrowserDriver: Send + Sync {
     async fn launch(&self, launch: BrowserLaunch) -> Result<Arc<dyn BrowserPage>, String>;
 }
 
-/// One page of a launched browser. Elements are addressed by backend DOM
-/// node id, never by coordinates or selectors.
+/// One page of a launched browser. Elements are addressed by a driver node
+/// id that is unique across the page's frames, never by coordinates or
+/// selectors. Frames are addressed by driver frame id.
 #[async_trait::async_trait]
 pub trait BrowserPage: Send + Sync {
     /// Navigate the page and wait for the load.
@@ -249,8 +404,15 @@ pub trait BrowserPage: Send + Sync {
     async fn back(&self) -> Result<bool, String>;
     /// Current URL, title and document identity.
     async fn location(&self) -> Result<PageLocation, String>;
-    /// The main frame's accessibility tree, in document order.
+    /// The accessibility tree of the main frame and of every reachable frame
+    /// listed by [`Self::frames`], in document order, each node tagged with
+    /// its frame.
     async fn accessibility_tree(&self) -> Result<Vec<AxNode>, String>;
+    /// The page's frames other than the main frame, parents before their
+    /// children.
+    async fn frames(&self) -> Result<Vec<PageFrame>, String> {
+        Ok(Vec::new())
+    }
     /// DOM facts of one element.
     async fn element_facts(&self, node: i64) -> Result<ElementFacts, String>;
     /// Role, name and DOM facts of one element, read from the live page.
@@ -264,29 +426,100 @@ pub trait BrowserPage: Send + Sync {
     async fn select(&self, node: i64, value: &str) -> Result<String, String>;
     /// Press `key`, after focusing `node` when given.
     async fn press(&self, node: Option<i64>, key: &str) -> Result<(), String>;
-    /// Visible text of the element, or of the page.
-    async fn text(&self, node: Option<i64>, max_chars: usize) -> Result<String, String>;
+    /// Visible text of the element, else of the frame `frame`, else of the
+    /// page.
+    async fn text(
+        &self,
+        node: Option<i64>,
+        frame: Option<&str>,
+        max_chars: usize,
+    ) -> Result<String, String>;
     /// PNG of the element, or of the viewport.
     async fn screenshot(&self, node: Option<i64>) -> Result<Vec<u8>, String>;
     /// Close the browser and reap its process.
     async fn close(&self);
+    /// The JavaScript dialog the page has open, if any. Must not block.
+    fn dialog(&self) -> Option<PageDialog> {
+        None
+    }
+    /// Accept or dismiss the open dialog, answering a prompt with
+    /// `prompt_text`.
+    async fn handle_dialog(&self, _accept: bool, _prompt_text: Option<&str>) -> Result<(), String> {
+        Err(UNSUPPORTED_BY_BACKEND.into())
+    }
+    /// Send one raw DevTools protocol method to the page's session, or to
+    /// the session that holds frame `frame`.
+    async fn cdp(
+        &self,
+        _frame: Option<&str>,
+        _method: &str,
+        _params: serde_json::Value,
+        _timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        Err(UNSUPPORTED_BY_BACKEND.into())
+    }
+    /// Run `script` as the body of an async function in the page (or in
+    /// frame `frame`) and return its JSON value.
+    async fn run_script(
+        &self,
+        _frame: Option<&str>,
+        _script: &str,
+        _timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        Err(UNSUPPORTED_BY_BACKEND.into())
+    }
+    /// Type a saved login into the main document's login form. The secret
+    /// must reach the page as input only: never a result, error or log.
+    async fn fill_login(
+        &self,
+        _username: &str,
+        _secret: &str,
+        _submit: bool,
+    ) -> Result<LoginFill, String> {
+        Err(UNSUPPORTED_BY_BACKEND.into())
+    }
 }
+
+/// Error of a [`BrowserPage`] operation the backend in use cannot perform.
+pub const UNSUPPORTED_BY_BACKEND: &str = "this browser backend does not support the operation";
 
 struct SnapshotElement {
     node: i64,
     role: String,
     name: String,
     facts: Option<ElementFacts>,
+    /// Driver id and host of the frame the element is in.
+    frame: Option<(String, String)>,
 }
 
 struct Snapshot {
     document: String,
     page_host: String,
     elements: HashMap<String, SnapshotElement>,
+    frames: Vec<frames::FrameView>,
+}
+
+impl Snapshot {
+    /// The usable frame with ref `reference`.
+    fn frame(&self, reference: &str) -> Result<&frames::FrameView, String> {
+        let view = self
+            .frames
+            .iter()
+            .find(|view| view.reference == reference)
+            .ok_or_else(|| stale_frame(reference))?;
+        match &view.refusal {
+            Some(reason) => Err(format!(
+                "frame {reference} ({}) cannot be used: {reason}",
+                view.host
+            )),
+            None => Ok(view),
+        }
+    }
 }
 
 struct Live {
     page: Arc<dyn BrowserPage>,
+    session: Option<backend::BackendSession>,
     _proxy: LoopbackEgressProxy,
     profile_dir: PathBuf,
     policy: Arc<EgressPolicy>,
@@ -315,6 +548,9 @@ struct Slot {
     snapshot: Mutex<Option<Arc<Snapshot>>>,
     last_used: Mutex<Instant>,
     blocked: Arc<Mutex<VecDeque<String>>>,
+    /// The dialog seen open when the last operation ended; what a
+    /// `browser_dialog` call is assessed against.
+    dialog: Mutex<Option<PageDialog>>,
 }
 
 impl Slot {
@@ -324,6 +560,7 @@ impl Slot {
             snapshot: Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             blocked: Arc::new(Mutex::new(VecDeque::new())),
+            dialog: Mutex::new(None),
         }
     }
 
@@ -344,6 +581,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn unavailable(reason: &str) -> String {
     format!("browser unavailable: {reason}")
+}
+
+fn stale_frame(reference: &str) -> String {
+    format!(
+        "stale frame '{reference}': it is not a frame of the latest snapshot of the current page. Call browser_snapshot again and use a frame from its result."
+    )
 }
 
 fn stale_ref(reference: &str) -> String {
@@ -421,11 +664,13 @@ fn verb_for(
 fn build_context(
     verb: ActionVerb,
     page_url_host: &str,
+    frame_host: &str,
     role: &str,
     name: &str,
     facts: &ElementFacts,
 ) -> ActionContext {
     ActionContext {
+        frame_host: frame_host.to_string(),
         verb,
         page_host: page_url_host.to_string(),
         role: role.to_string(),
@@ -459,10 +704,12 @@ fn assessment_value(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assess_element(
     operation: &str,
     parameters: &serde_json::Value,
     page_host: &str,
+    frame_host: &str,
     role: &str,
     name: &str,
     facts: Option<&ElementFacts>,
@@ -472,6 +719,7 @@ fn assess_element(
             let context = build_context(
                 verb_for(operation, parameters, role, Some(facts)),
                 page_host,
+                frame_host,
                 role,
                 name,
                 facts,
@@ -492,6 +740,7 @@ fn assess_element(
             let context = build_context(
                 verb_for(operation, parameters, role, None),
                 page_host,
+                frame_host,
                 role,
                 name,
                 &ElementFacts::default(),
@@ -515,14 +764,18 @@ pub fn action_class_of_result(result: &str) -> Option<&str> {
 
 fn public_element(assessment: &serde_json::Value) -> serde_json::Value {
     let element = &assessment["element"];
-    serde_json::json!({
+    let mut public = serde_json::json!({
         "role": element["role"],
         "name": element["name"],
         "page_host": element["page_host"],
         "input_type": element["input_type"],
         "form_action_host": element["form_action_host"],
         "link_host": element["link_host"],
-    })
+    });
+    if let Some(host) = element.get("frame_host") {
+        public["frame_host"] = host.clone();
+    }
+    public
 }
 
 /// Per-agent browser sessions and the policy around them.
@@ -535,6 +788,7 @@ pub struct BrowserManager {
     slots: DashMap<AgentId, Arc<Slot>>,
     /// This kernel's own profile directory (see [`Self::profile_root`]).
     profile_root: PathBuf,
+    vault: RwLock<Option<Arc<BrowserVault>>>,
 }
 
 impl Drop for BrowserManager {
@@ -565,7 +819,24 @@ impl BrowserManager {
             profile_root: std::env::temp_dir()
                 .join("starlings-browser")
                 .join(store_name),
+            vault: RwLock::new(None),
         })
+    }
+
+    /// Use `vault` for `browser_vault` (saved logins).
+    pub fn set_vault(&self, vault: Arc<BrowserVault>) {
+        *self
+            .vault
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vault);
+    }
+
+    /// The saved-login vault, when one is installed.
+    pub fn vault(&self) -> Option<Arc<BrowserVault>> {
+        self.vault
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Directory holding this kernel's browser profiles, one
@@ -639,9 +910,10 @@ impl BrowserManager {
     }
 
     /// Whether browser tools can work: a driver is installed, browser use is
-    /// enabled, and the configured executable exists. The error is the text
-    /// returned to a caller.
-    pub fn availability(&self) -> Result<PathBuf, String> {
+    /// enabled, and the configured backend has what it needs (an executable,
+    /// an address or an API key). The error is the text returned to a
+    /// caller.
+    pub fn availability(&self) -> Result<(), String> {
         if self
             .driver
             .read()
@@ -658,17 +930,7 @@ impl BrowserManager {
                 "browser use is not enabled (set `[browser] enabled = true`)",
             ));
         }
-        let executable = settings.resolved_executable().ok_or_else(|| {
-            unavailable(
-                "no browser executable is configured (set `[browser] executable` or STARLINGS_BROWSER_EXECUTABLE); a browser is never downloaded",
-            )
-        })?;
-        if !executable.is_file() {
-            return Err(unavailable(
-                "the configured browser executable was not found",
-            ));
-        }
-        Ok(executable)
+        backend::availability(&settings).map_err(|reason| unavailable(&reason))
     }
 
     /// Whether `agent` currently has a running browser.
@@ -699,8 +961,11 @@ impl BrowserManager {
         }
     }
 
-    async fn close_live(live: Live) {
+    async fn close_live(mut live: Live) {
         let _ = tokio::time::timeout(DRIVER_TIMEOUT, live.page.close()).await;
+        if let Some(session) = live.session.take() {
+            session.release().await;
+        }
         // Dropping the session removes the profile, after the browser exited.
         drop(live);
     }
@@ -715,7 +980,7 @@ impl BrowserManager {
     }
 
     async fn start(self: &Arc<Self>, agent: AgentId, slot: &Arc<Slot>) -> Result<Live, String> {
-        let executable = self.availability()?;
+        self.availability()?;
         let driver = self
             .driver
             .read()
@@ -765,13 +1030,21 @@ impl BrowserManager {
                 let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
             }
         }
+        let mut session = match backend::open(&settings, proxy.address()).await {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&session_dir);
+                return Err(unavailable(&error));
+            }
+        };
         let launched = tokio::time::timeout(
             DRIVER_TIMEOUT,
             driver.launch(BrowserLaunch {
-                executable,
+                executable: settings.resolved_executable().unwrap_or_default(),
                 profile_dir: profile_dir.clone(),
                 proxy: proxy.address(),
                 no_sandbox: settings.no_sandbox,
+                connect: session.connect.take(),
             }),
         )
         .await
@@ -779,6 +1052,7 @@ impl BrowserManager {
         let page = match launched {
             Ok(page) => page,
             Err(error) => {
+                session.release().await;
                 let _ = std::fs::remove_dir_all(&session_dir);
                 return Err(unavailable(&error));
             }
@@ -801,6 +1075,7 @@ impl BrowserManager {
 
         Ok(Live {
             page,
+            session: Some(session),
             _proxy: proxy,
             profile_dir,
             policy,
@@ -861,8 +1136,15 @@ impl BrowserManager {
         let slot = self.slot(agent);
         let mut guard = slot.live.lock().await;
         slot.touch();
-        let result = match operation {
-            "navigate" => self.navigate(agent, &slot, &mut guard, parameters).await,
+        // While a JavaScript dialog is open the page runs no script, so
+        // anything that reads or drives the page would only time out.
+        let open_dialog = guard.as_ref().and_then(|live| live.page.dialog());
+        let result = match (operation, open_dialog) {
+            (operation, Some(dialog)) if !script::WORKS_WITH_DIALOG.contains(&operation) => {
+                Err(script::dialog_blocks(&dialog))
+            }
+            ("navigate", _) => self.navigate(agent, &slot, &mut guard, parameters).await,
+            ("vault", _) if script::action_of(parameters) == "list" => self.vault_list(),
             _ => {
                 // Everything else needs an open page; report unavailability
                 // first so the cause is clear.
@@ -870,6 +1152,11 @@ impl BrowserManager {
                 match guard.as_mut() {
                     None => Err("no page is open; call browser_navigate first".into()),
                     Some(live) => match operation {
+                        "dialog" => self.dialog(agent, &slot, live, parameters).await,
+                        "cdp" | "exec" => {
+                            self.script(agent, &slot, live, operation, parameters).await
+                        }
+                        "vault" => self.vault_fill(agent, &slot, live, parameters).await,
                         "back" => self.back(agent, &slot, live).await,
                         "snapshot" => self.snapshot(agent, &slot, live).await,
                         "read" => self.read(agent, &slot, live, parameters).await,
@@ -883,6 +1170,7 @@ impl BrowserManager {
                 }
             }
         };
+        *lock(&slot.dialog) = guard.as_ref().and_then(|live| live.page.dialog());
         slot.touch();
         result
     }
@@ -958,13 +1246,15 @@ impl BrowserManager {
             }
         }
         self.log(agent, operation, "navigate", &host_label(&location.url), "");
-        Ok(serde_json::json!({
+        let mut result = serde_json::json!({
             "action_class": ActionClass::Navigate.as_str(),
             "url": location.url,
             "title": outline::bounded_label(&location.title, 200),
             "blocked_requests": blocked,
             "trust": UNTRUSTED_WEB_CONTENT,
-        }))
+        });
+        script::report_dialog(&mut result, live.page.as_ref());
+        Ok(result)
     }
 
     async fn back(
@@ -988,6 +1278,21 @@ impl BrowserManager {
     ) -> Result<serde_json::Value, String> {
         let location = live.page.location().await?;
         let nodes = live.page.accessibility_tree().await?;
+        let frame_views = frames::judge(
+            &live.policy,
+            &location.url,
+            &live.page.frames().await.unwrap_or_default(),
+        );
+        let nodes = frames::visible_nodes(nodes, &frame_views);
+        let frame_of: HashMap<i64, (String, String)> = nodes
+            .iter()
+            .filter_map(|node| {
+                let view = frame_views
+                    .iter()
+                    .find(|view| Some(&view.id) == node.frame.as_ref())?;
+                Some((node.dom_node?, (view.id.clone(), view.host.clone())))
+            })
+            .collect();
         let (entries, mut truncated) = outline::outline_entries(&nodes);
         if live.refs_document != location.document {
             live.refs.clear();
@@ -1040,6 +1345,7 @@ impl BrowserManager {
                     role: entry.role.clone(),
                     name: entry.name.clone(),
                     facts,
+                    frame: frame_of.get(&node).cloned(),
                 },
             );
         }
@@ -1054,6 +1360,7 @@ impl BrowserManager {
             document: location.document,
             page_host: page_host.clone(),
             elements,
+            frames: frame_views.clone(),
         }));
         self.log(agent, "snapshot", "read", &page_host, "");
         Ok(serde_json::json!({
@@ -1063,6 +1370,7 @@ impl BrowserManager {
             "outline": text,
             "node_count": node_count,
             "truncated": truncated || cut,
+            "frames": frame_views.iter().map(frames::FrameView::report).collect::<Vec<_>>(),
             "blocked_requests": slot.drain_blocked(),
             "trust": UNTRUSTED_WEB_CONTENT,
         }))
@@ -1095,11 +1403,79 @@ impl BrowserManager {
         match parameters.get("ref") {
             None | Some(serde_json::Value::Null) => Ok(None),
             Some(serde_json::Value::String(reference)) => {
-                let (snapshot, _) = Self::resolve(slot, live, reference).await?;
-                Ok(snapshot.elements.get(reference).map(|element| element.node))
+                let (snapshot, location) = Self::resolve(slot, live, reference).await?;
+                let element = snapshot
+                    .elements
+                    .get(reference)
+                    .ok_or_else(|| stale_ref(reference))?;
+                Self::check_element_frame(live, &location, element).await?;
+                Ok(Some(element.node))
             }
             Some(_) => Err("'ref' must be a string".into()),
         }
+    }
+
+    /// The domain policy on the frame an element is in, as the page is now:
+    /// the frame must still be there, on the host it had, and allowed.
+    async fn check_element_frame(
+        live: &Live,
+        location: &PageLocation,
+        element: &SnapshotElement,
+    ) -> Result<(), String> {
+        match &element.frame {
+            None => Ok(()),
+            Some((id, host)) => Self::check_frame(live, location, id, host).await,
+        }
+    }
+
+    async fn check_frame(
+        live: &Live,
+        location: &PageLocation,
+        id: &str,
+        host: &str,
+    ) -> Result<(), String> {
+        let views = frames::judge(&live.policy, &location.url, &live.page.frames().await?);
+        let view = views
+            .iter()
+            .find(|view| view.id == id)
+            .ok_or("the frame is no longer part of the page; call browser_snapshot again")?;
+        if let Some(reason) = &view.refusal {
+            return Err(format!(
+                "the frame ({}) cannot be used: {reason}",
+                view.host
+            ));
+        }
+        if view.host != host {
+            return Err(
+                "the frame moved to another host since the last snapshot; call browser_snapshot again"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The driver id of the frame named by the `frame` argument, checked
+    /// against the latest snapshot and the live page.
+    async fn optional_frame(
+        slot: &Arc<Slot>,
+        live: &Live,
+        parameters: &serde_json::Value,
+    ) -> Result<Option<String>, String> {
+        let reference = match parameters.get("frame") {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(serde_json::Value::String(reference)) => reference,
+            Some(_) => return Err("'frame' must be a string".into()),
+        };
+        let snapshot = lock(&slot.snapshot)
+            .clone()
+            .ok_or_else(|| stale_frame(reference))?;
+        let view = snapshot.frame(reference)?;
+        let location = live.page.location().await?;
+        if location.document != snapshot.document {
+            return Err(stale_frame(reference));
+        }
+        Self::check_frame(live, &location, &view.id, &view.host).await?;
+        Ok(Some(view.id.clone()))
     }
 
     async fn read(
@@ -1110,6 +1486,10 @@ impl BrowserManager {
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let node = Self::optional_node(slot, live, parameters).await?;
+        let frame = match node {
+            Some(_) => None,
+            None => Self::optional_frame(slot, live, parameters).await?,
+        };
         let limit = parameters
             .get("max_chars")
             .and_then(serde_json::Value::as_u64)
@@ -1118,7 +1498,7 @@ impl BrowserManager {
                     .unwrap_or(MAX_READ_CHARS)
                     .clamp(1, MAX_READ_CHARS)
             });
-        let text = live.page.text(node, limit + 1).await?;
+        let text = live.page.text(node, frame.as_deref(), limit + 1).await?;
         let truncated = text.chars().count() > limit;
         let text: String = text.chars().take(limit).collect();
         let location = live.page.location().await?;
@@ -1164,7 +1544,7 @@ impl BrowserManager {
             let present = match (wanted_text, node) {
                 (Some(text), _) => live
                     .page
-                    .text(None, MAX_READ_CHARS * 4)
+                    .text(None, None, MAX_READ_CHARS * 4)
                     .await
                     .is_ok_and(|page| page.contains(text)),
                 (None, Some(node)) => live.page.element(node).await.is_ok(),
@@ -1262,6 +1642,7 @@ impl BrowserManager {
                     .elements
                     .get(reference)
                     .ok_or_else(|| stale_ref(reference))?;
+                Self::check_element_frame(live, &location, element).await?;
                 // Recompute the context from the page as it is now.
                 let current = live
                     .page
@@ -1273,6 +1654,7 @@ impl BrowserManager {
                     operation,
                     parameters,
                     &host_label(&location.url),
+                    element.frame.as_ref().map_or("", |(_, host)| host),
                     &current.role,
                     &current.name,
                     facts,
@@ -1350,6 +1732,7 @@ impl BrowserManager {
         result["url"] = after.url.into();
         result["navigated"] = navigated.into();
         result["blocked_requests"] = slot.drain_blocked().into();
+        script::report_dialog(&mut result, live.page.as_ref());
         self.log(
             agent,
             operation,
@@ -1405,6 +1788,18 @@ impl CallAssessor for BrowserManager {
         parameters: &serde_json::Value,
     ) -> Result<CallAssessment, String> {
         self.availability()?;
+        if !ELEMENT_OPERATIONS.contains(&operation) {
+            let slot = self.slots.get(&agent).map(|slot| Arc::clone(slot.value()));
+            let cached = slot.as_ref().and_then(|slot| lock(&slot.dialog).clone());
+            let snapshot = slot.as_ref().and_then(|slot| lock(&slot.snapshot).clone());
+            let (context, approval) =
+                self.assess_page_call(operation, parameters, cached.as_ref(), snapshot.as_deref())?;
+            return Ok(CallAssessment {
+                context,
+                approval,
+                redact: Vec::new(),
+            });
+        }
         if operation == "press" {
             let key = parameters
                 .get("key")
@@ -1435,6 +1830,7 @@ impl CallAssessor for BrowserManager {
                     operation,
                     parameters,
                     &snapshot.page_host,
+                    element.frame.as_ref().map_or("", |(_, host)| host),
                     &element.role,
                     &element.name,
                     element.facts.as_ref(),
@@ -1664,6 +2060,7 @@ mod tests {
             assert_eq!(is_read_only_operation(operation), *read_only);
             assert_eq!(is_classified_operation(operation), !*read_only);
         }
+        assert!(!is_classified_operation("upload"));
         assert!(!is_read_only_operation("upload"));
     }
 
@@ -1673,6 +2070,7 @@ mod tests {
             "click",
             &serde_json::json!({}),
             "example.com",
+            "",
             "paragraph",
             "Hi",
             None,

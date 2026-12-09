@@ -1,6 +1,7 @@
 <script>
   // Memory, skills and MCP servers of the open conversation.
   import { call } from './backend.js';
+  import Workbench from './Workbench.svelte';
   import { t } from './i18n.js';
 
   export let thread = null;
@@ -79,7 +80,7 @@
 
 <section class="panels" aria-label={$t('Conversation panels')}>
   <div class="tabs" role="tablist" aria-label={$t('Panels')}>
-    {#each [['memory', $t('Memory')], ['skills', $t('Skills')], ['mcp', $t('MCP')]] as [id, label]}
+    {#each [['memory', $t('Memory')], ['skills', $t('Skills')], ['mcp', $t('MCP')], ['terminal', $t('Terminal')], ['preview', $t('Preview')]] as [id, label]}
       <button role="tab" id={`tab-${id}`} aria-selected={tab === id} aria-controls={`panel-${id}`} class:active={tab === id} on:click={() => (tab = id)}>{label}</button>
     {/each}
   </div>
@@ -145,6 +146,8 @@
           </li>
         {/each}
       </ul>
+    {:else if tab === 'terminal' || tab === 'preview'}
+      <Workbench {tab} />
     {:else}
       {#if servers.length === 0 && !loading}<p class="muted">{$t('No MCP servers yet.')}</p>{/if}
       <ul>

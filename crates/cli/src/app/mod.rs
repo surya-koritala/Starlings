@@ -37,6 +37,8 @@ mod pages;
 pub mod settings;
 mod sign_in;
 mod tunnel;
+/// The window side of the `desktop_ui` tools.
+pub mod ui;
 /// The HTTP server of the web dashboard.
 pub mod web;
 
@@ -73,10 +75,11 @@ pub struct App {
     surface: Surface,
     config_path: PathBuf,
     config: std::sync::Mutex<Config>,
-    workspace: Option<PathBuf>,
+    workspace: std::sync::Mutex<Option<PathBuf>>,
     wire: Wire,
     control: Mutex<KernelClient>,
     chats: Mutex<HashMap<AgentId, Arc<Mutex<Chat>>>>,
+    ui: Arc<ui::UiBridge>,
 }
 
 fn arg<T: for<'de> Deserialize<'de>>(args: &Value, name: &str) -> Result<T, String> {
@@ -117,17 +120,27 @@ impl App {
         });
         let wire = Wire { address, token };
         let control = Self::connect(&wire).await?;
-        Ok(Arc::new(Self {
+        let ui = Arc::new(ui::UiBridge::default());
+        kernel.attach_client_ui(ui.clone());
+        let app = Arc::new(Self {
             kernel,
             hub,
             surface,
             config_path,
             config: std::sync::Mutex::new(config),
-            workspace: None,
+            workspace: std::sync::Mutex::new(None),
             wire,
             control: Mutex::new(control),
             chats: Mutex::new(HashMap::new()),
-        }))
+            ui,
+        });
+        app.ui.set_app(&app);
+        Ok(app)
+    }
+
+    /// The folder new conversations work in (`desktop_project` open).
+    fn workspace(&self) -> Option<PathBuf> {
+        self.workspace.lock().expect("workspace lock").clone()
     }
 
     async fn connect(wire: &Wire) -> Result<KernelClient, String> {
@@ -294,6 +307,14 @@ impl App {
             "ssh_tunnel" => Ok(tunnel::status()),
             "sign_ins" => self.sign_ins(&args),
             "sign_in" => self.sign_in(&args, events).await,
+            "ui_answer" => {
+                let id: String = arg(&args, "id")?;
+                let answer = match arg::<Option<String>>(&args, "error")? {
+                    Some(error) => Err(error),
+                    None => Ok(args.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                Ok(json!(self.ui.answer(&id, answer)))
+            }
             "setup_catalog" => Ok(self.setup_catalog()),
             "setup_save" => self.setup_save(args).await,
             other => match self.page(other, &args).await {
@@ -344,8 +365,11 @@ impl App {
                 .map(|(usage, description)| json!({"usage": usage, "description": description}))
                 .collect::<Vec<_>>(),
             "image_types": kernel::vision::IMAGE_MEDIA_TYPES,
-            "max_images": kernel::vision::MAX_IMAGES_PER_REQUEST,
-            "max_image_bytes": kernel::vision::MAX_IMAGE_BYTES,
+            "max_images": match kernel::vision::limits().max_images_per_turn {
+                0 => 1000,
+                most => most,
+            },
+            "max_image_bytes": kernel::vision::limits().source_cap(),
             "language": settings::language(&self.config_path),
             "profile": kernel::config::active_profile(),
         })
@@ -408,7 +432,8 @@ impl App {
             provider,
             orchestrated: false,
             dry_run: false,
-            workspace: self.workspace.clone(),
+            workspace: self.workspace(),
+            voice: Default::default(),
         };
         chat.refresh_model();
         chat
@@ -430,7 +455,7 @@ impl App {
             &self.hub,
             &config,
             &config.llm_provider,
-            self.workspace.clone(),
+            self.workspace(),
         )
         .await?;
         self.chat(thread).await;
@@ -497,8 +522,10 @@ impl App {
             })
             .await
             .map_err(text)?;
-        let outcome = client
-            .run_turn(thread.to_string(), input, options, |_, event| {
+        // The window running the turn is the one `desktop_ui` tools act on.
+        let (_attached, mut actions) = self.ui.attach(thread);
+        let outcome = {
+            let turn = client.run_turn(thread.to_string(), input, options, |_, event| {
                 let item = match event {
                     TurnEvent::Item(item) => serde_json::to_value(item),
                     TurnEvent::Request(request) => serde_json::to_value(TurnItem::ServerRequest {
@@ -508,9 +535,15 @@ impl App {
                 if let Ok(item) = item {
                     events(item);
                 }
-            })
-            .await
-            .map_err(text)?;
+            });
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    outcome = &mut turn => break outcome.map_err(text)?,
+                    Some(action) = actions.recv() => events(action),
+                }
+            }
+        };
         let _ = client.close().await;
         Ok(json!({
             "stop_reason": outcome.stop_reason,

@@ -726,6 +726,139 @@ async fn first_token_overhead_against_the_bare_stream() {
     );
 }
 
+/// The `desktop_ui` tools: offered while a window runs the conversation's
+/// turn, carried to that window as `ui_action` items and answered with
+/// `ui_answer`. In guarded mode `desktop_project` open asks for the exact
+/// folder, and the file-system root is refused even when approved.
+#[tokio::test]
+async fn desktop_ui_tools_reach_the_window_running_the_turn() {
+    let rig = Rig::new(|call| match call.tool_results.len() {
+        0 => Reply::Tool("focus_pane", json!({"pane": "terminal"})),
+        1 => Reply::Tool("desktop_project", json!({"action": "open", "path": "/"})),
+        2 => Reply::Tool("desktop_project", json!({"action": "open", "path": "site"})),
+        _ => Reply::Text(call.tool_results.join("\n")),
+    })
+    .await;
+    assert_eq!(
+        rig.kernel.security_mode(),
+        kernel::config::SecurityMode::Guarded
+    );
+    rig.kernel.resource_broker.drivers().attach(&rig.kernel);
+    std::fs::create_dir(rig.workspace.join("site")).unwrap();
+    let offered = |names: Vec<String>| names.iter().any(|name| name == "focus_pane");
+    assert!(!offered(
+        rig.kernel
+            .agent_offered_tool_names(rig.agent)
+            .await
+            .unwrap()
+    ));
+    let app = app_for(&rig).await;
+    // Registered, but no window shows the conversation yet.
+    assert!(!offered(
+        rig.kernel
+            .agent_offered_tool_names(rig.agent)
+            .await
+            .unwrap()
+    ));
+    let (turn, mut items) = start_turn(&app, json!({"thread": thread(&rig), "input": "show me"}));
+    let action = next_kind(&mut items, "ui_action").await;
+    assert_eq!(action["tool"], "focus_pane");
+    assert_eq!(action["arguments"], json!({"pane": "terminal"}));
+    assert!(offered(
+        rig.kernel
+            .agent_offered_tool_names(rig.agent)
+            .await
+            .unwrap()
+    ));
+    let answered = call(
+        &app,
+        "ui_answer",
+        json!({"id": action["id"], "result": {"focused": "terminal"}}),
+    )
+    .await;
+    assert_eq!(answered, true);
+    let approve = |request: Value| {
+        let app = &app;
+        let thread = thread(&rig);
+        async move {
+            let request = &request["request"];
+            assert_eq!(request["body"]["kind"], "tool_approval");
+            call(
+                app,
+                "answer",
+                json!({"thread": thread, "request_id": request["request_id"], "answer": {"decision": "approve"}}),
+            )
+            .await
+        }
+    };
+    // `/` is asked for and, though approved, never reaches the window.
+    approve(next_kind(&mut items, "server_request").await).await;
+    // A workspace folder is asked for, then opened.
+    approve(next_kind(&mut items, "server_request").await).await;
+    let open = next_kind(&mut items, "ui_action").await;
+    assert_eq!(open["tool"], "desktop_project");
+    let folder = std::fs::canonicalize(rig.workspace.join("site")).unwrap();
+    assert_eq!(open["arguments"]["path"], folder.display().to_string());
+    call(
+        &app,
+        "ui_answer",
+        json!({"id": open["id"], "result": {"opening": true}}),
+    )
+    .await;
+    let result = turn.await.unwrap().unwrap();
+    let content = result["content"].as_str().unwrap();
+    assert!(content.contains("focused"), "{content}");
+    assert!(content.contains("cannot be a project folder"), "{content}");
+    assert!(content.contains("opening"), "{content}");
+    // The turn is over: the window is detached again.
+    assert!(!offered(
+        rig.kernel
+            .agent_offered_tool_names(rig.agent)
+            .await
+            .unwrap()
+    ));
+}
+
+/// In open mode `desktop_project` open takes any folder without asking; the
+/// mode's approval is what the receipt records.
+#[tokio::test]
+async fn in_open_mode_a_project_folder_outside_the_workspace_opens_without_asking() {
+    let rig = Rig::new(|call| match call.tool_results.len() {
+        0 => Reply::Tool("desktop_project", json!({"action": "open", "path": ".."})),
+        _ => Reply::Text(call.tool_results.join("\n")),
+    })
+    .await;
+    rig.kernel
+        .set_security_mode(kernel::config::SecurityMode::Open);
+    rig.kernel.resource_broker.drivers().attach(&rig.kernel);
+    let app = app_for(&rig).await;
+    let (turn, mut items) = start_turn(&app, json!({"thread": thread(&rig), "input": "switch"}));
+    let open = loop {
+        let item = next_any(&mut items).await;
+        assert_ne!(item["item"], "server_request", "open mode asked: {item}");
+        if item["item"] == "ui_action" {
+            break item;
+        }
+    };
+    let parent = std::fs::canonicalize(rig.workspace.join("..")).unwrap();
+    assert_eq!(open["arguments"]["path"], parent.display().to_string());
+    call(
+        &app,
+        "ui_answer",
+        json!({"id": open["id"], "result": {"opening": true}}),
+    )
+    .await;
+    let result = turn.await.unwrap().unwrap();
+    assert!(result["content"].as_str().unwrap().contains("opening"));
+}
+
+async fn next_any(items: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), items.recv())
+        .await
+        .expect("the turn stalled")
+        .expect("the turn ended first")
+}
+
 /// A dashboard behind a reverse proxy at this machine's loopback address.
 async fn proxied_web(rig: &Rig) -> (String, &'static str) {
     const SECRET: &str = "proxy-secret-0123456789abcdefgh";

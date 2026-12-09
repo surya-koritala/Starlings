@@ -119,6 +119,10 @@ const REQUIRED_TABLES: &[&str] = &[
     "receipt_signing_keys",
     "approval_rules",
     "scheduled_jobs",
+    "board_tasks",
+    "board_links",
+    "board_events",
+    "board_attachments",
 ];
 
 const LEGACY_MARKER_TABLES: &[&str] = &[

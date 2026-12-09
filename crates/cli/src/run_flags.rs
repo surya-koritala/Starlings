@@ -363,45 +363,16 @@ pub fn apply_network(config: &Config) {
     }
 }
 
-/// The tool names `toolsets` stand for, from `[toolsets]` and, for a name
-/// with no entry there, the registered tools called `NAME` or `NAME_*`.
+/// The tool names `toolsets` stand for: `[toolsets]` entries, the built-in
+/// toolsets ([`kernel::toolsets`]) and, for any other name, the registered
+/// tools called `NAME` or `NAME_*`.
 pub fn resolve_toolsets(
     config: &Config,
     toolsets: &[String],
-    registered: &[String],
+    registry: &kernel::tools::ToolRegistry,
 ) -> Result<Vec<String>, String> {
-    let mut tools: Vec<String> = Vec::new();
-    for name in toolsets {
-        let found: Vec<String> = match config.toolsets.get(name) {
-            Some(tools) => tools.clone(),
-            None => {
-                let prefix = format!("{name}_");
-                registered
-                    .iter()
-                    .filter(|tool| *tool == name || tool.starts_with(&prefix))
-                    .cloned()
-                    .collect()
-            }
-        };
-        if found.is_empty() {
-            let mut known: Vec<&str> = config.toolsets.keys().map(String::as_str).collect();
-            known.sort_unstable();
-            return Err(format!(
-                "there is no toolset '{name}': it is not in [toolsets]{} and no tool is named {name} or {name}_*",
-                if known.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", known.join(", "))
-                }
-            ));
-        }
-        for tool in found {
-            if !tools.contains(&tool) {
-                tools.push(tool);
-            }
-        }
-    }
-    Ok(tools)
+    kernel::toolsets::resolve(toolsets, &config.toolsets, registry)
+        .map(|tools| tools.into_iter().collect())
 }
 
 /// Read `paths` as turn images. The media type comes from the file's first
@@ -740,31 +711,30 @@ mod tests {
     }
 
     #[test]
-    fn a_toolset_is_a_configured_list_or_a_tool_name_prefix() {
+    fn a_toolset_is_a_configured_list_a_built_in_set_or_a_tool_name_prefix() {
         let mut config = Config::default();
         config
             .toolsets
             .insert("web".into(), vec!["web_search".into(), "web_fetch".into()]);
-        let registered: Vec<String> = ["memory_store", "memory_query", "read_file", "web_search"]
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        assert_eq!(
-            resolve_toolsets(
-                &config,
-                &["web".into(), "memory".into(), "read_file".into()],
-                &registered
-            )
-            .unwrap(),
-            [
-                "web_search",
-                "web_fetch",
-                "memory_store",
-                "memory_query",
-                "read_file"
-            ]
-        );
-        let error = resolve_toolsets(&config, &["nothing".into()], &registered).unwrap_err();
+        let registry = kernel::tools::ToolRegistry::with_default_toolset();
+        let tools = resolve_toolsets(
+            &config,
+            &["web".into(), "memory".into(), "read_file".into()],
+            &registry,
+        )
+        .unwrap();
+        for tool in [
+            "web_search",
+            "web_fetch",
+            "memory_store",
+            "memory_query",
+            "read_file",
+        ] {
+            assert!(tools.contains(&tool.to_string()), "{tool}: {tools:?}");
+        }
+        let files = resolve_toolsets(&config, &["files".into()], &registry).unwrap();
+        assert!(files.contains(&"grep".to_string()));
+        let error = resolve_toolsets(&config, &["nothing".into()], &registry).unwrap_err();
         assert!(
             error.contains("no toolset 'nothing'") && error.contains("(web)"),
             "{error}"

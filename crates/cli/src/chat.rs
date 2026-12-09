@@ -9,10 +9,12 @@
 
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harness_server::{ConversationHub, LocalEvent};
 use kernel::conversation::{ClientCapabilities, TurnImage, TurnMode};
+use kernel::drivers::sound::VoiceSettings;
 use kernel::AgentId;
 use starlings_i18n::t;
 use starlings_sdk::{ServerRequestAnswer, StopReason, TurnEvent, TurnItem};
@@ -25,6 +27,7 @@ use tokio::sync::mpsc;
 
 use crate::commands::{self, Chat, Effect};
 use crate::slash::{self, work, ClientEffect};
+use crate::voice_cmd::VoiceMode;
 
 /// The shortest time between two frames of a streaming update (60 a second).
 const FRAME: Duration = Duration::from_millis(16);
@@ -73,6 +76,7 @@ fn start_turn(
     mode: TurnMode,
     images: Vec<kernel::vision::ImageInput>,
     updates: &mpsc::UnboundedSender<ChatUpdate>,
+    voice: (Arc<VoiceMode>, VoiceSettings),
 ) {
     let hub = hub.clone();
     let updates = updates.clone();
@@ -100,7 +104,11 @@ fn start_turn(
         let _ = updates.send(ChatUpdate::TurnOpened {
             turn_id: turn.turn_id().to_string(),
         });
+        let mut answer = String::new();
         while let Some(event) = turn.next().await {
+            if let LocalEvent::Item(TurnItem::TurnCompleted { content, .. }) = &event {
+                answer.clone_from(content);
+            }
             let event = match event {
                 LocalEvent::Item(item) => TurnEvent::Item(item),
                 LocalEvent::Request(request) => match crate::session::auto_answer(&hub, &request) {
@@ -118,6 +126,7 @@ fn start_turn(
             .is_none()
             .then(|| t!("the turn ended without a result").to_string());
         let _ = updates.send(ChatUpdate::TurnEnded { error, cost: None });
+        voice.0.reply(&voice.1, &answer);
     });
 }
 
@@ -540,6 +549,7 @@ impl<W: Write> Loop<'_, W> {
                     self.mode,
                     images,
                     &self.updates,
+                    (Arc::clone(&self.chat.voice), self.chat.config.voice.clone()),
                 )
             }
             ChatAction::Steer { turn_id, text } => self.steer(turn_id, text),
@@ -585,7 +595,26 @@ impl<W: Write> Loop<'_, W> {
                 }
                 self.view.notice(format!("{name}…"));
                 self.paint()?;
-                let outcome = self.chat.run(&line).await;
+                // Words heard while a voice command records are shown as
+                // they come.
+                let (heard, mut partials) = mpsc::unbounded_channel();
+                let voice = Arc::clone(&self.chat.voice);
+                voice.show_partials_in(Some(heard));
+                let outcome = {
+                    let run = self.chat.run(&line);
+                    tokio::pin!(run);
+                    loop {
+                        tokio::select! {
+                            outcome = &mut run => break outcome,
+                            Some(text) = partials.recv() => {
+                                self.view.notice(format!("Heard: {text}"));
+                                let frame = self.view.frame(self.painter.width(), Instant::now());
+                                self.painter.paint(&mut *self.out, &self.theme, &frame)?;
+                            }
+                        }
+                    }
+                };
+                voice.show_partials_in(None);
                 self.view.notice(String::new());
                 if let Some(outcome) = outcome {
                     let _ = self.view.apply(

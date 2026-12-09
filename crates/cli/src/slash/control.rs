@@ -312,32 +312,18 @@ pub async fn compress(chat: &mut Chat, words: &[&str]) -> Outcome {
     }
 }
 
-/// The tool groups `/tools` and `/toolsets` know: name and tools.
+/// The tool groups `/tools` and `/toolsets` know: the kernel's named
+/// toolsets ([`kernel::toolsets`]) and one per MCP server.
 async fn toolset_list(chat: &Chat) -> Vec<(String, Vec<String>)> {
-    let catalog = chat.kernel.tool_registry.security_catalog();
-    let mut sets: Vec<(String, Vec<String>)> = vec![(
-        "core".into(),
-        kernel::tools::CORE_TOOL_NAMES
-            .iter()
-            .map(|name| name.to_string())
-            .collect(),
-    )];
-    let mut by_action: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for (name, security) in &catalog {
-        if name.starts_with(kernel::mcp::MCP_TOOL_PREFIX) {
-            continue;
-        }
-        by_action
-            .entry(security.action.as_str().to_string())
-            .or_default()
-            .push(name.clone());
-    }
-    sets.extend(by_action);
+    let mut sets: Vec<(String, Vec<String>)> =
+        kernel::toolsets::list(&chat.config.toolsets, &chat.kernel.tool_registry)
+            .into_iter()
+            .map(|set| (set.name, set.tools))
+            .collect();
     for server in chat.kernel.mcp().status().await {
-        sets.push((format!("mcp:{}", server.name), server.tools));
-    }
-    for (_, tools) in &mut sets {
+        let mut tools = server.tools;
         tools.sort();
+        sets.push((format!("mcp:{}", server.name), tools));
     }
     sets
 }

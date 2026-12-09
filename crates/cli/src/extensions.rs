@@ -57,8 +57,8 @@ fn channel(kernel: &AgentKernelImpl, plugin: &str) -> Result<Arc<dyn PluginChann
 }
 
 /// Register what plugins and the configuration add to a built kernel: a
-/// plugin's model provider, the external memory provider, the persona, and
-/// skills from directories. Returns notes for the operator.
+/// plugin's model provider, voice plugins, the external memory provider,
+/// the persona, and skills from directories. Returns notes for the operator.
 pub fn install(
     kernel: &Arc<AgentKernelImpl>,
     config: &Config,
@@ -82,6 +82,12 @@ pub fn install(
         if let Err(error) = registered {
             notes.push(format!("provider {}: {error}", config.llm_provider));
         }
+    }
+    if let Some(loaded) = loaded() {
+        notes.extend(plugins::voice::register(
+            loaded.plugins.iter().map(|(manifest, _)| manifest),
+            |name| channel(kernel, name),
+        ));
     }
     match MemorySettings::load().and_then(|settings| {
         plugins::memory::build(&settings, &config.data_dir, |plugin| {

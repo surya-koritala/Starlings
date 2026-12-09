@@ -128,6 +128,8 @@ pub struct Chat {
     pub orchestrated: bool,
     pub dry_run: bool,
     pub workspace: Option<std::path::PathBuf>,
+    /// Voice mode (`/voice`).
+    pub voice: Arc<crate::voice_cmd::VoiceMode>,
     /// What the commands keep between lines: settings, the queue, a goal.
     pub session: crate::slash::Session,
 }

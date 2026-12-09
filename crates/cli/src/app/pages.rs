@@ -475,7 +475,7 @@ impl App {
             &self.hub,
             &config,
             &config.llm_provider,
-            self.workspace.clone(),
+            self.workspace(),
         )
         .await?;
         // The conversation record the new agent's first turn loads.
@@ -562,7 +562,7 @@ impl App {
             &self.hub,
             &config,
             &config.llm_provider,
-            self.workspace.clone(),
+            self.workspace(),
         )
         .await
     }
@@ -991,8 +991,7 @@ impl App {
         let mut roots = vec![
             (
                 "workspace".to_string(),
-                self.workspace
-                    .clone()
+                self.workspace()
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_else(|| PathBuf::from(".")),
             ),

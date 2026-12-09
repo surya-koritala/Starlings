@@ -161,8 +161,19 @@ pub trait SandboxManager: Send + Sync {
             "background processes are not supported by this sandbox".into(),
         ))
     }
+    /// Wait for one background command of the sandbox to end, up to
+    /// `timeout_secs` (`process_wait`); returns its status and new output.
+    async fn wait_process(
+        &self,
+        _sandbox_id: SandboxId,
+        _parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        Err(SandboxError::BoundaryViolation(
+            "background processes are not supported by this sandbox".into(),
+        ))
+    }
     /// Write to the standard input of a background command started with
-    /// `pty` (`process_input`).
+    /// `pty` or `stdin` (`process_input`).
     async fn write_process_input(
         &self,
         _sandbox_id: SandboxId,
@@ -309,6 +320,8 @@ pub struct SandboxManagerImpl {
     exit_notifier: std::sync::OnceLock<Arc<dyn Fn(AgentId, String) + Send + Sync>>,
     /// Operator settings for the native process sandbox.
     process_settings: std::sync::RwLock<crate::process_sandbox::ProcessSandboxSettings>,
+    /// Operator settings of the terminal layer (`[terminal]`).
+    terminal_settings: std::sync::RwLock<crate::process_sandbox::TerminalSettings>,
     /// Directory that holds this kernel's managed workspaces. `None` keeps
     /// the legacy location under the system temporary directory
     /// ([`Self::managed_root`]).
@@ -470,6 +483,7 @@ impl SandboxManagerImpl {
             backend_sessions: DashMap::new(),
             exit_notifier: std::sync::OnceLock::new(),
             process_settings: Default::default(),
+            terminal_settings: Default::default(),
             workspace_root: std::sync::RwLock::new(None),
             store_name,
             store_id,
@@ -606,6 +620,7 @@ impl SandboxManagerImpl {
                 native::LaunchInput {
                     stdin: Some(&invocation.stdin),
                     workspace_read_only: true,
+                    pty: false,
                 },
             )
             .await;
@@ -631,6 +646,24 @@ impl SandboxManagerImpl {
                     .into(),
             )
         }
+    }
+
+    /// Replace the operator settings of the terminal layer (`[terminal]`).
+    pub fn configure_terminal(&self, settings: crate::process_sandbox::TerminalSettings) {
+        for table in self.process_tables.iter() {
+            table.set_limit(settings.max_background_processes as usize);
+        }
+        if let Ok(mut current) = self.terminal_settings.write() {
+            *current = settings;
+        }
+    }
+
+    /// Current operator settings of the terminal layer.
+    pub fn terminal_settings(&self) -> crate::process_sandbox::TerminalSettings {
+        self.terminal_settings
+            .read()
+            .map(|settings| settings.clone())
+            .unwrap_or_default()
     }
 
     /// Whether open security mode runs agents' commands on the host (see
@@ -2935,34 +2968,6 @@ impl SandboxManagerImpl {
         }
     }
 
-    /// A local command rewritten to run under a pseudo-terminal, through
-    /// `script` (util-linux on Linux, the system one on macOS). `pty` stays
-    /// set so a background job keeps its standard input open.
-    fn in_local_terminal(
-        parameters: &serde_json::Value,
-    ) -> Result<serde_json::Value, SandboxError> {
-        let (program, arguments, _) = Self::validate_process_parameters(parameters)?;
-        let mut rewritten = parameters.clone();
-        if cfg!(target_os = "linux") {
-            rewritten["args"] = serde_json::json!([
-                "-qec",
-                crate::run_backend::quoted_words(&program, &arguments),
-                "/dev/null"
-            ]);
-        } else if cfg!(target_os = "macos") {
-            let mut args = vec!["-q".to_string(), "/dev/null".into(), program];
-            args.extend(arguments);
-            rewritten["args"] = serde_json::json!(args);
-        } else {
-            return Err(SandboxError::BoundaryViolation(
-                "pty is not available in the process sandbox of this platform; use a run backend"
-                    .into(),
-            ));
-        }
-        rewritten["command"] = "script".into();
-        Ok(rewritten)
-    }
-
     /// Resolve a validated `cwd` against the sandbox's workspace: it must be
     /// an existing directory whose real path lies inside the workspace.
     /// Returns its real path relative to the workspace.
@@ -2985,18 +2990,26 @@ impl SandboxManagerImpl {
             .map_err(|_| refused())
     }
 
-    /// The `process_id` of a `process_list` / `process_kill` call, the only
-    /// parameter either takes.
-    fn process_id_parameter(
-        parameters: &serde_json::Value,
+    /// The `process_id` of a process call; `others` names the parameters
+    /// the call takes besides it.
+    fn process_id_parameter<'a>(
+        parameters: &'a serde_json::Value,
         required: bool,
-    ) -> Result<Option<&str>, SandboxError> {
+        others: &[&str],
+    ) -> Result<Option<&'a str>, SandboxError> {
         let invalid = |message: &str| SandboxError::BoundaryViolation(message.to_string());
         let object = parameters
             .as_object()
             .ok_or_else(|| invalid("process parameters must be an object"))?;
-        if object.keys().any(|key| key != "process_id") {
-            return Err(invalid("the only process parameter is process_id"));
+        if let Some(unknown) = object
+            .keys()
+            .find(|key| *key != "process_id" && !others.contains(&key.as_str()))
+        {
+            return Err(SandboxError::BoundaryViolation(if others.is_empty() {
+                "the only process parameter is process_id".to_string()
+            } else {
+                format!("unsupported process parameter: {unknown}")
+            }));
         }
         match object.get("process_id") {
             Some(serde_json::Value::String(id)) if !id.is_empty() && id.len() <= 32 => {
@@ -3011,12 +3024,27 @@ impl SandboxManagerImpl {
     fn process_table(&self, sandbox_id: SandboxId) -> Arc<crate::process_sandbox::ProcessTable> {
         Arc::clone(&self.process_tables.entry(sandbox_id).or_insert_with(|| {
             let table = crate::process_sandbox::ProcessTable::default();
+            table.set_limit(self.terminal_settings().max_background_processes as usize);
             let agent = self.sandboxes.get(&sandbox_id).map(|state| state.agent_id);
             if let Some(notify) = agent.and_then(|agent| self.agent_exit_notifier(agent)) {
                 table.set_exit_notifier(notify);
             }
             Arc::new(table)
         }))
+    }
+
+    /// The table that holds background command `process` of a sandbox.
+    fn table_with(
+        &self,
+        sandbox_id: SandboxId,
+        process: &str,
+    ) -> Result<Arc<crate::process_sandbox::ProcessTable>, SandboxError> {
+        self.process_tables
+            .get(&sandbox_id)
+            .map(|table| Arc::clone(&table))
+            .ok_or_else(|| {
+                SandboxError::BoundaryViolation(format!("no background process '{process}'"))
+            })
     }
 
     /// Add what to do about `sudo` when a local command's output shows it
@@ -3105,6 +3133,7 @@ impl SandboxManagerImpl {
         &self,
         state: &SandboxState,
         parameters: &serde_json::Value,
+        terminal: &crate::process_sandbox::TerminalRequest,
     ) -> Result<serde_json::Value, SandboxError> {
         use crate::netfilter::{EgressPolicy, EgressProxy, EgressProxyContext, SystemResolver};
         use crate::process_sandbox as native;
@@ -3134,10 +3163,10 @@ impl SandboxManagerImpl {
             if !table.has_room() {
                 return Err(SandboxError::BoundaryViolation(format!(
                     "at most {} background commands run at once; stop one with process_kill",
-                    native::MAX_BACKGROUND_PROCESSES
+                    table.limit()
                 )));
             }
-            let mut child = native::spawn_service(
+            let (child, master) = native::spawn_job(
                 native::LaunchSpec {
                     bwrap: &bwrap,
                     workspace: &state.workspace_dir,
@@ -3152,27 +3181,34 @@ impl SandboxManagerImpl {
                     writable_paths: &[],
                     network: None,
                 },
-                &[],
+                terminal.pty,
             )
             .map_err(SandboxError::BoundaryViolation)?;
-            if !Self::pty_option(parameters)? {
-                drop(child.stdin.take());
-            }
             let cwd = working_dir.as_deref().map(|dir| dir.to_string_lossy());
             let process_id = table
-                .adopt(
+                .start(native::JobStart {
                     child,
-                    &program,
-                    &arguments,
-                    cwd.as_deref(),
-                    native::MAX_BACKGROUND_LIFETIME,
-                )
+                    terminal: master,
+                    keep_stdin: terminal.keep_stdin,
+                    input: None,
+                    command: &program,
+                    args: &arguments,
+                    cwd: cwd.as_deref(),
+                    lifetime: self.terminal_settings().background_lifetime(),
+                })
                 .map_err(SandboxError::BoundaryViolation)?;
-            return Ok(serde_json::json!({
+            let mut started = serde_json::json!({
                 "process_id": process_id,
                 "background": true,
                 "sandbox": {"backend": "bubblewrap", "network": "none"},
-            }));
+            });
+            if terminal.pty {
+                started["terminal"] = true.into();
+            }
+            if terminal.keep_stdin {
+                started["stdin"] = "open".into();
+            }
+            return Ok(started);
         }
         if let Some(request) = &escalation {
             self.admit_escalation(state, &settings, &program, &arguments, request)?;
@@ -3288,20 +3324,27 @@ impl SandboxManagerImpl {
             }),
             _ => None,
         };
-        let result = native::execute(native::LaunchSpec {
-            bwrap: &bwrap,
-            workspace: workspace_dir,
-            working_dir: working_dir.as_deref(),
-            program: &program,
-            arguments: &arguments,
-            limits: native::ProcessLimits::for_sandbox(
-                state.max_memory_bytes,
-                state.max_disk_usage_bytes,
-            ),
-            readonly_paths: &settings.readonly_paths,
-            writable_paths: &writable_paths,
-            network,
-        })
+        let result = native::execute_with_input(
+            native::LaunchSpec {
+                bwrap: &bwrap,
+                workspace: workspace_dir,
+                working_dir: working_dir.as_deref(),
+                program: &program,
+                arguments: &arguments,
+                limits: native::ProcessLimits::for_sandbox(
+                    state.max_memory_bytes,
+                    state.max_disk_usage_bytes,
+                ),
+                readonly_paths: &settings.readonly_paths,
+                writable_paths: &writable_paths,
+                network,
+            },
+            native::LaunchInput {
+                stdin: None,
+                workspace_read_only: false,
+                pty: terminal.pty,
+            },
+        )
         .await
         .map_err(SandboxError::BoundaryViolation);
         drop(proxy);
@@ -3316,8 +3359,11 @@ impl SandboxManagerImpl {
         &self,
         state: &SandboxState,
         parameters: &serde_json::Value,
+        terminal: &crate::process_sandbox::TerminalRequest,
     ) -> Result<serde_json::Value, SandboxError> {
         use crate::process_sandbox as native;
+
+        Self::plain_terminal_only(terminal)?;
 
         let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
         let (cwd, background) = Self::process_options(parameters)?;
@@ -3420,18 +3466,38 @@ impl SandboxManagerImpl {
         }
     }
 
+    /// Refuse the terminal options only the Linux process sandbox provides.
+    fn plain_terminal_only(
+        terminal: &crate::process_sandbox::TerminalRequest,
+    ) -> Result<(), SandboxError> {
+        if terminal.needs_native_terminal() {
+            return Err(SandboxError::BoundaryViolation(
+                "pty and stdin need the Linux process sandbox".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// `run_command` on the host, in open security mode: the user's own
     /// permissions, environment and network, in the workspace (the user's
     /// working directory) or its `cwd` subdirectory. Background commands go
-    /// to the sandbox's process table like the native backend's.
+    /// to the sandbox's process table like the native backend's; `pty` runs
+    /// the command under `script`, and `pty` or `stdin` keeps a background
+    /// command's input open for `process_input`.
     async fn execute_host_process(
+        &self,
         state: &SandboxState,
         table: &crate::process_sandbox::ProcessTable,
         parameters: &serde_json::Value,
+        terminal: &crate::process_sandbox::TerminalRequest,
     ) -> Result<serde_json::Value, SandboxError> {
         use crate::process_sandbox::host;
-        let (program, arguments, _escalation) = Self::validate_process_parameters(parameters)?;
+        let (mut program, mut arguments, _escalation) =
+            Self::validate_process_parameters(parameters)?;
         let (cwd, background) = Self::process_options(parameters)?;
+        if terminal.pty {
+            (program, arguments) = Self::under_script(program, arguments)?;
+        }
         let working_dir = match cwd {
             Some(cwd) => state
                 .workspace_dir
@@ -3439,21 +3505,22 @@ impl SandboxManagerImpl {
             None => state.workspace_dir.clone(),
         };
         if background {
-            let child = host::spawn(
-                &working_dir,
-                &program,
-                &arguments,
-                Self::pty_option(parameters)?,
-            )
-            .map_err(SandboxError::BoundaryViolation)?;
+            let input = terminal.pty || terminal.keep_stdin;
+            let child = host::spawn(&working_dir, &program, &arguments, input)
+                .map_err(SandboxError::BoundaryViolation)?;
+            let cwd = working_dir.to_string_lossy();
             let process_id = table
-                .adopt(
+                .start(crate::process_sandbox::JobStart {
                     child,
-                    &program,
-                    &arguments,
-                    Some(&working_dir.to_string_lossy()),
-                    host::BACKGROUND_LIFETIME,
-                )
+                    terminal: None,
+                    keep_stdin: input,
+                    input: None,
+                    command: &program,
+                    args: &arguments,
+                    cwd: Some(&cwd),
+                    lifetime: host::BACKGROUND_LIFETIME
+                        .min(self.terminal_settings().background_lifetime()),
+                })
                 .map_err(SandboxError::BoundaryViolation)?;
             return Ok(serde_json::json!({
                 "process_id": process_id,
@@ -3466,16 +3533,46 @@ impl SandboxManagerImpl {
             .map_err(SandboxError::BoundaryViolation)
     }
 
+    /// `program` with `arguments` under a pseudo-terminal made by `script`
+    /// (util-linux on Linux, the system one on macOS).
+    fn under_script(
+        program: String,
+        arguments: Vec<String>,
+    ) -> Result<(String, Vec<String>), SandboxError> {
+        let arguments = if cfg!(target_os = "linux") {
+            vec![
+                "-qec".to_string(),
+                crate::run_backend::quoted_words(&program, &arguments),
+                "/dev/null".into(),
+            ]
+        } else if cfg!(target_os = "macos") {
+            let mut args = vec!["-q".to_string(), "/dev/null".into(), program];
+            args.extend(arguments);
+            args
+        } else {
+            return Err(SandboxError::BoundaryViolation(
+                "pty on the host needs `script` (Linux or macOS)".into(),
+            ));
+        };
+        Ok(("script".into(), arguments))
+    }
+
     /// One command on the sandbox's run backend. Escalations belong to the
     /// native process sandbox and are refused.
     async fn execute_remote_process(
         &self,
         state: &SandboxState,
         parameters: &serde_json::Value,
+        terminal: &crate::process_sandbox::TerminalRequest,
     ) -> Result<serde_json::Value, SandboxError> {
+        if terminal.keep_stdin {
+            return Err(SandboxError::BoundaryViolation(
+                "stdin needs the native process sandbox; on a run backend start the command with pty to give it input".into(),
+            ));
+        }
         let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
         let (cwd, background) = Self::process_options(parameters)?;
-        let pty = Self::pty_option(parameters)?;
+        let pty = terminal.pty;
         if escalation.is_some() {
             return Err(SandboxError::BoundaryViolation(
                 "a run backend takes no escalations: its commands are not confined by the process sandbox".into(),
@@ -3825,27 +3922,29 @@ impl SandboxManager for SandboxManagerImpl {
             .get(&sandbox_id)
             .map(|state| state.clone())
             .ok_or_else(|| SandboxError::BoundaryViolation("Sandbox not found".to_string()))?;
-        if state.isolation_level == IsolationLevel::Remote {
-            return self.execute_remote_process(&state, parameters).await;
-        }
-        let in_terminal;
-        let parameters = if Self::pty_option(parameters)? {
-            in_terminal = Self::in_local_terminal(parameters)?;
-            &in_terminal
-        } else {
-            parameters
-        };
+        let (parameters, terminal) =
+            crate::process_sandbox::terminal::resolve(parameters, &self.terminal_settings())
+                .map_err(SandboxError::BoundaryViolation)?;
+        let parameters = &parameters;
         if self.effective_isolation(&state) == IsolationLevel::Trusted && self.host_mode() {
-            let result =
-                Self::execute_host_process(&state, &self.process_table(state.id), parameters)
-                    .await?;
+            let result = self
+                .execute_host_process(&state, &self.process_table(state.id), parameters, &terminal)
+                .await?;
             return Ok(Self::with_sudo_note(result));
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if state.isolation_level == IsolationLevel::Process {
-            let result = self.execute_native_process(&state, parameters).await?;
-            return Ok(Self::with_sudo_note(result));
+            return self
+                .execute_native_process(&state, parameters, &terminal)
+                .await
+                .map(Self::with_sudo_note);
         }
+        if state.isolation_level == IsolationLevel::Remote {
+            return self
+                .execute_remote_process(&state, parameters, &terminal)
+                .await;
+        }
+        Self::plain_terminal_only(&terminal)?;
         if state.verification_view {
             return Err(SandboxError::BoundaryViolation(
                 "verification commands need the native process sandbox (an isolated workspace copy without network); it is not available for this agent".into(),
@@ -3859,7 +3958,7 @@ impl SandboxManager for SandboxManagerImpl {
         sandbox_id: SandboxId,
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError> {
-        let process = Self::process_id_parameter(parameters, false)?;
+        let process = Self::process_id_parameter(parameters, false, &["new_output"])?;
         if let Some(session) = self
             .backend_sessions
             .get(&sandbox_id)
@@ -3870,6 +3969,22 @@ impl SandboxManager for SandboxManagerImpl {
                 .await
                 .map_err(SandboxError::BoundaryViolation);
         }
+        let new_output = match parameters.get("new_output") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                SandboxError::BoundaryViolation("new_output must be true or false".into())
+            })?,
+        };
+        if new_output {
+            let process = process.ok_or_else(|| {
+                SandboxError::BoundaryViolation("new_output needs a process_id".into())
+            })?;
+            return self
+                .table_with(sandbox_id, process)?
+                .poll(process)
+                .map(|job| serde_json::json!({"processes": [job]}))
+                .map_err(SandboxError::BoundaryViolation);
+        }
         match self.process_tables.get(&sandbox_id) {
             Some(table) => table.list(process),
             None => crate::process_sandbox::ProcessTable::default().list(process),
@@ -3877,12 +3992,47 @@ impl SandboxManager for SandboxManagerImpl {
         .map_err(SandboxError::BoundaryViolation)
     }
 
+    async fn wait_process(
+        &self,
+        sandbox_id: SandboxId,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        let process =
+            Self::process_id_parameter(parameters, true, &["timeout_secs", "until_output"])?
+                .unwrap_or_default();
+        let until_output = match parameters.get("until_output") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                SandboxError::BoundaryViolation("until_output must be true or false".into())
+            })?,
+        };
+        let timeout = match parameters.get("timeout_secs") {
+            None | Some(serde_json::Value::Null) => crate::resources::MAX_PROCESS_TIMEOUT_SECS,
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| {
+                    SandboxError::BoundaryViolation(
+                        "timeout_secs must be a non-negative integer".into(),
+                    )
+                })?
+                .min(crate::resources::MAX_PROCESS_WAIT_SECS),
+        };
+        self.table_with(sandbox_id, process)?
+            .wait(
+                process,
+                std::time::Duration::from_secs(timeout),
+                until_output,
+            )
+            .await
+            .map_err(SandboxError::BoundaryViolation)
+    }
+
     async fn kill_process(
         &self,
         sandbox_id: SandboxId,
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError> {
-        let process = Self::process_id_parameter(parameters, true)?.unwrap_or_default();
+        let process = Self::process_id_parameter(parameters, true, &[])?.unwrap_or_default();
         if let Some(session) = self
             .backend_sessions
             .get(&sandbox_id)
@@ -3893,14 +4043,7 @@ impl SandboxManager for SandboxManagerImpl {
                 .await
                 .map_err(SandboxError::BoundaryViolation);
         }
-        let table = self
-            .process_tables
-            .get(&sandbox_id)
-            .map(|table| Arc::clone(&table))
-            .ok_or_else(|| {
-                SandboxError::BoundaryViolation(format!("no background process '{process}'"))
-            })?;
-        table
+        self.table_with(sandbox_id, process)?
             .kill(process)
             .await
             .map_err(SandboxError::BoundaryViolation)
@@ -3912,31 +4055,26 @@ impl SandboxManager for SandboxManagerImpl {
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError> {
         let invalid = |message: &str| SandboxError::BoundaryViolation(message.to_string());
-        let object = parameters
-            .as_object()
-            .ok_or_else(|| invalid("process parameters must be an object"))?;
-        if object
-            .keys()
-            .any(|key| !matches!(key.as_str(), "process_id" | "input" | "newline"))
-        {
-            return Err(invalid("process_input takes process_id, input and newline"));
+        let process = Self::process_id_parameter(parameters, true, &["input", "newline", "close"])?
+            .unwrap_or_default();
+        let mut input = match parameters.get("input") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| invalid("input must be a string"))?
+                .to_string(),
+        };
+        if input.len() > MAX_PROCESS_ARGUMENT_BYTES_TOTAL {
+            return Err(invalid("input exceeds the supported bound"));
         }
-        let process = object
-            .get("process_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.is_empty() && id.len() <= 32)
-            .ok_or_else(|| invalid("process_id must be the id run_command returned"))?;
-        let mut input = object
-            .get("input")
-            .and_then(serde_json::Value::as_str)
-            .filter(|input| input.len() <= 64 * 1024)
-            .ok_or_else(|| invalid("input must be text of at most 64 KiB"))?
-            .to_string();
-        if object
-            .get("newline")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true)
-        {
+        let option = |name: &str, default: bool| match parameters.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(default),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| invalid(&format!("{name} must be true or false"))),
+        };
+        let close = option("close", false)?;
+        if option("newline", !close)? {
             input.push('\n');
         }
         if let Some(session) = self
@@ -3944,18 +4082,16 @@ impl SandboxManager for SandboxManagerImpl {
             .get(&sandbox_id)
             .map(|s| Arc::clone(&s))
         {
+            if close {
+                return Err(invalid("close needs the native process sandbox"));
+            }
             return session
                 .input(process, &input)
                 .await
                 .map_err(SandboxError::BoundaryViolation);
         }
-        let table = self
-            .process_tables
-            .get(&sandbox_id)
-            .map(|table| Arc::clone(&table))
-            .ok_or_else(|| invalid(&format!("no background process '{process}'")))?;
-        table
-            .write(process, input.as_bytes())
+        self.table_with(sandbox_id, process)?
+            .write(process, input.as_bytes(), close)
             .await
             .map_err(SandboxError::BoundaryViolation)
     }

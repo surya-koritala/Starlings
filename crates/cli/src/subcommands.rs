@@ -403,13 +403,8 @@ pub async fn prepare_conversation(
         kernel.tool_registry.unregister(tool);
     }
     if !config.run.toolsets.is_empty() {
-        let mut registered: Vec<String> = kernel
-            .tool_registry
-            .security_catalog()
-            .into_keys()
-            .collect();
-        registered.sort();
-        let tools = run_flags::resolve_toolsets(config, &config.run.toolsets, &registered)?;
+        let tools =
+            run_flags::resolve_toolsets(config, &config.run.toolsets, &kernel.tool_registry)?;
         // The toolsets decide what is offered, so nothing is held back for
         // `tool_search`.
         kernel.tool_registry.set_offer_all_builtin_tools(true);

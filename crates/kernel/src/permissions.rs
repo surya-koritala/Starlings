@@ -422,6 +422,26 @@ impl PermissionManager {
                 });
         }
 
+        // Drivers: `read-only` may call the read tools; `standard` and
+        // `elevated` every class. The gate still applies each tool's
+        // capability, MAC and approval declaration.
+        for (profile, operations) in [
+            ("read-only", &["read"][..]),
+            ("standard", &crate::drivers::DRIVER_OPERATIONS[..]),
+            ("elevated", &crate::drivers::DRIVER_OPERATIONS[..]),
+        ] {
+            self.profiles
+                .get_mut(profile)
+                .expect("predefined profile")
+                .rules
+                .push(PermissionRule {
+                    resource_type: ResourceType::Driver,
+                    operations: operations.iter().map(|op| (*op).to_string()).collect(),
+                    targets: None,
+                    decision: AccessDecision::Allowed,
+                });
+        }
+
         // Full-access: everything allowed, no approval needed
         self.profiles.insert(
             "full-access".to_string(),
@@ -491,9 +511,10 @@ impl PermissionManager {
             (ResourceType::Memory, "todo_read") => "kv_get",
             // Background commands are commands: a profile that may not
             // launch one has none to list or stop.
-            (ResourceType::Application, "process_list" | "process_kill" | "process_input") => {
-                "launch"
-            }
+            (
+                ResourceType::Application,
+                "process_list" | "process_kill" | "process_wait" | "process_input",
+            ) => "launch",
             (ResourceType::Memory, "todo_write") => "kv_put",
             // Reading a skill is a memory read and proposing one is a memory
             // write; no profile gets skills that it could not get memory for.

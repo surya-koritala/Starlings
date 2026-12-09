@@ -27,13 +27,13 @@ fn command(
     working_dir: &Path,
     program: &str,
     arguments: &[String],
-    keep_input: bool,
+    input: bool,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
     command
         .args(arguments)
         .current_dir(working_dir)
-        .stdin(if keep_input {
+        .stdin(if input {
             std::process::Stdio::piped()
         } else {
             std::process::Stdio::null()
@@ -47,15 +47,14 @@ fn command(
 }
 
 /// Start `program` in the background; the caller adopts the child. With
-/// `keep_input` (a `pty` command) its standard input stays open for
-/// `process_input`.
+/// `input` its standard input is a pipe, otherwise empty.
 pub fn spawn(
     working_dir: &Path,
     program: &str,
     arguments: &[String],
-    keep_input: bool,
+    input: bool,
 ) -> Result<tokio::process::Child, String> {
-    command(working_dir, program, arguments, keep_input)
+    command(working_dir, program, arguments, input)
         .spawn()
         .map_err(|error| format!("failed to start '{program}': {error}"))
 }

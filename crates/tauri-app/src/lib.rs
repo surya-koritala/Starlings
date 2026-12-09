@@ -31,6 +31,8 @@ pub mod prefs;
 /// Tray, notifications, quick entry, status window, update channel, panes.
 #[cfg(feature = "desktop-shell")]
 pub mod shell;
+#[cfg(feature = "desktop-shell")]
+pub mod window_below;
 
 /// Serializable agent row consumed by the Svelte UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

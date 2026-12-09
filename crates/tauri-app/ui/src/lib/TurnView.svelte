@@ -24,6 +24,9 @@
   <div class="bubble">
     <span class="visually-hidden">{$t('You:')}</span>
     <div class="content">{turn.input}</div>
+    {#if turn.reactions?.length}
+      <div class="reactions" aria-label="Reactions from Starlings">{turn.reactions.join(' ')}</div>
+    {/if}
     {#if turn.images?.length}
       <div class="thumbs">
         {#each turn.images as image, index}
@@ -132,6 +135,7 @@
 </div>
 
 <style>
+  .reactions { margin-top: 0.3rem; font-size: 1.1rem; }
   .message { display: flex; gap: 0.75rem; align-items: flex-start; }
   .avatar { width: 32px; height: 32px; border-radius: 8px; background: #1a1a2e; display: flex; align-items: center; justify-content: center; font-size: 0.9rem; flex-shrink: 0; }
   .message.user { flex-direction: row-reverse; }

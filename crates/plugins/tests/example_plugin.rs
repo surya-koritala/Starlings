@@ -1,7 +1,7 @@
 //! The example plugin program, installed from a directory and started by the
 //! kernel in the process sandbox: its tool goes through the syscall gate,
-//! and its slash command, model provider, chat platform and memory provider
-//! answer over the same standard input and output.
+//! and its slash command, model provider, chat platform, memory provider and
+//! voice provider answer over the same standard input and output.
 //!
 //! Where the platform's sandbox is missing the test prints `SKIP` and
 //! returns, unless `STARLINGS_REQUIRE_NATIVE_SANDBOX` is set.
@@ -61,6 +61,7 @@ tools = true
 [platform]
 edits = true
 [memory]
+[voice]
 "#,
             std::path::Path::new(EXAMPLE).parent().unwrap().display()
         ),
@@ -184,6 +185,33 @@ edits = true
         .unwrap()
         .unwrap();
     assert!(recalled.contains("teal"), "{recalled}");
+
+    // A voice provider: what it speaks it transcribes back.
+    let problems = plugins::voice::register([&manifest], |_| Ok(channel.clone()));
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut voice = kernel::drivers::sound::VoiceSettings::default();
+    voice.tts.provider = Some("plugin:example".into());
+    voice.stt.provider = Some("plugin:example".into());
+    let (audio, _) = kernel::drivers::sound::speak(
+        &voice,
+        &kernel::drivers::DirectHttp,
+        "testing one two",
+        &Default::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let heard = kernel::drivers::sound::transcribe(
+        &voice,
+        &kernel::drivers::DirectHttp,
+        &audio.bytes,
+        "reply.wav",
+        &Default::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(heard.text, "testing one two");
 
     // A chat platform: what is sent comes back as an incoming message.
     let sent = channel

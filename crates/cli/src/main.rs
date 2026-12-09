@@ -88,6 +88,8 @@ USAGE:
                                      (starlings serve --help, docs/API_SERVER.md)
   starlings device serve [OPTIONS]   Run a hosted agent's commands on this computer
                                      (starlings device --help, docs/SANDBOX.md)
+  starlings voice [status|models [--download]]
+                                     Voice setup; check or fetch wake word models (docs/VOICE.md)
   starlings jobs add|list|remove|pause|resume|run-now
                                      Scheduled prompts, run by the gateway (starlings jobs --help)
   starlings approvals test TOOL [JSON]  What [approvals] does with that call
@@ -112,6 +114,10 @@ USAGE:
   starlings peer add|list|remove|send   Peer gateways and messages to them (docs/PEERS.md)
   starlings profile list|create|use|delete
                                      Separate configurations, data and keys
+  starlings browser connect|vault
+                                     Attach to a running browser; saved logins (docs/COMPUTER_CONTROL.md)
+  starlings board list|show|create|move|comment|done
+                                     The task board the agents' kanban_* tools work on
 
 OPTIONS:
   -c <COMMAND>                   Run one command and exit
@@ -180,7 +186,11 @@ fn unrecognized_flag(argv: &[String]) -> Option<&str> {
         if argument == "--" {
             return None;
         }
-        if argument.starts_with('-') && argument != "-" && !argument.starts_with("--output=") {
+        if argument.starts_with('-')
+            && argument != "-"
+            && !argument.starts_with("--output=")
+            && !argument.starts_with("--toolsets=")
+        {
             if !KNOWN_FLAGS.contains(&argument) {
                 return Some(argument);
             }
@@ -311,6 +321,8 @@ async fn run(mut argv: Vec<String>) {
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
         Some("peer") => std::process::exit(starlings_cli::peer_cmd::run(&argv[2..]).await),
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
+        Some("browser") => std::process::exit(starlings_cli::browser_cmd::run(&argv[2..]).await),
+        Some("board") => std::process::exit(starlings_cli::board_cmd::run(&argv[2..]).await),
         Some("serve") => {
             logging::init_logging_to_stderr();
             std::process::exit(starlings_cli::serve_cmd::run(&argv[2..]).await)
@@ -323,6 +335,7 @@ async fn run(mut argv: Vec<String>) {
         Some("unpause") => std::process::exit(starlings_cli::estop_cmd::run(true, &argv[2..])),
         Some("security") => std::process::exit(starlings_cli::security_cmd::run(&argv[2..]).await),
         Some("device") => std::process::exit(starlings_cli::device_cmd::run(&argv[2..]).await),
+        Some("voice") => std::process::exit(starlings_cli::voice_cmd::run(&argv[2..]).await),
         Some("login" | "logout" | "auth") => {
             std::process::exit(starlings_cli::auth::run(&argv).await)
         }
@@ -899,9 +912,25 @@ async fn run(mut argv: Vec<String>) {
         orchestrated,
         dry_run,
         workspace: std::env::current_dir().ok(),
+        voice: Default::default(),
         session: starlings_cli::slash::Session::persistent(&config, config_path.clone()),
     };
     chat.refresh_model();
+    {
+        use starlings_cli::slash::ext::{register, Feature};
+        register(
+            Feature::Voice,
+            Arc::new(starlings_cli::voice_cmd::VoiceExtension {
+                mode: Arc::clone(&chat.voice),
+                voice: config.voice.clone(),
+                data_dir: config.data_dir.clone(),
+            }),
+        );
+        register(
+            Feature::Browser,
+            Arc::new(starlings_cli::browser_cmd::BrowserExtension),
+        );
+    }
     // A resumed orchestrated conversation shows a plan left waiting again.
     let continue_run = orchestrated && conversation_id.is_some();
     if full_screen {
