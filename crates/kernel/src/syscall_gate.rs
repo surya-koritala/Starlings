@@ -589,6 +589,8 @@ pub struct SyscallGate {
     /// approval. Off when `[approvals] mode` is set to `manual` or `smart`,
     /// so those requests are answered as configured.
     open_approvals: std::sync::atomic::AtomicBool,
+    /// `[files]`: file writes that need an approval.
+    file_policy: std::sync::RwLock<crate::approvals::FilePolicy>,
     /// Default cgroup new agents are placed in if the caller doesn't specify one.
     default_cgroup: CgroupId,
     /// Kernel UUID → OS PID record.
@@ -852,6 +854,7 @@ impl SyscallGate {
             unconfined: false,
             open: std::sync::atomic::AtomicBool::new(false),
             open_approvals: std::sync::atomic::AtomicBool::new(false),
+            file_policy: Default::default(),
             default_cgroup,
             records: DashMap::new(),
             mutation_lock: std::sync::Mutex::new(()),
@@ -921,6 +924,22 @@ impl SyscallGate {
 
     fn approves_by_mode(&self) -> bool {
         self.is_open() && self.open_approvals.load(Ordering::Acquire)
+    }
+
+    /// Apply the `[files]` policy: the file writes it names need an
+    /// approval, which open mode does not give by itself.
+    pub fn set_file_policy(&self, policy: crate::approvals::FilePolicy) {
+        *self
+            .file_policy
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = policy;
+    }
+
+    fn file_policy_requires(&self, action: &str, resource: &str) -> bool {
+        self.file_policy
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .requires_approval(action, resource)
     }
 
     /// Whether the gate runs in open security mode.
@@ -1968,8 +1987,10 @@ impl SyscallGate {
                                     .then(|| CONTAINED_COMMAND_SOURCE.to_string())
                             })
                             .or_else(|| {
-                                self.approves_by_mode()
-                                    .then(|| OPEN_MODE_SOURCE.to_string())
+                                (self.approves_by_mode()
+                                    && !self
+                                        .file_policy_requires(security.action.as_str(), resource))
+                                .then(|| OPEN_MODE_SOURCE.to_string())
                             });
                         approval_source.is_some()
                     }
@@ -2069,6 +2090,16 @@ impl SyscallGate {
             read_only,
             rule_subject,
         } = contract;
+        // `[files]`: a write the policy names needs at least a user's
+        // approval, and open mode does not give it.
+        let file_protected =
+            approval_contract.is_some() && self.file_policy_requires(action, resource);
+        let approval_policy =
+            if file_protected && approval_policy == crate::tools::ApprovalPolicy::None {
+                crate::tools::ApprovalPolicy::User
+            } else {
+                approval_policy
+            };
         // Explicitly-ungoverned gate (test / non-OS contexts only — see
         // `SyscallGate::unconfined`): allow everything without registration.
         if self.unconfined {
@@ -2286,7 +2317,7 @@ impl SyscallGate {
                     )
                     .is_some()
                 })
-                || self.approves_by_mode();
+                || (self.approves_by_mode() && !file_protected);
             if !approved {
                 fx.count(&self.denied_approval);
                 fx.record_agent_denial(

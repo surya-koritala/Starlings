@@ -38,6 +38,8 @@ pub mod device_cmd;
 pub mod doctor;
 /// `starlings doctor --fix` and `--ack`.
 pub mod doctor_fix;
+/// `starlings pause` / `resume`: the emergency stop.
+pub mod estop_cmd;
 /// Plugins, external memory, the persona and skill directories a run loads.
 pub mod extensions;
 /// First-run guidance when no model provider is configured.

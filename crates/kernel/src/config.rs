@@ -1557,6 +1557,20 @@ pub struct Config {
     /// See `docs/SANDBOX.md`.
     #[serde(default)]
     pub sandbox: crate::process_sandbox::ProcessSandboxSettings,
+    /// `[files]`: which file writes need an approval (protected instruction
+    /// files in guarded mode by default). See `docs/APPROVALS.md`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::approvals::FileSettings::is_default"
+    )]
+    pub files: crate::approvals::FileSettings,
+    /// `[privacy]`: e-mail addresses and phone numbers redacted from logs,
+    /// receipts and outbound chat messages (off by default).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::privacy::PrivacySettings::is_default"
+    )]
+    pub privacy: crate::privacy::PrivacySettings,
     /// `[secrets]`: keys read from 1Password (`op://`) or Bitwarden
     /// (`bw://`) at start. See `docs/APPROVALS.md`.
     #[serde(default, skip_serializing_if = "SecretsSettings::is_default")]
@@ -1765,11 +1779,19 @@ pub struct SecuritySettings {
     /// `guarded` for `starlings-server`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<SecurityMode>,
+    /// Scan scheduled job prompts (before each run) and imported memory
+    /// entries for prompt injection: `warn` (default; report and go on),
+    /// `block` (refuse the run, skip the entry) or `off`.
+    pub injection_scan: crate::injection_scan::ScanAction,
+    /// Security advisory feed `starlings security audit` checks (GitHub's
+    /// advisory API format); the project's own when unset, `""` for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisories_url: Option<String>,
 }
 
 impl SecuritySettings {
     fn is_default(&self) -> bool {
-        self.mode.is_none()
+        self == &Self::default()
     }
 }
 
@@ -2384,6 +2406,8 @@ impl Default for Config {
             sandbox: crate::process_sandbox::ProcessSandboxSettings::default(),
             approvals: crate::approvals::ApprovalSettings::default(),
             secrets: SecretsSettings::default(),
+            privacy: crate::privacy::PrivacySettings::default(),
+            files: crate::approvals::FileSettings::default(),
             hooks: Vec::new(),
             allow_workspace_hooks: false,
             orchestrator: OrchestratorSettings::default(),

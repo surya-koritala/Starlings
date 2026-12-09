@@ -33,6 +33,7 @@ pub mod database;
 pub mod desktop;
 pub mod docker_sandbox;
 pub mod editing;
+pub mod estop;
 pub mod execution;
 pub mod file_checkpoints;
 pub mod function_calling;
@@ -59,6 +60,7 @@ pub mod package;
 pub mod permissions;
 pub mod policy;
 pub mod prerequisites;
+pub mod privacy;
 pub mod process_sandbox;
 pub mod procfs;
 pub mod production;
@@ -1643,6 +1645,8 @@ impl AgentKernelImpl {
     /// config.budgets for cgroup/rate-limit quotas).
     pub fn from_config(config: &crate::config::Config) -> Result<Self, KernelError> {
         Self::validate_storage_boot_config(config)?;
+        crate::privacy::configure(&config.privacy);
+        crate::estop::configure(&config.data_dir);
         let db_path = crate::storage::resolve_database_path(&config.data_dir);
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).ok();
@@ -1818,6 +1822,11 @@ impl AgentKernelImpl {
         // to `off`; a `manual` or `smart` setting answers requests instead.
         kernel.syscall_gate.set_open_approvals(
             config.effective_approval_mode() == crate::approvals::ApprovalMode::Off,
+        );
+        kernel.syscall_gate.set_file_policy(
+            config
+                .files
+                .policy(config.security_mode() == crate::config::SecurityMode::Guarded),
         );
         kernel.configure_mcp(config.mcp.clone())?;
         kernel
@@ -7477,6 +7486,9 @@ impl AgentKernelImpl {
         shape: Option<crate::execution::TurnShape>,
         images: Vec<crate::connector::ImagePart>,
     ) -> Result<AgentOutput, KernelError> {
+        if let Some(stop) = crate::estop::engaged() {
+            return Err(KernelError::PermissionDenied(stop.message()));
+        }
         // Serialize executor creation against pause/stop/kill and reject work
         // unless the agent is currently runnable.
         let lifecycle_lock = self.lifecycle_lock(agent_id);

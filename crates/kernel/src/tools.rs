@@ -1711,6 +1711,15 @@ impl ToolRegistry {
         binding_id: Option<uuid::Uuid>,
     ) -> Result<(PreparedToolExecution, crate::cgroups::ToolCallGuard), ToolAuthorizationError>
     {
+        if let Some(stop) = crate::estop::engaged() {
+            return Err(ToolAuthorizationError::Denied(
+                crate::syscall_gate::GateDenial::HookDenied {
+                    tool: name.to_string(),
+                    hook: "emergency-stop".into(),
+                    reason: stop.message(),
+                },
+            ));
+        }
         let (mut prepared, request_identity) = self
             .prepare_gated_call(gate, agent_id, name, arguments, binding_id)
             .inspect_err(|_| gate.record_declaration_denial(agent_id))?;

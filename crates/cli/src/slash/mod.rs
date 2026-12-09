@@ -100,6 +100,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "changes in the workspace",
     ),
     (
+        "/emergency [stop [REASON]|resume]",
+        "stop every agent on every surface until resumed",
+    ),
+    (
         "/fast [on|off] [--save]",
         "the provider's faster service tier",
     ),
@@ -767,6 +771,7 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/approvals" => control::approvals(chat, &words),
         "/yolo" => control::yolo(chat),
         "/reasoning" => control::reasoning(chat, &words).await,
+        "/emergency" => control::emergency(chat, &words),
         "/fast" => control::fast(chat, name, argument).await,
         "/reload" => control::reload(chat, &words).await,
         "/autoprune" => control::autoprune(chat, &words),

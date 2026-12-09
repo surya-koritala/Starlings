@@ -5,9 +5,15 @@
 
   let jobs = null;
   let error = '';
+  let stop = null;
+  let reason = '';
 
   async function load() {
-    try { jobs = await call('jobs'); error = ''; } catch (failure) { error = String(failure); }
+    try { jobs = await call('jobs'); stop = await call('estop'); error = ''; } catch (failure) { error = String(failure); }
+  }
+
+  async function emergency(command) {
+    try { stop = await call(command, command === 'estop_engage' ? { reason } : {}); reason = ''; } catch (failure) { error = String(failure); }
   }
 
   async function act(command, id) {
@@ -26,6 +32,17 @@
 <section class="page" aria-labelledby="jobs-heading">
   <h1 id="jobs-heading">Scheduled jobs</h1>
   {#if error}<p role="alert">{error}</p>{/if}
+  {#if stop}
+    <div class="estop" class:engaged={stop.engaged}>
+      <span>{stop.message}</span>
+      {#if stop.engaged}
+        <button on:click={() => emergency('estop_release')}>Release the emergency stop</button>
+      {:else}
+        <input bind:value={reason} placeholder="Reason (optional)" aria-label="Emergency stop reason" />
+        <button on:click={() => emergency('estop_engage')}>Emergency stop: every agent</button>
+      {/if}
+    </div>
+  {/if}
   {#if !jobs}
     {#if !error}<p>Loading…</p>{/if}
   {:else}
@@ -61,5 +78,8 @@
   li { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; font-size: 0.85rem; }
   li > div:first-child { display: flex; flex-direction: column; gap: 0.15rem; }
   .actions { display: flex; gap: 0.4rem; align-items: center; }
+  .estop { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-bottom: 1rem; font-size: 0.85rem; }
+  .estop.engaged { color: #ffb4b4; }
+  input { background: #1b1b2c; color: inherit; border: 1px solid #3a3a5c; border-radius: 4px; padding: 0.2rem 0.4rem; }
   button { background: #262640; color: inherit; border: 1px solid #3a3a5c; border-radius: 4px; padding: 0.2rem 0.6rem; cursor: pointer; }
 </style>

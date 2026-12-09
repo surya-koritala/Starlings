@@ -543,6 +543,20 @@ pub fn approvals(chat: &mut Chat, words: &[&str]) -> Outcome {
     }
 }
 
+/// `/emergency [stop [REASON]|resume]`: the installation's emergency stop
+/// (`starlings pause`), from the chat, the TUI, the desktop or the dashboard.
+pub fn emergency(chat: &mut Chat, words: &[&str]) -> Outcome {
+    let data_dir = chat.config.data_dir.clone();
+    text(match words {
+        [] => crate::estop_cmd::describe(kernel::estop::status_at(&data_dir).as_ref()),
+        ["stop", reason @ ..] => {
+            crate::estop_cmd::switch(&data_dir, Some(&reason.join(" ")), "chat")
+        }
+        ["resume"] => crate::estop_cmd::switch(&data_dir, None, "chat"),
+        _ => "Use: /emergency [stop [REASON]|resume]".into(),
+    })
+}
+
 /// `/yolo`: approvals off, or back to manual.
 pub fn yolo(chat: &mut Chat) -> Outcome {
     let next = if chat.hub.approvals().mode() == ApprovalMode::Off {
