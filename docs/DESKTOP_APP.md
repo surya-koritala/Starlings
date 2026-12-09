@@ -85,10 +85,13 @@ read from, never which key is trusted:
 | `stable` | the built-in address (`releases/latest/download/latest.json`) |
 | `preview` | `releases/download/preview/latest.json`, then the built-in address |
 
-An `endpoint` must be an `https://` address and is tried before the others.
-Preview builds do not carry desktop installers today (see
-[DESKTOP_DISTRIBUTION.md](DESKTOP_DISTRIBUTION.md)), so the preview channel
-currently resolves to the stable manifest.
+An `endpoint` must be an `https://` address and is tried before the others;
+for a copy of the release workflow's update feed on another host, set it to
+`https://HOST/stable/latest.json` or `https://HOST/preview/latest.json`.
+The preview address answers once a maintainer uploads the feed's
+`preview/latest.json` to the `preview` release (see
+[DESKTOP_DISTRIBUTION.md](DESKTOP_DISTRIBUTION.md#update-channels)); until
+then the preview channel resolves to the stable manifest.
 
 ## Terminal pane
 
