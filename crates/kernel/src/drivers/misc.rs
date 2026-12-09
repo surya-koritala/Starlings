@@ -1,7 +1,7 @@
 //! Integrations: chat-platform tools (`discord`, `discord_admin`).
 //!
 //! The Discord tools speak the bot REST API with the operator's bot token.
-//! Each action is one row of [`ACTIONS`]: method, path template, the
+//! Each action is one row of its action table: method, path template, the
 //! arguments it needs. Ids are checked to be snowflakes before they are put
 //! into a path, so an argument can never change which endpoint is reached.
 

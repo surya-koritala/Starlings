@@ -1026,16 +1026,6 @@ impl ResourceProvider for DriverResourceProvider {
     }
 }
 
-/// A family with no tools yet.
-pub(crate) fn no_tools() -> Vec<DriverTool> {
-    Vec::new()
-}
-
-/// `available` for a family whose tools always work.
-pub(crate) fn always(_tool: &str, _settings: &DriverSettings) -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
