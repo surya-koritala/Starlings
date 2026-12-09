@@ -33,7 +33,7 @@ pub const PLUGIN_USAGE: &str = "starlings plugin <COMMAND> (docs/PLUGINS.md):\n\
   adopt NAME                         accept files edited in place\n\
   new NAME [--dir DIR]               write a starter plugin to edit\n\
   index list|add SOURCE|remove SOURCE    the indexes searched\n\
-  Options: --json prints JSON. KIND is tools, commands, hooks, provider, platform, memory or skills.\n\
+  Options: --json prints JSON. KIND is tools, commands, hooks, provider, platform, memory, voice or skills.\n\
   An index is a URL of an index.json, a git repository or a directory.";
 
 struct Arguments {
@@ -846,6 +846,17 @@ async fn run_command(
             if manifest.memory.is_some() {
                 lines.push(format!(
                     "  memory      [external_memory] provider = \"plugin:{}\"",
+                    manifest.name
+                ));
+            }
+            if let Some(voice) = &manifest.voice {
+                let serves: Vec<&str> = [("[voice.tts]", voice.tts), ("[voice.stt]", voice.stt)]
+                    .into_iter()
+                    .filter_map(|(table, on)| on.then_some(table))
+                    .collect();
+                lines.push(format!(
+                    "  voice       {} provider = \"plugin:{}\"",
+                    serves.join(" / "),
                     manifest.name
                 ));
             }
