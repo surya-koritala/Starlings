@@ -191,6 +191,13 @@ const BUILTIN: &[Builtin] = &[
         &[],
         &[],
     ),
+    (
+        "desktop_ui",
+        "The desktop app or web dashboard window: terminals, preview, panes, tips, theme, projects",
+        &[],
+        &["desktop_ui"],
+        &[],
+    ),
     ("safe", "Every tool that changes nothing", &[], &[], &[]),
     (
         "coding",
@@ -471,7 +478,10 @@ mod tests {
         let registry = ToolRegistry::with_default_toolset();
         for (set, _, fixed, families, _) in BUILTIN {
             for tool in *fixed {
-                assert!(registry.has_tool(tool), "toolset {set} names unknown tool {tool}");
+                assert!(
+                    registry.has_tool(tool),
+                    "toolset {set} names unknown tool {tool}"
+                );
             }
             for family in *families {
                 assert!(

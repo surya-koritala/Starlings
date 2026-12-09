@@ -726,6 +726,10 @@ pub struct ToolRegistry {
     offer_desktop: std::sync::atomic::AtomicU8,
     /// When set, models are also offered [`COMPUTER_USE_TOOL_NAMES`].
     offer_computer_use: std::sync::atomic::AtomicBool,
+    /// When set, models are also offered the `desktop_ui` tools
+    /// ([`crate::drivers::console`]); each agent only while a client window
+    /// shows its conversation.
+    offer_client_ui: std::sync::atomic::AtomicBool,
     /// Per-call classifier for browser element actions.
     call_assessor: std::sync::OnceLock<Arc<dyn CallAssessor>>,
     /// What agents' sandboxes allow: tools that cannot succeed are not
@@ -844,6 +848,7 @@ impl ToolRegistry {
             offer_messaging: std::sync::atomic::AtomicBool::new(false),
             offer_desktop: std::sync::atomic::AtomicU8::new(0),
             offer_computer_use: std::sync::atomic::AtomicBool::new(false),
+            offer_client_ui: std::sync::atomic::AtomicBool::new(false),
             call_assessor: std::sync::OnceLock::new(),
             sandbox_view: std::sync::OnceLock::new(),
             desktop_assessor: std::sync::OnceLock::new(),
@@ -2211,6 +2216,13 @@ impl ToolRegistry {
             .store(offer, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Offer the `desktop_ui` tools to models whose conversation a client
+    /// window shows. Registration and authorization are unaffected.
+    pub fn set_offer_client_ui_tools(&self, offer: bool) {
+        self.offer_client_ui
+            .store(offer, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Install the classifier for calls whose approval depends on their
     /// target. Only the first installation takes effect.
     pub fn set_call_assessor(&self, assessor: Arc<dyn CallAssessor>) {
@@ -2514,6 +2526,10 @@ impl ToolRegistry {
                 .offer_computer_use
                 .load(std::sync::atomic::Ordering::Relaxed)
                 && COMPUTER_USE_TOOL_NAMES.contains(&name))
+            || (self
+                .offer_client_ui
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && crate::drivers::console::is_ui_tool(name))
             || !builtin_tool_names().contains(name)
     }
 

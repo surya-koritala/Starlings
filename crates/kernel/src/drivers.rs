@@ -26,6 +26,7 @@ use std::time::Duration;
 
 pub mod board;
 pub mod code;
+pub mod console;
 pub mod media;
 pub mod misc;
 pub mod sound;
@@ -167,9 +168,10 @@ pub struct Family {
 }
 
 /// Every built-in family.
-pub const FAMILIES: [&Family; 6] = [
+pub const FAMILIES: [&Family; 7] = [
     &board::FAMILY,
     &code::FAMILY,
+    &console::FAMILY,
     &media::FAMILY,
     &misc::FAMILY,
     &sound::FAMILY,
@@ -213,6 +215,8 @@ pub struct DriverSettings {
     pub board: board::BoardSettings,
     /// `[integrations]`.
     pub misc: misc::IntegrationSettings,
+    /// `[desktop_ui]`.
+    pub ui: console::UiSettings,
     /// Where drivers keep files they produce (`<data_dir>/media`).
     pub data_dir: PathBuf,
 }
@@ -622,6 +626,7 @@ pub struct DriverContext {
     pub settings: Arc<DriverSettings>,
     kernel: Weak<crate::AgentKernelImpl>,
     sandbox: Option<(Arc<dyn SandboxManager>, SandboxId)>,
+    ui: Vec<Arc<dyn console::ClientUi>>,
 }
 
 impl DriverContext {
@@ -633,7 +638,28 @@ impl DriverContext {
             settings,
             kernel: Weak::new(),
             sandbox: None,
+            ui: Vec::new(),
         }
+    }
+
+    /// The same context calling as `agent` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_agent(mut self, agent: AgentId) -> Self {
+        self.agent = Some(agent);
+        self
+    }
+
+    /// The same context with these client windows (tests).
+    #[cfg(test)]
+    pub(crate) fn with_client_ui(mut self, ui: Vec<Arc<dyn console::ClientUi>>) -> Self {
+        self.ui = ui;
+        self
+    }
+
+    /// The client window showing the calling agent's conversation.
+    pub fn client_ui(&self) -> Option<Arc<dyn console::ClientUi>> {
+        let agent = self.agent?;
+        self.ui.iter().find(|ui| ui.attached(agent)).cloned()
     }
 
     /// The same context with another transport (tests).
@@ -867,6 +893,7 @@ pub struct DriverHost {
     settings: std::sync::RwLock<Arc<DriverSettings>>,
     kernel: std::sync::RwLock<Weak<crate::AgentKernelImpl>>,
     http_override: std::sync::RwLock<Option<Arc<dyn DriverHttp>>>,
+    ui: std::sync::RwLock<Vec<Arc<dyn console::ClientUi>>>,
 }
 
 impl Default for DriverHost {
@@ -875,6 +902,7 @@ impl Default for DriverHost {
             settings: std::sync::RwLock::new(Arc::new(DriverSettings::default())),
             kernel: std::sync::RwLock::new(Weak::new()),
             http_override: std::sync::RwLock::new(None),
+            ui: std::sync::RwLock::new(Vec::new()),
         }
     }
 }
@@ -910,6 +938,27 @@ impl DriverHost {
             .http_override
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = http;
+    }
+
+    /// Register a client window ([`console::ClientUi`]).
+    pub fn add_client_ui(&self, ui: Arc<dyn console::ClientUi>) {
+        self.ui
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ui);
+    }
+
+    fn client_uis(&self) -> Vec<Arc<dyn console::ClientUi>> {
+        self.ui
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether `agent` can use `tool` now: a `desktop_ui` tool needs a client
+    /// window showing the agent's conversation. Other tools answer `true`.
+    pub fn reachable(&self, agent: AgentId, tool: &str) -> bool {
+        !console::is_ui_tool(tool) || self.client_uis().iter().any(|ui| ui.attached(agent))
     }
 
     /// Whether `tool` is a driver tool that can succeed with the current
@@ -990,6 +1039,7 @@ impl DriverHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             sandbox: launcher,
+            ui: self.client_uis(),
         };
         match tokio::time::timeout(tool.timeout, (family.call)(name, arguments, &context)).await {
             Ok(result) => result.map_err(ResourceError::OperationFailed),
