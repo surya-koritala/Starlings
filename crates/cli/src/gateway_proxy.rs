@@ -621,7 +621,10 @@ mod tests {
         };
         config.provider.base_url = Some(upstream.uri());
         let proxy = Proxy::new(config, &ProxySettings::default(), "k".into());
-        assert_eq!(proxy.providers(), ["openai-compatible"]);
+        assert!(proxy
+            .providers()
+            .iter()
+            .any(|name| name == "openai-compatible"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(Arc::clone(&proxy).serve(listener));

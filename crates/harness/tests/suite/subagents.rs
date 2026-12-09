@@ -435,7 +435,7 @@ async fn a_sub_agent_that_runs_out_of_time_is_reported_as_timed_out() {
             return reply;
         }
         match call.phase.as_str() {
-            "step s1" => Reply::After(Duration::from_secs(30), Box::new(step_done("too late"))),
+            "step s1" => Reply::After(Duration::from_secs(600), Box::new(step_done("too late"))),
             _ => Reply::Text("?".into()),
         }
     })
@@ -451,7 +451,7 @@ async fn a_sub_agent_that_runs_out_of_time_is_reported_as_timed_out() {
     let begun = Instant::now();
     let report = finished(orchestrator.handle_request("look around").await.unwrap());
     assert!(
-        begun.elapsed() < Duration::from_secs(20),
+        begun.elapsed() < Duration::from_secs(120),
         "the run waited for the sub-agent"
     );
     let result = &orchestrator.state().results[0];

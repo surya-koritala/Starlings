@@ -399,5 +399,7 @@
   "push to talk: record a spoken message (chat.push_to_talk)": "push to talk: record a spoken message (chat.push_to_talk)",
   "the skills hub; browse picks from it (also /NAME runs an enabled skill)": "the skills hub; browse picks from it (also /NAME runs an enabled skill)",
   "installed plugins and their commands, to pick from": "installed plugins and their commands, to pick from",
-  "the agents tree and its controls (also /tasks)": "the agents tree and its controls (also /tasks)"
+  "the agents tree and its controls (also /tasks)": "the agents tree and its controls (also /tasks)",
+  "stop every agent on every surface until resumed": "stop every agent on every surface until resumed",
+  "the encrypted vault of saved logins and keys": "the encrypted vault of saved logins and keys"
 }
