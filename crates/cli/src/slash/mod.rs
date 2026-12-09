@@ -143,7 +143,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/mcp [add|remove|enable|disable|login|test] …",
         "manage MCP servers",
     ),
-    ("/moa PROMPT", "answer one prompt with a mixture of agents"),
     ("/mute [DURATION]", "silence the gateway in this chat"),
     ("/palette", "pick a command from a list (also Ctrl+P)"),
     ("/paste", "attach the image on the clipboard (also Ctrl+V)"),
