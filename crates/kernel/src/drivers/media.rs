@@ -778,9 +778,11 @@ fn extension(content_type: Option<&str>, url: Option<&str>, fallback: &'static s
         .and_then(|url| {
             let path = url.path().to_ascii_lowercase();
             let extension = path.rsplit_once('.')?.1.to_string();
-            ["png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov", "mkv"]
-                .contains(&extension.as_str())
-                .then_some(extension)
+            [
+                "png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov", "mkv",
+            ]
+            .contains(&extension.as_str())
+            .then_some(extension)
         })
         .unwrap_or_else(|| fallback.to_string())
 }
@@ -834,7 +836,12 @@ pub(crate) mod testing {
         }
 
         pub(crate) fn reply(&self, fragment: &str, status: u16, body: Value) {
-            self.raw(fragment, status, "application/json", body.to_string().into_bytes());
+            self.raw(
+                fragment,
+                status,
+                "application/json",
+                body.to_string().into_bytes(),
+            );
         }
 
         pub(crate) fn raw(&self, fragment: &str, status: u16, content_type: &str, body: Vec<u8>) {
@@ -950,13 +957,23 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(settings.image.providers["fal"].options["num_inference_steps"], 4);
+        assert_eq!(
+            settings.image.providers["fal"].options["num_inference_steps"],
+            4
+        );
         let limits = settings.vision.limits();
         assert_eq!(
-            (limits.replay_images, limits.max_image_bytes, limits.auto_shrink),
+            (
+                limits.replay_images,
+                limits.max_image_bytes,
+                limits.auto_shrink
+            ),
             (8, 1_048_576, false)
         );
-        assert_eq!((limits.max_images_per_turn, limits.max_calls_per_image), (8, 2));
+        assert_eq!(
+            (limits.max_images_per_turn, limits.max_calls_per_image),
+            (8, 2)
+        );
         let text = toml::to_string(&settings).unwrap();
         assert_eq!(toml::from_str::<MediaSettings>(&text).unwrap(), settings);
         assert!(toml::from_str::<MediaSettings>("[image]\nunknown = 1").is_err());
@@ -964,20 +981,38 @@ mod tests {
         let defaults = MediaSettings::default();
         assert!(defaults.is_default());
         assert_eq!(toml::to_string(&defaults).unwrap().trim(), "");
-        assert_eq!(defaults.vision.limits(), crate::vision::VisionLimits::default());
+        assert_eq!(
+            defaults.vision.limits(),
+            crate::vision::VisionLimits::default()
+        );
         assert!(crate::vision::VisionLimits::default().auto_shrink);
     }
 
     #[test]
     fn data_urls_and_targets() {
         let url = data_url("image/png", b"abc");
-        assert_eq!(parse_data_url(&url).unwrap(), ("image/png".into(), b"abc".to_vec()));
+        assert_eq!(
+            parse_data_url(&url).unwrap(),
+            ("image/png".into(), b"abc".to_vec())
+        );
         assert!(parse_data_url("data:text/plain,abc").is_none());
         assert_eq!(extension(Some("video/quicktime"), None, "mp4"), "mov");
-        assert_eq!(extension(None, Some("https://cdn.example/a/b.WEBP?x=1"), "png"), "webp");
-        assert_eq!(extension(Some("application/octet-stream"), None, "png"), "png");
-        assert_eq!(output_target(Some("out/a.png"), None, 0, "png").unwrap(), "out/a.png");
-        assert_eq!(output_target(Some("out/a.png"), None, 2, "png").unwrap(), "out/a-3.png");
+        assert_eq!(
+            extension(None, Some("https://cdn.example/a/b.WEBP?x=1"), "png"),
+            "webp"
+        );
+        assert_eq!(
+            extension(Some("application/octet-stream"), None, "png"),
+            "png"
+        );
+        assert_eq!(
+            output_target(Some("out/a.png"), None, 0, "png").unwrap(),
+            "out/a.png"
+        );
+        assert_eq!(
+            output_target(Some("out/a.png"), None, 2, "png").unwrap(),
+            "out/a-3.png"
+        );
         assert!(output_target(None, Some("gen/"), 0, "jpg")
             .unwrap()
             .starts_with("gen/"));
@@ -987,14 +1022,21 @@ mod tests {
     #[tokio::test]
     async fn errors_name_the_status_and_never_the_key() {
         let script = Script::new();
-        script.reply("/fail", 401, json!({"error": {"message": "bad key sk-live-1"}}));
+        script.reply(
+            "/fail",
+            401,
+            json!({"error": {"message": "bad key sk-live-1"}}),
+        );
         let error = send_json(
             script.as_ref(),
             HttpRequest::post_json("https://api.example/fail", json!({})).bearer("sk-live-1"),
         )
         .await
         .unwrap_err();
-        assert!(error.contains("401") && error.contains("bad key"), "{error}");
+        assert!(
+            error.contains("401") && error.contains("bad key"),
+            "{error}"
+        );
         assert!(!error.contains("sk-live-1"), "{error}");
     }
 
@@ -1002,7 +1044,12 @@ mod tests {
     async fn downloads_follow_redirects_without_forwarding_the_key() {
         let script = Script::new();
         script.redirect("/content", "https://cdn.example/file.mp4");
-        script.raw("cdn.example", 200, "video/mp4; codecs=avc1", b"movie".to_vec());
+        script.raw(
+            "cdn.example",
+            200,
+            "video/mp4; codecs=avc1",
+            b"movie".to_vec(),
+        );
         let (bytes, content_type) = download(
             script.as_ref(),
             "https://api.example/content",
@@ -1012,7 +1059,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!((bytes.as_slice(), content_type.as_deref()), (&b"movie"[..], Some("video/mp4")));
+        assert_eq!(
+            (bytes.as_slice(), content_type.as_deref()),
+            (&b"movie"[..], Some("video/mp4"))
+        );
         let seen = script.seen.lock().unwrap();
         assert!(Script::header(&seen[0], "authorization").is_some());
         assert!(Script::header(&seen[1], "authorization").is_none());
@@ -1037,19 +1087,31 @@ mod tests {
         let script = Script::new();
         script.reply("/job", 200, json!({"status": "queued"}));
         script.reply("/job", 200, json!({"status": "done", "url": "u"}));
-        let done = poll(script.as_ref(), &access, request, state).await.unwrap();
+        let done = poll(script.as_ref(), &access, request, state)
+            .await
+            .unwrap();
         assert_eq!(done["url"], "u");
 
         let script = Script::new();
-        script.reply("/job", 200, json!({"status": "failed", "error": {"message": "nsfw"}}));
-        let error = poll(script.as_ref(), &access, request, state).await.err().unwrap();
+        script.reply(
+            "/job",
+            200,
+            json!({"status": "failed", "error": {"message": "nsfw"}}),
+        );
+        let error = poll(script.as_ref(), &access, request, state)
+            .await
+            .err()
+            .unwrap();
         assert!(error.contains("nsfw"), "{error}");
 
         let script = Script::new();
         for _ in 0..200 {
             script.reply("/job", 200, json!({"status": "queued"}));
         }
-        let error = poll(script.as_ref(), &access, request, state).await.err().unwrap();
+        let error = poll(script.as_ref(), &access, request, state)
+            .await
+            .err()
+            .unwrap();
         assert!(error.contains("did not finish"), "{error}");
     }
 
@@ -1066,6 +1128,9 @@ mod tests {
         assert_eq!(credential(&provider, &[], None).unwrap(), "tok-1");
         std::fs::write(&file, "{}").unwrap();
         let error = credential(&provider, &[], None).unwrap_err();
-        assert!(error.contains("STARLINGS_TEST_MEDIA_UNSET_TOKEN"), "{error}");
+        assert!(
+            error.contains("STARLINGS_TEST_MEDIA_UNSET_TOKEN"),
+            "{error}"
+        );
     }
 }
