@@ -9,28 +9,6 @@ use kernel::config::Config;
 use serde::{Deserialize, Serialize};
 use starlings_tui::chat::{Busy, ReasoningView, Verbosity};
 
-/// A tool-approval rule kept between sessions, for one workspace. The `a`
-/// key keeps an exact rule (the same tool with the same arguments);
-/// `/approvals allow` keeps a prefix rule, only with an explicit `*`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AlwaysRule {
-    pub tool: String,
-    /// `exact_arguments`, `command_prefix` or `path_prefix`.
-    pub kind: String,
-    /// `command_prefix`: the argv words before the `*`; `path_prefix`: one
-    /// workspace path.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prefix: Vec<String>,
-    /// `exact_arguments`: the digest of the call's arguments.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub digest: String,
-    /// The canonical path of the workspace the rule was made in; it applies
-    /// there only (a rule without one applies nowhere).
-    #[serde(default)]
-    pub workspace: String,
-}
-
 /// The `[chat]` table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -59,8 +37,6 @@ pub struct ChatSettings {
     pub inline_images: String,
     /// `queue`, `steer` or `interrupt`.
     pub busy: String,
-    /// `manual`, `smart` or `off`.
-    pub approvals: String,
     /// `!command` runs a shell command.
     pub shell: bool,
     /// Stop a `!command` after this many seconds; 0 never does.
@@ -86,7 +62,6 @@ pub struct ChatSettings {
     pub bundles: BTreeMap<String, Vec<String>>,
     /// Skins of your own: tone name to SGR parameters, over the default.
     pub skins: BTreeMap<String, BTreeMap<String, String>>,
-    pub always_allow: Vec<AlwaysRule>,
 }
 
 impl Default for ChatSettings {
@@ -104,7 +79,6 @@ impl Default for ChatSettings {
             mouse: false,
             inline_images: "auto".into(),
             busy: "steer".into(),
-            approvals: "manual".into(),
             shell: true,
             shell_timeout_secs: 0,
             references: true,
@@ -117,40 +91,6 @@ impl Default for ChatSettings {
             personalities: BTreeMap::new(),
             bundles: BTreeMap::new(),
             skins: BTreeMap::new(),
-            always_allow: Vec::new(),
-        }
-    }
-}
-
-/// How tool approvals are answered (`/approvals`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Approvals {
-    /// Every request is shown.
-    Manual,
-    /// A request the kernel offers a session rule for is approved with that
-    /// rule; the rest are shown.
-    Smart,
-    /// Every request a user may approve is approved (`/yolo`).
-    Off,
-}
-
-impl Approvals {
-    pub const NAMES: &'static [&'static str] = &["manual", "smart", "off"];
-
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "manual" => Some(Self::Manual),
-            "smart" => Some(Self::Smart),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Manual => "manual",
-            Self::Smart => "smart",
-            Self::Off => "off",
         }
     }
 }
@@ -189,7 +129,6 @@ impl ChatSettings {
         one_of("verbose", &self.verbose, Verbosity::NAMES)?;
         one_of("reasoning", &self.reasoning, ReasoningView::NAMES)?;
         one_of("busy", &self.busy, Busy::NAMES)?;
-        one_of("approvals", &self.approvals, Approvals::NAMES)?;
         one_of(
             "inline_images",
             &self.inline_images,
@@ -226,10 +165,6 @@ impl ChatSettings {
 
     pub fn busy_mode(&self) -> Busy {
         Busy::parse(&self.busy).unwrap_or_default()
-    }
-
-    pub fn approval_mode(&self) -> Approvals {
-        Approvals::parse(&self.approvals).unwrap_or(Approvals::Manual)
     }
 
     /// The `[chat]` table these settings serialise to (defaults left out).
@@ -286,6 +221,33 @@ pub fn save(path: &Path, settings: &ChatSettings) -> Result<(), String> {
             .parse()
             .map_err(|error| format!("the settings do not serialise: {error}"))?;
         document["chat"] = toml_edit::Item::Table(parsed.as_table().clone());
+    }
+    let text = document.to_string();
+    Config::from_toml(&text)
+        .map_err(|error| format!("the new configuration does not load: {error}"))?;
+    kernel::config::write_owner_only_atomic(path, text.as_bytes())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Write `settings` as the `[approvals]` table of the configuration file at
+/// `path`, keeping the rest of the file; the defaults remove the table.
+pub fn save_approvals(
+    path: &Path,
+    settings: &kernel::approvals::ApprovalSettings,
+) -> Result<(), String> {
+    let existing = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut document: toml_edit::DocumentMut = existing
+        .parse()
+        .map_err(|error| format!("the configuration is not valid TOML: {error}"))?;
+    if settings.is_default() {
+        document.remove("approvals");
+    } else {
+        let text = toml::to_string(settings).map_err(|error| error.to_string())?;
+        let parsed: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|error| format!("the settings do not serialise: {error}"))?;
+        document["approvals"] = toml_edit::Item::Table(parsed.as_table().clone());
     }
     let text = document.to_string();
     Config::from_toml(&text)
@@ -365,17 +327,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         std::fs::write(&path, format!("# mine\n{BASE}")).unwrap();
-        let mut settings = ChatSettings {
+        let settings = ChatSettings {
             skin: "mono".into(),
             ..ChatSettings::default()
         };
-        settings.always_allow.push(AlwaysRule {
-            tool: "run_command".into(),
-            kind: "command_prefix".into(),
-            prefix: vec!["cargo".into(), "test".into()],
-            digest: String::new(),
-            workspace: "/work".into(),
-        });
         save(&path, &settings).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# mine\n"), "{text}");
@@ -384,5 +339,30 @@ mod tests {
         // Back to the defaults: the table goes away.
         save(&path, &ChatSettings::default()).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("[chat]"));
+    }
+
+    #[test]
+    fn approvals_are_saved_as_their_own_table_and_load_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, format!("# mine\n{BASE}")).unwrap();
+        let mut approvals = kernel::approvals::ApprovalSettings {
+            mode: kernel::approvals::ApprovalMode::Smart,
+            ..Default::default()
+        };
+        approvals.always_allow.push(kernel::approvals::AllowRule {
+            tool: "run_command".into(),
+            argv: vec!["cargo".into(), "test".into(), "*".into()],
+            workspace: Some("/work".into()),
+            ..Default::default()
+        });
+        save_approvals(&path, &approvals).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# mine\n"), "{text}");
+        assert_eq!(Config::from_toml(&text).unwrap().approvals, approvals);
+        save_approvals(&path, &Default::default()).unwrap();
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("[approvals]"));
     }
 }

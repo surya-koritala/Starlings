@@ -736,16 +736,6 @@ async fn run(argv: Vec<String>) {
     for line in starlings_cli::slash::startup(&chat).await {
         eprintln!("\x1b[90m{}\x1b[0m", inert(&line));
     }
-    // `/approvals` and the `always` rules answer approvals here too.
-    {
-        let session = chat.session.clone();
-        let workspace = chat.workspace.clone();
-        let answer: starlings_cli::session::AutoAnswer =
-            Arc::new(move |body: &kernel::conversation::ServerRequestBody| {
-                starlings_cli::slash::auto_answer(&session, workspace.as_deref(), body)
-            });
-        starlings_cli::session::set_auto_answer(Some(answer));
-    }
 
     loop {
         let input = match pending_input.take() {

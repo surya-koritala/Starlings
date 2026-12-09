@@ -36,6 +36,12 @@ pub(crate) struct Call<'a> {
     pub summary: &'a str,
     pub action: Option<&'a str>,
     pub policy: ApprovalPolicy,
+    /// `arguments_digest` of the request.
+    pub digest: &'a str,
+    /// The canonical workspace of the agent that asks.
+    pub workspace: Option<&'a str>,
+    /// A sub-agent's call: allow rules never answer it.
+    pub delegated: bool,
 }
 
 /// Decide whether `call` needs a person.
@@ -49,12 +55,14 @@ pub(crate) async fn screen(
         return Screened::Ask(None);
     }
     let arguments = serde_json::from_str(call.arguments).unwrap_or(serde_json::Value::Null);
-    if let Some(rule) = settings.allowed(call.tool, &arguments) {
-        return Screened::Approve(format!(
-            "approved by the [approvals] always_allow rule for {} {}",
-            rule.tool,
-            rule.path.clone().unwrap_or_else(|| rule.argv.join(" "))
-        ));
+    let facts = kernel::approvals::CallFacts {
+        tool: call.tool,
+        arguments: &arguments,
+        digest: call.digest,
+        workspace: call.workspace,
+    };
+    if let Some(rule) = settings.allowed(&facts).filter(|_| !call.delegated) {
+        return Screened::Approve(format!("approved by the always rule {}", rule.describe()));
     }
     match settings.mode {
         ApprovalMode::Manual => Screened::Ask(None),
@@ -148,6 +156,9 @@ mod tests {
             summary: arguments,
             action: Some("exec"),
             policy: ApprovalPolicy::User,
+            digest: "sha256:1",
+            workspace: Some("/work"),
+            delegated: false,
         }
     }
 
@@ -188,6 +199,38 @@ mod tests {
         admin.policy = ApprovalPolicy::Administrator;
         assert_eq!(
             screen(&kernel, &off, "none", admin).await,
+            Screened::Ask(None)
+        );
+        let manual = ApprovalSettings::default();
+        assert_eq!(
+            screen(&kernel, &manual, "none", call("{}")).await,
+            Screened::Ask(None)
+        );
+        // A kept exact rule answers its own call, here, and never a
+        // sub-agent's.
+        let kept = ApprovalSettings {
+            always_allow: vec![kernel::approvals::AllowRule {
+                tool: "run_command".into(),
+                digest: Some("sha256:1".into()),
+                workspace: Some("/work".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            screen(&kernel, &kept, "none", call("{}")).await,
+            Screened::Approve(_)
+        ));
+        let mut delegated = call("{}");
+        delegated.delegated = true;
+        assert_eq!(
+            screen(&kernel, &kept, "none", delegated).await,
+            Screened::Ask(None)
+        );
+        let mut elsewhere = call("{}");
+        elsewhere.workspace = Some("/other");
+        assert_eq!(
+            screen(&kernel, &kept, "none", elsewhere).await,
             Screened::Ask(None)
         );
     }

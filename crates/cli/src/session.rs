@@ -634,24 +634,6 @@ pub fn render_item(item: &TurnItem) -> Option<String> {
     Some(sanitize_lines(&line).into_owned())
 }
 
-/// Decides a server request without asking, when it returns an answer.
-pub type AutoAnswer = Arc<dyn Fn(&ServerRequestBody) -> Option<ServerRequestAnswer> + Send + Sync>;
-
-fn auto_answer_slot() -> &'static std::sync::RwLock<Option<AutoAnswer>> {
-    static SLOT: std::sync::OnceLock<std::sync::RwLock<Option<AutoAnswer>>> =
-        std::sync::OnceLock::new();
-    SLOT.get_or_init(Default::default)
-}
-
-/// What answers the requests of [`run_turn`] before the person is asked:
-/// the line REPL installs the session's approval settings (`/approvals`).
-/// The kernel checks an answer given this way like one that was typed.
-pub fn set_auto_answer(answer: Option<AutoAnswer>) {
-    *auto_answer_slot()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = answer;
-}
-
 /// The answer to one server request, read from the terminal. `None` means
 /// input ended at a plan approval: nothing is decided.
 fn answer_request(
@@ -660,14 +642,6 @@ fn answer_request(
     read_line: &mut dyn FnMut(&str) -> Option<String>,
     out: &mut dyn Write,
 ) -> Option<ServerRequestAnswer> {
-    let auto = auto_answer_slot()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if let Some(answer) = auto.and_then(|auto| auto(&request.body)) {
-        let _ = writeln!(out, "  approved by your settings (/approvals)");
-        return Some(answer);
-    }
     match &request.body {
         ServerRequestBody::UserQuestion { question, choices } => {
             let question = UserQuestion {

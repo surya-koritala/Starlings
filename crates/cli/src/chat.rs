@@ -279,31 +279,16 @@ impl<W: Write> Loop<'_, W> {
     fn update(&mut self, mut update: ChatUpdate) -> Option<ChatAction> {
         let opened = matches!(update, ChatUpdate::TurnOpened { .. });
         if let ChatUpdate::Turn(event) = &update {
-            match &**event {
-                TurnEvent::Item(TurnItem::TurnCompleted {
-                    stop_reason,
-                    content,
-                    ..
-                }) => {
-                    self.ended = Some(work::TurnEnd {
-                        reply: content.clone(),
-                        stopped: *stop_reason != StopReason::Completed,
-                    });
-                }
-                // A request the settings answer (`/approvals`, an `always`
-                // rule) is answered at once; the kernel checks the answer
-                // and the call like any other.
-                TurnEvent::Request(request)
-                | TurnEvent::Item(TurnItem::ServerRequest { request }) => {
-                    if let Some(answer) = slash::auto_answer(
-                        &self.chat.session,
-                        self.chat.workspace.as_deref(),
-                        &request.body,
-                    ) {
-                        self.answer(request.request_id.clone(), answer);
-                    }
-                }
-                _ => {}
+            if let TurnEvent::Item(TurnItem::TurnCompleted {
+                stop_reason,
+                content,
+                ..
+            }) = &**event
+            {
+                self.ended = Some(work::TurnEnd {
+                    reply: content.clone(),
+                    stopped: *stop_reason != StopReason::Completed,
+                });
             }
         }
         if let ChatUpdate::TurnEnded { error, .. } = &update {
@@ -561,6 +546,7 @@ impl<W: Write> Loop<'_, W> {
                 digest,
             } => {
                 let kept = slash::remember_always(
+                    &self.chat.hub,
                     &self.chat.session,
                     self.chat.workspace.as_deref(),
                     &tool,

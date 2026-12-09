@@ -64,7 +64,6 @@ file. `/config` shows the values in use.
 | `mouse` | `false` (mouse wheel scrolls the chat) | `/config set chat.mouse true` |
 | `inline_images` | `"auto"` (`iterm`, `kitty`, `off`) | `/config set chat.inline_images` |
 | `busy` | `"steer"` (`queue`, `steer`, `interrupt`) | `/busy` |
-| `approvals` | `"manual"` (`smart`, `off`) | `/approvals`, `/yolo` |
 | `shell` | `true` | `/config set chat.shell false` |
 | `shell_timeout_secs` | `0` (no limit) | `/config set chat.shell_timeout_secs` |
 | `references` | `true` | `/config set chat.references false` |
@@ -77,15 +76,20 @@ file. `/config` shows the values in use.
 | `[chat.personalities]` | none | `/personality NAME` adds the text to the system prompt |
 | `[chat.bundles]` | none | `/NAME` turns these skills on together |
 | `[chat.skins.NAME]` | none | tone name to SGR parameters, over the default skin |
-| `[[chat.always_allow]]` | none | kept approval rules, each for the workspace it was made in: `a` at an approval prompt keeps that exact call (same tool, same arguments); `/approvals allow TOOL WORD… *` keeps commands starting with those words, `/approvals allow TOOL path PATH` a workspace path and what is under it; `/approvals forget` drops them |
 
-`/approvals smart|off` and the kept rules answer an approval request on your
-behalf; the kernel checks that answer and the call exactly as if you had typed
-it, and a call that needs an administrator is always shown. A kept rule never
-answers a sub-agent's call. A prefix rule is answered with the kept prefix
-itself, matches whole command words or whole path components, and never covers
-a call the kernel offers no session rule for (a sandbox escalation, another
-working directory, a background job).
+Approvals are not a `[chat]` key: `/approvals manual|smart|off`, `/yolo` and
+the kept rules change the `[approvals]` settings the conversation hub uses for
+every client ([APPROVALS.md](APPROVALS.md)), and `--save` writes that table.
+`a` at an approval prompt keeps that exact call (same tool, same arguments) as
+an `always` rule for this workspace; `/approvals allow TOOL WORD… *` keeps
+commands starting with those words, `/approvals allow TOOL path PATH` a
+workspace path and what is under it; `/approvals forget` drops them. Kept rules
+are saved at once. The hub answers on your behalf only through these settings;
+the kernel checks that answer and the call exactly as if you had typed it, and
+a call that needs an administrator is always shown. A kept rule never answers
+a sub-agent's call, matches whole command words or whole path components, and
+never covers a call with a sandbox escalation, another working directory, a
+background job or a terminal.
 
 Everything the model, a tool or a shell command prints is shown with its
 control characters made inert.

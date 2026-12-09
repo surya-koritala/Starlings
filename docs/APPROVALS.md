@@ -49,7 +49,11 @@ options = ["cwd"]
 ```
 
 Change the mode for one run with `starlings --approvals smart`, or during a
-session with `/approvals manual|smart|off` (`/approvals` alone shows it).
+session with `/approvals manual|smart|off` (`/approvals` alone shows it and the
+rules; `--save` writes `[approvals]`). In the chat, `a` at an approval prompt
+keeps that exact call as a rule for the workspace (`digest` and `workspace`
+keys), and `/approvals allow TOOL WORD… *` or `/approvals allow TOOL path PATH`
+keep prefix rules for it. Rules never answer a sub-agent's call.
 
 `starlings approvals test run_command '{"command":"git","args":["status"]}'`
 says what these settings do with a call, and `starlings security audit` lists
