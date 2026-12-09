@@ -16,16 +16,22 @@ pub mod acp_backend;
 pub mod api_server;
 /// The chat backend shared by the desktop app and the web dashboard.
 pub mod app;
+/// `starlings approvals suggest`: always-allow rules from past approvals.
+pub mod approvals_suggest;
 /// `starlings login`, `logout` and `auth`: provider sign-in and stored keys.
 pub mod auth;
 /// The model catalog: context windows and list prices (`[model_catalog]`).
 pub mod catalog;
 /// The full-screen chat, the interactive client on a terminal.
 pub mod chat;
+/// `/backup export` and `/backup import` in a running chat.
+pub mod chat_backup;
 /// `starlingsctl cluster ...`: kernel-backed cluster administration.
 pub mod cluster;
 /// Slash commands shared by the chat and the line REPL.
 pub mod commands;
+/// `starlings computer-use`, `starlings desktop` and `starlings browser`.
+pub mod computer_cmd;
 /// `starlings config`: get, set, list, edit and check the configuration file.
 pub mod config_cmd;
 /// Every configuration key, read off the configuration structs.
@@ -57,12 +63,16 @@ pub mod hooks_cmd;
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// `starlings secrets` (set up `[secrets]`) and `starlings slack manifest`.
+pub mod integrations_cmd;
 /// `starlings journey` and `/journey`: what Starlings has learned over time.
 pub mod journey;
 /// The language of the terminal clients.
 pub mod language;
 /// `starlings local`: model files on this machine.
 pub mod local_cmd;
+/// `starlings skin` and `starlings pets`.
+pub mod look_cmd;
 /// `starlings lsp`: diagnostics from installed language servers.
 pub mod lsp_cmd;
 /// MCP servers from the operator's side: credentials, configuration edits
@@ -94,6 +104,8 @@ pub mod policy;
 pub mod pricing;
 /// `starlings profile` and `--profile`: separate configurations and data.
 pub mod profile_cmd;
+/// `starlings profile rename|purge-identity|migrate-identity`.
+pub mod profile_identity;
 /// Provider registration shared by every first-party host surface.
 ///
 /// Keeping this in the library prevents the server, interactive CLI, and

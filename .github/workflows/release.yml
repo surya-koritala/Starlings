@@ -580,6 +580,76 @@ jobs:
             dist/*.cdx.json
           if-no-files-found: error
 
+  release-extra-artifacts:
+    # Static musl archives (Alpine, older glibc) and Android archives (Termux).
+    # Optional: a release without them is complete, and the installer then
+    # builds from source on those systems. Not byte-for-byte reproducible.
+    name: Extra binaries (${{ matrix.target }})
+    needs: required-ci
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            build: scripts/build_musl.sh
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            build: scripts/build_musl.sh
+          - runner: ubuntu-22.04
+            target: aarch64-linux-android
+            build: scripts/build_android.sh
+          - runner: ubuntu-22.04
+            target: x86_64-linux-android
+            build: scripts/build_android.sh
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.97.1
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          sh "${{ matrix.build }}" "${{ matrix.target }}" "$PWD/dist/stage"
+      - name: Check the architecture
+        run: |
+          for binary in starlings starlings-server starlings-tui starlingsctl starlings-code; do
+            file "dist/stage/$binary"
+            case "${{ matrix.target }}" in
+              x86_64-unknown-linux-musl) file "dist/stage/$binary" | grep -q 'x86-64.*static' ;;
+              aarch64-unknown-linux-musl) file "dist/stage/$binary" | grep -q 'ARM aarch64.*static' ;;
+              aarch64-linux-android) file "dist/stage/$binary" | grep -q 'ARM aarch64' ;;
+              x86_64-linux-android) file "dist/stage/$binary" | grep -q 'x86-64' ;;
+            esac
+          done
+      - name: Create the archive with license files
+        run: |
+          mkdir -p dist/licenses
+          cp LICENSE NOTICE dist/licenses/
+          python scripts/build_third_party_licenses.py --target "${{ matrix.target }}" \
+            --package starlings-cli --package starlings-tui --package coding-agent \
+            --title "starlings-${ARTIFACT_VERSION}-${{ matrix.target }}.zip" \
+            --output dist/licenses/THIRD-PARTY-LICENSES.txt
+          python scripts/build_cli_archive.py --source dist/stage --license-dir dist/licenses \
+            --output "dist/starlings-${ARTIFACT_VERSION}-${{ matrix.target }}.zip"
+      - uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+      - name: Generate CycloneDX SBOM
+        run: syft dir:dist/stage -o "cyclonedx-json=dist/starlings-${ARTIFACT_VERSION}-${{ matrix.target }}.cdx.json"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.cdx.json
+          if-no-files-found: error
+
   container:
     name: Container qualification
     needs: required-ci
@@ -676,6 +746,7 @@ jobs:
       - desktop-artifacts
       - linux-signatures
       - release-artifacts
+      - release-extra-artifacts
       - container
     # Desktop installers are optional: skipped desktop jobs do not block the
     # CLI, container and supply-chain assets, but any failed job does.

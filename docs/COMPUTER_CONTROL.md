@@ -744,6 +744,11 @@ enabled = true
 allow_profiles = ["full-access"]
 ```
 
+`starlings computer-use install [--profile NAME]` writes those two settings,
+`starlings computer-use doctor` checks each requirement (platform, settings, helper,
+`Xvfb`, `dbus-daemon`, whether an isolated session can open) and names the fix, and
+`starlings computer-use permissions` says what the system and Starlings must allow.
+
 An embedding does the same with
 `AgentKernelImpl::install_computer_use_driver` and
 `set_computer_use_enabled(true)`. Runtime discovery lists the provider only

@@ -31,12 +31,13 @@ points it at a model.
 The installer needs no administrator rights. It:
 
 1. detects the operating system and CPU (x86_64 or arm64; an x86_64 shell under
-   Rosetta gets the native Apple Silicon build). Where no build is published but
-   the release can be compiled (Android in Termux, musl Linux such as Alpine,
-   glibc older than 2.35) it builds that release tag with `cargo install` instead,
-   installing the build tools with `pkg` in Termux and naming the `apk` packages on
-   Alpine, and records the result so `starlings update` and `starlings uninstall`
-   work on it. It stops with a reason on macOS older than 13 and 32-bit systems
+   Rosetta gets the native Apple Silicon build). Android in Termux gets the
+   `*-linux-android` archive, and musl Linux such as Alpine or glibc older than 2.35
+   the static `*-unknown-linux-musl` archive. When a release lacks that archive
+   (they are optional, see [SUPPORTED_PLATFORMS.md](SUPPORTED_PLATFORMS.md)) it
+   builds that release tag with `cargo install` instead, installing the build tools
+   with `pkg` in Termux and naming the `apk` packages on Alpine, and records the
+   result so `starlings update` and `starlings uninstall` work on it. It stops with a reason on macOS older than 13 and 32-bit systems
    (Windows on ARM64 gets the x64 build under emulation, with a warning that this
    is not tested);
 2. finds the newest release on the chosen [channel](#channels);
@@ -247,8 +248,8 @@ cargo install --locked --git https://github.com/surya-koritala/Starlings starlin
 That installs `starlings`, `starlings-server` and `starlingsctl` into
 `~/.cargo/bin`. From a checkout, `sh scripts/install.sh --from-source` does the
 same into `~/.local/bin` and records it for `--uninstall`. The one-line installer
-takes this route by itself on Alpine (musl), older glibc and Termux on Android;
-those source builds are not tested in CI.
+takes this route by itself on Alpine (musl), older glibc and Termux on Android
+when a release has no archive for them; those source builds are not tested in CI.
 
 ## Size and speed
 

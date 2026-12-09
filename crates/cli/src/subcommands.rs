@@ -38,6 +38,16 @@ pub const USAGE: &str = "\
   starlings project create|ls|rm|use Named directories for --in @NAME
   starlings verify [PATH]            Find the project's build and test commands, run them
   starlings lsp [list|check FILE]    Diagnostics from installed language servers
+  starlings migrate [AGENT] [--dry-run]    Import from every other agent found here
+  starlings skin list|use|set        The chat's colours
+  starlings pets list|use|off        The chat's mascot
+  starlings secrets onepassword|bitwarden|status
+                                     Keys from a password manager ([secrets])
+  starlings slack manifest           The Slack app manifest for the gateway
+  starlings approvals suggest [--apply]    Always-allow rules from past approvals
+  starlings computer-use install|status|doctor|permissions
+  starlings desktop [--app PATH]     Open the desktop app
+  starlings browser status|close-profile   Leftover browser profiles
   starlings clipboard image --out FILE     Save the clipboard's image
   starlings completion bash|zsh|fish|powershell
   starlings console                  A prompt for these commands";
@@ -46,10 +56,15 @@ pub const USAGE: &str = "\
 /// completion and for suggesting the nearest name.
 pub const COMMANDS: &[(&str, &[&str])] = &[
     ("acp", &["--orchestrate"]),
-    ("approvals", &["test"]),
+    ("approvals", &["suggest", "test", "--apply"]),
+    ("browser", &["status", "close-profile"]),
     ("checkpoints", &["list", "stats", "clear"]),
     ("clipboard", &["image"]),
     ("completion", &["bash", "zsh", "fish", "powershell"]),
+    (
+        "computer-use",
+        &["install", "uninstall", "status", "doctor", "permissions"],
+    ),
     (
         "config",
         &[
@@ -69,6 +84,7 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
     ("console", &[]),
     ("debug", &["share", "delete"]),
     ("device", &["serve"]),
+    ("desktop", &["--app", "--print"]),
     ("doctor", &["--call", "--fix", "--json"]),
     ("dump", &["--show-keys"]),
     ("flock", &["run"]),
@@ -100,14 +116,39 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
             "add", "list", "get", "test", "remove", "login", "logout", "enable", "disable",
         ],
     ),
+    (
+        "migrate",
+        &[
+            "claude-code",
+            "codex",
+            "openclaw",
+            "cursor",
+            "--dry-run",
+            "--secrets",
+            "--sessions",
+        ],
+    ),
     ("model", &["--provider"]),
     ("models", &["--json"]),
     ("pause", &["--reason", "--status"]),
+    ("pets", &["list", "use", "off"]),
     ("policy", &[]),
-    ("profile", &["list", "create", "use", "delete"]),
+    (
+        "profile",
+        &[
+            "list",
+            "create",
+            "use",
+            "delete",
+            "rename",
+            "purge-identity",
+            "migrate-identity",
+        ],
+    ),
     ("project", &["create", "ls", "rm", "use", "path"]),
     ("prompt-size", &["--json"]),
     ("resume", &["latest"]),
+    ("secrets", &["onepassword", "bitwarden", "status"]),
     (
         "sessions",
         &[
@@ -126,6 +167,9 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
             "stats",
             "optimize",
             "repair",
+            "recover",
+            "set-journal-mode",
+            "compress",
         ],
     ),
     ("security", &["audit"]),
@@ -136,6 +180,8 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
             "install", "list", "show", "remove", "enable", "disable", "trust", "untrust", "export",
         ],
     ),
+    ("skin", &["list", "use", "set"]),
+    ("slack", &["manifest"]),
     ("status", &["--deep", "--full", "--json"]),
     ("tools", &["list", "enable", "disable", "--summary"]),
     ("unpause", &[]),
@@ -225,7 +271,13 @@ pub async fn dispatch(argv: &mut Vec<String>) -> Option<i32> {
     let command = argv.get(1)?.clone();
     let rest: Vec<String> = argv[2..].to_vec();
     Some(match command.as_str() {
+        "approvals" if rest.first().map(String::as_str) == Some("suggest") => {
+            crate::approvals_suggest::run(&rest[1..]).await
+        }
+        "browser" => crate::computer_cmd::run_browser(&rest),
+        "computer-use" => crate::computer_cmd::run_computer_use(&rest),
         "config" => crate::config_cmd::run(&rest),
+        "desktop" | "gui" => crate::computer_cmd::run_desktop(&rest),
         "sessions" => crate::sessions_cmd::run(&rest).await,
         "usage" => crate::usage_cmd::run_usage(&rest).await,
         "insights" => crate::usage_cmd::run_insights(&rest).await,
@@ -243,6 +295,11 @@ pub async fn dispatch(argv: &mut Vec<String>) -> Option<i32> {
         "checkpoints" => crate::workspace_cmd::checkpoints(&rest).await,
         "tools" => crate::workspace_cmd::tools(&rest),
         "lsp" => crate::lsp_cmd::run(&rest).await,
+        "migrate" => crate::import_cmd::migrate(&rest).await,
+        "pets" => crate::look_cmd::run("pets", &rest),
+        "secrets" => crate::integrations_cmd::run_secrets(&rest),
+        "skin" => crate::look_cmd::run("skin", &rest),
+        "slack" => crate::integrations_cmd::run_slack(&rest),
         // `starlings resume [NAME]` is `starlings --resume NAME`.
         "resume" => {
             let name = match rest.first() {

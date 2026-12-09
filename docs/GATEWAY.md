@@ -18,6 +18,10 @@ configuration, readable only by you, where there is none), turns the
 platform on in `gateway.toml` beside the configuration, and prints a pairing
 code. Tokens are never written to `gateway.toml`.
 
+`starlings slack manifest` prints the Slack app manifest with Socket Mode, these
+scopes and the message events; paste it at api.slack.com/apps (Create New App, From a
+manifest), install the app, and give setup its two tokens.
+
 | Platform | What you need | How messages arrive |
 |---|---|---|
 | Telegram | a bot token from @BotFather | Bot API long polling |

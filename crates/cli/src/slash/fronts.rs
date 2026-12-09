@@ -186,10 +186,24 @@ pub async fn backup(chat: &mut Chat, words: &[&str]) -> Outcome {
             )),
             None => text("Use: /backup restore NAME"),
         },
-        ["export" | "import", ..] => text(
-            "A whole installation moves with `starlingsctl storage-portable-export` and `storage-portable-import` (docs/DURABILITY.md); a profile's configuration with `starlings profile create NAME --clone`.",
-        ),
-        _ => text("Use: /backup [snapshot [LABEL] | list | verify NAME | restore NAME]"),
+        ["export"] | ["export", _] => match crate::chat_backup::export_bundle(
+            &chat.kernel,
+            &chat.config,
+            words.get(1).map(std::path::Path::new),
+        ) {
+            Ok(bundle) => text(format!(
+                "Exported the installation to {} (a portable bundle; `starlingsctl storage-portable-verify` checks it).",
+                bundle.display()
+            )),
+            Err(error) => text(format!("/backup export: {error}")),
+        },
+        ["import", path] => {
+            match crate::chat_backup::import(&chat.kernel, &chat.hub, &chat.config, path).await {
+                Ok(shown) => lines(shown),
+                Err(error) => text(format!("/backup import: {error}")),
+            }
+        }
+        _ => text("Use: /backup [snapshot [LABEL] | list | verify NAME | restore NAME | export [DIR] | import FILE|BUNDLE]"),
     }
 }
 

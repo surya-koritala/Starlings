@@ -43,7 +43,13 @@ pin both by digest, their SPDX SBOMs are `starlings-vX.Y.Z-container.spdx.json`
 and `starlings-vX.Y.Z-container-sandbox.spdx.json`, and the license files are in
 `/usr/share/doc/starlings/`.
 
-Linux musl, Windows ARM64, 32-bit hosts, Android, iOS, bare-metal boot images and
+Optional archives, built by the release workflow's `release-extra-artifacts` job
+and attached when their build succeeds (a release without them is still complete):
+`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (statically linked, for
+Alpine and for glibc older than 2.35; on 2026-12-09 the x86_64 build was built in Alpine,
+and installed by `install.sh` and run in a clean Alpine 3 container), and `aarch64-linux-android` and `x86_64-linux-android` (API level 24, for
+Termux; not yet run on a device). `install.sh` picks them up and builds from source
+where a release lacks them. Windows ARM64, 32-bit hosts, iOS, bare-metal boot images and
 `linux/arm64` container images are not published. Linux archives are built on
 Ubuntu 22.04 on their native CPU, so the build does not raise the glibc floor;
 macOS archives select the 13.0 deployment floor.

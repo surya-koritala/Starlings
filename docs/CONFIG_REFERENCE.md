@@ -863,10 +863,12 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 |---|---|---|
 | `run.budget_notice_percent` | integer | `80` |
 | `run.budget_seconds` | integer | `0` |
+| `run.desktop_app` | string, optional | unset |
 | `run.disabled_tools` | list of string | `[]` |
 | `run.pass_session_id` | boolean | `false` |
 | `run.prefill_messages_file` | string, optional | unset |
 | `run.profile_file` | string, optional | unset |
+| `run.safe_mode` | boolean | `false` |
 | `run.skills` | list of string | `[]` |
 | `run.source` | string | `"cli"` |
 | `run.toolsets` | list of string | `[]` |

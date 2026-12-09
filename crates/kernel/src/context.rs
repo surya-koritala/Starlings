@@ -4930,6 +4930,25 @@ impl SqliteContextManager {
             .map_err(|error| ContextError::StorageError(error.to_string()))
     }
 
+    /// Write every row SQLite can still read into a new database file at
+    /// `destination` (`VACUUM INTO`), for recovering from a damaged file.
+    pub fn copy_readable_into(&self, destination: &std::path::Path) -> Result<(), ContextError> {
+        self.locked_conn()
+            .execute(
+                "VACUUM INTO ?1",
+                [destination.to_string_lossy().into_owned()],
+            )
+            .map(|_| ())
+            .map_err(|error| ContextError::StorageError(error.to_string()))
+    }
+
+    /// SQLite's journal mode of the open database (`wal` normally).
+    pub fn journal_mode(&self) -> Result<String, ContextError> {
+        self.locked_conn()
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|error| ContextError::StorageError(error.to_string()))
+    }
+
     /// What SQLite's integrity check reports; empty when the file is sound.
     pub fn integrity_problems(&self) -> Result<Vec<String>, ContextError> {
         let conn = self.locked_conn();

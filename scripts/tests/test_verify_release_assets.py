@@ -27,7 +27,9 @@ class ReleaseAssetTests(unittest.TestCase):
     def test_cli_container_and_evidence_release_names_omitted_desktop(self):
         failures, omitted = check(signed(self.base), WORKFLOW, VERSION, stable=True)
         self.assertEqual(failures, [])
-        self.assertEqual(omitted, ["desktop", "linux-signatures"])
+        self.assertEqual(omitted[:2], ["desktop", "linux-signatures"])
+        self.assertIn("cli-x86_64-unknown-linux-musl", omitted)
+        self.assertIn("builds this release from source", omission_notes(omitted))
         self.assertIn("starlings-v1.2.3-x86_64-unknown-linux-gnu.zip", self.base)
         self.assertIn("starlings-v1.2.3-aarch64-apple-darwin.cdx.json", self.base)
         notes = omission_notes(omitted)
@@ -40,7 +42,9 @@ class ReleaseAssetTests(unittest.TestCase):
         self.assertIn("a stable release with desktop packages requires Linux GPG signatures", failures)
         self.assertEqual(check(signed(names), WORKFLOW, VERSION, stable=False)[0], [])
         names |= self.optional["linux-signatures"]
-        self.assertEqual(check(signed(names), WORKFLOW, VERSION, stable=True), ([], []))
+        failures, omitted = check(signed(names), WORKFLOW, VERSION, stable=True)
+        self.assertEqual(failures, [])
+        self.assertTrue(all(label.startswith("cli-") for label in omitted), omitted)
         self.assertIn("starlings-v1.2.3-desktop-linux-aarch64.AppImage.asc", names)
         self.assertIn("starlings-v1.2.3-desktop-macos-x86_64.app.tar.gz.sig", names)
 
@@ -88,6 +92,16 @@ class ReleaseAssetTests(unittest.TestCase):
             failures = check(names, WORKFLOW, VERSION, True, dist)[0]
             self.assertTrue(any("missing ['NOTICE', 'THIRD-PARTY-LICENSES.txt']" in item for item in failures), failures)
 
+
+    def test_musl_and_android_archives_are_optional_one_target_at_a_time(self):
+        musl = self.optional["cli-x86_64-unknown-linux-musl"]
+        self.assertEqual(musl, {"starlings-v1.2.3-x86_64-unknown-linux-musl.zip", "starlings-v1.2.3-x86_64-unknown-linux-musl.cdx.json"})
+        self.assertIn("cli-aarch64-linux-android", self.optional)
+        failures, omitted = check(signed(self.base | musl), WORKFLOW, VERSION, stable=True)
+        self.assertEqual(failures, [])
+        self.assertNotIn("cli-x86_64-unknown-linux-musl", omitted)
+        half = signed(self.base | {"starlings-v1.2.3-x86_64-unknown-linux-musl.zip"})
+        self.assertTrue(any("cli-x86_64-unknown-linux-musl assets are incomplete" in item for item in check(half, WORKFLOW, VERSION, True)[0]))
 
 if __name__ == "__main__":
     unittest.main()

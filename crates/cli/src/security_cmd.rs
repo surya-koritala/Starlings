@@ -470,7 +470,7 @@ pub fn approval_outcome(
 /// Run `starlings approvals test TOOL [JSON]`; returns the exit status.
 pub fn run_approvals(args: &[String]) -> i32 {
     let (Some("test"), Some(tool)) = (args.first().map(String::as_str), args.get(1)) else {
-        println!("starlings approvals test TOOL ['{{\"command\":\"git\",\"args\":[\"status\"]}}']\n\nShows what [approvals] does with that call when it needs approval (docs/APPROVALS.md).");
+        println!("starlings approvals test TOOL ['{{\"command\":\"git\",\"args\":[\"status\"]}}']\n\nShows what [approvals] does with that call when it needs approval (docs/APPROVALS.md).\n\nstarlings approvals suggest [--min N] [--days D] [--apply]\n\nAlways-allow rules for calls you approved again and again.");
         return i32::from(!matches!(
             args.first().map(String::as_str),
             Some("-h" | "--help" | "help") | None

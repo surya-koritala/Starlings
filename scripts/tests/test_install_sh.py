@@ -357,25 +357,41 @@ class InstallScriptTests(unittest.TestCase):
 
     def test_platforms_without_an_archive_build_the_release_from_source(self):
         built = [
-            ({"STARLINGS_INSTALL_TEST_OS": "Android", "STARLINGS_INSTALL_TEST_ARCH": "aarch64"}, "Android (Termux)"),
-            ({"TERMUX_VERSION": "0.118"}, "Android (Termux)"),
-            ({"STARLINGS_INSTALL_TEST_LIBC": "musl"}, "musl C library"),
-            ({"STARLINGS_INSTALL_TEST_LIBC": "glibc-2.31"}, "need glibc 2.35 or newer"),
-        ]
-        for env, reason in built:
+            ({"STARLINGS_INSTALL_TEST_OS": "Android", "STARLINGS_INSTALL_TEST_ARCH": "aarch64"}, "Android (Termux)", "aarch64-linux-android"),
+            ({"TERMUX_VERSION": "0.118"}, "Android (Termux)", "x86_64-linux-android"),
+            ({"STARLINGS_INSTALL_TEST_LIBC": "musl"}, "musl C library", "x86_64-unknown-linux-musl"),
+            ({"STARLINGS_INSTALL_TEST_LIBC": "glibc-2.31"}, "need glibc 2.35 or newer", "x86_64-unknown-linux-musl"),
+        ]  # fmt: skip
+        for env, reason, target in built:
             with self.subTest(reason):
                 result = self.run_installer("--dry-run", env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(reason, result.stdout)
+                self.assertIn(f"starlings-{TAG}-{target}.zip when the release lists it", result.stdout)
                 self.assertIn(f"cargo install --locked --git https://github.com/surya-koritala/Starlings --tag {TAG}", result.stdout)
-                self.assertNotIn(".zip", result.stdout)
                 self.assertEqual(self.installed(), [])
-        # Without the build tools nothing is built or recorded, and the tools are named.
+        # This release has no musl archive: without the build tools nothing is built
+        # or recorded, and the tools are named.
         result = self.run_installer(env={"STARLINGS_INSTALL_TEST_LIBC": "musl", "PATH": str(self.root / "empty-bin") + ":/usr/bin:/bin"})
         if "cargo" in result.stderr:
             self.assertEqual(result.returncode, 1)
+            self.assertIn("publishes no archive for x86_64-unknown-linux-musl", result.stdout)
             self.assertIn("build tools are missing", result.stderr)
             self.assertEqual(self.installed(), [])
+
+    def test_a_published_musl_or_android_archive_is_installed_without_building(self):
+        for env, target in [
+            ({"STARLINGS_INSTALL_TEST_LIBC": "musl"}, "x86_64-unknown-linux-musl"),
+            ({"STARLINGS_INSTALL_TEST_LIBC": "glibc-2.28"}, "x86_64-unknown-linux-musl"),
+            ({"TERMUX_VERSION": "0.118"}, "x86_64-linux-android"),
+        ]:
+            with self.subTest(target):
+                self.publish(TAG, target=target)
+                result = self.run_installer(env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Downloading Starlings {TAG} for {target}", result.stdout)
+                self.assertNotIn("cargo install", result.stdout)
+                self.assertEqual(sorted(self.installed()), sorted(BINARIES))
 
     def test_unsafe_sources_and_arguments_are_rejected_before_any_download(self):
         cases = [
