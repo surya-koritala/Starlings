@@ -61,11 +61,11 @@ const MEMORY: &[&str] = &[
     "memory_retract",
     "memory_confirm",
 ];
-const SKILLS: &[&str] = &["skill", "skill_read", "skill_propose", "skill_manage"];
+const SKILLS: &[&str] = &["skill", "skill_read", "skill_propose"];
 const TODO: &[&str] = &["todo_read", "todo_write"];
 const DELEGATION: &[&str] = &["spawn_agent", "delegate_task", "delegation_status"];
 const SESSIONS: &[&str] = &["session_search", "session_summary"];
-const CRON: &[&str] = &["schedule_job", "cronjob_manage"];
+const CRON: &[&str] = &["schedule_job"];
 const CLARIFY: &[&str] = &["ask_user"];
 
 /// (name, description, fixed tools, driver families, included sets).
@@ -463,6 +463,22 @@ mod tests {
         assert!(safe.contains("read_file") && !safe.contains("write_file"));
         for name in builtin_names() {
             resolve(&names(&[name]), &custom, &registry).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_tool_a_builtin_set_names_is_registered() {
+        let registry = ToolRegistry::with_default_toolset();
+        for (set, _, fixed, families, _) in BUILTIN {
+            for tool in *fixed {
+                assert!(registry.has_tool(tool), "toolset {set} names unknown tool {tool}");
+            }
+            for family in *families {
+                assert!(
+                    crate::drivers::FAMILIES.iter().any(|f| f.name == *family),
+                    "toolset {set} names unknown family {family}"
+                );
+            }
         }
     }
 
