@@ -1126,7 +1126,7 @@ mod tests {
             store
                 .board_requeue_stale(T, "2999-01-01T00:00:00Z")
                 .unwrap(),
-            [task.id.clone()]
+            std::slice::from_ref(&task.id)
         );
         let requeued = store.board_task(T, &task.id).unwrap();
         assert_eq!(
