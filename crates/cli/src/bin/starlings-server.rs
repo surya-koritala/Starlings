@@ -96,6 +96,18 @@ async fn main() {
 
     // Structured logging first, so kernel init + every later log line emits.
     logging::init_logging();
+    // Startup timing: `RUST_LOG=starlings::startup=debug` logs how long each
+    // step took, in milliseconds since the previous one.
+    let mut last_step = std::time::Instant::now();
+    let mut step = |name: &str| {
+        tracing::debug!(
+            target: "starlings::startup",
+            step = name,
+            ms = last_step.elapsed().as_secs_f64() * 1000.0,
+            "startup step"
+        );
+        last_step = std::time::Instant::now();
+    };
     let addr = argv
         .get(1)
         .cloned()
@@ -212,6 +224,7 @@ async fn main() {
         Some(path) => Config::try_load_from(path),
         None => Config::try_load(),
     };
+    step("config");
     let config = match loaded_config {
         Ok(config) => config,
         Err(error) => {
@@ -235,6 +248,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    step("kernel_boot");
     if config.cluster_raft.enabled {
         let identity = kernel.cluster_control.identity();
         let local_member = config
@@ -294,16 +308,19 @@ async fn main() {
     // Make SendMessage syscalls functional against the configured backend,
     // with a key kept by `starlings setup` when the file and the
     // environment give none (in memory only).
+    step("raft");
     let mut config = config;
     starlings_cli::credentials::hydrate(&mut config);
     register_providers(&kernel, &config);
     starlings_cli::providers::register_task_models(&kernel, &config);
     // The starter skill library, and curation of self-written skills.
+    step("providers");
     if let Err(error) = kernel.maintain_skills() {
         tracing::warn!(%error, "skills were not maintained");
     }
     // Project guidance from the agents' default workspace (its repository
     // root down to it), unless `[project_instructions] enabled = false`.
+    step("skills");
     let workspace = kernel.sandbox_manager.default_agent_config().workspace_dir;
     for line in starlings_cli::session::load_project_instructions(
         &kernel,
@@ -324,7 +341,9 @@ async fn main() {
         }
     }
     // Background scheduler observer. Durable fixed-epoch quota needs no timer.
+    step("project_instructions");
     let _runtime = kernel.start_runtime();
+    step("runtime");
     // MCP servers from `[mcp]`: stdio servers start only in the process
     // sandbox. One that cannot start is reported and its tools are absent.
     kernel
@@ -351,6 +370,7 @@ async fn main() {
     // served by a user-space host: it runs each thread's turns, including
     // the orchestrator, on this kernel. Without it those operations answer
     // "unavailable"; everything else on the wire is unaffected.
+    step("mcp");
     let hub = match harness_server::HubConfig::from_config(&config) {
         Ok(hub_config) => {
             let hub = harness_server::ConversationHub::install(&kernel, hub_config);
@@ -369,6 +389,7 @@ async fn main() {
         }
     };
 
+    step("hub");
     // The web dashboard, when asked for: the desktop's chat UI on a
     // loopback port, every API call authenticated with a token.
     // `[dashboard]` of the configuration file turns it on and shapes it too.
@@ -620,6 +641,7 @@ async fn main() {
         );
     }
 
+    step("listener");
     match &unix_path {
         Some(path) => eprintln!("starlings-server listening on unix:{path}"),
         None => {
