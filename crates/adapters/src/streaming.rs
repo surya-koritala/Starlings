@@ -22,7 +22,7 @@ pub const MAX_OPENAI_STREAM_BYTES: usize = if cfg!(test) {
 const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// Tool calls kept from one reply; calls past it are dropped, and the turn
 /// goes on (the executor answers what it does not run).
-const MAX_TOOL_CALLS: usize = 16 * kernel::execution::MAX_TOOL_CALLS_PER_REPLY;
+const MAX_TOOL_CALLS: usize = crate::MAX_REPLY_CALLS;
 /// An index at or past this is not a call count; it is a broken stream.
 const MAX_TOOL_INDEX: usize = 1 << 20;
 const MAX_TOOL_IDENTITY_BYTES: usize = 1024;

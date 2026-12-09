@@ -8,7 +8,7 @@ use kernel::connector::{
 use kernel::{ConnectorError, ProviderId};
 use serde_json::{json, Value};
 
-const MAX_PARTS: usize = 64;
+const MAX_PARTS: usize = crate::MAX_REPLY_CALLS;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 fn invalid(detail: &str) -> ConnectorError {
@@ -273,12 +273,7 @@ fn assistant_parts(
         let ids = payload["tool_call_ids"]
             .as_array()
             .ok_or_else(|| invalid("missing saved function call ids"))?;
-        let max_parts = if stream_chunk_counts(payload)?.is_some() {
-            4096
-        } else {
-            MAX_PARTS
-        };
-        let parsed = parse_bounded_parts(&payload["parts"], Some(ids), max_parts, false)?;
+        let parsed = parse_bounded_parts(&payload["parts"], Some(ids), MAX_PARTS, false)?;
         (payload["parts"].clone(), parsed)
     } else {
         let mut parts = Vec::new();
@@ -297,7 +292,7 @@ fn assistant_parts(
     if parsed.content != message.content || parsed.calls != calls {
         return Err(invalid("saved assistant content or function calls changed"));
     }
-    if parsed.calls.len() > 64 {
+    if parsed.calls.len() > MAX_PARTS {
         return Err(invalid("saved history has too many function calls"));
     }
     Ok((parts, parsed))
@@ -659,8 +654,8 @@ impl crate::streaming::NativeSseProtocol for GeminiStream {
             ));
         }
         let parts = Value::Array(self.parts);
-        let parsed = parse_bounded_parts(&parts, None, 4096, false)?;
-        if parsed.calls.len() > 64 {
+        let parsed = parse_bounded_parts(&parts, None, MAX_PARTS, false)?;
+        if parsed.calls.len() > MAX_PARTS {
             return Err(invalid("stream contains too many function calls"));
         }
         let ids: Vec<_> = parsed.calls.iter().map(|call| call.id.clone()).collect();

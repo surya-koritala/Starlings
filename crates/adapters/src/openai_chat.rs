@@ -269,7 +269,7 @@ pub(crate) fn parse(value: &Value, provider: &str) -> Result<LlmResponse, Connec
         let entries = value
             .as_array()
             .ok_or_else(|| invalid("tool calls must be an array"))?;
-        if entries.len() > 64 {
+        if entries.len() > crate::MAX_REPLY_CALLS {
             return Err(invalid("too many tool calls"));
         }
         for entry in entries {
