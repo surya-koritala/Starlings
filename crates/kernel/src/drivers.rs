@@ -460,7 +460,26 @@ pub trait DriverHttp: Send + Sync {
     /// Send `request`. Fails when policy does not admit the destination.
     /// Errors never contain the request's secrets.
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, String>;
+
+    /// Send `request` and hand the body of a 2xx reply to `sink` piece by
+    /// piece as it arrives (the returned response then has an empty body).
+    /// A reply that is not 2xx keeps its body. Transports that cannot
+    /// stream hand over the whole body at once.
+    async fn send_streaming(
+        &self,
+        request: HttpRequest,
+        sink: BodySink<'_>,
+    ) -> Result<HttpResponse, String> {
+        let mut response = self.send(request).await?;
+        if response.ok() {
+            sink(&std::mem::take(&mut response.body));
+        }
+        Ok(response)
+    }
 }
+
+/// Receives the body of a streamed response piece by piece.
+pub type BodySink<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
 
 /// Transport for operator-level callers (voice mode, the gateway, tests):
 /// no sandbox, loopback allowed, no ambient proxy.
@@ -471,7 +490,16 @@ pub struct DirectHttp;
 impl DriverHttp for DirectHttp {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, String> {
         let url = crate::web::validated_url(&request.url)?;
-        transmit(&request, url, None).await
+        transmit(&request, url, None, None).await
+    }
+
+    async fn send_streaming(
+        &self,
+        request: HttpRequest,
+        sink: BodySink<'_>,
+    ) -> Result<HttpResponse, String> {
+        let url = crate::web::validated_url(&request.url)?;
+        transmit(&request, url, None, Some(sink)).await
     }
 }
 
@@ -485,6 +513,25 @@ pub(crate) struct SandboxHttp {
 #[async_trait::async_trait]
 impl DriverHttp for SandboxHttp {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, String> {
+        let (url, pinned) = self.admit(&request).await?;
+        transmit(&request, url, pinned, None).await
+    }
+
+    async fn send_streaming(
+        &self,
+        request: HttpRequest,
+        sink: BodySink<'_>,
+    ) -> Result<HttpResponse, String> {
+        let (url, pinned) = self.admit(&request).await?;
+        transmit(&request, url, pinned, Some(sink)).await
+    }
+}
+
+/// A destination the sandbox admitted, and the addresses it is pinned to.
+type Admitted = (reqwest::Url, Option<(String, Vec<std::net::SocketAddr>)>);
+
+impl SandboxHttp {
+    async fn admit(&self, request: &HttpRequest) -> Result<Admitted, String> {
         let url = crate::web::validated_url(&request.url)?;
         let host = url.host_str().unwrap_or("").to_string();
         let mut pinned = None;
@@ -522,7 +569,7 @@ impl DriverHttp for SandboxHttp {
                 }
             }
         }
-        transmit(&request, url, pinned).await
+        Ok((url, pinned))
     }
 }
 
@@ -530,6 +577,7 @@ async fn transmit(
     request: &HttpRequest,
     url: reqwest::Url,
     pinned: Option<(String, Vec<std::net::SocketAddr>)>,
+    mut sink: Option<BodySink<'_>>,
 ) -> Result<HttpResponse, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -598,16 +646,22 @@ async fn transmit(
         })
         .collect();
     let limit = request.max_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
+    let streaming = (200..300).contains(&status);
     let mut body = Vec::new();
+    let mut received = 0usize;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| "network response failed".to_string())?
     {
-        if body.len().saturating_add(chunk.len()) > limit {
+        received = received.saturating_add(chunk.len());
+        if received > limit {
             return Err(format!("network response exceeded {limit} bytes"));
         }
-        body.extend_from_slice(&chunk);
+        match sink.as_mut() {
+            Some(sink) if streaming => sink(&chunk),
+            _ => body.extend_from_slice(&chunk),
+        }
     }
     Ok(HttpResponse {
         status,

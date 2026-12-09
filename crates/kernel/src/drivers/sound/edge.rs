@@ -5,14 +5,11 @@
 use super::audio::Audio;
 use super::settings::ProviderSettings;
 use super::tts::{AudioSink, TtsProvider, TtsRequest};
-use crate::drivers::{DriverHttp, HttpRequest};
-use async_tungstenite::tungstenite::client::IntoClientRequest;
-use async_tungstenite::tungstenite::http::HeaderValue;
+use super::ws;
+use crate::drivers::DriverHttp;
 use async_tungstenite::tungstenite::Message;
 use futures_util::StreamExt;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 const ENDPOINT: &str =
     "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1";
@@ -23,9 +20,6 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const OUTPUT_FORMAT: &str = "audio-24khz-48kbitrate-mono-mp3";
 /// Default voice.
 pub(super) const VOICE: &str = "en-US-AriaNeural";
-
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 pub(super) struct EdgeTts {
     pub settings: ProviderSettings,
@@ -87,56 +81,6 @@ pub(super) fn audio_of(frame: &[u8]) -> Option<&[u8]> {
         .then(|| &frame[2 + length..])
 }
 
-fn tls() -> tokio_rustls::TlsConnector {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    let config = CONFIG.get_or_init(|| {
-        crate::crypto::install_default_crypto_provider();
-        let mut roots = rustls::RootCertStore::empty();
-        for certificate in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(certificate);
-        }
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    });
-    tokio_rustls::TlsConnector::from(Arc::clone(config))
-}
-
-async fn connect(url: &reqwest::Url) -> Result<Box<dyn Stream>, String> {
-    let host = url.host_str().ok_or("the edge endpoint has no host")?;
-    let secure = match url.scheme() {
-        "wss" => true,
-        "ws" => false,
-        other => return Err(format!("'{other}' is not a WebSocket scheme")),
-    };
-    let bare = host.trim_matches(['[', ']']);
-    let loopback = bare == "localhost"
-        || bare
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !secure && !loopback {
-        return Err(format!("a plain connection to {host} is refused: use wss"));
-    }
-    let port = url
-        .port_or_known_default()
-        .unwrap_or(if secure { 443 } else { 80 });
-    let stream = tokio::net::TcpStream::connect((bare, port))
-        .await
-        .map_err(|error| format!("cannot reach {host}: {error}"))?;
-    if !secure {
-        return Ok(Box::new(stream));
-    }
-    let name = rustls::pki_types::ServerName::try_from(bare.to_string())
-        .map_err(|error| error.to_string())?;
-    let stream = tls()
-        .connect(name, stream)
-        .await
-        .map_err(|error| format!("TLS to {host}: {error}"))?;
-    Ok(Box::new(stream))
-}
-
 impl EdgeTts {
     fn option<'a>(&'a self, name: &str, default: &'a str) -> &'a str {
         self.settings.option(name).unwrap_or(default)
@@ -163,43 +107,22 @@ impl EdgeTts {
                 "Sec-MS-GEC-Version",
                 self.option("client_version", CLIENT_VERSION),
             );
-        // The socket is not the driver transport, so the same host is first
-        // asked through it: a destination the caller's network policy does
-        // not admit fails here, before any connection of our own.
         if self.preflight {
-            let mut probe = url.clone();
-            let scheme = if url.scheme() == "ws" {
-                "http"
-            } else {
-                "https"
-            };
-            probe
-                .set_scheme(scheme)
-                .map_err(|()| "the edge endpoint is not a URL".to_string())?;
-            probe.set_path("/");
-            probe.set_query(None);
-            http.send(HttpRequest::get(probe.as_str()).timeout(Duration::from_secs(15)))
-                .await?;
+            ws::preflight(http, &url).await?;
         }
-        let stream = connect(&url).await?;
-        let mut handshake = url
-            .as_str()
-            .into_client_request()
-            .map_err(|error| format!("edge handshake: {error}"))?;
-        for (name, value) in [
-            ("Origin", self.option("origin", ORIGIN)),
-            ("User-Agent", self.option("user_agent", USER_AGENT)),
-            ("Pragma", "no-cache"),
-            ("Cache-Control", "no-cache"),
-            ("Accept-Language", "en-US,en;q=0.9"),
-        ] {
-            if let Ok(value) = HeaderValue::from_str(value) {
-                handshake.headers_mut().insert(name, value);
-            }
-        }
-        let (mut socket, _) = async_tungstenite::tokio::client_async(handshake, stream)
-            .await
-            .map_err(|error| format!("edge refused the connection: {error}"))?;
+        let mut socket = ws::open(
+            &url,
+            &[
+                ("Origin", self.option("origin", ORIGIN)),
+                ("User-Agent", self.option("user_agent", USER_AGENT)),
+                ("Pragma", "no-cache"),
+                ("Cache-Control", "no-cache"),
+                ("Accept-Language", "en-US,en;q=0.9"),
+            ],
+            &[],
+        )
+        .await
+        .map_err(|error| format!("edge: {error}"))?;
         let stamp = chrono::Utc::now()
             .format("%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)")
             .to_string();
@@ -228,7 +151,7 @@ impl EdgeTts {
                 Message::Binary(frame) => {
                     if let Some(audio) = audio_of(&frame).filter(|audio| !audio.is_empty()) {
                         heard = true;
-                        sink(audio.to_vec());
+                        sink(Audio::new(audio.to_vec(), "mp3"));
                     }
                 }
                 Message::Text(text) if text.as_str().contains("Path:turn.end") => break,
@@ -259,14 +182,20 @@ impl TtsProvider for EdgeTts {
         1000
     }
 
+    fn streams(&self) -> bool {
+        true
+    }
+
     async fn synthesize(
         &self,
         http: &dyn DriverHttp,
         request: &TtsRequest,
     ) -> Result<Audio, String> {
         let mut bytes = Vec::new();
-        self.synthesize_stream(http, request, &mut |piece| bytes.extend_from_slice(&piece))
-            .await?;
+        self.synthesize_stream(http, request, &mut |piece| {
+            bytes.extend_from_slice(&piece.bytes)
+        })
+        .await?;
         Ok(Audio::new(bytes, "mp3"))
     }
 

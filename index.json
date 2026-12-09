@@ -5,6 +5,20 @@
   "repository": "https://github.com/surya-koritala/Starlings",
   "plugins": [
     {
+      "name": "beep-voice",
+      "version": "1.0.0",
+      "description": "Voice: speaks a beep per word and describes recordings, to show the voice protocol",
+      "kinds": [
+        "tools",
+        "voice"
+      ],
+      "source": "examples/plugins/beep-voice",
+      "license": "Apache-2.0",
+      "tags": [
+        "example"
+      ]
+    },
+    {
       "name": "echo-model",
       "version": "1.0.0",
       "description": "Provider: a model that repeats the last message, for trying Starlings offline",

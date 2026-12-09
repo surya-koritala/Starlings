@@ -529,3 +529,542 @@ async fn edge_speaks_over_its_websocket() {
     assert!(texts[0].contains("speech.config"));
     assert!(texts[1].contains("Hello &amp; bye") && texts[1].contains("en-US-AriaNeural"));
 }
+
+#[test]
+fn streaming_takes_the_old_flags_and_the_realtime_name() {
+    let parse = |text: &str| toml::from_str::<TtsSettings>(text).map(|tts| tts.streaming);
+    assert_eq!(parse("streaming = true").unwrap(), Streaming::Chunked);
+    assert_eq!(parse("streaming = false").unwrap(), Streaming::Off);
+    assert_eq!(
+        parse("streaming = \"realtime\"").unwrap(),
+        Streaming::Realtime
+    );
+    assert_eq!(
+        toml::from_str::<SttSettings>("streaming = \"segments\"")
+            .unwrap()
+            .streaming,
+        Streaming::Chunked
+    );
+    assert!(parse("streaming = \"later\"").is_err());
+    let saved = toml::to_string(&TtsSettings {
+        streaming: Streaming::Realtime,
+        ..TtsSettings::default()
+    })
+    .unwrap();
+    assert!(saved.contains("streaming = \"realtime\""), "{saved}");
+}
+
+/// An HTTP server that answers one request with a chunked body: `first`,
+/// then (after `go` fires) `second`. Returns its address and the request
+/// it read.
+async fn chunked_server(
+    first: &'static [u8],
+    second: &'static [u8],
+    go: tokio::sync::oneshot::Receiver<()>,
+) -> (String, tokio::task::JoinHandle<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            request.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&request).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let chunk = |bytes: &[u8]| {
+            let mut out = format!("{:x}\r\n", bytes.len()).into_bytes();
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(b"\r\n");
+            out
+        };
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        stream.write_all(&chunk(first)).await.unwrap();
+        stream.flush().await.unwrap();
+        let _ = go.await;
+        stream.write_all(&chunk(second)).await.unwrap();
+        stream.write_all(b"0\r\n\r\n").await.unwrap();
+        stream.flush().await.unwrap();
+        String::from_utf8_lossy(&request).to_string()
+    });
+    (address, server)
+}
+
+#[tokio::test]
+async fn realtime_openai_speech_plays_while_the_service_is_still_sending() {
+    let (go, wait) = tokio::sync::oneshot::channel();
+    let (address, server) = chunked_server(b"FIRST", b"SECOND", wait).await;
+    let mut voice = with_provider("speaker", "openai", &address);
+    voice.tts.streaming = Streaming::Realtime;
+    voice.tts.format = Some("wav".into());
+    let mut go = Some(go);
+    let mut pieces = Vec::new();
+    let spoken = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        speak_stream(
+            &voice,
+            &DirectHttp,
+            "Hello there.",
+            &options(),
+            false,
+            &mut |audio| {
+                // The second piece is only sent after the first was heard.
+                if let Some(go) = go.take() {
+                    let _ = go.send(());
+                }
+                pieces.push((audio.bytes, audio.format));
+            },
+        ),
+    )
+    .await
+    .expect("the first piece arrives before the body ends")
+    .unwrap();
+    assert_eq!(spoken, "speaker");
+    assert_eq!(
+        pieces,
+        [
+            (b"FIRST".to_vec(), "mp3".to_string()),
+            (b"SECOND".to_vec(), "mp3".to_string())
+        ]
+    );
+    let request = server.await.unwrap();
+    assert!(
+        request.contains("\"response_format\":\"mp3\"")
+            && request.contains("Bearer sk-test-secret"),
+        "a wav request streams as mp3: {request}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_call_never_uses_the_realtime_socket() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"AB".to_vec()))
+        .mount(&server)
+        .await;
+    let mut voice = with_provider("speaker", "openai", &server.uri());
+    voice.tts.streaming = Streaming::Realtime;
+    let mut pieces = 0;
+    speak_stream(
+        &voice,
+        &DirectHttp,
+        "One. Two.",
+        &options(),
+        true,
+        &mut |_| pieces += 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pieces, 2, "sentence by sentence through the transport");
+}
+
+type ServerSocket = async_tungstenite::WebSocketStream<
+    async_tungstenite::tokio::TokioAdapter<tokio::net::TcpStream>,
+>;
+
+/// A WebSocket server for one connection: records the request line and
+/// headers, hands the socket to `serve`.
+// The handshake callback's error type is tungstenite's own.
+#[allow(clippy::result_large_err)]
+async fn socket_server<F, Fut>(
+    serve: F,
+) -> (
+    u16,
+    tokio::task::JoinHandle<(String, Vec<(String, String)>, Vec<String>)>,
+)
+where
+    F: FnOnce(ServerSocket) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Vec<String>> + Send,
+{
+    use async_tungstenite::tungstenite::handshake::server::{Request, Response};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let seen = Arc::new(std::sync::Mutex::new((String::new(), Vec::new())));
+        let record = Arc::clone(&seen);
+        let socket = async_tungstenite::tokio::accept_hdr_async(
+            stream,
+            move |request: &Request, response: Response| {
+                let mut seen = record.lock().unwrap();
+                seen.0 = request.uri().to_string();
+                seen.1 = request
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| {
+                        (name.to_string(), value.to_str().unwrap_or("").to_string())
+                    })
+                    .collect();
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        let messages = serve(socket).await;
+        let (uri, headers) = seen.lock().unwrap().clone();
+        (uri, headers, messages)
+    });
+    (port, server)
+}
+
+fn header_of<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+#[tokio::test]
+async fn realtime_elevenlabs_speech_comes_over_its_stream_input_socket() {
+    use async_tungstenite::tungstenite::Message;
+    use base64::Engine as _;
+    use futures_util::StreamExt;
+    let (port, server) = socket_server(|mut socket| async move {
+        let mut texts = Vec::new();
+        while texts.len() < 3 {
+            if let Some(Ok(Message::Text(text))) = socket.next().await {
+                texts.push(text.to_string());
+            }
+        }
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        for reply in [
+            json!({"audio": encode(b"ID3a"), "isFinal": false}),
+            json!({"audio": encode(b"bb"), "isFinal": false}),
+            json!({"audio": null, "isFinal": true}),
+        ] {
+            socket.send(Message::text(reply.to_string())).await.unwrap();
+        }
+        texts
+    })
+    .await;
+    let mut voice = with_provider(
+        "eleven",
+        "elevenlabs",
+        &format!("http://127.0.0.1:{port}/v1"),
+    );
+    voice.tts.streaming = Streaming::Realtime;
+    voice.tts.speed_percent = 120;
+    let mut pieces = Vec::new();
+    speak_stream(
+        &voice,
+        &DirectHttp,
+        "**Hi** there",
+        &options(),
+        false,
+        &mut |audio| pieces.push((audio.bytes, audio.format)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pieces,
+        [
+            (b"ID3a".to_vec(), "mp3".to_string()),
+            (b"bb".to_vec(), "mp3".to_string())
+        ]
+    );
+    let (uri, headers, texts) = server.await.unwrap();
+    assert!(
+        uri.starts_with("/v1/text-to-speech/pNInz6obpgDQGcFmaJgB/stream-input?")
+            && uri.contains("model_id=eleven_multilingual_v2")
+            && uri.contains("output_format=mp3_44100_128"),
+        "{uri}"
+    );
+    assert_eq!(header_of(&headers, "xi-api-key"), Some("sk-test-secret"));
+    let messages: Vec<Value> = texts
+        .iter()
+        .map(|text| serde_json::from_str(text).unwrap())
+        .collect();
+    assert_eq!(messages[0]["voice_settings"]["speed"], 1.2);
+    assert_eq!(messages[1]["text"], "Hi there ");
+    assert_eq!(messages[2]["text"], "", "end of input");
+}
+
+/// Live audio of `pieces`, sent one by one.
+fn live_audio(pieces: &[&[u8]]) -> PcmStream {
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    let pieces: Vec<Vec<u8>> = pieces.iter().map(|piece| piece.to_vec()).collect();
+    tokio::spawn(async move {
+        for piece in pieces {
+            let _ = sender.send(piece).await;
+        }
+    });
+    receiver
+}
+
+#[tokio::test]
+async fn deepgram_transcribes_live_audio_with_partial_words() {
+    use async_tungstenite::tungstenite::Message;
+    use futures_util::StreamExt;
+    let result = |words: &str, is_final: bool| {
+        Message::text(
+            json!({"type": "Results", "is_final": is_final, "start": 0.0, "duration": 1.5,
+                   "channel": {"alternatives": [{"transcript": words}]}})
+            .to_string(),
+        )
+    };
+    let (port, server) = socket_server(move |mut socket| async move {
+        let mut got = Vec::new();
+        while let Some(Ok(message)) = socket.next().await {
+            match message {
+                Message::Binary(audio) => {
+                    got.push(format!("{} bytes", audio.len()));
+                    let reply = if got.len() == 1 {
+                        result("hello", false)
+                    } else {
+                        result("hello world", true)
+                    };
+                    socket.send(reply).await.unwrap();
+                }
+                Message::Text(text) => {
+                    got.push(text.to_string());
+                    socket.send(result("again", true)).await.unwrap();
+                    socket.close(None).await.unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        got
+    })
+    .await;
+    let mut voice = with_provider("ears", "deepgram", &format!("http://127.0.0.1:{port}/v1"));
+    voice.stt.streaming = Streaming::Realtime;
+    assert!(transcribes_live(&voice, &TranscribeOptions::default()));
+    let mut partials = Vec::new();
+    let transcript = transcribe_live(
+        &voice,
+        &DirectHttp,
+        live_audio(&[&[0u8; 320], &[1u8; 320]]),
+        &TranscribeOptions::default(),
+        &mut |text| partials.push(text.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(transcript.text, "hello world again");
+    assert_eq!(transcript.provider, "ears");
+    assert_eq!(partials, ["hello", "hello world", "hello world again"]);
+    let (uri, headers, got) = server.await.unwrap();
+    assert!(
+        uri.starts_with("/v1/listen?")
+            && uri.contains("encoding=linear16")
+            && uri.contains("sample_rate=16000")
+            && uri.contains("interim_results=true")
+            && uri.contains("model=nova-3")
+            && uri.contains("language=en"),
+        "{uri}"
+    );
+    assert_eq!(
+        header_of(&headers, "authorization"),
+        Some("Token sk-test-secret")
+    );
+    assert_eq!(
+        got,
+        ["320 bytes", "320 bytes", "{\"type\":\"CloseStream\"}"]
+    );
+}
+
+#[tokio::test]
+async fn deepgram_transcribes_a_recording_over_http() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/listen"))
+        .and(header("authorization", "Token sk-test-secret"))
+        .and(header("content-type", "audio/ogg"))
+        .and(wiremock::matchers::query_param("model", "nova-3"))
+        .and(wiremock::matchers::query_param("detect_language", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "metadata": {"duration": 2.5},
+            "results": {"channels": [{"detected_language": "en",
+                "alternatives": [{"transcript": " good morning "}]}]},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let voice = with_provider("deepgram", "deepgram", &server.uri());
+    let transcript = transcribe(
+        &voice,
+        &DirectHttp,
+        b"OggS....",
+        "note.ogg",
+        &TranscribeOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            transcript.text.as_str(),
+            transcript.language.as_deref(),
+            transcript.duration_ms
+        ),
+        ("good morning", Some("en"), Some(2500))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_realtime_engine_prints_partial_and_final_lines() {
+    let mut voice = VoiceSettings::default();
+    voice.providers.insert(
+        "live".into(),
+        ProviderSettings {
+            kind: Some("command".into()),
+            stt_stream_command: [
+                "sh",
+                "-c",
+                "head -c 4 >/dev/null; echo 'partial: hel'; echo hello; cat >/dev/null; echo 'partial:'; echo world",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..ProviderSettings::default()
+        },
+    );
+    voice.stt.provider = Some("live".into());
+    voice.stt.streaming = Streaming::Realtime;
+    assert!(transcribes_live(&voice, &TranscribeOptions::default()));
+    let mut partials = Vec::new();
+    let transcript = transcribe_live(
+        &voice,
+        &DirectHttp,
+        live_audio(&[b"abcd", b"efgh"]),
+        &TranscribeOptions::default(),
+        &mut |text| partials.push(text.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(transcript.text, "hello world");
+    assert_eq!(partials, ["hel", "hello", "hello world"]);
+    voice.stt.streaming = Streaming::Chunked;
+    assert!(!transcribes_live(&voice, &TranscribeOptions::default()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_provider_without_streaming_transcribes_the_whole_live_recording() {
+    let mut voice = VoiceSettings::default();
+    voice.providers.insert(
+        "batch".into(),
+        ProviderSettings {
+            kind: Some("command".into()),
+            // Prints the size of the WAV it was given.
+            stt_command: ["sh", "-c", "wc -c < \"$1\" | tr -d ' '", "sh", "{input}"]
+                .map(String::from)
+                .to_vec(),
+            ..ProviderSettings::default()
+        },
+    );
+    voice.stt.provider = Some("batch".into());
+    let mut partials = Vec::new();
+    let transcript = transcribe_live(
+        &voice,
+        &DirectHttp,
+        live_audio(&[&[0u8; 100], &[0u8; 60]]),
+        &TranscribeOptions::default(),
+        &mut |text| partials.push(text.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(transcript.text, "204", "a 44-byte header and 160 bytes");
+    assert_eq!(partials, ["204"]);
+}
+
+struct FakeVoice;
+
+#[async_trait::async_trait]
+impl TtsProvider for FakeVoice {
+    fn name(&self) -> &str {
+        "plugin:fake"
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn synthesize(
+        &self,
+        _http: &dyn DriverHttp,
+        request: &TtsRequest,
+    ) -> Result<Audio, String> {
+        Ok(Audio::new(request.text.as_bytes().to_vec(), "wav"))
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_provider_is_chosen_by_its_name() {
+    register_external("fake", Some(Arc::new(FakeVoice)), None);
+    let mut voice = VoiceSettings::default();
+    voice.tts.provider = Some("plugin:fake".into());
+    let (audio, provider) = speak(&voice, &DirectHttp, "*Hi*", &options(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (audio.bytes.as_slice(), provider.as_str()),
+        (&b"Hi"[..], "plugin:fake")
+    );
+    voice.stt.provider = Some("plugin:fake".into());
+    assert!(select_stt(&voice, None)
+        .err()
+        .unwrap()
+        .contains("does not serve speech to text"));
+    assert!(select_tts(&voice, Some("plugin:missing"), false)
+        .err()
+        .unwrap()
+        .contains("'missing'"));
+}
+
+#[tokio::test]
+async fn the_speech_service_transcribes_voice_notes_and_speaks_replies() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": " on my way "})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/audio/speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"OPUS".to_vec()))
+        .mount(&server)
+        .await;
+    let mut voice = with_provider("cloud", "openai", &server.uri());
+    voice.tts.format = Some("opus".into());
+    let service = SpeechService::new(voice.clone());
+    // A platform's file without an extension: the media type tells.
+    assert_eq!(
+        service
+            .transcribe(b"OggS....", "file_123", "audio/ogg; codecs=opus")
+            .await
+            .unwrap(),
+        "on my way"
+    );
+    let received = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&received[0].body).to_string();
+    assert!(body.contains("filename=\"audio.ogg\""), "{body}");
+    let audio = service.speak("Sure.").await.unwrap();
+    assert_eq!(
+        (audio.bytes.as_slice(), audio.mime.as_str()),
+        (&b"OPUS"[..], "audio/ogg")
+    );
+    assert!(service.speaks(true) && !service.speaks(false));
+    voice.voice_messages = false;
+    let quiet = SpeechService::new(voice);
+    assert!(!quiet.transcribes());
+    assert!(quiet.transcribe(b"x", "a.ogg", "").await.is_err());
+}

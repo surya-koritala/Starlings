@@ -578,7 +578,26 @@ impl<W: Write> Loop<'_, W> {
                 }
                 self.view.notice(format!("{name}…"));
                 self.paint()?;
-                let outcome = self.chat.run(&line).await;
+                // Words heard while a voice command records are shown as
+                // they come.
+                let (heard, mut partials) = mpsc::unbounded_channel();
+                let voice = Arc::clone(&self.chat.voice);
+                voice.show_partials_in(Some(heard));
+                let outcome = {
+                    let run = self.chat.run(&line);
+                    tokio::pin!(run);
+                    loop {
+                        tokio::select! {
+                            outcome = &mut run => break outcome,
+                            Some(text) = partials.recv() => {
+                                self.view.notice(format!("Heard: {text}"));
+                                let frame = self.view.frame(self.painter.width(), Instant::now());
+                                self.painter.paint(&mut *self.out, &self.theme, &frame)?;
+                            }
+                        }
+                    }
+                };
+                voice.show_partials_in(None);
                 self.view.notice(String::new());
                 if let Some(outcome) = outcome {
                     let _ = self.view.apply(

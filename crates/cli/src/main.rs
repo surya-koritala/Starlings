@@ -83,6 +83,8 @@ USAGE:
                                      email (starlings gateway --help, docs/GATEWAY.md)
   starlings device serve [OPTIONS]   Run a hosted agent's commands on this computer
                                      (starlings device --help, docs/SANDBOX.md)
+  starlings voice [status|models [--download]]
+                                     Voice setup; check or fetch wake word models (docs/VOICE.md)
   starlings jobs add|list|remove|pause|resume|run-now
                                      Scheduled prompts, run by the gateway (starlings jobs --help)
   starlings approvals test TOOL [JSON]  What [approvals] does with that call
@@ -295,6 +297,7 @@ async fn run(argv: Vec<String>) {
         }
         Some("security") => std::process::exit(starlings_cli::security_cmd::run(&argv[2..])),
         Some("device") => std::process::exit(starlings_cli::device_cmd::run(&argv[2..]).await),
+        Some("voice") => std::process::exit(starlings_cli::voice_cmd::run(&argv[2..]).await),
         Some("login" | "logout" | "auth") => {
             std::process::exit(starlings_cli::auth::run(&argv).await)
         }
@@ -732,6 +735,7 @@ async fn run(argv: Vec<String>) {
             Arc::new(starlings_cli::voice_cmd::VoiceExtension {
                 mode: Arc::clone(&chat.voice),
                 voice: config.voice.clone(),
+                data_dir: config.data_dir.clone(),
             }),
         );
         register(
