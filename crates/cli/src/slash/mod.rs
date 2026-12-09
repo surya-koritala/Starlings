@@ -190,10 +190,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "export this conversation",
     ),
     ("/sethome", "make this chat the gateway's home channel"),
-    (
-        "/skills [search|browse|inspect|install|audit|remove] …",
-        "the skills hub",
-    ),
     ("/skin [NAME] [--save]", "the colours of the chat"),
     ("/start", "answer a platform's start message"),
     (
@@ -782,7 +778,8 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/curator" => control::curator(chat, &words),
         "/bundles" => control::bundles(chat),
         // ---- features with a command line of their own, or built elsewhere ----
-        "/skills" if !words.is_empty() => fronts::skills(chat, &words, argument).await,
+        // The skills hub is built in: `commands.rs` runs it.
+        "/skills" if !words.is_empty() => return None,
         "/mcp" if !words.is_empty() => fronts::mcp(chat, &words).await,
         "/cron" | "/jobs" => fronts::cron(chat, &words).await,
         "/backup" => fronts::backup(chat, &words).await,
