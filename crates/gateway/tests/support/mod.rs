@@ -611,6 +611,7 @@ pub fn settings(platform: &str, member: &str) -> GatewayConfig {
     let chat = Some(ChatPlatform {
         enabled: true,
         allowed_users: vec![member.into()],
+        approvers: Vec::new(),
         api_base: None,
     });
     let mut settings = GatewayConfig {

@@ -264,6 +264,173 @@ impl ApprovalSettings {
     }
 }
 
+/// Which file writes need an approval (`[files] write_approval`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WriteApproval {
+    /// No write needs one because of this setting.
+    Off,
+    /// Writes and deletions of the `protected` files.
+    Protected,
+    /// Every file write and deletion.
+    All,
+}
+
+/// The instruction files protected when `[files] protected` is unset.
+pub const DEFAULT_PROTECTED_FILES: &[&str] = &[
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".cursor/rules/**",
+    ".github/copilot-instructions.md",
+    ".starlings/**",
+];
+
+/// `[files]`: approvals for file writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileSettings {
+    /// `off`, `protected` or `all`. Unset: `protected` in guarded mode,
+    /// `off` in open mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_approval: Option<WriteApproval>,
+    /// Files whose writes need an approval under `protected`: a name or
+    /// path (matched at any depth, `AGENTS.md`), or `dir/**` for a whole
+    /// directory. Unset: [`DEFAULT_PROTECTED_FILES`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected: Option<Vec<String>>,
+}
+
+impl FileSettings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The policy in force for a kernel in `guarded` (or open) mode.
+    pub fn policy(&self, guarded: bool) -> FilePolicy {
+        FilePolicy {
+            approval: self.write_approval.unwrap_or(if guarded {
+                WriteApproval::Protected
+            } else {
+                WriteApproval::Off
+            }),
+            protected: self.protected.clone().unwrap_or_else(|| {
+                DEFAULT_PROTECTED_FILES
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// The resolved `[files]` policy the syscall gate applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePolicy {
+    pub approval: WriteApproval,
+    pub protected: Vec<String>,
+}
+
+impl Default for FilePolicy {
+    fn default() -> Self {
+        Self {
+            approval: WriteApproval::Off,
+            protected: Vec::new(),
+        }
+    }
+}
+
+/// The components of `path`, lower-cased (file systems that ignore case
+/// would otherwise let `agents.md` past `AGENTS.md`; on others a false match
+/// only adds a prompt), with `.` dropped and `..` taking one back.
+fn components(path: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part.to_lowercase()),
+        }
+    }
+    parts
+}
+
+/// Where `target` really is: joined to `workspace` when relative, with the
+/// parent directory and, when it is a link, the file itself resolved.
+fn resolved(target: &str, workspace: Option<&std::path::Path>) -> String {
+    let path = std::path::Path::new(target);
+    let joined = match workspace {
+        Some(workspace) if path.is_relative() => workspace.join(path),
+        _ => path.to_path_buf(),
+    };
+    if let Ok(real) = std::fs::canonicalize(&joined) {
+        return real.to_string_lossy().into_owned();
+    }
+    match (
+        joined.parent().map(std::fs::canonicalize),
+        joined.file_name(),
+    ) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name).to_string_lossy().into_owned(),
+        _ => joined.to_string_lossy().into_owned(),
+    }
+}
+
+impl FilePolicy {
+    /// Whether a call with gate action `action` (`write`, `delete`) on
+    /// `resource` needs an approval under this policy. Such a call is
+    /// never approved by open mode itself: a person, an allow rule or the
+    /// approval screen answers it.
+    pub fn requires_approval(&self, action: &str, resource: &str) -> bool {
+        self.requires_approval_in(action, resource, None)
+    }
+
+    /// [`Self::requires_approval`] for a call whose relative paths name
+    /// files in `workspace`: the target is resolved (links followed) and
+    /// both the path as given and the resolved one are checked.
+    pub fn requires_approval_in(
+        &self,
+        action: &str,
+        resource: &str,
+        workspace: Option<&std::path::Path>,
+    ) -> bool {
+        if !matches!(action, "write" | "delete") {
+            return false;
+        }
+        match self.approval {
+            WriteApproval::Off => false,
+            WriteApproval::All => true,
+            WriteApproval::Protected => {
+                self.is_protected(resource) || self.is_protected(&resolved(resource, workspace))
+            }
+        }
+    }
+
+    /// Whether `path` is one of the protected files.
+    pub fn is_protected(&self, path: &str) -> bool {
+        let path = components(path);
+        self.protected.iter().any(|entry| {
+            match entry.strip_suffix("/**") {
+                // The directory's components anywhere, with more after them.
+                Some(directory) => {
+                    let directory = components(directory);
+                    !directory.is_empty()
+                        && path
+                            .windows(directory.len() + 1)
+                            .any(|window| window[..directory.len()] == directory[..])
+                }
+                // The entry as the last components of the path.
+                None => {
+                    let entry = components(entry);
+                    !entry.is_empty() && path.ends_with(&entry)
+                }
+            }
+        })
+    }
+}
+
 /// What the screen of `smart` mode said about one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScreenVerdict {
@@ -401,6 +568,62 @@ mod tests {
             ..rule
         };
         assert!(!nowhere.covers(&call("sha256:1", Some(""))));
+    }
+
+    #[test]
+    fn protected_files_need_an_approval_for_writes_only() {
+        let guarded = FileSettings::default().policy(true);
+        assert_eq!(guarded.approval, WriteApproval::Protected);
+        assert!(guarded.requires_approval("write", "AGENTS.md"));
+        assert!(guarded.requires_approval("delete", "/work/sub/CLAUDE.md"));
+        assert!(guarded.requires_approval("write", ".starlings/session/plan.md"));
+        assert!(guarded.requires_approval("write", "./.cursor/rules/style.mdc"));
+        assert!(!guarded.requires_approval("read", "AGENTS.md"));
+        assert!(!guarded.requires_approval("write", "src/AGENTS.md.bak"));
+        assert!(
+            !guarded.requires_approval("write", ".starlings"),
+            "the directory itself is not under it"
+        );
+        assert_eq!(
+            FileSettings::default().policy(false).approval,
+            WriteApproval::Off
+        );
+        let all: FileSettings =
+            toml::from_str("write_approval = \"all\"\nprotected = [\"docs/**\"]").unwrap();
+        let all = all.policy(false);
+        assert!(all.requires_approval("write", "src/main.rs"));
+        let protected = FilePolicy {
+            approval: WriteApproval::Protected,
+            ..all
+        };
+        assert!(protected.requires_approval("write", "docs/a.md"));
+        assert!(!protected.requires_approval("write", "AGENTS.md"));
+    }
+
+    #[test]
+    fn protection_ignores_case_and_follows_links_and_dot_forms() {
+        let guarded = FileSettings::default().policy(true);
+        for variant in [
+            "agents.md",
+            "Agents.MD",
+            "./sub/../AGENTS.md",
+            "sub/./claude.MD",
+            ".Starlings/x",
+        ] {
+            assert!(guarded.requires_approval("write", variant), "{variant}");
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("AGENTS.md"), "rules").unwrap();
+        std::fs::create_dir(workspace.path().join(".starlings")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("AGENTS.md", workspace.path().join("notes.md")).unwrap();
+            std::os::unix::fs::symlink(".starlings", workspace.path().join("state")).unwrap();
+            assert!(guarded.requires_approval_in("write", "notes.md", Some(workspace.path())));
+            assert!(guarded.requires_approval_in("write", "state/plan.md", Some(workspace.path())));
+        }
+        assert!(!guarded.requires_approval_in("write", "other.md", Some(workspace.path())));
+        assert!(guarded.requires_approval_in("write", "sub/../AGENTS.md", Some(workspace.path())));
     }
 
     #[test]

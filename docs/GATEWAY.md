@@ -49,6 +49,16 @@ for email) is in the platform's `allowed_users`:
 allowed_users = ["123456789"]
 ```
 
+Only the owner answers approval requests and questions, unless `approvers`
+names more people: each one also on `allowed_users` may approve or deny a
+call (not answer questions), and the gateway gives that answer as the owner's.
+
+```toml
+[telegram]
+allowed_users = ["123456789", "555"]
+approvers = ["555"]
+```
+
 Anyone else is told once that they are not on the allow-list, with their id,
 and nothing else happens. Messages from bots, the gateway's own included,
 are ignored.

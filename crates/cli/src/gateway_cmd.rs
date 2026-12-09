@@ -144,6 +144,7 @@ pub(crate) async fn gateway_for(
         &config.data_dir,
         platforms,
     );
+    gateway.set_injection_scan(config.security.injection_scan);
     Ok((gateway, problems))
 }
 

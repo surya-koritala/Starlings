@@ -83,6 +83,17 @@ pub struct ModalSettings {
     pub token_secret_env: String,
     /// Workspace directory in the sandbox.
     pub workspace: String,
+    /// Use a managed Modal service (a sandbox gateway that holds the Modal
+    /// account) instead of the local `modal` package: no Python and no
+    /// Modal token on this machine.
+    pub managed: bool,
+    /// Address of the managed service (`https://...`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_url: Option<String>,
+    /// Environment variable that holds the managed service's token.
+    pub gateway_token_env: String,
+    /// Keep the sandbox's files when it ends (managed service).
+    pub persistent: bool,
 }
 
 impl Default for ModalSettings {
@@ -98,13 +109,33 @@ impl Default for ModalSettings {
             token_id_env: "MODAL_TOKEN_ID".into(),
             token_secret_env: "MODAL_TOKEN_SECRET".into(),
             workspace: "/workspace".into(),
+            managed: false,
+            gateway_url: None,
+            gateway_token_env: "STARLINGS_MODAL_GATEWAY_TOKEN".into(),
+            persistent: false,
         }
     }
 }
 
 impl ModalSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if self.image.is_empty() || self.python.is_empty() {
+        if self.managed {
+            let url = self.gateway_url.as_deref().unwrap_or_default();
+            let local = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
+            if !(url.starts_with("https://") || local) {
+                return Err(
+                    "[sandbox.modal] managed = true needs gateway_url (https; http only for this machine)"
+                        .into(),
+                );
+            }
+            if self.gateway_token_env.is_empty() {
+                return Err(
+                    "[sandbox.modal] gateway_token_env must name the token's environment variable"
+                        .into(),
+                );
+            }
+        }
+        if self.image.is_empty() || (self.python.is_empty() && !self.managed) {
             return Err("[sandbox.modal] image and python must not be empty".into());
         }
         if !self.workspace.starts_with('/') {

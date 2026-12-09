@@ -29,7 +29,7 @@ use crate::platform::{safe_name, split, Attachment, Button, Inbound, Platform, S
 use crate::state::{PairError, State};
 
 /// Chat commands, shown by `/help`.
-pub const HELP: &str = "/new  start a new conversation\n/stop  stop the running answer\n/pair <code>  pair this account as the owner\n/help  this list\nApprovals: press a button, or reply approve or deny.";
+pub const HELP: &str = "/new  start a new conversation\n/stop  stop the running answer\n/pause [reason]  emergency stop for every agent (owner)\n/resume  release it (owner)\n/pair <code>  pair this account as the owner\n/help  this list\nApprovals: press a button, or reply approve or deny.";
 
 struct Pending {
     thread: AgentId,
@@ -59,6 +59,10 @@ pub struct Gateway {
     platforms: BTreeMap<&'static str, Arc<dyn Platform>>,
     chats: Mutex<HashMap<String, Chat>>,
     declined: Mutex<HashSet<String>>,
+    /// The data directory (its emergency-stop switch).
+    data_dir: PathBuf,
+    /// `[security] injection_scan` for job prompts.
+    pub(crate) injection_scan: Mutex<kernel::injection_scan::ScanAction>,
 }
 
 fn caller(platform: &str, user: &str) -> ConversationCaller {
@@ -70,6 +74,11 @@ fn caller(platform: &str, user: &str) -> ConversationCaller {
             credential: None,
         }),
     }
+}
+
+/// `text` as `[privacy]` lets a chat platform receive it.
+fn outbound(text: &str) -> std::borrow::Cow<'_, str> {
+    kernel::privacy::for_outbound(text)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -115,6 +124,7 @@ impl Gateway {
             provider,
             profile,
             state_path: crate::state::path(data_dir),
+            data_dir: data_dir.to_path_buf(),
             spool: data_dir.join("gateway").join("spool"),
             platforms: platforms
                 .into_iter()
@@ -122,7 +132,13 @@ impl Gateway {
                 .collect(),
             chats: Mutex::new(HashMap::new()),
             declined: Mutex::new(HashSet::new()),
+            injection_scan: Mutex::new(Default::default()),
         })
+    }
+
+    /// Scan job prompts as `[security] injection_scan` says.
+    pub fn set_injection_scan(&self, action: kernel::injection_scan::ScanAction) {
+        *lock(&self.injection_scan) = action;
     }
 
     fn state(&self) -> State {
@@ -182,7 +198,7 @@ impl Gateway {
 
     async fn say(&self, platform: &dyn Platform, chat: &str, text: &str) {
         for piece in split(text, platform.max_len()) {
-            if let Err(error) = platform.send(chat, &piece, &[]).await {
+            if let Err(error) = platform.send(chat, &outbound(&piece), &[]).await {
                 tracing::warn!(platform = platform.name(), %error, "send failed");
             }
         }
@@ -299,6 +315,20 @@ impl Gateway {
             .await;
         match command.as_deref().unwrap_or_default() {
             "/help" | "/start" => return self.say(&*platform, &chat, HELP).await,
+            // The emergency stop, for the owner only.
+            "/pause" | "/resume" => {
+                let reply = if owner != user {
+                    "Only the paired owner can engage or release the emergency stop.".to_string()
+                } else {
+                    let by = format!("gateway:{name}:{user}");
+                    let reason = text
+                        .split_once(char::is_whitespace)
+                        .map_or("", |(_, reason)| reason.trim());
+                    let engage = (command.as_deref() == Some("/pause")).then_some(reason);
+                    emergency_switch(&self.data_dir, engage, &by)
+                };
+                return self.say(&*platform, &chat, &reply).await;
+            }
             "/stop" => {
                 let running = lock(&self.chats)
                     .get(&key)
@@ -664,7 +694,7 @@ impl Gateway {
         } else {
             (text, Vec::new())
         };
-        let sent = platform.send(chat, &text, &buttons).await.ok();
+        let sent = platform.send(chat, &outbound(&text), &buttons).await.ok();
         lock(&self.chats)
             .entry(key.to_string())
             .or_default()
@@ -703,7 +733,7 @@ impl Gateway {
         let note = format!("{}\n→ {}", pending.text, resolution.replace('_', " "));
         match (&pending.sent, platform.edits()) {
             (Some(sent), true) => {
-                let _ = platform.edit(chat, sent, &note, &[]).await;
+                let _ = platform.edit(chat, sent, &outbound(&note), &[]).await;
             }
             _ => {
                 self.say(
@@ -784,9 +814,14 @@ impl Gateway {
                 .say(platform, chat, "That request is no longer waiting.")
                 .await;
         };
+        // An approver answers an approval as the owner the gateway paired:
+        // the gateway has checked who pressed the button.
+        let owner = self.state().owners.get(platform.name()).cloned();
+        let approvers = self.config.approvers(platform.name());
+        let as_user = answering_as(owner.as_deref(), user, &approvers, &answer);
         let result = ConversationHost::request(
             &self.hub,
-            &caller(platform.name(), user),
+            &caller(platform.name(), as_user),
             ConversationRequest::Answer {
                 thread,
                 request_id: waiting,
@@ -796,7 +831,11 @@ impl Gateway {
         .await;
         if let Err(error) = result {
             let text = if error.message.contains("only the user who started the turn") {
-                "Only the paired owner can answer this.".to_string()
+                if approvers.is_empty() {
+                    "Only the paired owner can answer this.".to_string()
+                } else {
+                    "Only the paired owner or an approver can answer this.".to_string()
+                }
             } else {
                 format!("Not answered: {}", error.message)
             };
@@ -814,7 +853,7 @@ impl Gateway {
             .get(name)
             .ok_or_else(|| format!("platform '{name}' is not set up"))?;
         for piece in split(text, platform.max_len()) {
-            platform.send(chat, &piece, &[]).await?;
+            platform.send(chat, &outbound(&piece), &[]).await?;
         }
         Ok(())
     }
@@ -868,7 +907,7 @@ impl Reply {
         }
         if self
             .platform
-            .edit(&self.chat, sent, &view, &[])
+            .edit(&self.chat, sent, &outbound(&view), &[])
             .await
             .is_ok()
         {
@@ -903,23 +942,98 @@ impl Reply {
         let edited = match &self.sent {
             Some(sent) => self
                 .platform
-                .edit(&self.chat, sent, &first, &[])
+                .edit(&self.chat, sent, &outbound(&first), &[])
                 .await
                 .is_ok(),
             None => false,
         };
         if !edited {
-            let _ = self.platform.send(&self.chat, &first, &[]).await;
+            let _ = self.platform.send(&self.chat, &outbound(&first), &[]).await;
         }
         for piece in pieces {
-            let _ = self.platform.send(&self.chat, &piece, &[]).await;
+            let _ = self.platform.send(&self.chat, &outbound(&piece), &[]).await;
         }
+    }
+}
+
+/// Engage (`Some(reason)`) or release (`None`) the emergency stop of
+/// `data_dir`, as `by`; returns the reply.
+pub fn emergency_switch(data_dir: &std::path::Path, engage: Option<&str>, by: &str) -> String {
+    match engage {
+        Some(reason) => match kernel::estop::engage(data_dir, reason, by) {
+            Ok(_) => {
+                "Emergency stop engaged: no agent starts a tool call or turn until /resume.".into()
+            }
+            Err(error) => format!("The stop could not be engaged: {error}"),
+        },
+        None => match kernel::estop::release(data_dir) {
+            Ok(Some(_)) => "Emergency stop released.".into(),
+            Ok(None) => "No emergency stop was engaged.".into(),
+            Err(error) => format!("The stop could not be released: {error}"),
+        },
+    }
+}
+
+/// Whom an answer from `user` is given as: an approval from one of
+/// `approvers` is given as the paired `owner`; anything else as `user`, so
+/// the hub's rule (only the owner answers) decides it.
+pub fn answering_as<'a>(
+    owner: Option<&'a str>,
+    user: &'a str,
+    approvers: &[String],
+    answer: &ServerRequestAnswer,
+) -> &'a str {
+    let approval = matches!(
+        answer,
+        ServerRequestAnswer::Approve
+            | ServerRequestAnswer::Deny { .. }
+            | ServerRequestAnswer::ApproveSession { .. }
+    );
+    match owner {
+        Some(owner) if approval && approvers.iter().any(|approver| approver == user) => owner,
+        _ => user,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_emergency_switch_is_kept_in_the_data_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(
+            emergency_switch(directory.path(), Some("leak"), "gateway:telegram:1")
+                .starts_with("Emergency stop engaged")
+        );
+        let stop = kernel::estop::status_at(directory.path()).unwrap();
+        assert_eq!(
+            (stop.reason.as_str(), stop.by.as_str()),
+            ("leak", "gateway:telegram:1")
+        );
+        assert_eq!(
+            emergency_switch(directory.path(), None, "x"),
+            "Emergency stop released."
+        );
+        assert!(kernel::estop::status_at(directory.path()).is_none());
+    }
+
+    #[test]
+    fn approvers_answer_approvals_as_the_owner_and_nothing_else() {
+        let approvers = vec!["7".to_string()];
+        let approve = ServerRequestAnswer::Approve;
+        assert_eq!(answering_as(Some("1"), "7", &approvers, &approve), "1");
+        assert_eq!(answering_as(Some("1"), "8", &approvers, &approve), "8");
+        assert_eq!(answering_as(None, "7", &approvers, &approve), "7");
+        let answer = ServerRequestAnswer::Answer { text: "yes".into() };
+        assert_eq!(answering_as(Some("1"), "7", &approvers, &answer), "7");
+        let config: crate::config::GatewayConfig =
+            toml::from_str("[telegram]\nallowed_users = [\"7\"]\napprovers = [\"7\", \"9\"]\n")
+                .unwrap();
+        // An approver who may not talk to the bot is not one.
+        assert_eq!(config.approvers("telegram"), ["7"]);
+        assert!(config.approvers("slack").is_empty());
+    }
 
     #[test]
     fn typed_approvals_are_read_strictly() {

@@ -104,6 +104,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "changes in the workspace",
     ),
     (
+        "/emergency [stop [REASON]|resume]",
+        "stop every agent on every surface until resumed",
+    ),
+    (
         "/fast [on|off] [--save]",
         "the provider's faster service tier",
     ),
@@ -216,6 +220,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/topic [off|ID]", "the gateway's topic sessions"),
     ("/update [--check]", "update Starlings"),
     ("/usage", "tokens, cost and rate limits"),
+    (
+        "/vault [status|unlock|lock]",
+        "the encrypted vault of saved logins and keys",
+    ),
     (
         "/verbose [off|new|all|verbose] [--save]",
         "how much of the tools' work is shown",
@@ -741,6 +749,7 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/usage" => info::usage(chat),
         "/insights" => info::insights(chat, &words),
         "/debug" => info::debug(chat).await,
+        "/vault" => control::vault(chat, &words),
         "/whoami" => info::whoami(chat),
         "/version" | "/v" => text(format!("Starlings {}", env!("CARGO_PKG_VERSION"))),
         "/config" => info::config(chat, argument),
@@ -772,6 +781,7 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/approvals" => control::approvals(chat, &words),
         "/yolo" => control::yolo(chat),
         "/reasoning" => control::reasoning(chat, &words).await,
+        "/emergency" => control::emergency(chat, &words),
         "/fast" => control::fast(chat, name, argument).await,
         "/reload" => control::reload(chat, &words).await,
         "/autoprune" => control::autoprune(chat, &words),

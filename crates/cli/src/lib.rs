@@ -38,6 +38,8 @@ pub mod device_cmd;
 pub mod doctor;
 /// `starlings doctor --fix` and `--ack`.
 pub mod doctor_fix;
+/// `starlings pause` / `resume`: the emergency stop.
+pub mod estop_cmd;
 /// Plugins, external memory, the persona and skill directories a run loads.
 pub mod extensions;
 /// First-run guidance when no model provider is configured.
@@ -121,6 +123,8 @@ pub mod skill_hub;
 pub mod slash;
 /// `starlings usage`: rate limits and account credit of the provider.
 pub mod usage_cmd;
+/// `starlings vault`: the encrypted vault.
+pub mod vault_cmd;
 
 /// Dispatch of the subcommands in this library; completion and console.
 pub mod subcommands;

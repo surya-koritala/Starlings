@@ -28,7 +28,9 @@ use crate::process_sandbox::{DefaultIsolation, ProcessSandboxSettings};
 pub mod apptainer;
 pub mod cloud;
 pub mod docker;
+pub mod egress;
 pub mod gateway;
+pub mod managed;
 pub mod plugin;
 mod sync;
 
@@ -256,6 +258,8 @@ pub struct BackendSettings {
     pub plugin: Option<plugin::PluginSettings>,
     pub remote: RemoteOptions,
     pub sudo: SudoSettings,
+    /// `[sandbox.egress]`: routes whose credentials the proxy adds.
+    pub egress: egress::EgressSettings,
 }
 
 /// Whether `isolation` names a run backend (commands leave the native
@@ -286,6 +290,7 @@ fn missing(table: &str) -> String {
 pub fn check(settings: &ProcessSandboxSettings) -> Result<String, String> {
     let backends = &settings.backends;
     backends.remote.validate()?;
+    backends.egress.validate()?;
     match settings.isolation {
         DefaultIsolation::Ssh => {
             let ssh = settings.ssh.as_ref().ok_or_else(|| missing("ssh"))?;
@@ -389,9 +394,14 @@ pub fn build(
             )
             .with_protected_workspace(!settings.host),
         ),
-        DefaultIsolation::Modal => Arc::new(plugin::PluginBackend::modal(
-            backends.modal.clone().unwrap_or_default(),
-        )),
+        DefaultIsolation::Modal => {
+            let modal = backends.modal.clone().unwrap_or_default();
+            if modal.managed {
+                Arc::new(managed::ManagedModalBackend::new(modal))
+            } else {
+                Arc::new(plugin::PluginBackend::modal(modal))
+            }
+        }
         DefaultIsolation::Daytona => Arc::new(cloud::DaytonaBackend::new(
             backends.daytona.clone().unwrap_or_default(),
         )),
@@ -478,6 +488,11 @@ pub struct BackendSession {
     /// Remote directory for job files and the sync marker. Holds only `[a-z0-9/-]`, so it needs no quoting.
     state_dir: String,
     prepared: tokio::sync::OnceCell<()>,
+    egress_settings: egress::EgressSettings,
+    /// The credential-injecting proxy, while the session lasts.
+    egress: Mutex<Option<egress::EgressProxy>>,
+    /// Its route URLs, by environment variable, for every command.
+    egress_urls: Mutex<BTreeMap<String, String>>,
     sync: tokio::sync::Mutex<sync::SyncState>,
     jobs: Mutex<Vec<RemoteJob>>,
     next_job: AtomicU64,
@@ -511,6 +526,9 @@ impl BackendSession {
             sudo_keep_cache: backends.sudo.keep_cache,
             state_dir: format!("/tmp/starlings-{key}"),
             prepared: tokio::sync::OnceCell::new(),
+            egress_settings: backends.egress.clone(),
+            egress: Mutex::new(None),
+            egress_urls: Mutex::new(BTreeMap::new()),
             sync: Default::default(),
             jobs: Mutex::new(Vec::new()),
             next_job: AtomicU64::new(0),
@@ -596,6 +614,11 @@ impl BackendSession {
                     "umask 077; mkdir -p {state}/jobs && mkdir -p {workspace}",
                     state = self.state_dir
                 );
+                if let Some(proxy) = egress::start(&self.egress_settings).await? {
+                    *self.egress_urls.lock().unwrap_or_else(|e| e.into_inner()) =
+                        proxy.urls.clone();
+                    *self.egress.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy);
+                }
                 let output = self.run(script, None, 4096).await?;
                 if output.exit_code == Some(0) {
                     Ok(())
@@ -626,6 +649,14 @@ impl BackendSession {
         }
         for (name, value) in &self.options.env {
             script.push_str(&format!("export {name}={}\n", shell_quote(value)));
+        }
+        for (name, url) in self
+            .egress_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            script.push_str(&format!("export {name}={}\n", shell_quote(url)));
         }
         script
     }
@@ -1015,6 +1046,7 @@ impl BackendSession {
                 .await;
         }
         self.backend.close().await;
+        self.egress.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -1444,6 +1476,44 @@ echo 'sudo: a password is required' >&2; exit 1
             .as_str()
             .unwrap()
             .contains("[sandbox.sudo] password_env"));
+    }
+
+    #[tokio::test]
+    async fn commands_get_the_egress_routes_and_never_the_credential() {
+        let remote = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let variable = format!("STARLINGS_TEST_EGRESS_{}", uuid::Uuid::new_v4().simple());
+        std::env::set_var(&variable, "real-secret");
+        let mut settings = BackendSettings::default();
+        settings.remote.sync = false;
+        settings.egress.routes.insert(
+            "github".into(),
+            egress::EgressRoute {
+                upstream: "https://api.github.com".into(),
+                header: "Authorization".into(),
+                value_env: variable.clone(),
+                prefix: "Bearer ".into(),
+            },
+        );
+        let session = session(LocalShell::new(remote.path(), true), settings, None);
+        let result = session
+            .execute(
+                local.path(),
+                None,
+                "sh",
+                &["-c".into(), "env".into()],
+                false,
+            )
+            .await
+            .unwrap();
+        let env = result["stdout"].as_str().unwrap();
+        assert!(
+            env.contains("STARLINGS_EGRESS_GITHUB=http://127.0.0.1:"),
+            "{env}"
+        );
+        assert!(!env.contains("real-secret"));
+        session.close().await;
+        std::env::remove_var(&variable);
     }
 
     #[test]

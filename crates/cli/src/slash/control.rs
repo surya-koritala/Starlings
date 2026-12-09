@@ -543,6 +543,53 @@ pub fn approvals(chat: &mut Chat, words: &[&str]) -> Outcome {
     }
 }
 
+/// `/emergency [stop [REASON]|resume]`: the installation's emergency stop
+/// (`starlings pause`), from the chat, the TUI, the desktop or the dashboard.
+pub fn emergency(chat: &mut Chat, words: &[&str]) -> Outcome {
+    let data_dir = chat.config.data_dir.clone();
+    text(match words {
+        [] => crate::estop_cmd::describe(kernel::estop::status_at(&data_dir).as_ref()),
+        ["stop", reason @ ..] => {
+            crate::estop_cmd::switch(&data_dir, Some(&reason.join(" ")), "chat")
+        }
+        ["resume"] => crate::estop_cmd::switch(&data_dir, None, "chat"),
+        _ => "Use: /emergency [stop [REASON]|resume]".into(),
+    })
+}
+
+/// `/vault [status|unlock|lock]`: the encrypted vault for this session's
+/// kernel. Unlocking takes the passphrase from the environment
+/// (`[vault] passphrase_env` or `STARLINGS_VAULT_PASSPHRASE`), never from
+/// the chat, where it would be shown and kept.
+pub fn vault(chat: &mut Chat, words: &[&str]) -> Outcome {
+    let data_dir = chat.config.data_dir.clone();
+    text(match words {
+        [] | ["status"] => match (
+            kernel::vault::Vault::exists(&data_dir),
+            chat.kernel.vault_store().is_some(),
+        ) {
+            (false, _) => "No vault yet: `starlings vault init` makes one.".into(),
+            (true, true) => "The vault is unlocked for this session.".into(),
+            (true, false) => "The vault is locked. /vault unlock opens it.".into(),
+        },
+        ["unlock"] => match crate::vault_cmd::passphrase_from_env(&chat.config) {
+            None => "Set the passphrase in the environment ([vault] passphrase_env or STARLINGS_VAULT_PASSPHRASE) before starting; it is never typed into the chat.".into(),
+            Some(passphrase) => match chat.kernel.unlock_vault(&data_dir, &passphrase) {
+                Ok(()) => "The vault is unlocked for this session.".into(),
+                Err(error) => format!("The vault stays locked: {error}"),
+            },
+        },
+        ["lock"] => {
+            if chat.kernel.lock_vault() {
+                "The vault is locked; its key is gone from memory.".into()
+            } else {
+                "The vault was not unlocked.".into()
+            }
+        }
+        _ => "Use: /vault [status|unlock|lock]".into(),
+    })
+}
+
 /// `/yolo`: approvals off, or back to manual.
 pub fn yolo(chat: &mut Chat) -> Outcome {
     let next = if chat.hub.approvals().mode() == ApprovalMode::Off {

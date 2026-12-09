@@ -91,6 +91,11 @@ USAGE:
   starlings jobs add|list|remove|pause|resume|run-now
                                      Scheduled prompts, run by the gateway (starlings jobs --help)
   starlings approvals test TOOL [JSON]  What [approvals] does with that call
+  starlings pause [--reason TEXT] | unpause
+                                     Emergency stop: no agent starts a tool call or turn on
+                                     any surface until unpause (--status shows it)
+  starlings vault init|list|set|remove|status
+                                     The encrypted vault for saved logins and keys
   starlings security audit [--fail-on LEVEL] [--json]
                                      Settings that weaken security, each with its fix
   starlings login [NAME]             Sign in to a provider in the browser or with a device
@@ -309,7 +314,10 @@ async fn run(mut argv: Vec<String>) {
         Some("approvals") => {
             std::process::exit(starlings_cli::security_cmd::run_approvals(&argv[2..]))
         }
-        Some("security") => std::process::exit(starlings_cli::security_cmd::run(&argv[2..])),
+        Some("vault") => std::process::exit(starlings_cli::vault_cmd::run(&argv[2..])),
+        Some("pause") => std::process::exit(starlings_cli::estop_cmd::run(false, &argv[2..])),
+        Some("unpause") => std::process::exit(starlings_cli::estop_cmd::run(true, &argv[2..])),
+        Some("security") => std::process::exit(starlings_cli::security_cmd::run(&argv[2..]).await),
         Some("device") => std::process::exit(starlings_cli::device_cmd::run(&argv[2..]).await),
         Some("login" | "logout" | "auth") => {
             std::process::exit(starlings_cli::auth::run(&argv).await)
@@ -502,6 +510,13 @@ async fn run(mut argv: Vec<String>) {
             config.data_dir.display()
         )),
     };
+    // Under the emergency stop a run that only exists to take a turn ends
+    // here; an interactive session starts, and its turns are refused.
+    if !session_in_terminal {
+        if let Some(stop) = kernel::estop::engaged() {
+            fail(stop.message());
+        }
+    }
     // Start the scheduler observer that publishes the CFS pick into procfs
     // `current_agent`. Fixed-epoch provider/cgroup quotas are durable and need
     // no background reset task. Held for the process lifetime.

@@ -9,7 +9,7 @@ use kernel::mcp::McpTransport;
 use kernel::process_sandbox::DefaultIsolation;
 
 const USAGE: &str = "\
-starlings security audit [--fail-on high|medium|low] [--json]
+starlings security audit [--fail-on high|medium|low] [--json] [--no-advisories]
 
 Checks the configuration file, the data directory, approvals, the policy,
 run backends and MCP servers, and lists what weakens security with a fix for
@@ -258,8 +258,74 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
     found
 }
 
+/// The repository's security advisories (GitHub's advisory API).
+pub const DEFAULT_ADVISORIES_URL: &str =
+    "https://api.github.com/repos/surya-koritala/Starlings/security-advisories";
+
+/// The advisories of the feed at `url` whose vulnerable range covers
+/// `version`.
+pub async fn advisory_findings(url: &str, version: &str) -> Result<Vec<Finding>, String> {
+    let version = semver::Version::parse(version).map_err(|error| error.to_string())?;
+    let response = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!("starlings/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| error.to_string())?
+        .get(url)
+        .header("accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("{url} answered {}", response.status()));
+    }
+    let feed: Vec<serde_json::Value> = response.json().await.map_err(|error| error.to_string())?;
+    let mut found = Vec::new();
+    for advisory in &feed {
+        if advisory["withdrawn_at"].is_string() {
+            continue;
+        }
+        let affected = advisory["vulnerabilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|vulnerability| {
+                vulnerability["vulnerable_version_range"]
+                    .as_str()
+                    .and_then(|range| semver::VersionReq::parse(range).ok())
+                    .is_some_and(|range| range.matches(&version))
+            });
+        let Some(affected) = affected else {
+            continue;
+        };
+        let severity = match advisory["severity"].as_str().unwrap_or_default() {
+            "critical" | "high" => Severity::High,
+            "medium" | "moderate" => Severity::Medium,
+            _ => Severity::Low,
+        };
+        let id = advisory["ghsa_id"].as_str().unwrap_or("advisory");
+        found.push(finding(
+            severity,
+            "advisory",
+            format!(
+                "{id}: {} (this is {version}; affected {})",
+                advisory["summary"].as_str().unwrap_or("security advisory"),
+                affected["vulnerable_version_range"].as_str().unwrap_or("")
+            ),
+            &match affected["patched_versions"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+            {
+                Some(patched) => format!("update to {patched} (starlings update)"),
+                None => "see the advisory; no fixed release yet".into(),
+            },
+        ));
+    }
+    Ok(found)
+}
+
 /// Run `starlings security ARGS`; returns the exit status.
-pub fn run(args: &[String]) -> i32 {
+pub async fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("audit") => {}
         Some("-h" | "--help" | "help") | None => {
@@ -273,10 +339,12 @@ pub fn run(args: &[String]) -> i32 {
     }
     let mut fail_on = None;
     let mut json = false;
+    let mut advisories = true;
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
         match flag.as_str() {
             "--json" => json = true,
+            "--no-advisories" => advisories = false,
             "--fail-on" => match rest.next().and_then(|level| Severity::parse(level)) {
                 Some(level) => fail_on = Some(level),
                 None => {
@@ -297,7 +365,24 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let found = audit(&config, &kernel::config::config_file_path());
+    let mut found = audit(&config, &kernel::config::config_file_path());
+    let url = config
+        .security
+        .advisories_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_ADVISORIES_URL.to_string());
+    if advisories && !url.trim().is_empty() {
+        match advisory_findings(&url, env!("CARGO_PKG_VERSION")).await {
+            Ok(more) => found.extend(more),
+            Err(error) => found.push(finding(
+                Severity::Low,
+                "advisory",
+                format!("the advisory feed could not be checked: {error}"),
+                "check the network, or set [security] advisories_url (\"\" turns the check off)",
+            )),
+        }
+        found.sort_by_key(|item| std::cmp::Reverse(item.severity));
+    }
     if json {
         let items: Vec<_> = found
             .iter()
@@ -394,6 +479,34 @@ pub fn run_approvals(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn advisories_that_cover_this_version_are_findings() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"ghsa_id": "GHSA-aaaa", "summary": "sandbox escape", "severity": "critical",
+                 "vulnerabilities": [{"vulnerable_version_range": ">= 0.3.0, < 0.4.2", "patched_versions": "0.4.2"}]},
+                {"ghsa_id": "GHSA-bbbb", "summary": "old bug", "severity": "high",
+                 "vulnerabilities": [{"vulnerable_version_range": "< 0.2.0", "patched_versions": "0.2.0"}]},
+                {"ghsa_id": "GHSA-cccc", "summary": "withdrawn", "severity": "high", "withdrawn_at": "2026-01-01T00:00:00Z",
+                 "vulnerabilities": [{"vulnerable_version_range": ">= 0.1.0", "patched_versions": ""}]}
+            ])))
+            .mount(&server)
+            .await;
+        let found = advisory_findings(&server.uri(), "0.4.1").await.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].severity, Severity::High);
+        assert!(found[0].message.contains("GHSA-aaaa") && found[0].fix.contains("0.4.2"));
+        assert!(advisory_findings(&server.uri(), "0.4.2")
+            .await
+            .unwrap()
+            .is_empty());
+        let missing = MockServer::start().await;
+        assert!(advisory_findings(&missing.uri(), "0.4.1").await.is_err());
+    }
 
     #[test]
     fn approval_test_names_the_rule_or_the_mode() {

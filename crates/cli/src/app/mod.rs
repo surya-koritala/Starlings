@@ -255,6 +255,29 @@ impl App {
                     gateway::jobs::apply(&self.kernel, command, None).await?
                 ))
             }
+            // The emergency stop; the token holder is the installation's
+            // owner.
+            "estop" | "estop_engage" | "estop_release" => {
+                let data_dir = self
+                    .config
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .data_dir
+                    .clone();
+                let by = format!("dashboard ({})", self.surface.name());
+                let message = match command {
+                    "estop_engage" => {
+                        let reason: Option<String> = arg(&args, "reason")?;
+                        crate::estop_cmd::switch(&data_dir, Some(&reason.unwrap_or_default()), &by)
+                    }
+                    "estop_release" => crate::estop_cmd::switch(&data_dir, None, &by),
+                    _ => crate::estop_cmd::describe(kernel::estop::status_at(&data_dir).as_ref()),
+                };
+                Ok(json!({
+                    "engaged": kernel::estop::status_at(&data_dir),
+                    "message": message,
+                }))
+            }
             "setup_catalog" => Ok(self.setup_catalog()),
             "setup_save" => self.setup_save(args).await,
             other => match self.page(other, &args).await {

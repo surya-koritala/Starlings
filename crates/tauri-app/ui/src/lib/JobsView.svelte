@@ -13,9 +13,15 @@
   let editing = null;
   let shown = null;
   let busy = false;
+  let stop = null;
+  let reason = '';
 
   async function load() {
-    try { jobs = await call('jobs'); error = ''; } catch (failure) { error = String(failure); }
+    try { jobs = await call('jobs'); stop = await call('estop'); error = ''; } catch (failure) { error = String(failure); }
+  }
+
+  async function emergency(command) {
+    try { stop = await call(command, command === 'estop_engage' ? { reason } : {}); reason = ''; } catch (failure) { error = String(failure); }
   }
 
   async function act(command, id) {
@@ -64,6 +70,17 @@
   <h1 id="jobs-heading">{$t('Scheduled jobs')}</h1>
   {#if error}<p role="alert" class="pg-error">{error}</p>{/if}
   {#if notice}<p role="status" class="pg-notice">{notice}</p>{/if}
+  {#if stop}
+    <div class="estop" class:engaged={stop.engaged}>
+      <span>{stop.message}</span>
+      {#if stop.engaged}
+        <button class="pg-btn" on:click={() => emergency('estop_release')}>{$t('Release the emergency stop')}</button>
+      {:else}
+        <input bind:value={reason} placeholder={$t('Reason (optional)')} aria-label={$t('Emergency stop reason')} />
+        <button class="pg-btn" on:click={() => emergency('estop_engage')}>{$t('Emergency stop: every agent')}</button>
+      {/if}
+    </div>
+  {/if}
   {#if !jobs}
     {#if !error}<p>{$t('Loading…')}</p>{/if}
   {:else}
@@ -127,4 +144,6 @@
   .result { flex-basis: 100%; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--border-soft); border-radius: 6px; padding: 0.5rem; max-height: 16rem; overflow: auto; }
   @media (max-width: 700px) { .job-form { grid-template-columns: 1fr; } .job-form .actions { grid-column: 1; } }
+  .estop { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-bottom: 1rem; font-size: 0.85rem; }
+  .estop.engaged { color: var(--danger, #c0392b); }
 </style>

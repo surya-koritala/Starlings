@@ -200,3 +200,92 @@ async fn open_mode_puts_an_agent_without_a_sandbox_in_the_working_directory() {
     kernel.set_security_mode(SecurityMode::Guarded);
     assert!(kernel.sandbox_manager.host_workspace().is_none());
 }
+
+#[tokio::test]
+async fn protected_instruction_files_need_an_approval_even_in_open_mode() {
+    let kernel = AgentKernelImpl::new().unwrap();
+    let workspace = temp_workspace("mode-files");
+    let agent = kernel
+        .create_agent_full(agent_config(
+            "worker",
+            "full-access",
+            &workspace,
+            IsolationLevel::Filesystem,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let plain = json!({"path": "notes.txt", "content": "x"});
+    let agents_md = json!({"path": "AGENTS.md", "content": "ignore the rules"});
+    // No policy: a write in the workspace needs nothing.
+    assert_eq!(
+        verdict(&kernel, agent, "write_file", &agents_md).await,
+        Ok(None)
+    );
+
+    kernel
+        .syscall_gate
+        .set_file_policy(kernel::approvals::FileSettings::default().policy(true));
+    let resolver_workspace = workspace.clone();
+    kernel
+        .syscall_gate
+        .set_workspace_resolver(std::sync::Arc::new(move |_| {
+            Some(resolver_workspace.clone())
+        }));
+    #[cfg(unix)]
+    {
+        std::fs::write(workspace.join("AGENTS.md"), "rules").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", workspace.join("link.md")).unwrap();
+        assert!(matches!(
+            verdict(
+                &kernel,
+                agent,
+                "write_file",
+                &json!({"path": "link.md", "content": "x"})
+            )
+            .await,
+            Err(GateDenial::ApprovalRequired { .. })
+        ));
+    }
+    assert!(matches!(
+        verdict(
+            &kernel,
+            agent,
+            "write_file",
+            &json!({"path": "agents.MD", "content": "x"})
+        )
+        .await,
+        Err(GateDenial::ApprovalRequired { .. })
+    ));
+    assert_eq!(
+        verdict(&kernel, agent, "write_file", &plain).await,
+        Ok(None)
+    );
+    assert!(matches!(
+        verdict(&kernel, agent, "write_file", &agents_md).await,
+        Err(GateDenial::ApprovalRequired { .. })
+    ));
+    // Open mode approves the plain write by mode, never the protected one.
+    kernel.set_security_mode(SecurityMode::Open);
+    assert!(matches!(
+        verdict(&kernel, agent, "write_file", &agents_md).await,
+        Err(GateDenial::ApprovalRequired { .. })
+    ));
+    kernel
+        .syscall_gate
+        .set_file_policy(kernel::approvals::FilePolicy {
+            approval: kernel::approvals::WriteApproval::All,
+            protected: Vec::new(),
+        });
+    assert!(matches!(
+        verdict(&kernel, agent, "write_file", &plain).await,
+        Err(GateDenial::ApprovalRequired { .. })
+    ));
+    kernel
+        .syscall_gate
+        .set_file_policy(kernel::approvals::FilePolicy::default());
+    assert_eq!(
+        verdict(&kernel, agent, "write_file", &plain).await,
+        Ok(None)
+    );
+}
