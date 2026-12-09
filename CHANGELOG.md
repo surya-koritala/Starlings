@@ -10,6 +10,18 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Chat: about seventy more slash commands in the terminal, line REPL, desktop
+  and web chat, among them `/queue`, `/goal`, `/loop`, `/bg`, `/btw`,
+  `/steer`, `/save`, `/title`, `/branch`, `/copy`, `/context`, `/diff`,
+  `/worktree`, `/tools`, `/approvals`, `/reasoning`, `/skin`, `/init`,
+  `/review` and `/insights`; `!command` runs a shell command and hands its
+  output to the agent, `@path` and `@url` add a file or page to a message,
+  Ctrl+G writes the message in `$EDITOR`, Ctrl+V attaches a clipboard image,
+  bare `/model` opens a model picker, Esc Esc browses earlier prompts, and
+  the goal, loop, queue, background work and todo list are shown above the
+  input. Every behaviour is a `[chat]` setting (`docs/CHAT.md`). Commands of
+  features a build lacks (voice, plugins, mixture of agents, the task board,
+  gateway controls) say so instead of failing.
 - Run backends: `[sandbox] isolation` (or `starlings --backend NAME` for one
   run) selects `ssh`, `docker`, `apptainer`/`singularity`, `modal`, `daytona`,
   `vercel`, `device` (`starlings device serve` on another computer), an exec

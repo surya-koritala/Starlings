@@ -284,7 +284,7 @@ async fn slash_commands_are_the_terminal_chats_own() {
         .collect();
     assert_eq!(
         commands.len(),
-        starlings_cli::commands::COMMANDS.len() - 1,
+        starlings_cli::slash::catalog().len() - 1,
         "every command but /quit"
     );
     let help = call(

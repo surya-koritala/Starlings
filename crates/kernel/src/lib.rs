@@ -5921,6 +5921,31 @@ impl AgentKernelImpl {
         agent_id: AgentId,
         focus: Option<&str>,
     ) -> Result<crate::execution::CompactionReport, KernelError> {
+        self.compact_conversation_keeping(agent_id, focus, 1).await
+    }
+
+    /// What [`compact_conversation_keeping`](Self::compact_conversation_keeping)
+    /// would summarise with `keep_exchanges` kept: the number of messages
+    /// and their estimated tokens. `None` while a turn holds the executor
+    /// and before the agent's first turn of this process.
+    pub fn compaction_preview(
+        &self,
+        agent_id: AgentId,
+        keep_exchanges: usize,
+    ) -> Option<(usize, u32)> {
+        let executor = self.executors.get(&agent_id)?.value().clone();
+        let executor = executor.try_lock().ok()?;
+        Some(executor.compaction_preview(keep_exchanges))
+    }
+
+    /// [`compact_conversation`](Self::compact_conversation), keeping the
+    /// newest `keep_exchanges` exchanges verbatim instead of one.
+    pub async fn compact_conversation_keeping(
+        &self,
+        agent_id: AgentId,
+        focus: Option<&str>,
+        keep_exchanges: usize,
+    ) -> Result<crate::execution::CompactionReport, KernelError> {
         let lifecycle_lock = self.lifecycle_lock(agent_id);
         let lifecycle_guard = lifecycle_lock.lock().await;
         let state = self.get_agent_status(agent_id)?;
@@ -5939,7 +5964,7 @@ impl AgentKernelImpl {
         executor.set_turn_observer(None);
         executor.clear_event_channel();
         executor.renew_cancel_token();
-        executor.compact_now(focus).await
+        executor.compact_now_keeping(focus, keep_exchanges).await
     }
 
     /// How full `agent_id`'s context is, from its executor: `None` before
