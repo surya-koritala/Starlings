@@ -586,6 +586,8 @@ pub struct ResourceBrokerImpl {
 /// Longest a `run_command` may run; also the default. The container backend
 /// enforces the same ceiling itself.
 pub const MAX_PROCESS_TIMEOUT_SECS: u64 = 30;
+/// Longest `process_wait` may block on one background process.
+pub const MAX_PROCESS_WAIT_SECS: u64 = 3600;
 /// Largest stdout or stderr text returned from one command.
 pub const MAX_PROCESS_OUTPUT_BYTES: usize = 256 * 1024;
 
@@ -1055,17 +1057,22 @@ impl ResourceBrokerImpl {
             let action = if request.resource_type == ResourceType::Network
                 && request.operation == "search"
             {
-                // `web_search` names no URL; the destination the sandbox must
-                // admit is the operator-configured search endpoint.
-                use crate::web::SearchBackend as _;
+                // `web_search` names no URL; the destinations are the
+                // operator-configured search endpoints. The call is admitted
+                // when the sandbox admits one of them; the transport then
+                // asks the sandbox again for each attempt of the chain.
                 let (query, max_results) = crate::web::search_request(&request.parameters)
                     .map_err(ResourceError::OperationFailed)?;
-                let url = self
+                let mut urls = self
                     .web
-                    .search_backend()
-                    .and_then(|backend| backend.request_url(&query, max_results))
+                    .search_urls(&query, max_results)
                     .map_err(ResourceError::OperationFailed)?;
-                SandboxAction::NetworkAccess(url)
+                let admitted = urls.iter().position(|url| {
+                    manager
+                        .intercept_action(actual, &SandboxAction::NetworkAccess(url.clone()))
+                        .is_ok()
+                });
+                SandboxAction::NetworkAccess(urls.swap_remove(admitted.unwrap_or(0)))
             } else {
                 Self::sandbox_action(request)?
             };
@@ -1105,15 +1112,13 @@ impl crate::tools::SandboxView for ResourceBrokerImpl {
                     && (!git || manager.holds_git_repository(sandbox))
             }
             (ResourceType::Network, "search") => {
-                use crate::web::SearchBackend as _;
-                self.web
-                    .search_backend()
-                    .and_then(|backend| backend.request_url("probe", 1))
-                    .is_ok_and(|url| {
+                self.web.search_urls("probe", 1).is_ok_and(|urls| {
+                    urls.into_iter().any(|url| {
                         manager
                             .intercept_action(sandbox, &SandboxAction::NetworkAccess(url))
                             .is_ok()
                     })
+                })
             }
             (ResourceType::Network, _) => manager.reaches_network(sandbox),
             (ResourceType::Driver, "net") => {
@@ -1444,12 +1449,15 @@ impl ResourceBrokerImpl {
                 sandbox: sandbox.clone(),
             };
             let web = Arc::clone(&self.web);
+            let scope = sandbox
+                .as_ref()
+                .map(|(sandbox, _)| format!("{sandbox:?}"))
+                .unwrap_or_default();
             let work = async {
                 if request.operation == "search" {
-                    let backend = web.search_backend()?;
-                    crate::web::search(&backend, &transport, &request.parameters).await
+                    crate::web::search_chain(&web, &transport, &scope, &request.parameters).await
                 } else {
-                    crate::web::fetch(&transport, &request.parameters).await
+                    crate::web::fetch_cached(&web, &transport, &scope, &request.parameters).await
                 }
             };
             tokio::time::timeout(PROVIDER_EXECUTION_TIMEOUT, work)

@@ -71,7 +71,7 @@ const MEMORY: &[&str] = &[
 const SKILLS: &[&str] = &["skill", "skill_read", "skill_propose", "skill_manage"];
 const TODO: &[&str] = &["todo_read", "todo_write"];
 const DELEGATION: &[&str] = &["spawn_agent", "delegate_task", "delegation_status"];
-const SESSIONS: &[&str] = &["session_search"];
+const SESSIONS: &[&str] = &["session_search", "session_summary"];
 const CRON: &[&str] = &["schedule_job", "cronjob_manage"];
 const CLARIFY: &[&str] = &["ask_user"];
 

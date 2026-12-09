@@ -1370,10 +1370,9 @@ pub struct Config {
     /// in the agent's sandbox network allowlist.
     #[serde(default)]
     pub web_search_url: Option<String>,
-    /// Search provider for the `web_search` tool (`[web_search]` table:
-    /// `provider`, `endpoint`, `api_key_env`, `max_results`, `timeout_secs`).
-    /// Unset (the default) leaves `web_search` unconfigured; no provider is
-    /// the default. See `docs/TOOLS.md`.
+    /// Search provider, fallback chain and result cache of the `web_search`
+    /// tool (`[web_search]` table). Unset (the default) searches through the
+    /// keyless provider. See `docs/WEB.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<crate::web::WebSearchSettings>,
     /// Browser use (`browser_*` tools): off unless enabled here, with the
