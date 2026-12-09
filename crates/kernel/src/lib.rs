@@ -1817,6 +1817,7 @@ impl AgentKernelImpl {
             .resource_broker
             .tool_guards()
             .configure(config.tools.clone());
+        crate::vision::configure(config.media.vision.limits());
         crate::toolsets::apply(
             &config.agent.toolsets,
             &config.toolsets,

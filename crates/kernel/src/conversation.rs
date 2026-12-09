@@ -1245,14 +1245,14 @@ impl std::fmt::Debug for TurnImage {
 }
 
 /// Check the images of a turn's input before anything else happens: at most
-/// [`crate::vision::MAX_IMAGES_PER_REQUEST`], each one a declared media type
-/// within [`crate::vision::MAX_IMAGE_BYTES`] whose bytes carry that type's
-/// signature. One bad image refuses them all.
+/// [`crate::vision::VisionLimits::max_images_per_turn`], each one a declared
+/// media type whose bytes carry that type's signature, within the byte limit
+/// (or downscaled to it). One bad image refuses them all.
 pub fn turn_images(
     images: &[TurnImage],
 ) -> Result<Vec<crate::vision::ImageInput>, ConversationError> {
-    let most = crate::vision::MAX_IMAGES_PER_REQUEST;
-    if images.len() > most {
+    let most = crate::vision::limits().max_images_per_turn;
+    if most != 0 && images.len() > most {
         return Err(ConversationError::invalid(format!(
             "a turn takes at most {most} images"
         )));

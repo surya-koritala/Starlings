@@ -80,21 +80,280 @@ pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp"
 /// screenshot costs at the high-detail settings of the vision adapters.
 pub const IMAGE_PROMPT_TOKENS: u32 = 5_000;
 
+/// Largest image accepted for shrinking when none is configured (64 MiB).
+pub const MAX_SOURCE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The operator's image limits (`[media.vision]` of `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionLimits {
+    /// How many of the newest images one request re-sends; `0` is all.
+    pub replay_images: usize,
+    /// Largest image sent to a model.
+    pub max_image_bytes: usize,
+    /// Downscale an image above `max_image_bytes` instead of refusing it.
+    pub auto_shrink: bool,
+    /// Largest image accepted for shrinking.
+    pub max_source_bytes: usize,
+    /// Program that resizes what the built-in PNG downscale cannot: argv
+    /// with `{input}`, `{output}` and `{max_bytes}` placeholders. Empty: such
+    /// images are refused.
+    pub resize_command: Vec<String>,
+    /// Longest the resize program may run.
+    pub resize_timeout_secs: u64,
+    /// How many images a user may attach to one turn; `0` is no limit.
+    pub max_images_per_turn: usize,
+    /// How often the analysis tools may send the same image in one agent's
+    /// lifetime; `0` is no limit.
+    pub max_calls_per_image: usize,
+}
+
+impl Default for VisionLimits {
+    fn default() -> Self {
+        Self {
+            replay_images: MAX_IMAGES_PER_REQUEST,
+            max_image_bytes: MAX_IMAGE_BYTES,
+            auto_shrink: true,
+            max_source_bytes: MAX_SOURCE_IMAGE_BYTES,
+            resize_command: Vec::new(),
+            resize_timeout_secs: 60,
+            max_images_per_turn: MAX_IMAGES_PER_REQUEST,
+            max_calls_per_image: 0,
+        }
+    }
+}
+
+impl VisionLimits {
+    /// Whether the image at `position` of `total` (oldest first) is re-sent.
+    fn replays(&self, position: usize, total: usize) -> bool {
+        self.replay_images == 0 || total - position <= self.replay_images
+    }
+
+    /// Largest image accepted at the boundary (before any shrinking).
+    pub fn source_cap(&self) -> usize {
+        if self.auto_shrink {
+            self.max_source_bytes.max(self.max_image_bytes)
+        } else {
+            self.max_image_bytes
+        }
+    }
+}
+
+static LIMITS: std::sync::RwLock<Option<std::sync::Arc<VisionLimits>>> =
+    std::sync::RwLock::new(None);
+
+/// Install the operator's limits for this process.
+pub fn configure(limits: VisionLimits) {
+    *LIMITS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(limits));
+}
+
+/// The limits in force: the configured ones, else the defaults.
+pub fn limits() -> std::sync::Arc<VisionLimits> {
+    LIMITS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_default()
+}
+
+/// `bytes` as a size a person reads.
+fn size_label(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// `bytes` within `limits.max_image_bytes`: unchanged when they fit, else
+/// downscaled (PNG by the built-in box filter, other types by the operator's
+/// resize program) or refused with the reason.
+pub fn fit_image(
+    media_type: &str,
+    bytes: Vec<u8>,
+    limits: &VisionLimits,
+) -> Result<Vec<u8>, String> {
+    let cap = limits.max_image_bytes;
+    if bytes.is_empty() {
+        return Err(format!("image is empty or larger than {}", size_label(cap)));
+    }
+    if bytes.len() <= cap {
+        return Ok(bytes);
+    }
+    if !limits.auto_shrink || bytes.len() > limits.source_cap() {
+        return Err(format!(
+            "image is empty or larger than {}",
+            size_label(limits.source_cap())
+        ));
+    }
+    let shrunk = if media_type == "image/png" && limits.resize_command.is_empty() {
+        shrink_png(&bytes, cap)
+    } else if limits.resize_command.is_empty() {
+        Err(format!(
+            "only PNG images are shrunk automatically; set [media.vision] resize_command for {media_type}"
+        ))
+    } else {
+        resize_with_command(media_type, &bytes, limits)
+    };
+    shrunk.map_err(|reason| {
+        format!(
+            "image is larger than {} and could not be shrunk: {reason}",
+            size_label(cap)
+        )
+    })
+}
+
+/// Downscale a PNG by whole factors (box filter) until it encodes within
+/// `cap` bytes. Palette and 16-bit images come out as 8-bit samples.
+pub fn shrink_png(bytes: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder
+        .read_info()
+        .map_err(|error| format!("not a readable PNG ({error})"))?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "the PNG is too large to decode".to_string())?;
+    let mut pixels = vec![0; size];
+    let info = reader
+        .next_frame(&mut pixels)
+        .map_err(|error| format!("not a readable PNG ({error})"))?;
+    let (width, height) = (info.width as usize, info.height as usize);
+    let channels = info.color_type.samples();
+    // Encoded size falls roughly with the pixel count.
+    let mut factor = 2_usize;
+    while factor * factor * cap < bytes.len() {
+        factor += 1;
+    }
+    loop {
+        let (small_width, small_height) = (width / factor, height / factor);
+        if small_width == 0 || small_height == 0 {
+            return Err("the PNG does not fit at any size".into());
+        }
+        let mut small = Vec::with_capacity(small_width * small_height * channels);
+        for y in 0..small_height {
+            for x in 0..small_width {
+                for channel in 0..channels {
+                    let mut sum = 0_usize;
+                    for row in 0..factor {
+                        let start = (y * factor + row) * info.line_size + x * factor * channels;
+                        for column in 0..factor {
+                            sum += usize::from(pixels[start + column * channels + channel]);
+                        }
+                    }
+                    small.push((sum / (factor * factor)) as u8);
+                }
+            }
+        }
+        let mut encoded = Vec::new();
+        {
+            let mut encoder =
+                png::Encoder::new(&mut encoded, small_width as u32, small_height as u32);
+            encoder.set_color(info.color_type);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|error| format!("PNG encoding failed ({error})"))?;
+            writer
+                .write_image_data(&small)
+                .map_err(|error| format!("PNG encoding failed ({error})"))?;
+        }
+        if encoded.len() <= cap {
+            return Ok(encoded);
+        }
+        factor += 1;
+    }
+}
+
+/// Run the operator's resize program on `bytes`. It runs as the kernel's
+/// user, outside any agent sandbox, with no shell.
+fn resize_with_command(
+    media_type: &str,
+    bytes: &[u8],
+    limits: &VisionLimits,
+) -> Result<Vec<u8>, String> {
+    let extension = media_type.rsplit('/').next().unwrap_or("img");
+    let stem = std::env::temp_dir().join(format!("starlings-resize-{}", uuid::Uuid::new_v4()));
+    let input = stem.with_extension(format!("in.{extension}"));
+    let output = stem.with_extension(format!("out.{extension}"));
+    let cleanup = || {
+        let _ = std::fs::remove_file(&input);
+        let _ = std::fs::remove_file(&output);
+    };
+    std::fs::write(&input, bytes).map_err(|_| "the image could not be staged".to_string())?;
+    let argv: Vec<String> = limits
+        .resize_command
+        .iter()
+        .map(|argument| {
+            argument
+                .replace("{input}", &input.to_string_lossy())
+                .replace("{output}", &output.to_string_lossy())
+                .replace("{max_bytes}", &limits.max_image_bytes.to_string())
+        })
+        .collect();
+    let run = || -> Result<Vec<u8>, String> {
+        let mut child = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("resize_command '{}' did not start ({error})", argv[0]))?;
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(limits.resize_timeout_secs.max(1));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("resize_command timed out".into());
+                }
+            }
+        };
+        if !status.success() {
+            return Err(format!("resize_command exited with {status}"));
+        }
+        let resized =
+            std::fs::read(&output).map_err(|_| "resize_command wrote no output".to_string())?;
+        if resized.is_empty() || resized.len() > limits.max_image_bytes {
+            return Err("resize_command output is empty or still too large".into());
+        }
+        if sniff(&resized) != Some(media_type) {
+            return Err(format!("resize_command output is not {media_type}"));
+        }
+        Ok(resized)
+    };
+    let result = run();
+    cleanup();
+    result
+}
+
 /// Prompt tokens the images of `messages` add to a request: the newest
-/// [`MAX_IMAGES_PER_REQUEST`] at [`IMAGE_PROMPT_TOKENS`] each. Older ones
-/// are sent as a short note that the serialised reference already covers.
+/// [`VisionLimits::replay_images`] at [`IMAGE_PROMPT_TOKENS`] each. Older
+/// ones are sent as a short note that the serialised reference already covers.
 pub fn prompt_tokens(messages: &[StandardMessage]) -> u32 {
     let images: usize = messages
         .iter()
         .map(|message| message.attachments.len())
         .sum();
-    u32::try_from(images.min(MAX_IMAGES_PER_REQUEST))
-        .unwrap_or(u32::MAX)
-        .saturating_mul(IMAGE_PROMPT_TOKENS)
+    let replay = limits().replay_images;
+    u32::try_from(if replay == 0 {
+        images
+    } else {
+        images.min(replay)
+    })
+    .unwrap_or(u32::MAX)
+    .saturating_mul(IMAGE_PROMPT_TOKENS)
 }
 
 /// The declared media type whose signature `bytes` start with.
-fn sniff(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -109,8 +368,9 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// An image a user sent with a turn, checked at the trust boundary: a
-/// declared media type, 1 byte to [`MAX_IMAGE_BYTES`], and bytes that carry
-/// that type's signature.
+/// declared media type, bytes that carry that type's signature, and a size
+/// within [`VisionLimits::max_image_bytes`] (a larger image is downscaled
+/// when [`VisionLimits::auto_shrink`] is on).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImageInput {
     media_type: String,
@@ -118,8 +378,17 @@ pub struct ImageInput {
 }
 
 impl ImageInput {
-    /// Check raw bytes.
+    /// Check raw bytes against the limits in force.
     pub fn new(media_type: &str, bytes: Vec<u8>) -> Result<Self, String> {
+        Self::with_limits(media_type, bytes, &limits())
+    }
+
+    /// Check raw bytes against `limits`.
+    pub fn with_limits(
+        media_type: &str,
+        bytes: Vec<u8>,
+        limits: &VisionLimits,
+    ) -> Result<Self, String> {
         if !IMAGE_MEDIA_TYPES.contains(&media_type) {
             return Err(format!(
                 "image media type '{}' is not one of {}",
@@ -127,15 +396,16 @@ impl ImageInput {
                 IMAGE_MEDIA_TYPES.join(", ")
             ));
         }
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        if bytes.is_empty() || bytes.len() > limits.source_cap() {
             return Err(format!(
-                "image is empty or larger than {} MiB",
-                MAX_IMAGE_BYTES / (1024 * 1024)
+                "image is empty or larger than {}",
+                size_label(limits.source_cap())
             ));
         }
         if sniff(&bytes) != Some(media_type) {
             return Err(format!("image bytes are not {media_type}"));
         }
+        let bytes = fit_image(media_type, bytes, limits)?;
         Ok(Self {
             media_type: media_type.to_string(),
             bytes,
@@ -145,16 +415,17 @@ impl ImageInput {
     /// Check standard (padded) base64 bytes.
     pub fn decode(media_type: &str, data: &str) -> Result<Self, String> {
         use base64::Engine as _;
-        if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        let limits = limits();
+        if data.len() > limits.source_cap().div_ceil(3).saturating_mul(4) {
             return Err(format!(
-                "image is larger than {} MiB",
-                MAX_IMAGE_BYTES / (1024 * 1024)
+                "image is larger than {}",
+                size_label(limits.source_cap())
             ));
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|_| "image data is not valid base64".to_string())?;
-        Self::new(media_type, bytes)
+        Self::with_limits(media_type, bytes, &limits)
     }
 
     pub fn media_type(&self) -> &str {
@@ -191,9 +462,10 @@ type Blob = (String, std::sync::Arc<Vec<u8>>);
 /// executor attach a reference a tool result names, and refuses a reference
 /// to another agent's image.
 ///
-/// Images are stored as captured. They are not downscaled: the workspace
-/// lock file has no image-resampling crate, so the bound is on bytes
-/// ([`MAX_IMAGE_BYTES`]) and count ([`MAX_IMAGES_PER_REQUEST`]).
+/// [`put`](Self::put) stores an image as captured (a screenshot's pixels are
+/// what the model's coordinates refer to) and refuses one above
+/// [`VisionLimits::max_image_bytes`]; [`put_fitted`](Self::put_fitted)
+/// downscales such an image first ([`fit_image`]).
 pub struct AttachmentStore {
     root: Option<std::path::PathBuf>,
     memory: dashmap::DashMap<BlobKey, Blob>,
@@ -238,11 +510,9 @@ impl AttachmentStore {
         if !IMAGE_MEDIA_TYPES.contains(&media_type) {
             return Err("unsupported image media type".into());
         }
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-            return Err(format!(
-                "image is empty or larger than {} MiB",
-                MAX_IMAGE_BYTES / (1024 * 1024)
-            ));
+        let cap = limits().max_image_bytes;
+        if bytes.is_empty() || bytes.len() > cap {
+            return Err(format!("image is empty or larger than {}", size_label(cap)));
         }
         let data_ref = crate::resources::opaque_identity(bytes);
         let hex = Self::hex(&data_ref).ok_or_else(|| "image digest is invalid".to_string())?;
@@ -273,6 +543,22 @@ impl AttachmentStore {
         Ok(ImagePart::reference(media_type, data_ref))
     }
 
+    /// Store `bytes` for `agent`, downscaled first when they are above the
+    /// byte limit and `limits` allow it.
+    pub fn put_fitted(
+        &self,
+        agent: crate::AgentId,
+        media_type: &str,
+        bytes: Vec<u8>,
+        limits: &VisionLimits,
+    ) -> Result<ImagePart, String> {
+        if !IMAGE_MEDIA_TYPES.contains(&media_type) {
+            return Err("unsupported image media type".into());
+        }
+        let bytes = fit_image(media_type, bytes, limits)?;
+        self.put(agent, media_type, &bytes)
+    }
+
     /// Whether `agent` owns the blob `data_ref` names.
     pub fn owns(&self, agent: crate::AgentId, data_ref: &str) -> bool {
         let Some(hex) = Self::hex(data_ref) else {
@@ -295,7 +581,7 @@ impl AttachmentStore {
             // The name is the digest; a file that no longer matches it is
             // not the image that was attached.
             (crate::resources::opaque_identity(&bytes) == data_ref
-                && bytes.len() <= MAX_IMAGE_BYTES)
+                && bytes.len() <= limits().max_image_bytes)
                 .then_some(bytes)
         })
     }
@@ -316,7 +602,7 @@ impl AttachmentStore {
 /// the request is refused with the reason and nothing is changed.
 ///
 /// Otherwise, for a model that accepts images, the newest
-/// [`MAX_IMAGES_PER_REQUEST`] attachments get their bytes from `store`;
+/// [`VisionLimits::replay_images`] attachments get their bytes from `store`;
 /// everything else — older images, missing or oversized blobs, and every
 /// tool image when the model has no vision — is removed and named in a text
 /// note appended to the message, so the model knows an image existed and was
@@ -325,6 +611,16 @@ pub fn prepare_attachments(
     messages: &mut [StandardMessage],
     vision: bool,
     store: Option<&AttachmentStore>,
+) -> Result<(), String> {
+    prepare_attachments_with(messages, vision, store, &limits())
+}
+
+/// [`prepare_attachments`] with explicit limits.
+pub fn prepare_attachments_with(
+    messages: &mut [StandardMessage],
+    vision: bool,
+    store: Option<&AttachmentStore>,
+    limits: &VisionLimits,
 ) -> Result<(), String> {
     if let Some(user) = messages.iter().rev().find(|message| message.role == "user") {
         if !user.attachments.is_empty() && !vision {
@@ -354,7 +650,7 @@ pub fn prepare_attachments(
         let mut kept = Vec::new();
         let mut notes = Vec::new();
         for mut part in std::mem::take(&mut message.attachments) {
-            let recent = total - index <= MAX_IMAGES_PER_REQUEST;
+            let recent = limits.replays(index, total);
             index += 1;
             if !vision {
                 notes.push(format!(
@@ -365,8 +661,8 @@ pub fn prepare_attachments(
             }
             if !recent {
                 notes.push(format!(
-                    "[image {} omitted: only the latest {MAX_IMAGES_PER_REQUEST} images are sent]",
-                    part.data_ref
+                    "[image {} omitted: only the latest {} images are sent]",
+                    part.data_ref, limits.replay_images
                 ));
                 continue;
             }
@@ -546,7 +842,11 @@ mod tests {
             ImageInput::new("image/png", Vec::new()).unwrap_err(),
             ImageInput::new("image/png", [&png[..], &vec![0; MAX_IMAGE_BYTES]].concat())
                 .unwrap_err(),
-            ImageInput::decode("image/png", &"A".repeat(MAX_IMAGE_BYTES * 2)).unwrap_err(),
+            ImageInput::decode(
+                "image/png",
+                &"A".repeat((MAX_SOURCE_IMAGE_BYTES / 3 + 2) * 4),
+            )
+            .unwrap_err(),
         ];
         assert!(refused[0].contains("not image/jpeg"), "{refused:?}");
         assert!(refused[1].contains("is not one of"), "{refused:?}");

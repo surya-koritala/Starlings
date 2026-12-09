@@ -297,8 +297,11 @@ impl App {
                 .map(|(usage, description)| json!({"usage": usage, "description": description}))
                 .collect::<Vec<_>>(),
             "image_types": kernel::vision::IMAGE_MEDIA_TYPES,
-            "max_images": kernel::vision::MAX_IMAGES_PER_REQUEST,
-            "max_image_bytes": kernel::vision::MAX_IMAGE_BYTES,
+            "max_images": match kernel::vision::limits().max_images_per_turn {
+                0 => 1000,
+                most => most,
+            },
+            "max_image_bytes": kernel::vision::limits().source_cap(),
         })
     }
 

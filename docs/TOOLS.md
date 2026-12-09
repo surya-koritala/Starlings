@@ -105,7 +105,22 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `glob` | Find files under `path` ("." = workspace) by glob, newest first | read | none | none | yes | yes |
 | `grep` | Search file contents under `path` ("." = workspace) with a regular expression | read | none | none | yes | yes |
 | `http_get` | Make an HTTP GET request to a URL | net | CAP_NET_ACCESS | none | yes | no |
+| `image_generate` | Generate images from a text prompt (or edit the given input images) and save them | net | CAP_NET_ACCESS | none | no | no |
 | `ipc_stat` | Inspect your local mailbox depth and capacity | ipc | none | none | yes | no |
+| `kanban_attach` | Attach a file to a task: a file of your workspace (`path`) or inline bytes (`content_base64` with `filename`) | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_attach_url` | Attach a file to a task by http(s) URL: it is downloaded once and the task keeps the copy | net | CAP_NET_ACCESS | none | no | no |
+| `kanban_attachments` | List a task's attached files: id, file name, type, size, where it came from and the stored path | read | none | none | yes | no |
+| `kanban_block` | Stop work on a task you cannot finish and say why | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_comment` | Add a comment to a task: notes that should outlive this conversation (questions, partial findings, reasons) | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_complete` | Mark a task done with a short summary of what was done; tasks that waited only for it become ready | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_create` | Create a task on the shared task board | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_heartbeat` | Say you are working on a task | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_link` | Make one task wait for another: `child_id` stays in `todo` until `parent_id` is done | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_list` | List tasks of the shared task board: id, title, column, assignee, priority, and whether a running task has gone stale | read | none | none | yes | no |
+| `kanban_request_changes` | Reviewer's verdict on a task in `review`: send it back to the queue with the changes that are required | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_request_review` | Hand a finished, self-checked task to a reviewer: it moves to `review` | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_show` | Read one task of the shared task board in full: body, column, assignee, the tasks it waits for and that wait for it, comments, recent history and attachments | read | none | none | yes | no |
+| `kanban_unblock` | Return a blocked task to the queue: `ready` when everything it waits for is done, else `todo` | write | CAP_FILE_WRITE | none | no | no |
 | `kv_directory_stat` | Access your agent-owned persistent data using kv_dir_stat | read | none | none | yes | no |
 | `kv_get` | Read a value from your key-value store | read | none | none | yes | no |
 | `kv_list` | Access your agent-owned persistent data using kv_list | read | none | none | yes | no |
@@ -128,6 +143,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | no |
 | `session_search` | Search your earlier conversations with this user by words; pass `conversation` (an id from the results) to read one | read | none | none | yes | no |
+| `session_summary` | Summarise earlier conversations with this user: the ones matching `query`, or the one named by `conversation` (an id from session_search) | read | none | none | yes | no |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
 | `skill_propose` | Draft a skill from a procedure that worked | write | CAP_FILE_WRITE | none | no | no |
 | `skill_read` | Read one bundled reference file of a skill | read | none | none | yes | no |
@@ -146,10 +162,17 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `ui_screenshot` | Save a PNG of a window, or of one element given its ref, into the workspace | desktop | CAP_EXEC | none | yes | no |
 | `ui_tree` | Read one window as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=u12] | desktop | CAP_EXEC | none | yes | no |
 | `ui_type_text` | Last resort: type text with the keyboard into whatever has focus in the focused window | desktop | CAP_EXEC | none | no | no |
+| `video_analyze` | Watch a video (a workspace path or a URL) with a model and answer a question about it | net | CAP_NET_ACCESS | none | no | no |
+| `video_edit` | Edit an existing video (given by URL) as the prompt describes and save the result | net | CAP_NET_ACCESS | none | no | no |
+| `video_extend` | Continue an existing video (given by URL) as the prompt describes and save the result | net | CAP_NET_ACCESS | none | no | no |
+| `video_generate` | Generate a video from a text prompt, optionally starting from an image, and save it | net | CAP_NET_ACCESS | none | no | no |
+| `vision_analyze` | Look at an image (a workspace path or a URL) with a vision model and answer a question about it | net | CAP_NET_ACCESS | none | no | no |
+| `web_extract` | Read one or more web pages as Markdown | net | CAP_NET_ACCESS | none | no | no |
 | `web_fetch` | Fetch a URL | net | CAP_NET_ACCESS | none | yes | yes |
 | `web_search` | Search the web | net | CAP_NET_ACCESS | none | yes | yes |
 | `write_file` | Write content to a file at the given path | write | CAP_FILE_WRITE | none | no | yes |
 | `write_file_bytes` | Atomically replace a workspace file with bounded base64-encoded bytes | write | CAP_FILE_WRITE | none | no | no |
+| `x_search` | Search posts on X | net | CAP_NET_ACCESS | none | no | no |
 <!-- END GENERATED TOOL TABLE -->
 
 ## Result shapes
@@ -294,6 +317,97 @@ max_results = 10
   characters and snippets to 500, HTML markup in snippets (Brave) is removed,
   and the response body is capped at 4 MiB. Every result set carries
   `"trust": "untrusted_web_content"`.
+
+## Images and video
+
+The `media` toolset generates and analyses images and video. Generation tools
+are offered when a provider has a key; analysis tools are always offered. A
+generation result is saved to `output_path` in the workspace (written through
+the agent's own `write_file_bytes`, so the gate decides it), else under
+`[media.image] output_dir` / `[media.video] output_dir`, else in
+`<data_dir>/media/<images|videos>/`. Every provider request, poll and download
+goes through the agent's sandbox network policy.
+
+| Tool | What it does |
+|---|---|
+| `image_generate` | Images from a prompt, or edits of input `images` (workspace paths or URLs). |
+| `video_generate` | A video from a prompt, optionally from a first-frame `image`. |
+| `video_edit`, `video_extend` | Change or continue a video given by URL (xAI; fal with an endpoint option). |
+| `vision_analyze` | Ask a vision model about an image (workspace path, URL or `data:` URL). |
+| `video_analyze` | Ask about a video: sent whole to a video model, else as sampled frames. |
+
+Image providers (`[media.image] provider`, else the first with a key):
+`openai` (`OPENAI_API_KEY`), `openrouter` (`OPENROUTER_API_KEY`), `xai`
+(`XAI_API_KEY`), `fal` (`FAL_KEY`), `deepinfra` (`DEEPINFRA_API_KEY`), `krea`
+(`KREA_API_KEY`), `meta-ai` (`META_API_KEY`) and `openai-codex` (the token file of an OpenAI sign-in).
+Video providers (`[media.video] provider`, else the first with a key): `xai`,
+`fal`, `openrouter`, `deepinfra` and `openai`.
+
+```toml
+[media.image]
+provider = "fal"            # unset: first provider with a key
+model = "fal-ai/flux-2/klein/9b"
+size = "1024x1024"          # or aspect_ratio = "16:9" / "landscape"
+quality = "high"
+n = 1
+output_dir = "images"       # workspace directory; unset: <data_dir>/media/images
+download = true             # save URL results (default on)
+max_download_bytes = 1073741824
+poll_interval_ms = 3000     # queued jobs
+timeout_secs = 600
+
+[media.image.providers.fal]
+endpoint = "https://queue.fal.run"   # API base
+api_key_env = "FAL_KEY"
+model = "fal-ai/flux-2/klein/9b"
+token_file = "~/.codex/auth.json"     # providers that sign in with a token
+options = { num_inference_steps = 4, edit_endpoint = "fal-ai/flux-2/edit" }
+
+[media.video]
+provider = "xai"
+model = "grok-imagine-video"
+duration_secs = 8
+aspect_ratio = "16:9"
+resolution = "720p"
+output_dir = "videos"
+download = true
+max_download_bytes = 1073741824
+poll_interval_ms = 3000
+timeout_secs = 1800
+
+[media.video.providers.fal]
+image_model = "fal-ai/pixverse/v6/image-to-video"   # image-to-video model
+options = { image_param = "image_url", edit_endpoint = "...", extend_endpoint = "..." }
+
+[media.vision]
+replay_images = 4           # newest images re-sent per request; 0 = all
+max_image_bytes = 5242880   # larger images are shrunk (PNG built in) or refused
+auto_shrink = true
+max_source_bytes = 67108864
+resize_command = ["magick", "{input}", "-resize", "50%", "{output}"]  # non-PNG shrink
+resize_timeout_secs = 60
+max_images_per_turn = 4     # images a user attaches to one turn; 0 = no limit
+max_calls_per_image = 0     # analyses of the same image per agent; 0 = no limit
+provider = "openai"         # model provider for vision_analyze; unset: auxiliary, then the agent's
+max_output_tokens = 2000
+prompt = "..."              # instruction to the analysing model
+max_download_bytes = 52428800
+download_timeout_secs = 60
+video_endpoint = "https://openrouter.ai/api/v1/chat/completions"  # a model that takes video
+video_model = "google/gemini-2.5-flash"
+video_api_key_env = "OPENROUTER_API_KEY"
+video_max_bytes = 52428800  # larger videos are sampled as frames
+video_timeout_secs = 180
+video_native = true         # false: always sample frames
+ffmpeg_command = []         # default: ffmpeg, {input} {output} {frames} {interval}
+frames = 4                  # default: the replay budget
+frame_interval_secs = 2
+```
+
+Image and video results are `{provider, model, prompt, path, images|url,
+media:{kind, paths}}`. A download that fails still returns the provider's URL
+with `download_error`. Analysis results are `{answer, ...}`; frames are
+sampled by the operator's program, run as the kernel's user without a shell.
 
 ## Todo list
 
