@@ -202,6 +202,25 @@ pub struct UsageRecord {
     pub cost_micros: u64,
 }
 
+/// One recorded turn of `usage_log` (see
+/// [`SqliteContextManager::usage_since`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageRow {
+    /// RFC 3339 time the turn was recorded.
+    pub timestamp: String,
+    pub agent_id: String,
+    pub provider: String,
+    pub model: String,
+    pub tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub llm_requests: u64,
+    pub tool_calls: u64,
+    pub provider_latency_ms: u64,
+    pub cost_usd: f64,
+}
+
 /// An agent's recorded usage for one provider model, summed over every turn
 /// in `usage_log` (see [`SqliteContextManager::agent_usage_by_model`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -4864,6 +4883,64 @@ impl SqliteContextManager {
             "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(estimated_cost_usd), 0.0) FROM usage_log",
             [], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, f64>(1)?)),
         ).unwrap_or((0, 0.0))
+    }
+
+    /// Every usage row recorded at or after `since` (RFC 3339), oldest
+    /// first, for usage reports over days.
+    pub fn usage_since(&self, since: &str) -> Vec<UsageRow> {
+        let conn = self.locked_conn();
+        let Ok(mut statement) = conn.prepare(
+            "SELECT timestamp, agent_id, COALESCE(provider, ''), COALESCE(model, ''), \
+             tokens_used, input_tokens, output_tokens, cached_tokens, llm_requests, \
+             tool_calls, provider_latency_ms, COALESCE(estimated_cost_usd, 0.0) \
+             FROM usage_log WHERE timestamp >= ?1 ORDER BY timestamp ASC",
+        ) else {
+            return Vec::new();
+        };
+        statement
+            .query_map([since], |row| {
+                let count =
+                    |index: usize| row.get::<_, i64>(index).map(|value| value.max(0) as u64);
+                Ok(UsageRow {
+                    timestamp: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    provider: row.get(2)?,
+                    model: row.get(3)?,
+                    tokens: count(4)?,
+                    input_tokens: count(5)?,
+                    output_tokens: count(6)?,
+                    cached_tokens: count(7)?,
+                    llm_requests: count(8)?,
+                    tool_calls: count(9)?,
+                    provider_latency_ms: count(10)?,
+                    cost_usd: row.get(11)?,
+                })
+            })
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    /// Rewrite the database file without its free pages and truncate the
+    /// write-ahead log.
+    pub fn compact_storage(&self) -> Result<(), ContextError> {
+        self.locked_conn()
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|error| ContextError::StorageError(error.to_string()))
+    }
+
+    /// What SQLite's integrity check reports; empty when the file is sound.
+    pub fn integrity_problems(&self) -> Result<Vec<String>, ContextError> {
+        let conn = self.locked_conn();
+        let mut statement = conn
+            .prepare("PRAGMA integrity_check")
+            .map_err(|error| ContextError::StorageError(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| ContextError::StorageError(error.to_string()))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter(|line| line != "ok")
+            .collect())
     }
 
     /// The agent's recorded usage per provider model, largest first.

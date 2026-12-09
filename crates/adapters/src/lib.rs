@@ -307,6 +307,8 @@ pub mod bedrock_converse;
 pub mod credential_pool;
 pub mod deepseek;
 pub mod gemini;
+/// The HTTP client the adapters share settings through.
+pub mod http;
 
 pub mod groq;
 pub mod hosted_presets;

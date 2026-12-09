@@ -174,7 +174,7 @@ impl AnthropicAdapter {
     pub fn new(api_key: String) -> Self {
         Self {
             id: "anthropic".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
             api_key,
             base_url: "https://api.anthropic.com/v1".to_string(),
             model: "claude-3-5-sonnet-20241022".to_string(),
