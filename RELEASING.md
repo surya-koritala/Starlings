@@ -154,9 +154,11 @@ of these pass** against the exact tagged commit:
    required, `starlings --version` must report the tag, and `starlings uninstall`
    must remove it. The installers are release assets, signed like the rest.
 9. **Desktop installers, when switched on** — Linux Debian/AppImage, macOS DMG,
-   and Windows MSI/NSIS installers build from the production frontend on their
-   native platform, carry a CycloneDX SBOM, and enter the same checksum,
-   Sigstore, and provenance bundle. A tag includes them only when
+   and Windows MSI/NSIS/MSIX installers build from the production frontend on their
+   native platform, are Developer ID signed and notarized or Authenticode signed
+   (a tag fails when a signing secret is missing, see
+   [native signing](docs/DESKTOP_DISTRIBUTION.md#native-signing)), carry a
+   CycloneDX SBOM, and enter the same checksum, Sigstore, and provenance bundle. A tag includes them only when
    `DESKTOP_ASSETS_QUALIFIED` is `true` and `scripts/verify_desktop_publication.py`
    finds native-signing, notarization, clean-host lifecycle and platform-matrix
    evidence for the exact commit (see
