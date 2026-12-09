@@ -29,6 +29,10 @@ const KEY_VARIABLES: [&str; 13] = [
     "OPENAI_COMPATIBLE_API_KEY",
 ];
 
+/// Windows resolves the data directory through the shell API, not `APPDATA`,
+/// so there every run shares one database: one `starlings` at a time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A disposable home directory, removed on drop.
 struct Home(PathBuf);
 
@@ -56,6 +60,7 @@ impl Home {
             .map(|(key, value)| (key.to_string(), value.clone()))
             .collect();
         let stdin = stdin.to_string();
+        let _turn = ONE_AT_A_TIME.lock().await;
         tokio::task::spawn_blocking(move || {
             let mut command = Command::new(STARLINGS);
             command
