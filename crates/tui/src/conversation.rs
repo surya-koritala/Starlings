@@ -369,7 +369,7 @@ pub(crate) fn mode_name(mode: TurnMode) -> &'static str {
     }
 }
 
-pub(crate) fn stop_name(reason: StopReason) -> &'static str {
+pub fn stop_name(reason: StopReason) -> &'static str {
     match reason {
         StopReason::Completed => "completed",
         StopReason::Interrupted => "interrupted",
@@ -1160,7 +1160,7 @@ pub(crate) fn session_rule_label(offer: &starlings_sdk::SessionRuleOffer) -> Str
 }
 
 /// The rule the server suggested.
-pub(crate) fn suggested_rule(
+pub fn suggested_rule(
     offer: &starlings_sdk::SessionRuleOffer,
 ) -> starlings_sdk::SessionRuleRequest {
     let mut rule = starlings_sdk::SessionRuleRequest::default();

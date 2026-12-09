@@ -6,6 +6,7 @@ mod accounting_integrity;
 pub mod agent;
 pub mod agent_package;
 pub mod agent_struct;
+pub mod approvals;
 pub mod auth;
 pub mod browser;
 pub mod budget;
@@ -38,6 +39,7 @@ pub mod function_calling;
 pub mod hooks;
 pub mod indexer;
 pub mod init_system;
+pub mod injection_scan;
 pub mod ipc;
 pub mod llm_sched;
 pub mod mac;
@@ -65,6 +67,7 @@ pub mod rate_limit;
 pub mod receipt;
 pub mod remote_backup;
 pub mod resources;
+pub mod run_backend;
 pub mod runtime;
 pub mod sandbox;
 pub mod scheduler;
@@ -239,9 +242,10 @@ pub enum IsolationLevel {
     Process,
     /// Container-level isolation (Linux namespaces / Windows containers).
     Container,
-    /// Commands run on an allow-listed remote host over SSH
-    /// ([`crate::ssh_sandbox`]); file tools stay confined to the local
-    /// workspace as with `Filesystem`.
+    /// Commands run on the selected run backend ([`crate::run_backend`]:
+    /// an SSH host, a kept container, a cloud sandbox, another computer);
+    /// file tools stay confined to the local workspace, which is synced
+    /// with the backend around each command.
     Remote,
 }
 
@@ -1162,6 +1166,7 @@ impl ResourceProvider for BuiltinAppProvider {
             "launch".into(),
             "process_list".into(),
             "process_kill".into(),
+            "process_input".into(),
         ]
     }
     async fn execute(
@@ -1169,7 +1174,7 @@ impl ResourceProvider for BuiltinAppProvider {
         operation: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ResourceError> {
-        if matches!(operation, "process_list" | "process_kill") {
+        if matches!(operation, "process_list" | "process_kill" | "process_input") {
             return Err(ResourceError::OperationFailed(
                 "background commands exist only in the native process sandbox".into(),
             ));
@@ -1809,6 +1814,11 @@ impl AgentKernelImpl {
         kernel.configure_desktop(config.desktop.clone());
         kernel.set_computer_use_enabled(config.computer_use.enabled);
         kernel.set_security_mode(config.security_mode());
+        // In open mode the gate approves only while `[approvals]` resolves
+        // to `off`; a `manual` or `smart` setting answers requests instead.
+        kernel.syscall_gate.set_open_approvals(
+            config.effective_approval_mode() == crate::approvals::ApprovalMode::Off,
+        );
         kernel.configure_mcp(config.mcp.clone())?;
         kernel.set_prompt_caching(config.provider.prompt_caching);
         *kernel
@@ -5983,6 +5993,31 @@ impl AgentKernelImpl {
         agent_id: AgentId,
         focus: Option<&str>,
     ) -> Result<crate::execution::CompactionReport, KernelError> {
+        self.compact_conversation_keeping(agent_id, focus, 1).await
+    }
+
+    /// What [`compact_conversation_keeping`](Self::compact_conversation_keeping)
+    /// would summarise with `keep_exchanges` kept: the number of messages
+    /// and their estimated tokens. `None` while a turn holds the executor
+    /// and before the agent's first turn of this process.
+    pub fn compaction_preview(
+        &self,
+        agent_id: AgentId,
+        keep_exchanges: usize,
+    ) -> Option<(usize, u32)> {
+        let executor = self.executors.get(&agent_id)?.value().clone();
+        let executor = executor.try_lock().ok()?;
+        Some(executor.compaction_preview(keep_exchanges))
+    }
+
+    /// [`compact_conversation`](Self::compact_conversation), keeping the
+    /// newest `keep_exchanges` exchanges verbatim instead of one.
+    pub async fn compact_conversation_keeping(
+        &self,
+        agent_id: AgentId,
+        focus: Option<&str>,
+        keep_exchanges: usize,
+    ) -> Result<crate::execution::CompactionReport, KernelError> {
         let lifecycle_lock = self.lifecycle_lock(agent_id);
         let lifecycle_guard = lifecycle_lock.lock().await;
         let state = self.get_agent_status(agent_id)?;
@@ -6001,7 +6036,7 @@ impl AgentKernelImpl {
         executor.set_turn_observer(None);
         executor.clear_event_channel();
         executor.renew_cancel_token();
-        executor.compact_now(focus).await
+        executor.compact_now_keeping(focus, keep_exchanges).await
     }
 
     /// How full `agent_id`'s context is, from its executor: `None` before
@@ -7832,6 +7867,7 @@ impl AgentKernelImpl {
             Err(error) => tracing::warn!(%error, "could not mark earlier session rules revoked"),
         }
         self.enable_background_review();
+        crate::run_backend::install_exit_notifier(self);
         let runtime = crate::runtime::KernelRuntime::new(self.clone());
         let _handles = runtime.start();
         // Handles are intentionally dropped — `running` flag drives the loop
@@ -10705,9 +10741,9 @@ mod tests {
         let provider = BuiltinAppProvider;
         assert_eq!(
             provider.supported_operations(),
-            vec!["launch", "process_list", "process_kill"]
+            vec!["launch", "process_list", "process_kill", "process_input"]
         );
-        for operation in ["process_list", "process_kill"] {
+        for operation in ["process_list", "process_kill", "process_input"] {
             let error = provider
                 .execute(operation, &serde_json::json!({}))
                 .await

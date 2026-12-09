@@ -82,6 +82,11 @@ async fn boot(
     ),
     String,
 > {
+    let mut config = config.clone();
+    for problem in crate::extensions::prepare(&mut config) {
+        eprintln!("starlings: {problem}");
+    }
+    let config = &config;
     let kernel = Arc::new(AgentKernelImpl::from_config(config).map_err(|error| error.to_string())?);
     let runtime = kernel.start_runtime();
     kernel
@@ -97,6 +102,9 @@ async fn boot(
     }
     crate::providers::register_providers(&kernel, config);
     crate::providers::register_auxiliary_model(&kernel, config);
+    for note in crate::extensions::install(&kernel, config, None) {
+        eprintln!("starlings: {note}");
+    }
     if let Err(error) = kernel.maintain_skills() {
         eprintln!("starlings: skills were not maintained: {error}");
     }
@@ -122,7 +130,11 @@ async fn gateway_for(
     hub: ConversationHub,
 ) -> Result<(Arc<Gateway>, Vec<String>), String> {
     let settings = GatewayConfig::load(&gateway_config::path())?;
-    let (platforms, problems) = gateway::platforms(&settings, &secrets(&settings));
+    let (mut platforms, mut problems) = gateway::platforms(&settings, &secrets(&settings));
+    let taken: Vec<&'static str> = platforms.iter().map(|platform| platform.name()).collect();
+    let (added, refused) = crate::extensions::platforms(&kernel, &taken);
+    platforms.extend(added);
+    problems.extend(refused);
     let gateway = Gateway::new(
         kernel,
         hub,
@@ -216,10 +228,22 @@ async fn serve() -> i32 {
     0
 }
 
+/// Whether `platform` is an enabled plugin's platform (`plugin:<name>`).
+fn plugin_platform(platform: &str) -> bool {
+    platform
+        .strip_prefix(plugins::PLUGIN_PREFIX)
+        .is_some_and(|name| {
+            plugins::PluginSettings::load()
+                .map(|settings| settings.store())
+                .and_then(|store| Ok((store.get(name)?, store.manifest(name)?)))
+                .is_ok_and(|(plugin, manifest)| plugin.enabled && manifest.platform.is_some())
+        })
+}
+
 fn pair(platform: &str) -> i32 {
-    if !PLATFORMS.contains(&platform) {
+    if !PLATFORMS.contains(&platform) && !plugin_platform(platform) {
         return fail(format!(
-            "unknown platform '{platform}': {}",
+            "unknown platform '{platform}': {}, or plugin:NAME for an enabled plugin's platform",
             PLATFORMS.join(", ")
         ));
     }

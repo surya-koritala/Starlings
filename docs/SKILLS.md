@@ -278,19 +278,82 @@ flock's skills keep their verified-pass rules below.
 
 ## The starter library
 
-Starlings ships 20 skills of its own, installed at start-up into the global
+Starlings ships 30 skills of its own, installed at start-up into the global
 scope of the local tenant (`[skills] starter = true`, the default): writing
 tests, fixing a failing test, debugging, refactoring, code review,
 changelog entries, release notes, documentation, commit hygiene, branch
 workflow, shell safety, dependency updates, performance investigation,
 research with citations, exploring a codebase, implementing a feature, CI
-failures, security review, pull-request descriptions and small scripts.
+failures, security review, pull-request descriptions, small scripts,
+analysing a table of data, comparing options, drafting an email, checking
+facts, meeting notes, organising files, planning a task, setting up a
+recurring task, summarising a document and writing a skill.
 They are trusted (the binary vouches for them, like in-tree kernel modules),
 declare the tools they use, follow the writing rules above, and point to
 each repository's own convention files. A newer release upgrades them; a
 starter skill the user disabled stays disabled (remove brings it back at the
 next start, so disable instead). The text is in
 `crates/kernel/starter-skills/`.
+
+## The optional library
+
+A further 65 skills ship in the binary but are not installed until asked
+for, in 21 categories: software development, DevOps, data science, MLOps,
+web development, security, research, media, creative work, productivity,
+note-taking, communication, social media, finance, payments, blockchain,
+health, gaming, smart home, MCP and autonomous agents. They are the
+`builtin` source of the hub below: `starlings skill browse devops` lists a
+category, `starlings skill install NAME` installs one (trusted, like the
+starter library), and `starlings skill bundle install devops` installs a
+whole category. `starlings skill reset NAME` puts a shipped skill back to
+its shipped text. The text is in `crates/kernel/optional-skills/`.
+
+## The skills hub
+
+The hub finds skills in **sources**, in order: `builtin` (the libraries
+above), index documents, git repositories and directories (the index format
+is in [PLUGINS.md](PLUGINS.md#indexes)).
+
+```bash
+starlings skill search QUERY [--source SOURCE]
+starlings skill browse [CATEGORY] [--source SOURCE]
+starlings skill install NAME|DIR|GIT_URL[#SUBDIR] [--source SOURCE] [--scope SCOPE] [--force]
+starlings skill audit NAME|DIR|--all
+starlings skill update [NAME] [--check]     # also: skill check
+starlings skill diff NAME                   # installed text against its source
+starlings skill reset NAME                  # a shipped skill back to its shipped text
+starlings skill publish SKILL_DIR --to INDEX_DIR
+starlings skill tap list|add SOURCE|remove SOURCE
+starlings skill bundle list|show NAME|install NAME
+starlings skill curate [--dry-run]
+```
+
+Every skill that does not ship with Starlings is **audited before it is
+stored**: the same scan as plugins (prompt injection, exfiltration,
+credential access, destructive commands), with each finding's file, line and
+rule. `[skills] audit = "warn"` (default) installs and shows the findings,
+`"block"` refuses a dangerous skill unless `--force` is given. Installed this
+way a skill is unsigned, untrusted and restricted exactly as `skill install
+DIR` makes it. `audit --all` rescans what is installed. Where each skill came
+from is kept, so `update` fetches it again (`--check` only reports) and
+`diff` shows what changed. `publish` copies a skill into an index directory
+and rewrites its `index.json`; push that directory and others add it with
+`skill tap add URL`. `curate` runs the disuse pass now and switches off the
+less used of two self-written skills that say nearly the same thing.
+
+In the chat: `/skills search|browse|install|audit|update|diff|bundle ...`
+do the same on the running session's store, `/NAME [TEXT]` runs an enabled
+skill as a turn (`[skills] slash_commands = false` turns that off), and
+`/learn [WHAT]` asks the agent to write a skill from this conversation, a
+directory or a URL with `skill_propose`; the draft stays off until
+`/skill enable NAME`.
+
+Skills kept in directories are picked up when a session starts:
+`[skills] external_dirs` are installed into the global scope, and with
+`project_discovery` a workspace's `.agents/skills` and `.claude/skills`
+(`project_dirs`) into that project's scope, unsigned and untrusted, and
+re-read when they change. Skills a plugin ships in its `skills/` directory
+are installed the same way while the plugin is enabled.
 
 ## Skills a flock writes
 
@@ -347,13 +410,20 @@ signs; there is no unsigned archive. A worked example is in
 [skills]
 enabled = true                # list skills and offer the skill tools
 # restrict_to_declared = true # unset: untrusted skills only
-prompt_token_budget = 1024
-prompt_max_skills = 32
+prompt_token_budget = 2048
+prompt_max_skills = 64
 offer_propose = false
 review_tool_calls = 10        # 0 turns self-written skills off
 stale_after_days = 14
 archive_after_days = 30
 starter = true
+# The hub
+sources = ["builtin", "https://raw.githubusercontent.com/surya-koritala/Starlings/main/index.json"]
+audit = "warn"                # warn, block or off
+external_dirs = []            # directories of skills installed at start-up
+project_discovery = true      # a workspace's own skill directories
+project_dirs = [".agents/skills", ".claude/skills"]
+slash_commands = true         # /NAME runs an enabled skill
 ```
 
 ## Storage

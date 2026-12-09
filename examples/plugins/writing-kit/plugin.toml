@@ -1,0 +1,5 @@
+name = "writing-kit"
+version = "1.0.0"
+description = "Skills: writing procedures shipped in the plugin's skills/ directory"
+license = "Apache-2.0"
+kinds = ["skills"]

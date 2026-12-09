@@ -491,7 +491,9 @@ impl PermissionManager {
             (ResourceType::Memory, "todo_read") => "kv_get",
             // Background commands are commands: a profile that may not
             // launch one has none to list or stop.
-            (ResourceType::Application, "process_list" | "process_kill") => "launch",
+            (ResourceType::Application, "process_list" | "process_kill" | "process_input") => {
+                "launch"
+            }
             (ResourceType::Memory, "todo_write") => "kv_put",
             // Reading a skill is a memory read and proposing one is a memory
             // write; no profile gets skills that it could not get memory for.

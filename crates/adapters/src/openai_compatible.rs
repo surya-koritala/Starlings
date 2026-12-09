@@ -166,7 +166,15 @@ pub const HOSTED_PRESETS: &[HostedPreset] = &[
 
 /// The hosted preset registered as `id`.
 pub fn hosted_preset(id: &str) -> Option<&'static HostedPreset> {
-    HOSTED_PRESETS.iter().find(|preset| preset.id == id)
+    all_hosted_presets().find(|preset| preset.id == id)
+}
+
+/// Every hosted preset: [`HOSTED_PRESETS`], then
+/// [`MORE_HOSTED_PRESETS`](crate::hosted_presets::MORE_HOSTED_PRESETS).
+pub fn all_hosted_presets() -> impl Iterator<Item = &'static HostedPreset> {
+    HOSTED_PRESETS
+        .iter()
+        .chain(crate::hosted_presets::MORE_HOSTED_PRESETS)
 }
 
 fn hint_for(hints: &[ModelHint], model: &str) -> Option<ModelHint> {
@@ -193,6 +201,10 @@ struct Endpoint {
     connection_hint: Option<String>,
     /// Fields merged into every chat request body.
     extra_body: Arc<serde_json::Map<String, serde_json::Value>>,
+    /// Headers added to every request.
+    headers: Arc<Vec<(String, String)>>,
+    /// Header that carries the key instead of `Authorization: Bearer`.
+    key_header: Option<String>,
 }
 
 impl Endpoint {
@@ -201,10 +213,13 @@ impl Endpoint {
     }
 
     fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.api_key.is_empty() {
-            request
-        } else {
-            request.bearer_auth(&self.api_key)
+        let request = self.headers.iter().fold(request, |request, (name, value)| {
+            request.header(name, value)
+        });
+        match (&self.key_header, self.api_key.is_empty()) {
+            (_, true) => request,
+            (Some(header), false) => request.header(header, &self.api_key),
+            (None, false) => request.bearer_auth(&self.api_key),
         }
     }
 
@@ -276,6 +291,7 @@ impl Endpoint {
             .send()
             .await
             .map_err(|error| self.transport_error(error))?;
+        crate::rate_limits::record(&self.provider_id, response.status(), response.headers());
         if !response.status().is_success() {
             return Err(crate::provider_http_error(&self.provider_id, response).await);
         }
@@ -313,6 +329,8 @@ impl OpenAiCompatibleAdapter {
                 model: model.into(),
                 connection_hint: None,
                 extra_body: Arc::default(),
+                headers: Arc::default(),
+                key_header: None,
             },
             provider_type: None,
             defaults: ProviderCapabilities {
@@ -391,6 +409,24 @@ impl OpenAiCompatibleAdapter {
     pub fn with_extra_body(mut self, extra: serde_json::Map<String, serde_json::Value>) -> Self {
         self.endpoint.extra_body = Arc::new(extra);
         self
+    }
+
+    /// Headers added to every request (`[provider] headers`).
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.endpoint.headers = Arc::new(headers);
+        self
+    }
+
+    /// Send the key in `header` (for example `api-key`) instead of as a
+    /// bearer token.
+    pub fn with_key_header(mut self, header: impl Into<String>) -> Self {
+        self.endpoint.key_header = Some(header.into());
+        self
+    }
+
+    /// The fields [`with_extra_body`](Self::with_extra_body) set.
+    pub fn extra_body(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.endpoint.extra_body
     }
 
     /// Preset for a local llama.cpp server. The context the server was
@@ -497,6 +533,11 @@ impl OpenAiCompatibleAdapter {
                 info.set_context_window(Some(hint.context_window));
             }
             info.capabilities.vision |= hint.vision;
+        }
+        if info.context_window.is_none() && self.provider_type.is_some() {
+            // A hosted service whose listing gives no window: the model
+            // family's, when it is a known one.
+            info.set_context_window(crate::hosted_presets::family_context_window(model_id));
         }
         if model_id == self.endpoint.model {
             self.overrides.apply(&mut info);
@@ -802,6 +843,8 @@ impl LlmProviderAdapter for OpenAiCompatibleAdapter {
                 model: self.endpoint.model.clone(),
                 connection_hint: self.endpoint.connection_hint.clone(),
                 extra_body: Arc::clone(&self.endpoint.extra_body),
+                headers: Arc::clone(&self.endpoint.headers),
+                key_header: self.endpoint.key_header.clone(),
             }),
             model_info: self.effective(&self.endpoint.model),
         }))

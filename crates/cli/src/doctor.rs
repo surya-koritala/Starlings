@@ -132,28 +132,23 @@ fn sandbox(config: &Config) -> Check {
     } else {
         "see docs/SANDBOX.md"
     };
-    if settings.isolation == DefaultIsolation::Ssh {
-        return match settings.ssh.as_ref().map(|ssh| (ssh, ssh.validate())) {
-            Some((ssh, Ok(()))) => check(
+    if kernel::run_backend::is_run_backend(settings.isolation) {
+        return match kernel::run_backend::check(&settings) {
+            Ok(place) => check(
                 "sandbox",
                 Status::Ok,
-                format!(
-                    "commands run on {} over SSH, each with your approval; file tools stay in the local workspace",
-                    ssh.host
-                ),
+                format!("{place}; the workspace is synced with it around each command"),
             ),
-            Some((_, Err(error))) => check("sandbox", Status::Fail, error)
-                .fix("correct [sandbox.ssh]; see docs/SANDBOX.md"),
-            None => check(
+            Err(error) => check(
                 "sandbox",
                 Status::Fail,
-                "isolation = \"ssh\" without [sandbox.ssh]: commands are refused",
+                format!("{error}: commands are refused"),
             )
-            .fix("add [sandbox.ssh] host and allowed_hosts; see docs/SANDBOX.md"),
+            .fix("correct the backend's [sandbox] table; see docs/SANDBOX.md"),
         };
     }
     match (settings.isolation, backend_check(&settings)) {
-        (DefaultIsolation::Filesystem | DefaultIsolation::Ssh, _) => check(
+        (DefaultIsolation::Filesystem, _) => check(
             "sandbox",
             Status::Info,
             "[sandbox] isolation = \"filesystem\": commands are refused and command tools are not offered",
@@ -172,9 +167,7 @@ fn sandbox(config: &Config) -> Check {
             format!("{backend}: {reason}; commands are refused and command tools are not offered"),
         )
         .fix(fix),
-        (DefaultIsolation::Process, Err(reason)) => {
-            check("sandbox", Status::Fail, format!("{backend}: {reason}")).fix(fix)
-        }
+        (_, Err(reason)) => check("sandbox", Status::Fail, format!("{backend}: {reason}")).fix(fix),
     }
 }
 
@@ -389,7 +382,8 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
     let Some(mut config) = config else {
         return checks;
     };
-    let key_source = credentials::key_source(&config);
+    let key_source = credentials::key_source(&config)
+        .or_else(|| crate::auth::sign_in_source(&config, &config.llm_provider));
     credentials::hydrate(&mut config);
     let secret = config
         .get_api_key(&config.llm_provider)
@@ -406,14 +400,15 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
             check("provider", Status::Fail, "no provider is configured")
                 .fix("run `starlings setup`"),
         ),
-        None if provider != "on-device" => checks.push(
-            check(
-                "provider",
-                Status::Fail,
-                format!("unknown provider '{provider}'"),
-            )
-            .fix("run `starlings model` to choose one"),
-        ),
+        None if provider != "on-device" && !config.providers.contains_key(&provider) => checks
+            .push(
+                check(
+                    "provider",
+                    Status::Fail,
+                    format!("unknown provider '{provider}'"),
+                )
+                .fix("run `starlings model` to choose one"),
+            ),
         _ if config.default_model.is_empty() => checks.push(
             check(
                 "provider",

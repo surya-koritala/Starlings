@@ -1,0 +1,614 @@
+{
+  "mistral": {
+    "base_url": "https://api.mistral.ai/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "mistral-medium-latest",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "xai": {
+    "base_url": "https://api.x.ai/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "grok-4",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "together": {
+    "base_url": "https://api.together.xyz/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "fireworks": {
+    "base_url": "https://api.fireworks.ai/inference/v1",
+    "method": "POST",
+    "path": "/inference/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "accounts/fireworks/models/llama-v3p3-70b-instruct",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "cerebras": {
+    "base_url": "https://api.cerebras.ai/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "gpt-oss-120b",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "perplexity": {
+    "base_url": "https://api.perplexity.ai",
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "sonar-pro",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "minimax": {
+    "base_url": "https://api.minimax.io/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "MiniMax-M4",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "minimax-cn": {
+    "base_url": "https://api.minimaxi.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "MiniMax-M4",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "moonshot": {
+    "base_url": "https://api.moonshot.ai/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "kimi-k3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "moonshot-cn": {
+    "base_url": "https://api.moonshot.cn/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "kimi-k3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "kimi-coding": {
+    "base_url": "https://api.kimi.com/coding/v1",
+    "method": "POST",
+    "path": "/coding/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "kimi-k3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "zai": {
+    "base_url": "https://api.z.ai/api/paas/v4",
+    "method": "POST",
+    "path": "/api/paas/v4/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "glm-5.3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "alibaba": {
+    "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    "method": "POST",
+    "path": "/compatible-mode/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "qwen3.8-max",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "alibaba-cn": {
+    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "method": "POST",
+    "path": "/compatible-mode/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "qwen3.8-max",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "alibaba-coding-plan": {
+    "base_url": "https://coding-intl.dashscope.aliyuncs.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "qwen3-coder-plus",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "deepinfra": {
+    "base_url": "https://api.deepinfra.com/v1/openai",
+    "method": "POST",
+    "path": "/v1/openai/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "nvidia": {
+    "base_url": "https://integrate.api.nvidia.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "nvidia/nemotron-3-super-120b-a12b",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "ollama-cloud": {
+    "base_url": "https://ollama.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "ai-gateway": {
+    "base_url": "https://ai-gateway.vercel.sh/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "novita": {
+    "base_url": "https://api.novita.ai/openai/v1",
+    "method": "POST",
+    "path": "/openai/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "moonshotai/kimi-k2.5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "nebius-token-factory": {
+    "base_url": "https://api.tokenfactory.nebius.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "gmi": {
+    "base_url": "https://api.gmi-serving.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "zai-org/GLM-5.1-FP8",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "arcee": {
+    "base_url": "https://api.arcee.ai/api/v1",
+    "method": "POST",
+    "path": "/api/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "trinity-large-preview",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "upstage": {
+    "base_url": "https://api.upstage.ai/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "solar-pro3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "stepfun": {
+    "base_url": "https://api.stepfun.ai/step_plan/v1",
+    "method": "POST",
+    "path": "/step_plan/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "step-3.7-flash",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "tencent-tokenhub": {
+    "base_url": "https://tokenhub.tencentmaas.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "hy3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "xiaomi": {
+    "base_url": "https://api.xiaomimimo.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "mimo-v2.6-pro",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "kilocode": {
+    "base_url": "https://api.kilo.ai/api/gateway",
+    "method": "POST",
+    "path": "/api/gateway/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "anthropic/claude-sonnet-4.6",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "opencode-zen": {
+    "base_url": "https://opencode.ai/zen/v1",
+    "method": "POST",
+    "path": "/zen/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "kimi-k3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "opencode-go": {
+    "base_url": "https://opencode.ai/zen/go/v1",
+    "method": "POST",
+    "path": "/zen/go/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "kimi-k3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "actual": {
+    "base_url": "https://api.actual.inc/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "nous": {
+    "base_url": "https://inference-api.nousresearch.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "qwen-oauth": {
+    "base_url": "https://portal.qwen.ai/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "commandcode": {
+    "base_url": "https://api.commandcode.ai/provider/v1",
+    "method": "POST",
+    "path": "/provider/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "router": {
+    "base_url": "https://api.router.com/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  },
+  "meta-ai": {
+    "base_url": "https://api.meta.ai/v1",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer test-key"
+    },
+    "body": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  }
+}

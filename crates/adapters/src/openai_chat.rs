@@ -73,10 +73,10 @@ pub(crate) fn request(
         match options.reasoning_parameter {
             ReasoningEffortParameter::None => {}
             ReasoningEffortParameter::Reasoning => {
-                body["reasoning"] = json!({"effort": effort.as_str()});
+                body["reasoning"] = json!({"effort": openai_effort(effort)});
             }
             ReasoningEffortParameter::ReasoningEffort | ReasoningEffortParameter::Native => {
-                body["reasoning_effort"] = json!(effort.as_str());
+                body["reasoning_effort"] = json!(openai_effort(effort));
             }
         }
     }
@@ -347,4 +347,13 @@ pub(crate) fn parse(value: &Value, provider: &str) -> Result<LlmResponse, Connec
         tool_calls: calls,
         provider_metadata: None,
     })
+}
+
+/// The chat-completions spelling of `effort`: `max` is sent as the highest
+/// level that API names.
+pub(crate) fn openai_effort(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Max => "xhigh",
+        other => other.as_str(),
+    }
 }

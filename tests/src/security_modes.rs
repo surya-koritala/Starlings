@@ -58,6 +58,15 @@ async fn open_mode_approves_by_mode_and_guarded_mode_asks_again() {
         Ok(Some(OPEN_MODE_SOURCE.to_string()))
     );
 
+    // `[approvals] mode` set to manual or smart: open mode leaves the
+    // request to it.
+    kernel.syscall_gate.set_open_approvals(false);
+    assert!(matches!(
+        verdict(&kernel, agent, "delete_file", &delete).await,
+        Err(GateDenial::ApprovalRequired { .. })
+    ));
+    kernel.syscall_gate.set_open_approvals(true);
+
     kernel.set_security_mode(SecurityMode::Guarded);
     assert!(matches!(
         verdict(&kernel, agent, "delete_file", &delete).await,

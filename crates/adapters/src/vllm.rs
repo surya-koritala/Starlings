@@ -89,6 +89,7 @@ impl VllmSession {
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
+                crate::rate_limits::record(&self.provider_id, resp.status(), resp.headers());
                 crate::openai_chat::response(resp, &self.provider_id).await
             }
             Ok(resp) => Err(crate::provider_http_error(&self.provider_id, resp).await),

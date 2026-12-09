@@ -1,0 +1,14 @@
+name = "loopback-chat"
+version = "1.0.0"
+description = "Platform: a chat that answers itself, the skeleton of a gateway platform"
+license = "Apache-2.0"
+
+# `starlings gateway` starts it with the built-in platforms.
+[run]
+command = "python3"
+args = ["{plugin_dir}/main.py"]
+
+[platform]
+edits = true
+buttons = false
+max_len = 2000

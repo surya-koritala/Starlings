@@ -8,9 +8,10 @@ tokens (see [Work limits](#work-limits)).
 |---|---|---|
 | Default for | `starlings` (chat, line REPL, headless `-c`, pipe mode, `acp`), the desktop app, `starlings gateway`, scheduled jobs, `starlings flock` | `starlings-server` (multi-tenant), and a kernel embedded without a surface |
 | Tools offered | every registered tool; only a tool whose backend is absent (no browser, no search endpoint) is left out. Desktop control and computer use are registered only when enabled (`[desktop] enabled`, `[computer_use] enabled`) | the tools the agent's permission profile and the policy admit |
-| Approval prompts | none: a call that needs an approval is approved by the mode | exact, single-use approvals for commands, deletions and other risky calls |
+| Approval prompts | none: unless `[approvals] mode` is set, it resolves to `off` and the gate approves calls that need an approval | `[approvals] mode` (default `manual`): exact, single-use approvals for commands, deletions and other risky calls |
 | Orchestrator plans (`--orchestrate`) | approved as soon as they are reported | wait for your approval |
 | Commands (`run_command`) | run on this machine as you, with your environment, your network and the working directory you started in; 600 s by default, up to a day | run in the process sandbox (bubblewrap, Seatbelt, AppContainer), 30 s at most, network only through the allow list |
+| Run backends (Docker, Apptainer) | used when chosen; `.git`, `.env`, `.starlings` are bound writable | used when chosen; those entries are bound read-only |
 | MCP stdio servers | started as ordinary programs | started in the process sandbox |
 | MCP HTTP servers | reached directly | reached only through the server's `allowed_hosts` |
 | Skills | loading a skill restricts nothing; self-written and imported skills can be used at once | an untrusted or self-written skill narrows the turn to the tools it declares; imported skills start disabled |

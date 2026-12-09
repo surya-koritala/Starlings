@@ -137,7 +137,7 @@ pub(crate) fn provider_target_spec(
             Some(ProviderTargetSpec::Bound(crate::mcp::MCP_TARGET_PREFIX))
         }
         (ResourceType::Application, "launch") => Some(ProviderTargetSpec::Argument("command")),
-        (ResourceType::Application, "process_list" | "process_kill") => {
+        (ResourceType::Application, "process_list" | "process_kill" | "process_input") => {
             Some(ProviderTargetSpec::Constant("process:self"))
         }
         (ResourceType::Application, "install" | "uninstall") => {
@@ -651,8 +651,11 @@ fn process_result(data: serde_json::Value, elapsed: std::time::Duration) -> serd
     });
     // The process backend reports which confinement ran the command; keep it
     // so callers and receipts can see it.
-    if let Some(sandbox) = data.get("sandbox") {
-        result["sandbox"] = sandbox.clone();
+    // So are the run backend, what file sync moved and a note for the model.
+    for key in ["sandbox", "backend", "sync", "note"] {
+        if let Some(value) = data.get(key) {
+            result[key] = value.clone();
+        }
     }
     result
 }
@@ -1485,8 +1488,24 @@ impl ResourceBrokerImpl {
                     .kill_process(sandbox_id, &request.parameters)
                     .await
                     .map_err(|error| ResourceError::OperationFailed(error.to_string())),
+                "process_input" => manager
+                    .write_process_input(sandbox_id, &request.parameters)
+                    .await
+                    .map_err(|error| ResourceError::OperationFailed(error.to_string())),
                 _ => {
-                    let (parameters, timeout) = process_request(&request.parameters, host_process)?;
+                    let (parameters, mut timeout) =
+                        process_request(&request.parameters, host_process)?;
+                    // A run backend has its own time limit, and file sync
+                    // around the command.
+                    if let Some(limit) = manager.command_time_limit(sandbox_id) {
+                        let asked = request.parameters.get("timeout_secs");
+                        timeout = asked
+                            .and_then(serde_json::Value::as_u64)
+                            .map_or(limit, |seconds| {
+                                limit.min(std::time::Duration::from_secs(seconds.max(1)))
+                            })
+                            + std::time::Duration::from_secs(600);
+                    }
                     let started = std::time::Instant::now();
                     tokio::time::timeout(timeout, manager.execute_process(sandbox_id, &parameters))
                         .await

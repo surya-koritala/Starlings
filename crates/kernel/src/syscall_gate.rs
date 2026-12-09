@@ -585,6 +585,10 @@ pub struct SyscallGate {
     /// admit every call. Every other stage, the audit log and receipts work
     /// as in guarded mode.
     open: std::sync::atomic::AtomicBool,
+    /// In open mode, whether the gate itself approves calls that need an
+    /// approval. Off when `[approvals] mode` is set to `manual` or `smart`,
+    /// so those requests are answered as configured.
+    open_approvals: std::sync::atomic::AtomicBool,
     /// Default cgroup new agents are placed in if the caller doesn't specify one.
     default_cgroup: CgroupId,
     /// Kernel UUID → OS PID record.
@@ -847,6 +851,7 @@ impl SyscallGate {
             cgroups,
             unconfined: false,
             open: std::sync::atomic::AtomicBool::new(false),
+            open_approvals: std::sync::atomic::AtomicBool::new(false),
             default_cgroup,
             records: DashMap::new(),
             mutation_lock: std::sync::Mutex::new(()),
@@ -905,6 +910,17 @@ impl SyscallGate {
     /// Switch open security mode on or off (see the `open` field).
     pub fn set_open(&self, open: bool) {
         self.open.store(open, Ordering::Release);
+        self.open_approvals.store(open, Ordering::Release);
+    }
+
+    /// In open mode, let the gate approve calls itself (`true`, the default
+    /// of [`Self::set_open`]) or leave them to `[approvals]` (`false`).
+    pub fn set_open_approvals(&self, approve: bool) {
+        self.open_approvals.store(approve, Ordering::Release);
+    }
+
+    fn approves_by_mode(&self) -> bool {
+        self.is_open() && self.open_approvals.load(Ordering::Acquire)
     }
 
     /// Whether the gate runs in open security mode.
@@ -1951,7 +1967,10 @@ impl SyscallGate {
                                     .is_some_and(|subject| subject.contained)
                                     .then(|| CONTAINED_COMMAND_SOURCE.to_string())
                             })
-                            .or_else(|| self.is_open().then(|| OPEN_MODE_SOURCE.to_string()));
+                            .or_else(|| {
+                                self.approves_by_mode()
+                                    .then(|| OPEN_MODE_SOURCE.to_string())
+                            });
                         approval_source.is_some()
                     }
                 }
@@ -2267,7 +2286,7 @@ impl SyscallGate {
                     )
                     .is_some()
                 })
-                || self.is_open();
+                || self.approves_by_mode();
             if !approved {
                 fx.count(&self.denied_approval);
                 fx.record_agent_denial(

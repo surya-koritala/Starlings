@@ -119,6 +119,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `memory_stat` | Access your agent-owned persistent data using stat | read | none | none | yes | no |
 | `memory_store` | Save an unverified note to memory | write | CAP_FILE_WRITE | none | no | yes |
 | `memory_update` | Correct an unverified memory entry's text or confidence | write | CAP_FILE_WRITE | none | no | no |
+| `process_input` | Type `input` into a background command started with pty (a prompt, a REPL); a newline is added unless newline is false | exec | CAP_EXEC | none | no | no |
 | `process_kill` | Stop one of your background commands, with everything it started | exec | CAP_EXEC | none | no | no |
 | `process_list` | List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output | read | none | none | yes | no |
 | `read_file` | Read a text file | read | none | none | yes | yes |
@@ -326,9 +327,10 @@ tools the skill declared. See `docs/SKILLS.md`.
 
 ## Earlier conversations
 
-`session_search { query?, conversation?, offset? }` searches the full text of
-the user's earlier conversations (the agent's tenant, never another's) and
-reads one of them by id. It is read-only, offered once such a conversation
+`session_search { query?, conversation?, offset?, summarize? }` searches the
+full text of the user's earlier conversations (the agent's tenant, never
+another's), with a short summary quoted from each hit unless `summarize` is
+false, and reads one of them by id. It is read-only, offered once such a conversation
 exists, and its results are labelled untrusted. See `docs/MEMORY.md`.
 
 ## Loading more tools

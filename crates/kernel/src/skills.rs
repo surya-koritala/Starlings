@@ -23,6 +23,7 @@
 //! the same backup, restore and tenant-erasure paths as packages.
 
 pub mod format;
+pub mod library;
 pub mod starter;
 mod writing;
 
@@ -942,10 +943,10 @@ fn default_true() -> bool {
     true
 }
 fn default_skill_token_budget() -> u32 {
-    1024
+    2048
 }
 fn default_skill_listing() -> usize {
-    32
+    64
 }
 
 impl Default for SkillConfig {

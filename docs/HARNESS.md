@@ -545,7 +545,8 @@ a record whose verdict does not follow from its checks.
 ## Project instructions
 
 Repositories carry guidance for coding agents in `AGENTS.md` (or, where a
-directory has none, `CLAUDE.md`). The CLI and `starlings-server` read one
+directory has none, `CLAUDE.md`, then `.cursorrules`, then the `*.md` and
+`*.mdc` files of `.cursor/rules/`, at most 16). The CLI and `starlings-server` read one
 such file per directory from the workspace root (the nearest enclosing
 directory with `.git`) down to the working directory, outermost first, so
 the nearest and most specific file comes last. Files are read only if they
@@ -560,6 +561,11 @@ decides. The total is bounded (`max_bytes`, default 32 KiB); the nearest
 files are kept whole first and outer files are cut, with the cut noted in
 the block.
 
+Instruction files in directories below the working directory (up to four
+levels down, at most 24, skipping build and dependency directories) are not
+loaded; their paths are listed in the block so the agent reads the one for a
+directory before it works there (`subdirectory_hints`, on by default).
+
 Each file's path, size, included bytes and SHA-256 digest (not its text) are
 recorded in the audit log (`project_instructions`) and in every run receipt
 (`project_instructions`). The CLI prints the files it loaded on standard
@@ -570,6 +576,7 @@ sha256:fa8dbb708336)`.
 [project_instructions]
 enabled = true      # false, or `starlings --no-project-instructions`, loads none
 max_bytes = 32768
+subdirectory_hints = true   # list instruction files of subdirectories
 
 [models]
 # auxiliary = "small-model-id"   # triage and forced summaries; see Model requests
