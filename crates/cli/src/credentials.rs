@@ -59,6 +59,18 @@ pub fn credentials_path() -> PathBuf {
     kernel::config::config_file_path().with_file_name("credentials.json")
 }
 
+/// The credential-store account of `name` in the active profile: the name
+/// itself in the default profile (the entries the desktop app reads), else
+/// `<profile>/<name>`, so profiles never see each other's keys.
+fn account(name: &str) -> String {
+    let profile = kernel::config::active_profile();
+    if profile == kernel::config::DEFAULT_PROFILE {
+        name.to_string()
+    } else {
+        format!("{profile}/{name}")
+    }
+}
+
 fn file_only() -> bool {
     std::env::var(STORE_ENV).is_ok_and(|value| value == "file")
 }
@@ -100,7 +112,7 @@ pub fn store(provider: &str, key: &str) -> Result<KeyLocation, String> {
         return Err("the key is empty".into());
     }
     if !file_only() {
-        let (account, secret) = (provider.to_string(), key.to_string());
+        let (account, secret) = (account(provider), key.to_string());
         let stored = bounded(move || {
             keyring::Entry::new(CREDENTIAL_SERVICE, &account)
                 .and_then(|entry| entry.set_password(&secret))
@@ -129,7 +141,7 @@ pub fn load(provider: &str) -> Option<(String, KeyLocation)> {
     if file_only() {
         return None;
     }
-    let account = provider.to_string();
+    let account = account(provider);
     bounded(move || {
         keyring::Entry::new(CREDENTIAL_SERVICE, &account)
             .and_then(|entry| entry.get_password())

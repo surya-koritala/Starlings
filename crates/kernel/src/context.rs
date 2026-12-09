@@ -31,6 +31,7 @@ pub(crate) mod fact_index;
 pub mod memory_store;
 pub mod review;
 mod run_receipts;
+mod scheduled_jobs;
 mod session_search;
 pub use approval_rules::ApprovalRuleRecord;
 #[path = "context/shared_spills.rs"]
@@ -50,6 +51,7 @@ pub use memory_store::{
     MemoryListFilter, MemoryQuery, MemoryRevision, MemoryScope, MemorySource, MemoryStatus,
     MemoryTrust, MemoryTurnContext, NewMemory, MEMORY_PROJECT_KV_KEY, MEMORY_SNAPSHOT_HEADER,
 };
+pub use scheduled_jobs::{ScheduledJob, MAX_JOB_OUTPUT_BYTES};
 pub use session_search::{ConversationHit, MAX_SESSION_HITS, MAX_SESSION_READ_BYTES};
 
 /// A message in the agent's conversation history.
@@ -601,6 +603,11 @@ pub const DURABLE_DATA_CATALOG: &[DurableDataClassification] = &[
         table: "approval_rules",
         owner: "agent+tenant; creator is a pseudonymous digest",
         deletion: "erase with agent or tenant; never restored after a restart",
+    },
+    DurableDataClassification {
+        table: "scheduled_jobs",
+        owner: "tenant",
+        deletion: "erase with tenant",
     },
     DurableDataClassification {
         table: "deletion_receipts",
@@ -2660,6 +2667,7 @@ impl SqliteContextManager {
         fact_index::init_schema(conn)?;
         run_receipts::init_schema(conn)?;
         approval_rules::init_schema(conn)?;
+        scheduled_jobs::init_schema(conn)?;
         memory_store::init_schema(conn)?;
         consolidation::init_schema(conn)?;
         crate::schema::complete_migration(conn, schema_version)?;
@@ -7836,6 +7844,13 @@ impl SqliteContextManager {
             .map_err(|error| ContextError::StorageError(error.to_string()))?;
         record_deleted_rows(&mut deleted_rows, "approval_rules", deleted);
         crash_erasure_after_step_for_test("tenant.approval_rules");
+        let deleted = transaction
+            .execute(
+                "DELETE FROM scheduled_jobs WHERE tenant_id = ?1",
+                [tenant_id],
+            )
+            .map_err(|error| ContextError::StorageError(error.to_string()))?;
+        record_deleted_rows(&mut deleted_rows, "scheduled_jobs", deleted);
         for table in ["context_spills", "generation_checkpoints"] {
             let deleted = transaction
                 .execute(

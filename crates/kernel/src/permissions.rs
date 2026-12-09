@@ -500,6 +500,9 @@ impl PermissionManager {
                 "skill_load" | "skill_file" | "tool_search" | "conversation_search",
             ) => "query",
             (ResourceType::Memory, "skill_propose") => "store",
+            // Creating a job is held to the same profile rule as confirming
+            // memory: both act for the user later.
+            (ResourceType::Memory, "job_schedule") => "confirm",
             _ => operation,
         };
         for rule in &profile.rules {
