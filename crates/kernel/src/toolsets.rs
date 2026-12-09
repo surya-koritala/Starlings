@@ -51,7 +51,7 @@ const TERMINAL: &[&str] = &[
     "process_wait",
     "process_input",
 ];
-const GIT: &[&str] = &["git_status", "git_diff", "git_commit", "git_log"];
+const GIT: &[&str] = &["git_status", "git_diff", "git_commit"];
 const WEB: &[&str] = &["web_search", "web_fetch", "http_get", "browse_url"];
 const MEMORY: &[&str] = &[
     "memory_store",
