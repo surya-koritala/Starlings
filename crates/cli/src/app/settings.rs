@@ -47,6 +47,57 @@ pub struct DashboardSettings {
     pub file_roots: Vec<PathBuf>,
     /// Whether the files page may write, create and delete.
     pub files_writable: bool,
+    /// OpenID Connect sign-in for remote access.
+    pub oidc: OidcSettings,
+}
+
+/// `[dashboard.oidc]`: sign in at an OpenID Connect issuer. On when
+/// `issuer` is set; needs `[dashboard] public_url`, whose
+/// `/auth/callback` is the redirect address to register. The client secret
+/// is the stored credential `dashboard.oidc_client_secret` or
+/// `STARLINGS_DASHBOARD_OIDC_SECRET`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OidcSettings {
+    /// The issuer (`https://accounts.google.com`).
+    pub issuer: Option<String>,
+    /// The client id the issuer gave this dashboard.
+    pub client_id: Option<String>,
+    /// Scopes asked for; `openid` is always added.
+    pub scopes: Vec<String>,
+    /// Verified email addresses that may sign in.
+    pub allowed_emails: Vec<String>,
+    /// Email domains whose verified addresses may sign in.
+    pub allowed_domains: Vec<String>,
+    /// `sub` claims that may sign in.
+    pub allowed_subjects: Vec<String>,
+    /// Also match `email` when the ID token does not say it is verified.
+    /// Off: only `email_verified = true` counts; for an issuer that never
+    /// sends the claim, use `allowed_subjects`.
+    pub trust_unverified_email: bool,
+    /// The ID token claim that lists the user's groups.
+    pub groups_claim: String,
+    /// When set, the user must also be in one of these groups.
+    pub allowed_groups: Vec<String>,
+    /// How long a sign-in lasts.
+    pub session_hours: u64,
+}
+
+impl Default for OidcSettings {
+    fn default() -> Self {
+        Self {
+            issuer: None,
+            client_id: None,
+            scopes: vec!["openid".into(), "email".into(), "profile".into()],
+            allowed_emails: Vec::new(),
+            allowed_domains: Vec::new(),
+            allowed_subjects: Vec::new(),
+            trust_unverified_email: false,
+            groups_claim: "groups".into(),
+            allowed_groups: Vec::new(),
+            session_hours: 12,
+        }
+    }
 }
 
 impl Default for DashboardSettings {
@@ -62,6 +113,7 @@ impl Default for DashboardSettings {
             trusted_proxy_users: Vec::new(),
             file_roots: Vec::new(),
             files_writable: true,
+            oidc: OidcSettings::default(),
         }
     }
 }

@@ -134,7 +134,7 @@ pub fn parse_query(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn random_token(bytes: usize) -> Result<String, String> {
+pub(crate) fn random_token(bytes: usize) -> Result<String, String> {
     use ring::rand::SecureRandom;
     let mut buffer = vec![0u8; bytes];
     ring::rand::SystemRandom::new()

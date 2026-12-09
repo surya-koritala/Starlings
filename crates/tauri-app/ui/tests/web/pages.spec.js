@@ -9,8 +9,8 @@ const TOKEN = 'smoke-token-0123456789';
 const PAGES = [
   ['Sessions', 'Conversations'], ['Analytics', 'Analytics'], ['Usage', 'Usage and cost'], ['Jobs', 'Scheduled jobs'],
   ['Models', 'Models'], ['Configuration', 'Configuration'], ['Keys', 'Provider keys'], ['Channels', 'Channels'],
-  ['Plugins', 'Plugins'], ['Skills', 'Skills'], ['MCP', 'MCP servers'], ['Profiles', 'Profiles'], ['Files', 'Files'],
-  ['Logs', 'Logs'], ['Terminal and preview', 'Terminal and preview'], ['System', 'System'], ['Preferences', 'Preferences'],
+  ['Plugins', 'Plugins'], ['Skills', 'Skills'], ['MCP', 'MCP servers'], ['Profiles', 'Profiles'], ['Files', 'Files'], ['Backups', 'Backups'], ['Computer use', 'Computer use'],
+  ['Logs', 'Logs'], ['Terminal and preview', 'Terminal and preview'], ['System', 'System'], ['Docs', 'Docs'], ['Preferences', 'Preferences'],
 ];
 
 async function open(page, label) {
@@ -118,4 +118,23 @@ test('the system page shows the security mode, the HTTP API and the hooks; a pre
   await open(page, 'MCP');
   const presets = page.getByRole('list', { name: 'Presets' });
   await expect(presets.getByRole('listitem').first()).toBeVisible();
+});
+
+test('the built-in guides open, link to each other and are searchable', async ({ page }) => {
+  await page.goto(`/#token=${TOKEN}`);
+  await open(page, 'Docs');
+  await expect(page.getByRole('article').getByRole('heading').first()).toBeVisible();
+  await page.getByRole('navigation', { name: 'Guides' }).getByRole('button', { name: 'MCP servers' }).click();
+  await expect(page.getByRole('article', { name: 'MCP servers' })).toContainText('starlings mcp');
+  await page.getByRole('searchbox', { name: 'Search the guides' }).fill('starlings setup');
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await expect(page.getByRole('heading', { name: /matches/ })).toBeVisible();
+});
+
+test('a backup is made from the Backups page', async ({ page }) => {
+  await page.goto(`/#token=${TOKEN}`);
+  await open(page, 'Backups');
+  await page.getByRole('button', { name: 'Back up now' }).click();
+  await expect(page.getByRole('status')).toContainText('Backed up to');
+  await expect(page.getByRole('table').last()).toContainText('manual-');
 });

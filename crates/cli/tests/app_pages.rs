@@ -532,3 +532,20 @@ async fn usage_by_day_models_extensions_and_the_system_report() {
         .await
         .contains("unknown command"));
 }
+
+#[tokio::test]
+async fn a_backup_is_made_now_and_listed() {
+    let rig = Rig::new(|_| Reply::Text("ok".into())).await;
+    let app = app_for(&rig).await;
+    let before = call(&app, "backups", json!({})).await;
+    assert_eq!(before["backups"], json!([]));
+    let made = call(&app, "backup_now", json!({})).await;
+    let name = made["name"].as_str().unwrap();
+    assert!(name.starts_with("manual-"), "{made}");
+    let after = call(&app, "backups", json!({})).await;
+    assert!(after["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|backup| backup["name"] == name && backup["size"].as_u64() > Some(0)));
+}

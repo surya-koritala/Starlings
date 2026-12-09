@@ -7,6 +7,7 @@ use kernel::approvals::ApprovalMode;
 use kernel::config::Config;
 use kernel::mcp::McpTransport;
 use kernel::process_sandbox::DefaultIsolation;
+use starlings_i18n::t;
 
 const USAGE: &str = "\
 starlings security audit [--fail-on high|medium|low] [--json] [--no-advisories]
@@ -92,12 +93,12 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
             found.push(finding(
                 High,
                 "config",
-                format!(
-                    "{} holds API keys and other users can read it (mode {:o})",
-                    config_path.display(),
-                    mode & 0o777
+                t!(
+                    "{path} holds API keys and other users can read it (mode {mode})",
+                    path = config_path.display(),
+                    mode = format!("{:o}", mode & 0o777)
                 ),
-                "chmod 600 the file",
+                t!("chmod 600 the file"),
             ));
         }
     }
@@ -105,8 +106,8 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
         found.push(finding(
             Medium,
             "config",
-            "API keys are stored in the configuration file in plain text".into(),
-            "keep keys in the OS keychain (starlings setup) or set [provider] api_key_env, or [secrets] provider_key to a 1Password or Bitwarden reference",
+            t!("API keys are stored in the configuration file in plain text").into(),
+            t!("keep keys in the OS keychain (starlings setup) or set [provider] api_key_env, or [secrets] provider_key to a 1Password or Bitwarden reference"),
         ));
     }
     if let Some(mode) = mode(&config.data_dir) {
@@ -114,8 +115,11 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
             found.push(finding(
                 High,
                 "data",
-                format!("{} is writable by every user", config.data_dir.display()),
-                "chmod 700 the data directory",
+                t!(
+                    "{path} is writable by every user",
+                    path = config.data_dir.display()
+                ),
+                t!("chmod 700 the data directory"),
             ));
         }
     }
@@ -123,8 +127,9 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
         found.push(finding(
             Medium,
             "approvals",
-            "[approvals] mode = \"off\": every call a user may approve runs without asking".into(),
-            "use mode = \"smart\" or \"manual\" where a person or a screen should decide",
+            t!("[approvals] mode = \"off\": every call a user may approve runs without asking")
+                .into(),
+            t!("use mode = \"smart\" or \"manual\" where a person or a screen should decide"),
         ));
     }
     for rule in &config.approvals.always_allow {
@@ -132,20 +137,23 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
             found.push(finding(
                 Medium,
                 "approvals",
-                format!("an always_allow rule approves every {} call", rule.tool),
-                "give the rule argv or path",
+                t!(
+                    "an always_allow rule approves every {tool} call",
+                    tool = rule.tool
+                ),
+                t!("give the rule argv or path"),
             ));
         }
         if rule.options.iter().any(|option| option == "escalation") {
             found.push(finding(
                 Medium,
                 "approvals",
-                format!(
-                    "an always_allow rule for {} {} also approves sandbox escalations",
-                    rule.tool,
-                    rule.argv.join(" ")
+                t!(
+                    "an always_allow rule for {tool} {argv} also approves sandbox escalations",
+                    tool = rule.tool,
+                    argv = rule.argv.join(" ")
                 ),
-                "drop \"escalation\" from the rule's options",
+                t!("drop \"escalation\" from the rule's options"),
             ));
         }
     }
@@ -153,8 +161,9 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
         found.push(finding(
             Medium,
             "policy",
-            "mac_enforcing = false: the mandatory access control stage allows everything".into(),
-            "set mac_enforcing = true, or use a policy file",
+            t!("mac_enforcing = false: the mandatory access control stage allows everything")
+                .into(),
+            t!("set mac_enforcing = true, or use a policy file"),
         ));
     }
     let sandbox = &config.sandbox;
@@ -166,8 +175,8 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
         found.push(finding(
             Low,
             "sandbox",
-            "commands may reach wildcard network hosts".into(),
-            "list the hosts commands need in [sandbox] allowed_network_hosts",
+            t!("commands may reach wildcard network hosts").into(),
+            t!("list the hosts commands need in [sandbox] allowed_network_hosts"),
         ));
     }
     let backends = &sandbox.backends;
@@ -177,8 +186,8 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
             found.push(finding(
                 Medium,
                 "backend",
-                "the Docker backend shares the host network".into(),
-                "set [sandbox.docker] network = \"bridge\" or \"none\"",
+                t!("the Docker backend shares the host network").into(),
+                t!("set [sandbox.docker] network = \"bridge\" or \"none\""),
             ));
         }
         if docker
@@ -189,8 +198,8 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
             found.push(finding(
                 High,
                 "backend",
-                "the Docker backend's container is privileged or has added capabilities".into(),
-                "remove --privileged / --cap-add from [sandbox.docker] run_args",
+                t!("the Docker backend's container is privileged or has added capabilities").into(),
+                t!("remove --privileged / --cap-add from [sandbox.docker] run_args"),
             ));
         }
     }
@@ -200,11 +209,12 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
                 found.push(finding(
                     High,
                     "backend",
-                    format!(
-                        "[sandbox.{table}] sends commands, files and its token over plain HTTP to {}",
-                        gateway.url
+                    t!(
+                        "[sandbox.{table}] sends commands, files and its token over plain HTTP to {url}",
+                        table = table,
+                        url = gateway.url
                     ),
-                    "use https, an SSH tunnel to 127.0.0.1, or a private network",
+                    t!("use https, an SSH tunnel to 127.0.0.1, or a private network"),
                 ));
             }
         }
@@ -213,9 +223,9 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
         found.push(finding(
             Low,
             "backend",
-            "[sandbox.remote] sync_modes: files fetched from a run backend may become executable"
+            t!("[sandbox.remote] sync_modes: files fetched from a run backend may become executable")
                 .into(),
-            "turn sync_modes off unless you need it",
+            t!("turn sync_modes off unless you need it"),
         ));
     }
     for server in &config.mcp.servers {
@@ -228,11 +238,12 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
                 found.push(finding(
                     High,
                     "mcp",
-                    format!(
-                        "MCP server '{}' is reached over plain HTTP ({url})",
-                        server.name
+                    t!(
+                        "MCP server '{name}' is reached over plain HTTP ({url})",
+                        name = server.name,
+                        url = url
                     ),
-                    "use an https address",
+                    t!("use an https address"),
                 ));
             }
         }
@@ -246,11 +257,11 @@ pub fn audit(config: &Config, config_path: &Path) -> Vec<Finding> {
             found.push(finding(
                 Medium,
                 "mcp",
-                format!(
-                    "MCP server '{}' has a secret on its command line",
-                    server.name
+                t!(
+                    "MCP server '{name}' has a secret on its command line",
+                    name = server.name
                 ),
-                "pass it through env (the variable's name) instead of args",
+                t!("pass it through env (the variable's name) instead of args"),
             ));
         }
     }
@@ -333,7 +344,10 @@ pub async fn run(args: &[String]) -> i32 {
             return 0;
         }
         Some(other) => {
-            eprintln!("starlings security: unknown command '{other}'\n\n{USAGE}");
+            eprintln!(
+                "starlings security: {}\n\n{USAGE}",
+                t!("unknown command '{command}'", command = other)
+            );
             return 2;
         }
     }
@@ -343,17 +357,26 @@ pub async fn run(args: &[String]) -> i32 {
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
         match flag.as_str() {
-            "--json" => json = true,
+            "--json" => {
+                json = true;
+                starlings_i18n::use_english();
+            }
             "--no-advisories" => advisories = false,
             "--fail-on" => match rest.next().and_then(|level| Severity::parse(level)) {
                 Some(level) => fail_on = Some(level),
                 None => {
-                    eprintln!("starlings security audit: --fail-on needs high, medium or low");
+                    eprintln!(
+                        "starlings security audit: {}",
+                        t!("--fail-on needs high, medium or low")
+                    );
                     return 2;
                 }
             },
             other => {
-                eprintln!("starlings security audit: unknown option '{other}'\n\n{USAGE}");
+                eprintln!(
+                    "starlings security audit: {}\n\n{USAGE}",
+                    t!("unknown option '{option}'", option = other)
+                );
                 return 2;
             }
         }
@@ -397,15 +420,15 @@ pub async fn run(args: &[String]) -> i32 {
             .collect();
         println!("{}", serde_json::json!({ "findings": items }));
     } else if found.is_empty() {
-        println!("No findings.");
+        println!("{}", t!("No findings."));
     } else {
         for item in &found {
             println!(
-                "{:<6} {:<9} {}\n                 fix: {}",
+                "{:<6} {:<9} {}\n                 {}",
                 item.severity.name().to_uppercase(),
                 item.area,
                 item.message,
-                item.fix
+                t!("fix: {fix}", fix = item.fix)
             );
         }
     }
@@ -430,17 +453,17 @@ pub fn approval_outcome(
         workspace: workspace.as_deref(),
     };
     if let Some(rule) = settings.allowed(&facts) {
-        return format!(
-            "approved without asking by the always rule {}",
-            rule.describe()
+        return t!(
+            "approved without asking by the always rule {rule}",
+            rule = rule.describe()
         );
     }
     match settings.mode() {
-        ApprovalMode::Manual => "put to you (mode manual)".into(),
+        ApprovalMode::Manual => t!("put to you (mode manual)").into(),
         ApprovalMode::Smart => {
-            "screened by the approval model; uncertain calls are put to you".into()
+            t!("screened by the approval model; uncertain calls are put to you").into()
         }
-        ApprovalMode::Off => "approved without asking (mode off)".into(),
+        ApprovalMode::Off => t!("approved without asking (mode off)").into(),
     }
 }
 
@@ -457,7 +480,10 @@ pub fn run_approvals(args: &[String]) -> i32 {
         None => serde_json::json!({}),
         Some(Ok(value)) => value,
         Some(Err(error)) => {
-            eprintln!("starlings approvals test: the arguments are not JSON: {error}");
+            eprintln!(
+                "starlings approvals test: {}",
+                t!("the arguments are not JSON: {error}", error = error)
+            );
             return 2;
         }
     };

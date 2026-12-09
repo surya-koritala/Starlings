@@ -13,6 +13,7 @@ use gateway::{Gateway, Secrets};
 use harness_server::{ConversationHub, HubConfig};
 use kernel::config::Config;
 use kernel::AgentKernelImpl;
+use starlings_i18n::t;
 
 use crate::credentials;
 use crate::setup::Prompter;
@@ -54,13 +55,13 @@ fn fail(message: impl std::fmt::Display) -> i32 {
 
 fn load_config() -> Result<Config, String> {
     if let Some(Err(path)) = kernel::config::explicit_config_path() {
-        return Err(format!(
-            "{} must be an absolute path, not {}",
-            kernel::config::CONFIG_PATH_ENV,
-            path.display()
+        return Err(t!(
+            "{variable} must be an absolute path, not {path}",
+            variable = kernel::config::CONFIG_PATH_ENV,
+            path = path.display()
         ));
     }
-    Config::try_load().map_err(|error| format!("failed to load configuration: {error}"))
+    Config::try_load().map_err(|error| t!("failed to load configuration: {error}", error = error))
 }
 
 /// The stored secrets of the configured platforms.
@@ -98,8 +99,12 @@ pub(crate) async fn boot(
     for status in kernel.connect_mcp_servers().await {
         if let Some(error) = &status.last_error {
             eprintln!(
-                "starlings: MCP server '{}' unavailable: {error}",
-                status.name
+                "starlings: {}",
+                t!(
+                    "MCP server '{name}' unavailable: {error}",
+                    name = status.name,
+                    error = error
+                )
             );
         }
     }
@@ -109,7 +114,10 @@ pub(crate) async fn boot(
         eprintln!("starlings: {note}");
     }
     if let Err(error) = kernel.maintain_skills() {
-        eprintln!("starlings: skills were not maintained: {error}");
+        eprintln!(
+            "starlings: {}",
+            t!("skills were not maintained: {error}", error = error)
+        );
     }
     let hub = ConversationHub::install(&kernel, HubConfig::from_config(config)?);
     Ok((kernel, hub, runtime))
@@ -157,16 +165,16 @@ pub async fn run_gateway(args: &[String]) -> i32 {
         None | Some("run") => serve().await,
         Some("setup") => match args.get(1) {
             Some(platform) => setup(platform).await,
-            None => fail(format!(
-                "gateway setup needs a platform: {}",
-                PLATFORMS.join(", ")
+            None => fail(t!(
+                "gateway setup needs a platform: {platforms}",
+                platforms = PLATFORMS.join(", ")
             )),
         },
         Some("pair") => match args.get(1) {
             Some(platform) => pair(platform),
-            None => fail(format!(
-                "gateway pair needs a platform: {}",
-                PLATFORMS.join(", ")
+            None => fail(t!(
+                "gateway pair needs a platform: {platforms}",
+                platforms = PLATFORMS.join(", ")
             )),
         },
         Some("status") => status().await,
@@ -176,7 +184,10 @@ pub async fn run_gateway(args: &[String]) -> i32 {
             0
         }
         Some(other) => {
-            eprintln!("starlings gateway: unknown command '{other}'\n\n{GATEWAY_USAGE}");
+            eprintln!(
+                "starlings gateway: {}\n\n{GATEWAY_USAGE}",
+                t!("unknown command '{command}'", command = other)
+            );
             2
         }
     }
@@ -189,7 +200,7 @@ async fn serve() -> i32 {
     };
     let (kernel, hub, _runtime) = match boot(&config).await {
         Ok(booted) => booted,
-        Err(error) => return fail(format!("failed to start: {error}")),
+        Err(error) => return fail(t!("failed to start: {error}", error = error)),
     };
     let (gateway, problems) = match gateway_for(&config, Arc::clone(&kernel), hub.clone()).await {
         Ok(built) => built,
@@ -206,18 +217,25 @@ async fn serve() -> i32 {
         .collect();
     let state = State::load(&gateway::state::path(&config.data_dir)).unwrap_or_default();
     eprintln!(
-        "starlings gateway: profile {}, platforms: {}; scheduled jobs run here. Ctrl-C stops.",
-        kernel::config::active_profile(),
-        if running.is_empty() {
-            "none (jobs only)".to_string()
-        } else {
-            running.join(", ")
-        }
+        "starlings gateway: {}",
+        t!(
+            "profile {profile}, platforms: {platforms}; scheduled jobs run here. Ctrl-C stops.",
+            profile = kernel::config::active_profile(),
+            platforms = if running.is_empty() {
+                t!("none (jobs only)").to_string()
+            } else {
+                running.join(", ")
+            }
+        )
     );
     for name in &running {
         if !state.owners.contains_key(*name) {
             eprintln!(
-                "starlings gateway: {name} has no owner yet: run `starlings gateway pair {name}`"
+                "starlings gateway: {}",
+                t!(
+                    "{name} has no owner yet: run `starlings gateway pair {name}`",
+                    name = name
+                )
             );
         }
     }
@@ -239,11 +257,17 @@ async fn serve() -> i32 {
             .await
             {
                 Ok((server, address)) => crate::serve_cmd::announce(&server, address),
-                Err(error) => eprintln!("starlings gateway: API server is off: {error}"),
+                Err(error) => eprintln!(
+                    "starlings gateway: {}",
+                    t!("API server is off: {error}", error = error)
+                ),
             }
         }
         Ok(_) => {}
-        Err(error) => eprintln!("starlings gateway: API server is off: {error}"),
+        Err(error) => eprintln!(
+            "starlings gateway: {}",
+            t!("API server is off: {error}", error = error)
+        ),
     }
     tokio::select! {
         _ = gateway.run() => {}
@@ -267,9 +291,10 @@ fn plugin_platform(platform: &str) -> bool {
 
 fn pair(platform: &str) -> i32 {
     if !PLATFORMS.contains(&platform) && !plugin_platform(platform) {
-        return fail(format!(
-            "unknown platform '{platform}': {}, or plugin:NAME for an enabled plugin's platform",
-            PLATFORMS.join(", ")
+        return fail(t!(
+            "unknown platform '{platform}': {platforms}, or plugin:NAME for an enabled plugin's platform",
+            platform = platform,
+            platforms = PLATFORMS.join(", ")
         ));
     }
     let config = match load_config() {
@@ -280,7 +305,14 @@ fn pair(platform: &str) -> i32 {
         state.issue_code(platform, chrono::Utc::now())
     }) {
         Ok(code) => {
-            println!("Send this to the bot on {platform} within an hour, from the account that will own it:\n\n  /pair {code}\n\nThat account can then talk to the agent and answer its approvals.");
+            println!(
+                "{}\n\n  /pair {code}\n\n{}",
+                t!(
+                    "Send this to the bot on {platform} within an hour, from the account that will own it:",
+                    platform = platform
+                ),
+                t!("That account can then talk to the agent and answer its approvals.")
+            );
             0
         }
         Err(error) => fail(error),
@@ -289,9 +321,10 @@ fn pair(platform: &str) -> i32 {
 
 async fn setup(platform: &str) -> i32 {
     if !PLATFORMS.contains(&platform) {
-        return fail(format!(
-            "unknown platform '{platform}': {}",
-            PLATFORMS.join(", ")
+        return fail(t!(
+            "unknown platform '{platform}': {platforms}",
+            platform = platform,
+            platforms = PLATFORMS.join(", ")
         ));
     }
     let path = gateway_config::path();
@@ -313,14 +346,28 @@ async fn setup(platform: &str) -> i32 {
     };
     for (name, value) in &secrets {
         match credentials::store(name, value) {
-            Ok(location) => println!("Kept the {name} secret in {location}."),
-            Err(error) => return fail(format!("cannot keep the secret: {error}")),
+            Ok(location) => println!(
+                "{}",
+                t!(
+                    "Kept the {name} secret in {location}.",
+                    name = name,
+                    location = location
+                )
+            ),
+            Err(error) => return fail(t!("cannot keep the secret: {error}", error = error)),
         }
     }
     if let Err(error) = settings.save(&path) {
         return fail(error);
     }
-    println!("Turned on {platform} in {}.", path.display());
+    println!(
+        "{}",
+        t!(
+            "Turned on {platform} in {path}.",
+            platform = platform,
+            path = path.display()
+        )
+    );
     pair(platform)
 }
 
@@ -338,35 +385,36 @@ async fn setup_platform(
     };
     match platform {
         "telegram" => {
-            prompter
-                .say("Create a bot with @BotFather in Telegram and paste the token it gives you.");
-            let token = prompter.secret("Bot token")?;
+            prompter.say(t!(
+                "Create a bot with @BotFather in Telegram and paste the token it gives you."
+            ));
+            let token = prompter.secret(t!("Bot token"))?;
             let base = chat(&mut settings.telegram);
             let name = gateway::telegram::Telegram::new(token.clone(), base)
                 .whoami()
                 .await?;
-            prompter.say(format!("The token belongs to @{name}."));
+            prompter.say(t!("The token belongs to @{name}.", name = name));
             Ok(vec![(names[0].into(), token)])
         }
         "discord" => {
-            prompter.say("In the Discord developer portal, create an application with a bot, turn on the Message Content intent, invite it to your server, and paste the bot token.");
-            let token = prompter.secret("Bot token")?;
+            prompter.say(t!("In the Discord developer portal, create an application with a bot, turn on the Message Content intent, invite it to your server, and paste the bot token."));
+            let token = prompter.secret(t!("Bot token"))?;
             let base = chat(&mut settings.discord);
             let name = gateway::discord::Discord::new(token.clone(), base)
                 .whoami()
                 .await?;
-            prompter.say(format!("The token belongs to {name}."));
+            prompter.say(t!("The token belongs to {name}.", name = name));
             Ok(vec![(names[0].into(), token)])
         }
         "slack" => {
-            prompter.say("Create a Slack app with Socket Mode on, an app-level token (connections:write), a bot token (chat:write, channels:history, im:history, files:read) and the message events, then paste both tokens.");
-            let bot = prompter.secret("Bot token (xoxb-…)")?;
-            let app = prompter.secret("App-level token (xapp-…)")?;
+            prompter.say(t!("Create a Slack app with Socket Mode on, an app-level token (connections:write), a bot token (chat:write, channels:history, im:history, files:read) and the message events, then paste both tokens."));
+            let bot = prompter.secret(t!("Bot token (xoxb-…)"))?;
+            let app = prompter.secret(t!("App-level token (xapp-…)"))?;
             let base = chat(&mut settings.slack);
             let name = gateway::slack::Slack::new(bot.clone(), app.clone(), base)
                 .whoami()
                 .await?;
-            prompter.say(format!("The token belongs to {name}."));
+            prompter.say(t!("The token belongs to {name}.", name = name));
             Ok(vec![(names[0].into(), bot), (names[1].into(), app)])
         }
         _ => {
@@ -375,22 +423,24 @@ async fn setup_platform(
                 .clone()
                 .unwrap_or_else(EmailPlatform::with_defaults);
             email.enabled = true;
-            email.address = prompter.ask("The agent's email address", &email.address)?;
-            email.imap_host = prompter.ask("IMAP server (port 993, TLS)", &email.imap_host)?;
-            email.smtp_host = prompter.ask("SMTP server (port 465, TLS)", &email.smtp_host)?;
+            email.address = prompter.ask(t!("The agent's email address"), &email.address)?;
+            email.imap_host = prompter.ask(t!("IMAP server (port 993, TLS)"), &email.imap_host)?;
+            email.smtp_host = prompter.ask(t!("SMTP server (port 465, TLS)"), &email.smtp_host)?;
             email.authserv_id = prompter.ask(
-                "Your mail server's name in Authentication-Results headers (see a received mail's source; e.g. mx.google.com)",
+                t!("Your mail server's name in Authentication-Results headers (see a received mail's source; e.g. mx.google.com)"),
                 &email.authserv_id,
             )?;
             if email.authserv_id.trim().is_empty() {
-                return Err("the server name is needed: without it no mail can be trusted".into());
+                return Err(
+                    t!("the server name is needed: without it no mail can be trusted").into(),
+                );
             }
             let password =
-                prompter.secret("Password (an app password where the provider has them)")?;
+                prompter.secret(t!("Password (an app password where the provider has them)"))?;
             gateway::email::Email::new(email.clone(), password.clone())
                 .check()
                 .await?;
-            prompter.say("Logged in to IMAP and SMTP.");
+            prompter.say(t!("Logged in to IMAP and SMTP."));
             settings.email = Some(email);
             Ok(vec![(names[0].into(), password)])
         }
@@ -407,26 +457,36 @@ async fn status() -> i32 {
         Err(error) => return fail(error),
     };
     let state = State::load(&gateway::state::path(&config.data_dir)).unwrap_or_default();
-    println!("Profile: {}", kernel::config::active_profile());
-    println!("Settings: {}", gateway_config::path().display());
+    println!(
+        "{}",
+        t!(
+            "Profile: {profile}",
+            profile = kernel::config::active_profile()
+        )
+    );
+    println!(
+        "{}",
+        t!("Settings: {path}", path = gateway_config::path().display())
+    );
     let enabled = settings.enabled();
     for platform in PLATFORMS {
         let stored = gateway_config::secret_names(platform)
             .iter()
             .all(|name| credentials::load(name).is_some());
         let line = match (enabled.contains(&platform), stored) {
-            (false, _) => "not set up".to_string(),
-            (true, false) => {
-                format!("on, but no stored token (starlings gateway setup {platform})")
-            }
-            (true, true) => format!(
-                "on; owner {}; {} other allowed user(s); {} chat(s)",
-                state
+            (false, _) => t!("not set up").to_string(),
+            (true, false) => t!(
+                "on, but no stored token (starlings gateway setup {platform})",
+                platform = platform
+            ),
+            (true, true) => t!(
+                "on; owner {owner}; {users} other allowed user(s); {chats} chat(s)",
+                owner = state
                     .owners
                     .get(platform)
-                    .map_or("not paired".to_string(), |owner| owner.clone()),
-                settings.allowed_users(platform).len(),
-                state
+                    .map_or(t!("not paired").to_string(), |owner| owner.clone()),
+                users = settings.allowed_users(platform).len(),
+                chats = state
                     .threads
                     .keys()
                     .filter(|key| key.starts_with(&format!("{platform}:")))
@@ -438,12 +498,16 @@ async fn status() -> i32 {
     match jobs_command(&config, JobCommand::List, Duration::from_secs(2)).await {
         Ok((text, running)) => {
             println!(
-                "Gateway: {}",
-                if running { "running" } else { "not running" }
+                "{}",
+                if running {
+                    t!("Gateway: running")
+                } else {
+                    t!("Gateway: not running")
+                }
             );
-            println!("Jobs:\n{}", indent(&text));
+            println!("{}\n{}", t!("Jobs:"), indent(&text));
         }
-        Err(error) => println!("Jobs: {error}"),
+        Err(error) => println!("{} {error}", t!("Jobs:")),
     }
     0
 }
@@ -476,10 +540,10 @@ async fn jobs_command(
             let spool = config.data_dir.join("gateway").join("spool");
             match jobs::through_spool(&spool, &command, wait).await {
                 Some(result) => result.map(|text| (text, true)),
-                None => Err("the database is in use by another Starlings process and no gateway answered; stop it or try again".into()),
+                None => Err(t!("the database is in use by another Starlings process and no gateway answered; stop it or try again").into()),
             }
         }
-        Err(error) => Err(format!("cannot open the database: {error}")),
+        Err(error) => Err(t!("cannot open the database: {error}", error = error)),
     }
 }
 
@@ -498,7 +562,7 @@ async fn run_now(config: &Config, command: JobCommand) -> Result<String, String>
     store
         .scheduled_job(&id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no job '{id}'"))?;
+        .ok_or_else(|| t!("no job '{id}'", id = id))?;
     if !store
         .claim_scheduled_run_now(
             &id,
@@ -507,16 +571,20 @@ async fn run_now(config: &Config, command: JobCommand) -> Result<String, String>
         )
         .map_err(|e| e.to_string())?
     {
-        return Err(format!("job {id} is already running"));
+        return Err(t!("job {id} is already running", id = id));
     }
     gateway.run_job(&id).await;
     let job = store
         .scheduled_job(&id)
         .map_err(|e| e.to_string())?
-        .ok_or("the job disappeared")?;
+        .ok_or(t!("the job disappeared"))?;
     Ok(format!(
-        "Job {id}: {}\n{}",
-        job.last_status.unwrap_or_default(),
+        "{}\n{}",
+        t!(
+            "Job {id}: {status}",
+            id = id,
+            status = job.last_status.unwrap_or_default()
+        ),
         job.last_output.unwrap_or_default()
     ))
 }
@@ -546,7 +614,10 @@ pub async fn run_jobs(args: &[String]) -> i32 {
                     deliver,
                 },
                 _ => {
-                    eprintln!("starlings jobs add: give a schedule and a prompt, each quoted\n\n{JOBS_USAGE}");
+                    eprintln!(
+                        "starlings jobs add: {}\n\n{JOBS_USAGE}",
+                        t!("give a schedule and a prompt, each quoted")
+                    );
                     return 2;
                 }
             }
@@ -554,7 +625,10 @@ pub async fn run_jobs(args: &[String]) -> i32 {
         Some("list" | "ls") | None => JobCommand::List,
         Some(verb @ ("remove" | "rm" | "pause" | "resume" | "run-now" | "run")) => {
             let Some(id) = id(1) else {
-                eprintln!("starlings jobs {verb}: give the job id (starlings jobs list)");
+                eprintln!(
+                    "starlings jobs {verb}: {}",
+                    t!("give the job id (starlings jobs list)")
+                );
                 return 2;
             };
             match verb {
@@ -569,7 +643,10 @@ pub async fn run_jobs(args: &[String]) -> i32 {
             return 0;
         }
         Some(other) => {
-            eprintln!("starlings jobs: unknown command '{other}'\n\n{JOBS_USAGE}");
+            eprintln!(
+                "starlings jobs: {}\n\n{JOBS_USAGE}",
+                t!("unknown command '{command}'", command = other)
+            );
             return 2;
         }
     };

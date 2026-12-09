@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use kernel::config::Config;
 use kernel::connector::{LlmRequestOptions, ModelInfo, StandardMessage};
+use starlings_i18n::t;
 
 use crate::credentials::{self, KeyLocation};
 use crate::providers::{
@@ -73,14 +74,14 @@ impl<'a> Prompter<'a> {
         let read = self
             .input
             .read_line(&mut line)
-            .map_err(|error| format!("cannot read the answer: {error}"))?;
+            .map_err(|error| t!("cannot read the answer: {error}", error = error))?;
         if !self.terminal {
             let _ = writeln!(self.out);
         }
         if read == 0 {
-            return Err(format!(
-                "no answer to \"{}\" (end of input); pass the value as a flag (starlings setup --help)",
-                question.trim().trim_end_matches(':')
+            return Err(t!(
+                "no answer to \"{question}\" (end of input); pass the value as a flag (starlings setup --help)",
+                question = question.trim().trim_end_matches(':')
             ));
         }
         Ok(line.trim().to_string())
@@ -111,7 +112,7 @@ impl<'a> Prompter<'a> {
                 "" => return Ok(default),
                 "y" | "yes" => return Ok(true),
                 "n" | "no" => return Ok(false),
-                _ => self.say("Answer y or n."),
+                _ => self.say(t!("Answer y or n.")),
             }
         }
     }
@@ -122,7 +123,7 @@ impl<'a> Prompter<'a> {
             let answer = self.ask(question, &(default + 1).to_string())?;
             match answer.parse::<usize>() {
                 Ok(number) if (1..=count).contains(&number) => return Ok(number - 1),
-                _ => self.say(format!("Enter a number from 1 to {count}.")),
+                _ => self.say(t!("Enter a number from 1 to {count}.", count = count)),
             }
         }
     }
@@ -132,7 +133,10 @@ impl<'a> Prompter<'a> {
             return self.line(&format!("{question}: "));
         }
         set_echo(false);
-        let answer = self.line(&format!("{question} (input hidden): "));
+        let answer = self.line(&format!(
+            "{} ",
+            t!("{question} (input hidden):", question = question)
+        ));
         set_echo(true);
         self.say("");
         answer
@@ -188,8 +192,12 @@ fn local_address(known: &KnownProvider) -> Option<String> {
 
 /// The model ids `config`'s provider lists, within `timeout`.
 async fn listed_models(config: &Config, timeout: Duration) -> Result<Vec<ModelInfo>, String> {
-    let adapter = provider_from_config(config)
-        .ok_or_else(|| format!("provider '{}' could not be set up", config.llm_provider))?;
+    let adapter = provider_from_config(config).ok_or_else(|| {
+        t!(
+            "provider '{provider}' could not be set up",
+            provider = config.llm_provider
+        )
+    })?;
     match tokio::time::timeout(timeout, adapter.list_models()).await {
         // An adapter adds the configured model to its list; none is
         // configured yet.
@@ -198,7 +206,10 @@ async fn listed_models(config: &Config, timeout: Duration) -> Result<Vec<ModelIn
             .filter(|model| !model.id.is_empty())
             .collect()),
         Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err(format!("no answer within {} s", timeout.as_secs())),
+        Err(_) => Err(t!(
+            "no answer within {seconds} s",
+            seconds = timeout.as_secs()
+        )),
     }
 }
 
@@ -238,8 +249,12 @@ pub async fn detect_local_servers() -> Vec<LocalServer> {
 /// Make one short call to `config`'s provider and model. Returns how long
 /// it took and the start of the reply.
 pub async fn test_call(config: &Config) -> Result<(Duration, String), String> {
-    let adapter = provider_from_config(config)
-        .ok_or_else(|| format!("provider '{}' could not be set up", config.llm_provider))?;
+    let adapter = provider_from_config(config).ok_or_else(|| {
+        t!(
+            "provider '{provider}' could not be set up",
+            provider = config.llm_provider
+        )
+    })?;
     let started = Instant::now();
     let session = adapter
         .create_session()
@@ -280,17 +295,18 @@ pub struct SetupOutcome {
 fn fix_for(error: &str, known: &KnownProvider) -> String {
     let lower = error.to_lowercase();
     if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
-        format!(
-            "the provider refused the key: run `starlings setup --provider {}` and enter a valid one",
-            known.id
+        t!(
+            "the provider refused the key: run `starlings setup --provider {provider}` and enter a valid one",
+            provider = known.id
         )
     } else if lower.contains("404") || lower.contains("not_found") || lower.contains("model") {
-        "the model may not exist for this key: run `starlings model` and pick one from the list"
+        t!("the model may not exist for this key: run `starlings model` and pick one from the list")
             .into()
     } else if known.key_optional {
-        "start the server (or check its address), then run `starlings setup` again".into()
+        t!("start the server (or check its address), then run `starlings setup` again").into()
     } else {
-        "check the network connection and the provider's status, then run `starlings doctor`".into()
+        t!("check the network connection and the provider's status, then run `starlings doctor`")
+            .into()
     }
 }
 
@@ -309,7 +325,12 @@ pub fn configuration_text(
              # setting is yours to edit.\n",
         )
         .parse()
-        .map_err(|error| format!("the configuration is not valid TOML: {error}"))?;
+        .map_err(|error| {
+            t!(
+                "the configuration is not valid TOML: {error}",
+                error = error
+            )
+        })?;
     // `api_key_env` names the previous provider's variable.
     if document.get("llm_provider").and_then(|item| item.as_str()) != Some(provider) {
         if let Some(table) = document
@@ -346,8 +367,12 @@ pub fn configuration_text(
         }
     }
     let text = document.to_string();
-    Config::from_toml(&text)
-        .map_err(|error| format!("the new configuration does not load: {error}"))?;
+    Config::from_toml(&text).map_err(|error| {
+        t!(
+            "the new configuration does not load: {error}",
+            error = error
+        )
+    })?;
     Ok(text)
 }
 
@@ -361,15 +386,31 @@ pub fn write_configuration(
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        Err(error) => {
+            return Err(t!(
+                "cannot read {path}: {error}",
+                path = path.display(),
+                error = error
+            ))
+        }
     };
     let text = configuration_text(existing.as_deref(), provider, model, base_url)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            t!(
+                "cannot create {path}: {error}",
+                path = parent.display(),
+                error = error
+            )
+        })?;
     }
-    kernel::config::write_owner_only_atomic(path, text.as_bytes())
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    kernel::config::write_owner_only_atomic(path, text.as_bytes()).map_err(|error| {
+        t!(
+            "cannot write {path}: {error}",
+            path = path.display(),
+            error = error
+        )
+    })
 }
 
 /// The provider to configure.
@@ -382,7 +423,11 @@ fn choose_provider(
     if let Some(id) = &options.provider {
         return known_provider(id).ok_or_else(|| {
             let ids: Vec<_> = KNOWN_PROVIDERS.iter().map(|known| known.id).collect();
-            format!("unknown provider '{id}'; one of: {}", ids.join(", "))
+            t!(
+                "unknown provider '{id}'; one of: {ids}",
+                id = id,
+                ids = ids.join(", ")
+            )
         });
     }
     let current_known = known_provider(&current.llm_provider);
@@ -408,29 +453,25 @@ fn choose_provider(
         return if current_known.is_some() || menu.iter().any(|known| detected(known)) {
             Ok(menu[default])
         } else {
-            Err(
-                "no provider was given or found: pass --provider (and its key in the \
-                 provider's environment variable or with --api-key-stdin)"
-                    .into(),
-            )
+            Err(t!("no provider was given or found: pass --provider (and its key in the provider's environment variable or with --api-key-stdin)").into())
         };
     }
-    io.say("Choose a model provider:");
+    io.say(t!("Choose a model provider:"));
     for (index, known) in menu.iter().enumerate() {
         let mut notes = Vec::new();
         if Some(*known) == current_known {
-            notes.push("current".to_string());
+            notes.push(t!("current").to_string());
         }
         if !known.key_optional {
             if let Some(variable) = key_variable(known) {
-                notes.push(format!("key found in {variable}"));
+                notes.push(t!("key found in {variable}", variable = variable));
             }
         }
         if let Some(server) = local.iter().find(|server| server.provider == known.id) {
-            notes.push(format!(
-                "running at {} ({} models)",
-                server.url,
-                server.models.len()
+            notes.push(t!(
+                "running at {url} ({count} models)",
+                url = server.url,
+                count = server.models.len()
             ));
         }
         let notes = if notes.is_empty() {
@@ -445,25 +486,29 @@ fn choose_provider(
         .filter(|known| !menu.contains(known) && known.id != "glyd")
         .collect();
     io.say(format!(
-        "  {:>2}) More: {}",
+        "  {:>2}) {}",
         menu.len() + 1,
-        more.iter()
-            .map(|known| known.name)
-            .collect::<Vec<_>>()
-            .join(", ")
+        t!(
+            "More: {providers}",
+            providers = more
+                .iter()
+                .map(|known| known.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     ));
-    let index = io.choose("Provider", menu.len() + 1, default)?;
+    let index = io.choose(t!("Provider"), menu.len() + 1, default)?;
     if index < menu.len() {
         return Ok(menu[index]);
     }
     for (index, known) in more.iter().enumerate() {
         let note = key_variable(known)
             .filter(|_| !known.key_optional)
-            .map(|variable| format!("  (key found in {variable})"))
+            .map(|variable| format!("  ({})", t!("key found in {variable}", variable = variable)))
             .unwrap_or_default();
         io.say(format!("  {:>2}) {}{note}", index + 1, known.name));
     }
-    let index = io.choose("Provider", more.len(), 0)?;
+    let index = io.choose(t!("Provider"), more.len(), 0)?;
     Ok(more[index])
 }
 
@@ -479,12 +524,15 @@ fn choose_key(
     }
     if options.api_key_stdin {
         let mut line = String::new();
-        io.input
-            .read_line(&mut line)
-            .map_err(|error| format!("cannot read the key from standard input: {error}"))?;
+        io.input.read_line(&mut line).map_err(|error| {
+            t!(
+                "cannot read the key from standard input: {error}",
+                error = error
+            )
+        })?;
         let key = line.trim().to_string();
         if key.is_empty() {
-            return Err("--api-key-stdin: standard input held no key".into());
+            return Err(t!("--api-key-stdin: standard input held no key").into());
         }
         return Ok(Some((key, true)));
     }
@@ -493,12 +541,17 @@ fn choose_key(
         return Ok(Some((key.to_string(), false)));
     }
     if let Some(variable) = key_variable(known) {
-        if quiet || io.confirm(&format!("Use the key in {variable}?"), true)? {
+        if quiet || io.confirm(&t!("Use the key in {variable}?", variable = variable), true)? {
             return Ok(std::env::var(variable).ok().map(|key| (key, false)));
         }
     }
     if let Some((key, location)) = credentials::load(known.id) {
-        if quiet || io.confirm(&format!("Use the key stored in {location}?"), true)? {
+        if quiet
+            || io.confirm(
+                &t!("Use the key stored in {location}?", location = location),
+                true,
+            )?
+        {
             return Ok(Some((key, false)));
         }
     }
@@ -506,17 +559,21 @@ fn choose_key(
         return if known.key_optional {
             Ok(None)
         } else {
-            Err(format!(
-                "no API key for {}: export {} or pass --api-key-stdin",
-                known.name, known.key_env[0]
+            Err(t!(
+                "no API key for {provider}: export {variable} or pass --api-key-stdin",
+                provider = known.name,
+                variable = known.key_env[0]
             ))
         };
     }
     loop {
         let question = if known.key_optional {
-            format!("API key for {} (Enter for none)", known.name)
+            t!(
+                "API key for {provider} (Enter for none)",
+                provider = known.name
+            )
         } else {
-            format!("API key for {}", known.name)
+            t!("API key for {provider}", provider = known.name)
         };
         let key = io.secret(&question)?;
         if !key.is_empty() {
@@ -525,7 +582,7 @@ fn choose_key(
         if known.key_optional {
             return Ok(None);
         }
-        io.say("A key is needed for this provider.");
+        io.say(t!("A key is needed for this provider."));
     }
 }
 
@@ -534,18 +591,23 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
     let path = options.config_path.clone();
     let current = Config::try_load_from(&path).map_err(|error| {
         format!(
-            "{error}\n  fix: correct the file, or move it aside and run `starlings setup` again"
+            "{error}\n  {}",
+            t!("fix: correct the file, or move it aside and run `starlings setup` again")
         )
     })?;
     if !options.model_only {
         io.say(format!(
-            "Starlings setup\nConfiguration: {} ({})\n",
-            path.display(),
-            if path.exists() {
-                "existing; only the provider lines change"
-            } else {
-                "new"
-            }
+            "{}\n{}\n",
+            t!("Starlings setup"),
+            t!(
+                "Configuration: {path} ({state})",
+                path = path.display(),
+                state = if path.exists() {
+                    t!("existing; only the provider lines change")
+                } else {
+                    t!("new")
+                }
+            )
         ));
     }
     let local = if options.provider.is_none() && !options.model_only {
@@ -576,13 +638,13 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
             if options.non_interactive || options.model_only && !default.is_empty() {
                 Some(default).filter(|url| !url.is_empty())
             } else {
-                Some(io.ask(&format!("{} address", known.name), &default)?)
+                Some(io.ask(&t!("{provider} address", provider = known.name), &default)?)
                     .filter(|url| !url.is_empty())
             }
         }
     };
     if known.id == "openai-compatible" && base_url.is_none() {
-        return Err("an OpenAI-compatible server needs its address: pass --base-url".into());
+        return Err(t!("an OpenAI-compatible server needs its address: pass --base-url").into());
     }
 
     let key = choose_key(&options, known, &current, io)?;
@@ -617,9 +679,10 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
                 .unwrap_or(0);
             if options.non_interactive || options.model.is_some() {
                 if !models.iter().any(|model| model.id == preferred) && !preferred.is_empty() {
-                    io.say(format!(
-                        "Note: {} does not list {preferred}; it is used as given.",
-                        known.name
+                    io.say(t!(
+                        "Note: {provider} does not list {model}; it is used as given.",
+                        provider = known.name,
+                        model = preferred
                     ));
                 }
                 if preferred.is_empty() {
@@ -628,21 +691,31 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
                     preferred.clone()
                 }
             } else {
-                io.say(format!("\n{} lists {} models:", known.name, models.len()));
+                io.say(format!(
+                    "\n{}",
+                    t!(
+                        "{provider} lists {count} models:",
+                        provider = known.name,
+                        count = models.len()
+                    )
+                ));
                 for (index, model) in models.iter().take(MENU_MODELS).enumerate() {
                     let context = model
                         .context_window
-                        .map(|window| format!("  {window} tokens"))
+                        .map(|window| format!("  {}", t!("{window} tokens", window = window)))
                         .unwrap_or_default();
                     io.say(format!("  {:>2}) {}{context}", index + 1, model.id));
                 }
                 if models.len() > MENU_MODELS {
                     io.say(format!(
-                        "  ... {} more; type a model id to use one of them",
-                        models.len() - MENU_MODELS
+                        "  {}",
+                        t!(
+                            "... {count} more; type a model id to use one of them",
+                            count = models.len() - MENU_MODELS
+                        )
                     ));
                 }
-                let answer = io.ask("Model (number or id)", &models[default].id)?;
+                let answer = io.ask(t!("Model (number or id)"), &models[default].id)?;
                 match answer.parse::<usize>() {
                     Ok(number) if (1..=models.len().min(MENU_MODELS)).contains(&number) => {
                         models[number - 1].id.clone()
@@ -654,34 +727,48 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
         result => {
             if let Err(error) = result {
                 io.say(format!(
-                    "Could not list {}'s models: {error}\n  fix: {}",
-                    known.name,
-                    fix_for(error, known)
+                    "{}\n  {}",
+                    t!(
+                        "Could not list {provider}'s models: {error}",
+                        provider = known.name,
+                        error = error
+                    ),
+                    t!("fix: {fix}", fix = fix_for(error, known))
                 ));
             }
             if options.non_interactive || options.model.is_some() {
                 if preferred.is_empty() {
-                    return Err(format!("no model given for {}: pass --model", known.name));
+                    return Err(t!(
+                        "no model given for {provider}: pass --model",
+                        provider = known.name
+                    ));
                 }
                 preferred.clone()
             } else {
-                io.ask("Model id", &preferred)?
+                io.ask(t!("Model id"), &preferred)?
             }
         }
     };
     if model.is_empty() {
-        return Err("no model was chosen".into());
+        return Err(t!("no model was chosen").into());
     }
     probe.default_model = model.clone();
 
     let mut tested = None;
     if !options.skip_test {
-        io.say(format!("Testing {} with {model} ...", known.name));
+        io.say(t!(
+            "Testing {provider} with {model} ...",
+            provider = known.name,
+            model = model
+        ));
         match test_call(&probe).await {
             Ok((elapsed, reply)) => {
                 io.say(format!(
-                    "  ok in {:.1} s{}",
-                    elapsed.as_secs_f64(),
+                    "  {}{}",
+                    t!(
+                        "ok in {seconds} s",
+                        seconds = format!("{:.1}", elapsed.as_secs_f64())
+                    ),
                     if reply.is_empty() {
                         String::new()
                     } else {
@@ -692,13 +779,14 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
             }
             Err(error) => {
                 io.say(format!(
-                    "  failed: {error}\n  fix: {}",
-                    fix_for(&error, known)
+                    "  {}\n  {}",
+                    t!("failed: {error}", error = error),
+                    t!("fix: {fix}", fix = fix_for(&error, known))
                 ));
                 if options.non_interactive
-                    || !io.confirm("Save the configuration anyway?", false)?
+                    || !io.confirm(t!("Save the configuration anyway?"), false)?
                 {
-                    return Err(format!("the test call failed: {error}"));
+                    return Err(t!("the test call failed: {error}", error = error));
                 }
             }
         }
@@ -710,30 +798,34 @@ pub async fn run(options: SetupOptions, io: &mut Prompter<'_>) -> Result<SetupOu
     };
     write_configuration(&path, known.id, &model, base_url.as_deref())?;
     io.say(format!(
-        "\nSaved {}: {} with {model}.",
-        path.display(),
-        known.name
+        "\n{}",
+        t!(
+            "Saved {path}: {provider} with {model}.",
+            path = path.display(),
+            provider = known.name,
+            model = model
+        )
     ));
     if let Some(location) = &stored_key {
-        io.say(format!("The key is kept in {location}."));
+        io.say(t!("The key is kept in {location}.", location = location));
     }
     if !same_provider
         && current.provider.capabilities != kernel::connector::CapabilityOverrides::default()
     {
-        io.say("Note: [provider.capabilities] in the configuration now applies to this model.");
+        io.say(t!(
+            "Note: [provider.capabilities] in the configuration now applies to this model."
+        ));
     }
     if !options.model_only {
         if let Ok(saved) = kernel::config::Config::try_load_from(&path) {
-            io.say(format!(
-                "Security mode: {}. Change it with [security] mode in the configuration, \
-                 --open / --guarded, or STARLINGS_SECURITY_MODE (docs/SECURITY_MODES.md).",
-                crate::security_mode::describe(&saved)
+            io.say(t!(
+                "Security mode: {mode}. Change it with [security] mode in the configuration, --open / --guarded, or STARLINGS_SECURITY_MODE (docs/SECURITY_MODES.md).",
+                mode = crate::security_mode::describe(&saved)
             ));
         }
-        io.say(
-            "Next: `starlings` for a session, `starlings -c \"...\"` for one answer, \
-             `starlings doctor` to check everything.",
-        );
+        io.say(t!(
+            "Next: `starlings` for a session, `starlings -c \"...\"` for one answer, `starlings doctor` to check everything."
+        ));
     }
     Ok(SetupOutcome {
         config_path: path,

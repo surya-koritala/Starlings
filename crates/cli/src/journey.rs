@@ -9,6 +9,7 @@ use kernel::context::{Fact, MemoryListFilter};
 use kernel::skills::{SkillRecord, SkillSource, SkillStore};
 use kernel::{AgentId, AgentKernelImpl};
 use serde_json::{json, Value};
+use starlings_i18n::t;
 
 /// Usage of `starlings journey`.
 pub const JOURNEY_USAGE: &str = "starlings journey [--json | --graph mermaid|dot] [--limit N]\n\
@@ -107,13 +108,17 @@ pub fn events(kernel: &AgentKernelImpl, agent: AgentId) -> Result<Vec<Event>, St
 /// events when there are more.
 pub fn timeline(events: &[Event], limit: usize) -> String {
     if events.is_empty() {
-        return "Nothing learned yet. Memory fills as conversations go on (docs/MEMORY.md), and skills are written after tool-heavy turns (docs/SKILLS.md).".into();
+        return t!("Nothing learned yet. Memory fills as conversations go on (docs/MEMORY.md), and skills are written after tool-heavy turns (docs/SKILLS.md).").into();
     }
     let skipped = events.len().saturating_sub(limit.max(1));
     let mut lines = Vec::new();
     if skipped > 0 {
         lines.push(format!(
-            "({skipped} earlier not shown; --limit N shows more)"
+            "({})",
+            t!(
+                "{count} earlier not shown; --limit N shows more",
+                count = skipped
+            )
         ));
     }
     let mut day = String::new();
@@ -125,18 +130,26 @@ pub fn timeline(events: &[Event], limit: usize) -> String {
         }
         let used = match event.uses {
             0 => String::new(),
-            1 => ", used once".into(),
-            uses => format!(", used {uses} times"),
+            1 => format!(", {}", t!("used once")),
+            uses => format!(", {}", t!("used {count} times", count = uses)),
+        };
+        let detail = match event.detail.as_str() {
+            "installed" => t!("installed"),
+            "written by an agent" => t!("written by an agent"),
+            "shipped" => t!("shipped"),
+            "imported" => t!("imported"),
+            other => other,
         };
         lines.push(format!(
-            "  {:<6} {}  ({}{used})",
-            event.kind, event.title, event.detail
+            "  {:<6} {}  ({detail}{used})",
+            event.kind, event.title
         ));
     }
     let memories = events.iter().filter(|event| event.kind == "memory").count();
-    lines.push(format!(
-        "{memories} memory entries, {} skills.",
-        events.len() - memories
+    lines.push(t!(
+        "{memories} memory entries, {skills} skills.",
+        memories = memories,
+        skills = events.len() - memories
     ));
     lines.join("\n")
 }
@@ -241,8 +254,9 @@ pub fn graph(events: &[Event], format: &str) -> Result<String, String> {
             out.push_str("}\n");
         }
         other => {
-            return Err(format!(
-                "unknown graph format '{other}': use mermaid or dot"
+            return Err(t!(
+                "unknown graph format '{format}': use mermaid or dot",
+                format = other
             ))
         }
     }
@@ -266,14 +280,14 @@ pub fn to_json(events: &[Event]) -> Value {
 pub fn command(kernel: &AgentKernelImpl, agent: AgentId, argument: &str) -> String {
     let events = match events(kernel, agent) {
         Ok(events) => events,
-        Err(error) => return format!("Journey unavailable: {error}"),
+        Err(error) => return t!("Journey unavailable: {error}", error = error),
     };
     let words: Vec<&str> = argument.split_whitespace().collect();
     match words.as_slice() {
         [] => timeline(&events, 40),
         ["graph"] => graph(&events, "mermaid").unwrap_or_else(|error| error),
         ["graph", format] => graph(&events, format).unwrap_or_else(|error| error),
-        _ => "Use: /journey [graph [mermaid|dot]]".into(),
+        _ => t!("Use: /journey [graph [mermaid|dot]]").into(),
     }
 }
 
@@ -290,7 +304,10 @@ pub fn run(arguments: &[String]) -> i32 {
                 println!("{JOURNEY_USAGE}");
                 return 0;
             }
-            "--json" => json_output = true,
+            "--json" => {
+                json_output = true;
+                starlings_i18n::use_english();
+            }
             "--graph" => match iterator.next() {
                 Some(value) => format = Some(value.clone()),
                 None => format = Some("mermaid".into()),
@@ -298,12 +315,18 @@ pub fn run(arguments: &[String]) -> i32 {
             "--limit" => match iterator.next().and_then(|value| value.parse().ok()) {
                 Some(value) => limit = value,
                 None => {
-                    eprintln!("starlings journey: --limit needs a number\n\n{JOURNEY_USAGE}");
+                    eprintln!(
+                        "starlings journey: {}\n\n{JOURNEY_USAGE}",
+                        t!("--limit needs a number")
+                    );
                     return 2;
                 }
             },
             other => {
-                eprintln!("starlings journey: unknown argument '{other}'\n\n{JOURNEY_USAGE}");
+                eprintln!(
+                    "starlings journey: {}\n\n{JOURNEY_USAGE}",
+                    t!("unknown argument '{argument}'", argument = other)
+                );
                 return 2;
             }
         }
@@ -311,9 +334,10 @@ pub fn run(arguments: &[String]) -> i32 {
     let result = (|| -> Result<String, String> {
         let config = kernel::config::Config::try_load().map_err(|error| error.to_string())?;
         let kernel = AgentKernelImpl::from_config(&config).map_err(|error| {
-            format!(
-                "cannot open the data directory {} (is a Starlings process using it?): {error}",
-                config.data_dir.display()
+            t!(
+                "cannot open the data directory {path} (is a Starlings process using it?): {error}",
+                path = config.data_dir.display(),
+                error = error
             )
         })?;
         let Some(agent) = kernel

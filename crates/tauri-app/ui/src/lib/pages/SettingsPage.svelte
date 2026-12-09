@@ -11,6 +11,10 @@
   let error = '';
   let notice = '';
   let query = '';
+  // A settings page of its own shows only these sections, without the
+  // file view and the approvals control.
+  export let only = null;
+  export let title = null;
   let section = '';
   let changedOnly = false;
   let tab = 'keys';
@@ -19,10 +23,11 @@
   let busy = false;
   let effectiveApprovals = 'manual';
 
-  $: sections = schema ? [...new Set(schema.keys.map(key => key.section))] : [];
+  $: sections = schema ? [...new Set(schema.keys.map(key => key.section))].filter(name => !only || only.includes(name)) : [];
   $: shown = schema
     ? schema.keys.filter(key =>
         (!section || key.section === section)
+        && (!only || only.includes(key.section))
         && (!changedOnly || key.set)
         && (!query.trim() || key.key.toLowerCase().includes(query.trim().toLowerCase())))
     : [];
@@ -86,11 +91,12 @@
 
 <section class="pg" aria-labelledby="settings-heading">
   <header class="pg-head">
-    <h1 id="settings-heading">{$t('Configuration')}</h1>
-    <div class="pg-tabs" role="tablist" aria-label={$t('Configuration views')}>
+    <h1 id="settings-heading">{title ?? $t('Configuration')}</h1>
+    {#if !only}<div class="pg-tabs" role="tablist" aria-label={$t('Configuration views')}>
       <button role="tab" aria-selected={tab === 'keys'} class:active={tab === 'keys'} on:click={() => show('keys')}>{$t('Settings')}</button>
       <button role="tab" aria-selected={tab === 'file'} class:active={tab === 'file'} on:click={() => show('file')}>{$t('File')}</button>
-    </div>
+    </div>{/if}
+    <slot name="actions" />
   </header>
   {#if error}<p class="pg-error" role="alert">{error}</p>{/if}
   {#if notice}<p class="pg-notice" role="status">{notice}</p>{/if}
@@ -98,7 +104,7 @@
     {#if !error}<p>{$t('Loading…')}</p>{/if}
   {:else if tab === 'keys'}
     <p class="pg-muted">{schema.path} · {$t(schema.note)}</p>
-    <div class="pg-toolbar approvals">
+    {#if !only}<div class="pg-toolbar approvals">
       <label for="approvals-mode"><strong>{$t('Approvals')}</strong></label>
       <select id="approvals-mode" class="pg-input" value={schema.keys.find(key => key.key === 'approvals.mode')?.value ?? effectiveApprovals} disabled={busy} on:change={event => save({ key: 'approvals.mode', kind: 'string' }, event.currentTarget.value)}>
         <option value="manual">{$t('Ask me (manual)')}</option>
@@ -106,7 +112,7 @@
         <option value="off">{$t('Approve every call I may approve (off)')}</option>
       </select>
       <span class="pg-muted">{$t('The gate still decides every call; this only changes who answers approval requests.')}</span>
-    </div>
+    </div>{/if}
     <div class="pg-toolbar">
       <label class="visually-hidden" for="settings-search">{$t('Search settings')}</label>
       <input id="settings-search" class="pg-input" type="search" placeholder={$t('Search settings')} bind:value={query} />

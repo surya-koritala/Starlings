@@ -15,6 +15,10 @@ on:
         description: Build desktop installers into the qualification bundle
         type: boolean
         default: false
+      native_signing:
+        description: Require Developer ID and Authenticode signing (tags always require it)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -65,6 +69,7 @@ jobs:
       actions: read
     outputs:
       desktop: ${{ steps.mode.outputs.desktop }}
+      sign: ${{ steps.mode.outputs.sign }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify synchronized versions and platform assets
@@ -85,8 +90,14 @@ jobs:
         id: mode
         env:
           DISPATCH_DESKTOP: ${{ inputs.desktop_assets }}
+          DISPATCH_SIGN: ${{ inputs.native_signing }}
           TAG_DESKTOP: ${{ vars.DESKTOP_ASSETS_QUALIFIED }}
         run: |
+          # Every tag is a release meant to be natively signed; a manual run
+          # only when it asks to be. Missing credentials then fail the build.
+          sign=false
+          if [[ "$GITHUB_REF" == refs/tags/v* || "$DISPATCH_SIGN" == true ]]; then sign=true; fi
+          echo "sign=${sign}" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             desktop="$DISPATCH_DESKTOP"
           elif [[ "$GITHUB_REF_NAME" == *-preview.* ]]; then
@@ -158,6 +169,9 @@ jobs:
             bundles: msi,nsis
             perl: C:/Strawberry/perl/bin/perl.exe
     runs-on: ${{ matrix.runner }}
+    # Apple and Windows signing credentials are secrets of this protected
+    # environment, as the Linux GPG key is.
+    environment: release-signing
     env:
       OPENSSL_SRC_PERL: ${{ matrix.perl }}
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -201,6 +215,83 @@ jobs:
         run: |
           test -n "$TAURI_SIGNING_PRIVATE_KEY"
           test -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+      # A tag (or a manual run with native_signing) fails here when a
+      # Developer ID or Authenticode secret is missing: never unsigned.
+      - name: Require the native signing identity when this build must be signed
+        id: native
+        env:
+          REQUIRED: ${{ needs.desktop-release-contract.outputs.sign }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: python3 scripts/require_native_signing.py --os "$RUNNER_OS" --required "$REQUIRED" >> "$GITHUB_OUTPUT"
+      # Tauri signs and notarizes the app with the identity in this keychain.
+      - name: Import the Developer ID certificate into a temporary keychain
+        if: runner.os == 'macOS' && steps.native.outputs.sign == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/developer-id.p12" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 -k "$keychain"
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security find-identity -v -p codesigning "$keychain" | grep -F "\"$APPLE_SIGNING_IDENTITY\"" > /dev/null
+          {
+            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+            echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            if [[ -n "$APPLE_API_PRIVATE_KEY" ]]; then
+              printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+              echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+              echo "APPLE_API_KEY=$APPLE_API_KEY"
+              echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8"
+            else
+              echo "APPLE_ID=$APPLE_ID"
+              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
+            fi
+          } >> "$GITHUB_ENV"
+      # Tauri signs the executable, MSI and NSIS installer with this certificate.
+      - name: Import the Authenticode certificate
+        id: authenticode
+        if: runner.os == 'Windows' && steps.native.outputs.sign == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'authenticode.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My |
+            Where-Object HasPrivateKey | Select-Object -First 1
+          Remove-Item $pfx
+          if (-not $cert) { throw 'the Authenticode certificate has no private key' }
+          $config = @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = 'sha256'; timestampUrl = 'http://timestamp.digicert.com' } } } | ConvertTo-Json -Depth 4 -Compress
+          "thumbprint=$($cert.Thumbprint)" >> $env:GITHUB_OUTPUT
+          "subject=$($cert.Subject)" >> $env:GITHUB_OUTPUT
+          "tauri-config=$config" >> $env:GITHUB_OUTPUT
       - name: Generate the desktop third-party license manifest
         run: >-
           python3 scripts/build_third_party_licenses.py
@@ -209,11 +300,14 @@ jobs:
           --output target/licenses/THIRD-PARTY-LICENSES.txt
       - name: Build native qualification installers and signed update artifacts
         working-directory: crates/tauri-app
+        env:
+          SIGNING_CONFIG: ${{ steps.authenticode.outputs.tauri-config || '{}' }}
         # Paths are relative to tauri.conf.json; the files land in the app's
         # resource directory in every bundle format.
         run: >-
           cargo tauri build --ci --bundles "${{ matrix.bundles }}" --target "${{ matrix.target }}"
           --config '{"bundle":{"resources":{"../../LICENSE":"LICENSE","../../NOTICE":"NOTICE","../../target/licenses/THIRD-PARTY-LICENSES.txt":"THIRD-PARTY-LICENSES.txt"}}}'
+          --config "$SIGNING_CONFIG"
       - name: Prove the license files are inside the bundles
         if: runner.os != 'Windows'
         run: |
@@ -232,6 +326,63 @@ jobs:
               test -s "$bundle/macos/Starlings.app/Contents/Resources/${name}"
             done
           fi
+      # Tauri notarizes and staples the app; the DMG around it is signed,
+      # notarized and stapled here, then Gatekeeper must accept both.
+      - name: Sign, notarize and staple the DMG, then verify with Gatekeeper
+        if: runner.os == 'macOS' && steps.native.outputs.sign == 'true'
+        run: |
+          bundle="target/${{ matrix.target }}/release/bundle"
+          app="$bundle/macos/Starlings.app"
+          dmg="$(ls "$bundle"/dmg/*.dmg)"
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
+          if [[ -n "${APPLE_API_KEY_PATH:-}" ]]; then
+            auth=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+          else
+            auth=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+          fi
+          xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 30m
+          xcrun stapler staple "$dmg"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=2 "$app" 2>&1 | grep -F "TeamIdentifier=$APPLE_TEAM_ID" > /dev/null
+          spctl --assess --type execute --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+      - name: Verify the Authenticode signatures
+        if: runner.os == 'Windows' && steps.native.outputs.sign == 'true'
+        shell: pwsh
+        env:
+          THUMBPRINT: ${{ steps.authenticode.outputs.thumbprint }}
+        run: |
+          $release = "target/${{ matrix.target }}/release"
+          $files = @(Get-ChildItem "$release/bundle/msi/*.msi", "$release/bundle/nsis/*-setup.exe")
+          if ($files.Count -ne 2) { throw "expected one MSI and one NSIS installer; found $($files.Count)" }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature $file.FullName
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:THUMBPRINT -or -not $signature.TimeStamperCertificate) {
+              throw "$($file.Name): Authenticode status $($signature.Status), not signed and timestamped by the release certificate"
+            }
+          }
+      # Tauri has no MSIX bundle: package the built app with MakeAppx and
+      # sign it with signtool (scripts/build_msix.py), under the same gate.
+      - name: Package and sign the MSIX
+        if: runner.os == 'Windows'
+        env:
+          THUMBPRINT: ${{ steps.authenticode.outputs.thumbprint }}
+          PUBLISHER: ${{ steps.authenticode.outputs.subject || 'CN=Starlings Unsigned Qualification Build' }}
+        run: |
+          release="target/${{ matrix.target }}/release"
+          version="$(python3 -c 'import json; print(json.load(open("crates/tauri-app/tauri.conf.json"))["version"])')"
+          resources="$RUNNER_TEMP/msix-resources"
+          mkdir -p "$resources"
+          cp LICENSE NOTICE target/licenses/THIRD-PARTY-LICENSES.txt "$resources/"
+          sign=()
+          if [[ -n "$THUMBPRINT" ]]; then sign=(--thumbprint "$THUMBPRINT"); fi
+          exe="$release/tauri-app.exe"
+          [[ -f "$exe" ]] || exe="$release/Starlings.exe"
+          python3 scripts/build_msix.py --executable "$exe" --resources "$resources" \
+            --version "$version" --publisher "$PUBLISHER" --layout "$RUNNER_TEMP/msix-layout" \
+            --output "$release/bundle/msix/Starlings_${version}_x64.msix" "${sign[@]}"
       - name: Collect native installers and their updater signatures
         run: >-
           python3 scripts/collect_desktop_assets.py
@@ -265,9 +416,13 @@ jobs:
       - name: Check for the release signing key
         id: key
         env:
+          REQUIRED: ${{ needs.desktop-release-contract.outputs.sign }}
           STARLINGS_RELEASE_GPG_PRIVATE_KEY: ${{ secrets.STARLINGS_RELEASE_GPG_PRIVATE_KEY }}
         run: |
-          if [[ -z "$STARLINGS_RELEASE_GPG_PRIVATE_KEY" ]]; then
+          if [[ -z "$STARLINGS_RELEASE_GPG_PRIVATE_KEY" && "$REQUIRED" == true ]]; then
+            echo "::error title=Linux packages must be GPG-signed::This build must be signed and the STARLINGS_RELEASE_GPG_PRIVATE_KEY secret is not set."
+            exit 1
+          elif [[ -z "$STARLINGS_RELEASE_GPG_PRIVATE_KEY" ]]; then
             echo "::notice title=Linux packages not GPG-signed::The STARLINGS_RELEASE_GPG_PRIVATE_KEY secret is not set, so the .deb and .AppImage assets get no .asc signature (#348)."
             echo "present=false" >> "$GITHUB_OUTPUT"
           else
@@ -579,6 +734,30 @@ jobs:
             --notes-file UPDATE_NOTES.md \
             --pub-date "$(git show -s --format=%cI HEAD)" \
             --output dist/latest.json
+      # The in-app update feed: <channel>/latest.json, the layout behind the
+      # app's channel endpoints (docs/DESKTOP_DISTRIBUTION.md#update-channels).
+      # stable/latest.json is byte-identical to the release's latest.json.
+      - name: Build the per-channel desktop update feed
+        if: startsWith(github.ref, 'refs/tags/v') && hashFiles('UPDATE_NOTES.md') != ''
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          python3 scripts/build_desktop_update_feed.py \
+            --dist dist \
+            --version "$version" \
+            --tag "$GITHUB_REF_NAME" \
+            --repository "$GITHUB_REPOSITORY" \
+            --notes-file UPDATE_NOTES.md \
+            --pub-date "$(git show -s --format=%cI HEAD)" \
+            --output desktop-update-feed
+          if [[ -f desktop-update-feed/stable/latest.json ]]; then
+            cmp desktop-update-feed/stable/latest.json dist/latest.json
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: startsWith(github.ref, 'refs/tags/v') && hashFiles('UPDATE_NOTES.md') != ''
+        with:
+          name: desktop-update-feed
+          path: desktop-update-feed
+          if-no-files-found: error
       - name: Render the release evidence document
         run: |
           tag="$GITHUB_REF_NAME"

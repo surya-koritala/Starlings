@@ -15,9 +15,12 @@ export const PAGES = [
   ['mcp', '🔌', 'MCP'],
   ['profiles', '👤', 'Profiles'],
   ['files', '📁', 'Files'],
+  ['backups', '💾', 'Backups'],
+  ['computer_use', '🖱', 'Computer use'],
   ['logs', '📜', 'Logs'],
   ['workbench', '🧪', 'Terminal and preview'],
   ['system', '🖥', 'System'],
+  ['docs', '📖', 'Docs'],
   ['preferences', '🎨', 'Preferences'],
 ];
 export const DESKTOP_PAGES = [

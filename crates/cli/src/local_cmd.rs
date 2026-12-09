@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use kernel::config::provider_ext::LocalModelSettings;
 use kernel::config::Config;
+use starlings_i18n::t;
 use tokio::io::AsyncWriteExt;
 
 pub const USAGE: &str = "\
@@ -166,7 +167,7 @@ pub fn choose_file(files: &[String], wanted: Option<&str>) -> Result<String, Str
             .iter()
             .find(|file| file.as_str() == wanted)
             .cloned()
-            .ok_or_else(|| format!("the repository has no file '{wanted}'"));
+            .ok_or_else(|| t!("the repository has no file '{file}'", file = wanted));
     }
     if let Some(file) = gguf
         .iter()
@@ -175,10 +176,11 @@ pub fn choose_file(files: &[String], wanted: Option<&str>) -> Result<String, Str
         return Ok(file.to_string());
     }
     match gguf.as_slice() {
-        [] => Err("the repository has no GGUF file".into()),
+        [] => Err(t!("the repository has no GGUF file").into()),
         [only] => Ok(only.to_string()),
         many => Err(format!(
-            "the repository has several GGUF files; name one:\n  {}",
+            "{}\n  {}",
+            t!("the repository has several GGUF files; name one:"),
             many.iter()
                 .map(|file| file.as_str())
                 .collect::<Vec<_>>()
@@ -211,8 +213,9 @@ pub async fn download(
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<(PathBuf, u64), String> {
     if !valid_repository(repository) {
-        return Err(format!(
-            "'{repository}' is not a repository name (OWNER/NAME)"
+        return Err(t!(
+            "'{repository}' is not a repository name (OWNER/NAME)",
+            repository = repository
         ));
     }
     let hub = settings.hub_url.trim_end_matches('/');
@@ -231,11 +234,17 @@ pub async fn download(
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|error| format!("cannot reach the model hub: {}", error.without_url()))?;
+        .map_err(|error| {
+            t!(
+                "cannot reach the model hub: {error}",
+                error = error.without_url()
+            )
+        })?;
     if !listing.status().is_success() {
-        return Err(format!(
-            "the model hub answered HTTP {} for {repository}",
-            listing.status()
+        return Err(t!(
+            "the model hub answered HTTP {status} for {name}",
+            status = listing.status(),
+            name = repository
         ));
     }
     let listing: serde_json::Value = listing.json().await.map_err(|error| error.to_string())?;
@@ -247,7 +256,10 @@ pub async fn download(
         .collect();
     let file = choose_file(&files, file)?;
     if file.split('/').any(|part| part == ".." || part.is_empty()) || file.starts_with('/') {
-        return Err(format!("'{file}' is not a file name this command accepts"));
+        return Err(t!(
+            "'{file}' is not a file name this command accepts",
+            file = file
+        ));
     }
     let target = dir.join(repository.replace('/', "__")).join(&file);
     if let Some(parent) = target.parent() {
@@ -256,32 +268,50 @@ pub async fn download(
     let mut response = get(format!("{hub}/{repository}/resolve/main/{file}"))
         .send()
         .await
-        .map_err(|error| format!("cannot download {file}: {}", error.without_url()))?;
+        .map_err(|error| {
+            t!(
+                "cannot download {file}: {error}",
+                file = file,
+                error = error.without_url()
+            )
+        })?;
     if !response.status().is_success() {
-        return Err(format!(
-            "the model hub answered HTTP {} for {file}",
-            response.status()
+        return Err(t!(
+            "the model hub answered HTTP {status} for {name}",
+            status = response.status(),
+            name = file
         ));
     }
     let total = response.content_length();
     let partial = target.with_extension("gguf.part");
-    let mut out = tokio::fs::File::create(&partial)
-        .await
-        .map_err(|error| format!("cannot write {}: {error}", partial.display()))?;
+    let mut out = tokio::fs::File::create(&partial).await.map_err(|error| {
+        t!(
+            "cannot write {path}: {error}",
+            path = partial.display(),
+            error = error
+        )
+    })?;
     let mut written = 0u64;
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                out.write_all(&chunk)
-                    .await
-                    .map_err(|error| format!("cannot write {}: {error}", partial.display()))?;
+                out.write_all(&chunk).await.map_err(|error| {
+                    t!(
+                        "cannot write {path}: {error}",
+                        path = partial.display(),
+                        error = error
+                    )
+                })?;
                 written += chunk.len() as u64;
                 progress(written, total);
             }
             Ok(None) => break,
             Err(error) => {
                 let _ = std::fs::remove_file(&partial);
-                return Err(format!("the download stopped: {}", error.without_url()));
+                return Err(t!(
+                    "the download stopped: {error}",
+                    error = error.without_url()
+                ));
             }
         }
     }
@@ -289,7 +319,7 @@ pub async fn download(
     drop(out);
     if total.is_some_and(|total| total != written) {
         let _ = std::fs::remove_file(&partial);
-        return Err("the download ended early".into());
+        return Err(t!("the download ended early").into());
     }
     std::fs::rename(&partial, &target).map_err(|error| error.to_string())?;
     Ok((target, written))
@@ -320,11 +350,13 @@ fn resolve(dir: &Path, name: &str) -> Result<PathBuf, String> {
         .collect();
     match matches.as_slice() {
         [(file, _)] => Ok(dir.join(file)),
-        [] => Err(format!(
-            "no downloaded file matches '{name}' (starlings local list)"
+        [] => Err(t!(
+            "no downloaded file matches '{name}' (starlings local list)",
+            name = name
         )),
-        _ => Err(format!(
-            "'{name}' matches several files; give more of the name"
+        _ => Err(t!(
+            "'{name}' matches several files; give more of the name",
+            name = name
         )),
     }
 }
@@ -342,6 +374,9 @@ pub async fn run(args: &[String]) -> i32 {
     };
     let dir = models_dir(&config);
     let json = args.iter().any(|argument| argument == "--json");
+    if json {
+        starlings_i18n::use_english();
+    }
     let words: Vec<&str> = args
         .iter()
         .map(String::as_str)
@@ -360,11 +395,11 @@ pub async fn run(args: &[String]) -> i32 {
             println!("processors  {}", found.processors);
             println!(
                 "memory      {}{}",
-                found.memory_bytes.map_or("unknown".into(), gigabytes),
+                found.memory_bytes.map_or(t!("unknown").into(), gigabytes),
                 if found.unified_memory {
-                    " (shared with graphics)"
+                    format!(" ({})", t!("shared with graphics"))
                 } else {
-                    ""
+                    String::new()
                 }
             );
             for gpu in &found.gpu {
@@ -372,10 +407,13 @@ pub async fn run(args: &[String]) -> i32 {
             }
             match found.largest_model_bytes() {
                 Some(bytes) => println!(
-                    "A model file up to about {} fits with room for its context.",
-                    gigabytes(bytes)
+                    "{}",
+                    t!(
+                        "A model file up to about {size} fits with room for its context.",
+                        size = gigabytes(bytes)
+                    )
                 ),
-                None => println!("The memory of this machine could not be read."),
+                None => println!("{}", t!("The memory of this machine could not be read.")),
             }
             0
         }
@@ -391,7 +429,7 @@ pub async fn run(args: &[String]) -> i32 {
                     serde_json::to_string_pretty(&value).unwrap_or_default()
                 );
             } else if files.is_empty() {
-                println!("No model files in {}.", dir.display());
+                println!("{}", t!("No model files in {path}.", path = dir.display()));
             } else {
                 for (name, bytes) in files {
                     println!("{:>9}  {name}", gigabytes(bytes));
@@ -406,7 +444,14 @@ pub async fn run(args: &[String]) -> i32 {
                     last = std::time::Instant::now();
                     match total {
                         Some(total) => {
-                            eprintln!("  {} of {}", gigabytes(written), gigabytes(total))
+                            eprintln!(
+                                "  {}",
+                                t!(
+                                    "{done} of {total}",
+                                    done = gigabytes(written),
+                                    total = gigabytes(total)
+                                )
+                            )
                         }
                         None => eprintln!("  {}", gigabytes(written)),
                     }
@@ -422,13 +467,21 @@ pub async fn run(args: &[String]) -> i32 {
             .await
             {
                 Ok((path, bytes)) => {
-                    println!("Downloaded {} ({}).", path.display(), gigabytes(bytes));
+                    println!(
+                        "{}",
+                        t!(
+                            "Downloaded {path} ({size}).",
+                            path = path.display(),
+                            size = gigabytes(bytes)
+                        )
+                    );
                     if hardware()
                         .largest_model_bytes()
                         .is_some_and(|largest| bytes > largest)
                     {
                         println!(
-                            "This file is larger than what fits comfortably in this machine's memory."
+                            "{}",
+                            t!("This file is larger than what fits comfortably in this machine's memory.")
                         );
                     }
                     0
@@ -439,7 +492,7 @@ pub async fn run(args: &[String]) -> i32 {
         ["remove", name] => match resolve(&dir, name) {
             Ok(path) => match std::fs::remove_file(&path) {
                 Ok(()) => {
-                    println!("Removed {}.", path.display());
+                    println!("{}", t!("Removed {path}.", path = path.display()));
                     0
                 }
                 Err(error) => fail(error),
@@ -457,10 +510,15 @@ pub async fn run(args: &[String]) -> i32 {
                         index += 1;
                         match options.get(index).and_then(|value| value.parse().ok()) {
                             Some(value) => port = value,
-                            None => return fail("--port needs a number"),
+                            None => return fail(t!("--port needs a number")),
                         }
                     }
-                    other => return fail(format!("unknown option '{other}'\n\n{USAGE}")),
+                    other => {
+                        return fail(format!(
+                            "{}\n\n{USAGE}",
+                            t!("unknown option '{option}'", option = other)
+                        ))
+                    }
                 }
                 index += 1;
             }
@@ -470,11 +528,19 @@ pub async fn run(args: &[String]) -> i32 {
             };
             let command = server_command(&config.local_models, &model, port);
             let Some((program, arguments)) = command.split_first() else {
-                return fail("[local_models] server_command is empty");
+                return fail(t!("[local_models] server_command is empty"));
             };
             eprintln!(
-                "Serving {} on http://127.0.0.1:{port}/v1\nUse it with: starlings setup --provider llamacpp --base-url http://127.0.0.1:{port}/v1",
-                model.display()
+                "{}\n{}",
+                t!(
+                    "Serving {model} on http://127.0.0.1:{port}/v1",
+                    model = model.display(),
+                    port = port
+                ),
+                t!(
+                    "Use it with: starlings setup --provider llamacpp --base-url http://127.0.0.1:{port}/v1",
+                    port = port
+                )
             );
             let mut child = std::process::Command::new(program);
             child.args(arguments);
@@ -486,13 +552,21 @@ pub async fn run(args: &[String]) -> i32 {
             }
             match child.spawn() {
                 Ok(child) if detach => {
-                    println!("Started {program} (process {}).", child.id());
+                    println!(
+                        "{}",
+                        t!(
+                            "Started {program} (process {id}).",
+                            program = program,
+                            id = child.id()
+                        )
+                    );
                     0
                 }
                 Ok(mut child) => child.wait().map_or(1, |status| status.code().unwrap_or(1)),
-                Err(error) => fail(format!(
-                    "cannot start {program}: {error}. Install llama.cpp's server, or set \
-                     [local_models] server_command"
+                Err(error) => fail(t!(
+                    "cannot start {program}: {error}. Install llama.cpp's server, or set [local_models] server_command",
+                    program = program,
+                    error = error
                 )),
             }
         }
@@ -501,7 +575,7 @@ pub async fn run(args: &[String]) -> i32 {
             0
         }
         _ => {
-            eprintln!("starlings local: unknown arguments\n\n{USAGE}");
+            eprintln!("starlings local: {}\n\n{USAGE}", t!("unknown arguments"));
             2
         }
     }

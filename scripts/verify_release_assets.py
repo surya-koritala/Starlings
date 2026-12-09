@@ -19,7 +19,7 @@ LINUX_SIGNING_KEY = "starlings-release-signing-key.asc"
 OMISSION_REASONS = {
     "desktop": (
         "Desktop installers (Linux .deb/.AppImage, macOS .dmg/.app.tar.gz, Windows "
-        ".msi/-setup.exe), their SBOMs and updater signatures, and latest.json: "
+        ".msi/-setup.exe/.msix), their SBOMs and updater signatures, and latest.json: "
         "desktop publication is off until native signing, notarization and clean-host "
         "install/upgrade/failed-update/rollback evidence exist (#126, docs/DESKTOP_DISTRIBUTION.md)."
     ),

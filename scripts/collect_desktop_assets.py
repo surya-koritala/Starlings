@@ -14,9 +14,10 @@ FORMATS = {
     "linux-aarch64": (".deb", ".AppImage"),
     "macos-x86_64": (".dmg", ".app.tar.gz"),
     "macos-aarch64": (".dmg", ".app.tar.gz"),
-    "windows-x86_64": (".msi", "-setup.exe"),
+    "windows-x86_64": (".msi", "-setup.exe", ".msix"),
 }
-UNSIGNED_FORMATS = frozenset({".dmg"})
+# Installers outside the Tauri updater: no updater .sig (native signing only).
+UNSIGNED_FORMATS = frozenset({".dmg", ".msix"})
 SAFE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+-]{0,127}$")
 
 

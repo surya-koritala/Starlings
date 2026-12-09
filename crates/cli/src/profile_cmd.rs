@@ -7,6 +7,7 @@ use kernel::config::{
     active_profile, active_profile_file, profile_config_dir, profile_data_dir, profile_names,
     validate_profile_name, DEFAULT_PROFILE, PROFILE_ENV,
 };
+use starlings_i18n::t;
 
 pub const USAGE: &str = "\
 Usage:
@@ -34,7 +35,7 @@ pub fn select(argv: &mut Vec<String>) -> Result<(), String> {
             let name = argv
                 .get(index + 1)
                 .cloned()
-                .ok_or("--profile needs a profile name")?;
+                .ok_or(t!("--profile needs a profile name"))?;
             argv.drain(index..index + 2);
             Some(name)
         } else if let Some(name) = argument.strip_prefix("--profile=") {
@@ -48,8 +49,9 @@ pub fn select(argv: &mut Vec<String>) -> Result<(), String> {
         if let Some(name) = name {
             validate_profile_name(&name)?;
             if name != DEFAULT_PROFILE && !profile_config_dir(&name).is_dir() {
-                return Err(format!(
-                    "there is no profile '{name}' (starlings profile create {name})"
+                return Err(t!(
+                    "there is no profile '{name}' (starlings profile create {name})",
+                    name = name
                 ));
             }
             std::env::set_var(PROFILE_ENV, name);
@@ -81,20 +83,24 @@ pub fn run(args: &[String]) -> i32 {
         }
         Some("create") => {
             let Some(name) = args.get(1) else {
-                return fail("create needs a name");
+                return fail(t!("create needs a name"));
             };
             if let Err(error) = validate_profile_name(name) {
                 return fail(error);
             }
             let directory = profile_config_dir(name);
             if name == DEFAULT_PROFILE || directory.exists() {
-                return fail(format!("a profile named '{name}' already exists"));
+                return fail(t!("a profile named '{name}' already exists", name = name));
             }
             let clone = args.iter().any(|argument| argument == "--clone");
             let created = std::fs::create_dir_all(&directory)
                 .and_then(|()| std::fs::create_dir_all(profile_data_dir(name)));
             if let Err(error) = created {
-                return fail(format!("cannot create {}: {error}", directory.display()));
+                return fail(t!(
+                    "cannot create {path}: {error}",
+                    path = directory.display(),
+                    error = error
+                ));
             }
             if clone {
                 if let Err(error) = clone_configuration(&directory.join("config.toml")) {
@@ -102,20 +108,33 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             println!(
-                "Created profile '{name}' in {}.{}\nUse it with `starlings --profile {name}` or `starlings profile use {name}`.",
-                directory.display(),
+                "{} {}\n{}",
+                t!(
+                    "Created profile '{name}' in {path}.",
+                    name = name,
+                    path = directory.display()
+                ),
                 if clone {
-                    " Its configuration is a copy; its keys are not: run `starlings --profile NAME setup` if it needs one."
-                        .replace("NAME", name)
+                    t!(
+                        "Its configuration is a copy; its keys are not: run `starlings --profile {name} setup` if it needs one.",
+                        name = name
+                    )
                 } else {
-                    format!(" Run `starlings --profile {name} setup` to choose its provider.")
-                }
+                    t!(
+                        "Run `starlings --profile {name} setup` to choose its provider.",
+                        name = name
+                    )
+                },
+                t!(
+                    "Use it with `starlings --profile {name}` or `starlings profile use {name}`.",
+                    name = name
+                )
             );
             0
         }
         Some("use") => {
             let Some(name) = args.get(1) else {
-                return fail("use needs a name");
+                return fail(t!("use needs a name"));
             };
             if let Err(error) = validate_profile_name(name) {
                 return fail(error);
@@ -130,7 +149,7 @@ pub fn run(args: &[String]) -> i32 {
                     }
                 })
             } else if !profile_config_dir(name).is_dir() {
-                return fail(format!("there is no profile '{name}'"));
+                return fail(t!("there is no profile '{name}'", name = name));
             } else {
                 file.parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
@@ -138,7 +157,7 @@ pub fn run(args: &[String]) -> i32 {
             };
             match result {
                 Ok(()) => {
-                    println!("Using profile '{name}'.");
+                    println!("{}", t!("Using profile '{name}'.", name = name));
                     0
                 }
                 Err(error) => fail(error),
@@ -146,38 +165,49 @@ pub fn run(args: &[String]) -> i32 {
         }
         Some("delete" | "rm") => {
             let Some(name) = args.get(1) else {
-                return fail("delete needs a name");
+                return fail(t!("delete needs a name"));
             };
             if let Err(error) = validate_profile_name(name) {
                 return fail(error);
             }
             if name == DEFAULT_PROFILE {
-                return fail("the default profile cannot be deleted");
+                return fail(t!("the default profile cannot be deleted"));
             }
             if active_profile() == *name {
-                return fail(format!(
-                    "'{name}' is in use; switch first (starlings profile use default)"
+                return fail(t!(
+                    "'{name}' is in use; switch first (starlings profile use default)",
+                    name = name
                 ));
             }
             let directory = profile_config_dir(name);
             if !directory.is_dir() {
-                return fail(format!("there is no profile '{name}'"));
+                return fail(t!("there is no profile '{name}'", name = name));
             }
             if !args.iter().any(|argument| argument == "--yes") {
-                return fail(format!(
-                    "this removes {} and {}; add --yes to confirm",
-                    directory.display(),
-                    profile_data_dir(name).display()
+                return fail(t!(
+                    "this removes {config} and {data}; add --yes to confirm",
+                    config = directory.display(),
+                    data = profile_data_dir(name).display()
                 ));
             }
             for path in [directory, profile_data_dir(name)] {
                 if let Err(error) = std::fs::remove_dir_all(&path) {
                     if error.kind() != std::io::ErrorKind::NotFound {
-                        return fail(format!("cannot remove {}: {error}", path.display()));
+                        return fail(t!(
+                            "cannot remove {path}: {error}",
+                            path = path.display(),
+                            error = error
+                        ));
                     }
                 }
             }
-            println!("Deleted profile '{name}'. Keys it kept in the system credential store under '{name}/…' are not removed.");
+            println!(
+                "{}",
+                t!(
+                    "Deleted profile '{name}'. Keys it kept in the system credential store under '{name}/…' are not removed.",
+                    name = name
+                )
+            );
             0
         }
         Some("-h" | "--help" | "help") => {
@@ -185,7 +215,10 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         Some(other) => {
-            eprintln!("starlings profile: unknown command '{other}'\n\n{USAGE}");
+            eprintln!(
+                "starlings profile: {}\n\n{USAGE}",
+                t!("unknown command '{command}'", command = other)
+            );
             2
         }
     }
@@ -198,13 +231,26 @@ fn clone_configuration(target: &std::path::Path) -> Result<(), String> {
     let text = match std::fs::read_to_string(&source) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("cannot read {}: {error}", source.display())),
+        Err(error) => {
+            return Err(t!(
+                "cannot read {path}: {error}",
+                path = source.display(),
+                error = error
+            ))
+        }
     };
     let mut document: toml_edit::DocumentMut = text
         .parse()
         .map_err(|error| format!("{}: {error}", source.display()))?;
     document.remove("data_dir");
     document.remove("api_keys");
-    kernel::config::write_owner_only_atomic(target, document.to_string().as_bytes())
-        .map_err(|error| format!("cannot write {}: {error}", target.display()))
+    kernel::config::write_owner_only_atomic(target, document.to_string().as_bytes()).map_err(
+        |error| {
+            t!(
+                "cannot write {path}: {error}",
+                path = target.display(),
+                error = error
+            )
+        },
+    )
 }

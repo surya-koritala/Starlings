@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use kernel::config::Config;
+use starlings_i18n::t;
 
 use crate::providers::provider_from_config;
 
@@ -26,34 +27,23 @@ pub fn missing_provider_guidance(config: &Config, config_path: &Path) -> Option<
         return None;
     }
     let file_state = if config_path.exists() {
-        "found, but it does not configure a usable provider"
+        t!("found, but it does not configure a usable provider")
     } else {
-        "not found"
+        t!("not found")
     };
     let provider = if config.llm_provider.is_empty() {
-        "none".to_string()
+        t!("none").to_string()
     } else {
-        format!(
-            "{} (API key or address missing, or the name is unknown)",
-            config.llm_provider
+        t!(
+            "{provider} (API key or address missing, or the name is unknown)",
+            provider = config.llm_provider
         )
     };
     Some(format!(
-        "no model provider is configured, so there is nothing to send the prompt to.
-
-  provider:      {provider}
-  configuration: {path} ({file_state})
-
-Run `starlings setup` in a terminal: it finds provider keys in the environment
-and model servers on this machine, lists the provider's models, makes one test
-call and writes the file. Without a terminal:
-
-  starlings setup --provider anthropic --model claude-haiku-5-5 --non-interactive
-
-with ANTHROPIC_API_KEY set (`starlings setup --help` lists every provider and
-flag), or export ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY or
-GEMINI_API_KEY and run again. `starlings doctor` checks everything, and
-`starlings models` lists what the provider offers. More in docs/QUICKSTART.md.",
+        "{}\n\n  provider:      {provider}\n  configuration: {path} ({file_state})\n\n{}\n\n  starlings setup --provider anthropic --model claude-haiku-5-5 --non-interactive\n\n{}",
+        t!("no model provider is configured, so there is nothing to send the prompt to."),
+        t!("Run `starlings setup` in a terminal: it finds provider keys in the environment\nand model servers on this machine, lists the provider's models, makes one test\ncall and writes the file. Without a terminal:"),
+        t!("with ANTHROPIC_API_KEY set (`starlings setup --help` lists every provider and\nflag), or export ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY or\nGEMINI_API_KEY and run again. `starlings doctor` checks everything, and\n`starlings models` lists what the provider offers. More in docs/QUICKSTART.md."),
         path = config_path.display(),
     ))
 }

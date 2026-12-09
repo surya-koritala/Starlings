@@ -12,6 +12,7 @@ use adapters::rate_limits::{RateLimitSnapshot, Window};
 use kernel::config::Config;
 use kernel::context::{ModelUsageTotal, UsageRow};
 use serde_json::{json, Value};
+use starlings_i18n::t;
 
 use crate::sessions_cmd::{in_zone, Entry, Store};
 
@@ -92,13 +93,16 @@ fn model_lines(lines: &[ModelLine]) -> Vec<String> {
         .iter()
         .map(|line| {
             format!(
-                "  {:<30} {:>5} turn(s) {:>11} in ({} cached) {:>10} out {:>6} tools{}",
+                "  {:<30} {}{}",
                 name(line),
-                line.total.turns,
-                line.total.input_tokens,
-                line.total.cached_tokens,
-                line.total.output_tokens,
-                line.tool_calls,
+                t!(
+                    "{turns} turn(s) {input} in ({cached} cached) {output} out {tools} tools",
+                    turns = format!("{:>5}", line.total.turns),
+                    input = format!("{:>11}", line.total.input_tokens),
+                    cached = line.total.cached_tokens,
+                    output = format!("{:>10}", line.total.output_tokens),
+                    tools = format!("{:>6}", line.tool_calls)
+                ),
                 crate::commands::cost_text(line.cost)
             )
         })
@@ -204,33 +208,45 @@ impl Insights {
     /// The report as text.
     pub fn render(&self) -> Vec<String> {
         let mut lines = vec![
-            format!("Last {} day(s)", self.days),
+            t!("Last {days} day(s)", days = self.days),
             format!(
-                "  {} conversation(s), {} turn(s) on {} day(s)",
-                self.conversations, self.turns, self.active_days
+                "  {}",
+                t!(
+                    "{conversations} conversation(s), {turns} turn(s) on {days} day(s)",
+                    conversations = self.conversations,
+                    turns = self.turns,
+                    days = self.active_days
+                )
             ),
             format!(
-                "  {} tokens, {} tool call(s){}",
-                self.tokens,
-                self.tool_calls,
+                "  {}{}",
+                t!(
+                    "{tokens} tokens, {calls} tool call(s)",
+                    tokens = self.tokens,
+                    calls = self.tool_calls
+                ),
                 crate::commands::cost_text(self.cost)
             ),
         ];
         if self.average_latency_ms > 0 {
             lines.push(format!(
-                "  {:.1} s per model request on average",
-                self.average_latency_ms as f64 / 1000.0
+                "  {}",
+                t!(
+                    "{seconds} s per model request on average",
+                    seconds = format!("{:.1}", self.average_latency_ms as f64 / 1000.0)
+                )
             ));
         }
         if self.turns == 0 {
-            lines.push("  No usage was recorded in this time.".into());
+            lines.push(format!("  {}", t!("No usage was recorded in this time.")));
             return lines;
         }
-        lines.push("Models".into());
+        lines.push(t!("Models").into());
         lines.extend(model_lines(&self.models));
         if !self.by_source.is_empty() {
             lines.push(format!(
-                "Sources  {}",
+                "{}  {}",
+                t!("Sources"),
                 self.by_source
                     .iter()
                     .map(|(source, count)| format!("{source} {count}"))
@@ -239,19 +255,23 @@ impl Insights {
             ));
         }
         if !self.tools.is_empty() {
-            lines.push("Tools".into());
+            lines.push(t!("Tools").into());
             let most = self.tools[0].1;
             for (tool, calls) in self.tools.iter().take(12) {
                 lines.push(format!("  {tool:<28} {calls:>6}  {}", bar(*calls, most)));
             }
         }
-        lines.push("Days".into());
+        lines.push(t!("Days").into());
         let most = self.by_day.values().copied().max().unwrap_or(0);
         for (day, tokens) in &self.by_day {
             lines.push(format!("  {day} {tokens:>11}  {}", bar(*tokens, most)));
         }
         if let Some((hour, turns)) = self.by_hour.iter().max_by_key(|(_, turns)| **turns) {
-            lines.push(format!("Busiest hour  {hour:02}:00 ({turns} turn(s))"));
+            lines.push(t!(
+                "Busiest hour  {hour}:00 ({turns} turn(s))",
+                hour = format!("{hour:02}"),
+                turns = turns
+            ));
         }
         lines
     }
@@ -285,11 +305,20 @@ pub fn rate_limit_path(config: &Config) -> std::path::PathBuf {
 fn window_text(name: &str, window: &Window) -> Option<String> {
     let remaining = window.remaining?;
     let mut text = match window.limit {
-        Some(limit) => format!("{name} {remaining} of {limit} left"),
-        None => format!("{name} {remaining} left"),
+        Some(limit) => t!(
+            "{name} {remaining} of {limit} left",
+            name = name,
+            remaining = remaining,
+            limit = limit
+        ),
+        None => t!(
+            "{name} {remaining} left",
+            name = name,
+            remaining = remaining
+        ),
     };
     if let Some(reset) = &window.reset {
-        text.push_str(&format!(" (resets {reset})"));
+        text.push_str(&format!(" ({})", t!("resets {reset}", reset = reset)));
     }
     Some(text)
 }
@@ -300,22 +329,23 @@ pub fn rate_limit_lines(snapshots: &BTreeMap<String, RateLimitSnapshot>) -> Vec<
         .iter()
         .map(|(provider, seen)| {
             let mut parts: Vec<String> = [
-                window_text("requests", &seen.requests),
-                window_text("tokens", &seen.tokens),
-                window_text("input tokens", &seen.input_tokens),
-                window_text("output tokens", &seen.output_tokens),
+                window_text(t!("requests"), &seen.requests),
+                window_text(t!("tokens"), &seen.tokens),
+                window_text(t!("input tokens"), &seen.input_tokens),
+                window_text(t!("output tokens"), &seen.output_tokens),
             ]
             .into_iter()
             .flatten()
             .collect();
             if seen.limited > 0 {
-                parts.push(format!(
-                    "limited {} time(s){}",
-                    seen.limited,
-                    seen.retry_after_secs
-                        .map(|seconds| format!(", last asked to wait {seconds} s"))
-                        .unwrap_or_default()
-                ));
+                parts.push(match seen.retry_after_secs {
+                    Some(seconds) => t!(
+                        "limited {count} time(s), last asked to wait {seconds} s",
+                        count = seen.limited,
+                        seconds = seconds
+                    ),
+                    None => t!("limited {count} time(s)", count = seen.limited),
+                });
             }
             format!("  {provider}: {} [{}]", parts.join("; "), seen.at)
         })
@@ -328,7 +358,7 @@ pub fn session_rate_limit_lines() -> Vec<String> {
     if lines.is_empty() {
         return lines;
     }
-    std::iter::once("  rate limits the provider reported:".to_string())
+    std::iter::once(format!("  {}", t!("rate limits the provider reported:")))
         .chain(lines.into_iter().map(|line| format!("  {line}")))
         .collect()
 }
@@ -340,9 +370,17 @@ async fn get_json(url: &str, key: &str) -> Result<serde_json::Value, String> {
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|error| format!("cannot reach the provider: {}", error.without_url()))?;
+        .map_err(|error| {
+            t!(
+                "cannot reach the provider: {error}",
+                error = error.without_url()
+            )
+        })?;
     if !response.status().is_success() {
-        return Err(format!("the provider answered HTTP {}", response.status()));
+        return Err(t!(
+            "the provider answered HTTP {status}",
+            status = response.status()
+        ));
     }
     response.json().await.map_err(|error| error.to_string())
 }
@@ -356,8 +394,8 @@ pub async fn account(config: &Config) -> Result<Option<serde_json::Value>, Strin
         "deepseek" => "https://api.deepseek.com",
         _ => return Ok(None),
     };
-    let key =
-        crate::providers::configured_key(config).ok_or_else(|| format!("no key for {provider}"))?;
+    let key = crate::providers::configured_key(config)
+        .ok_or_else(|| t!("no key for {provider}", provider = provider))?;
     let base = config.provider.base_url.as_deref().unwrap_or(default_base);
     let base = base.trim_end_matches('/');
     Ok(Some(match provider {
@@ -394,13 +432,21 @@ fn account_lines(account: &serde_json::Value) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(usage) = money(&account["key_usage_usd"]) {
         lines.push(format!(
-            "  this key has used {usage}{}",
+            "  {}",
             match (
                 money(&account["key_limit_usd"]),
                 money(&account["key_limit_remaining_usd"])
             ) {
-                (Some(limit), Some(left)) => format!(" of its {limit} limit ({left} left)"),
-                _ => " (no limit set on the key)".into(),
+                (Some(limit), Some(left)) => t!(
+                    "this key has used {usage} of its {limit} limit ({left} left)",
+                    usage = usage,
+                    limit = limit,
+                    left = left
+                ),
+                _ => t!(
+                    "this key has used {usage} (no limit set on the key)",
+                    usage = usage
+                ),
             }
         ));
     }
@@ -409,19 +455,30 @@ fn account_lines(account: &serde_json::Value) -> Vec<String> {
         account["total_usage_usd"].as_f64(),
     ) {
         lines.push(format!(
-            "  account credit ${credits:.2}, used ${used:.2}, left ${:.2}",
-            credits - used
+            "  {}",
+            t!(
+                "account credit {credits}, used {used}, left {left}",
+                credits = format!("${credits:.2}"),
+                used = format!("${used:.2}"),
+                left = format!("${:.2}", credits - used)
+            )
         ));
     }
     for balance in account["balances"].as_array().into_iter().flatten() {
         lines.push(format!(
-            "  balance {} {}",
-            balance["total_balance"].as_str().unwrap_or("?"),
-            balance["currency"].as_str().unwrap_or_default()
+            "  {}",
+            t!(
+                "balance {amount} {currency}",
+                amount = balance["total_balance"].as_str().unwrap_or("?"),
+                currency = balance["currency"].as_str().unwrap_or_default()
+            )
         ));
     }
     if account["available"] == false {
-        lines.push("  the account cannot make requests (no balance)".into());
+        lines.push(format!(
+            "  {}",
+            t!("the account cannot make requests (no balance)")
+        ));
     }
     lines
 }
@@ -439,7 +496,7 @@ fn days(args: &[String]) -> Result<u32, String> {
             days.parse::<u32>()
                 .ok()
                 .filter(|days| *days > 0)
-                .ok_or("--days needs a number above 0".to_string())
+                .ok_or(t!("--days needs a number above 0").to_string())
         })
         .transpose()
         .map(|days| days.unwrap_or(30))
@@ -472,6 +529,9 @@ pub async fn run_usage(args: &[String]) -> i32 {
     if flag("--help") || flag("-h") {
         println!("{USAGE}");
         return 0;
+    }
+    if flag("--json") {
+        starlings_i18n::use_english();
     }
     let provider = value_of(args, "--provider");
     let (days, store) = match days(args).and_then(|days| Ok((days, Store::open()?))) {
@@ -524,36 +584,40 @@ pub async fn run_usage(args: &[String]) -> i32 {
     }
     let mut lines = Vec::new();
     if rows.is_empty() {
-        lines.push(format!("No usage in the last {days} day(s)."));
+        lines.push(t!("No usage in the last {days} day(s).", days = days));
     } else {
-        lines.push(format!("Last {days} day(s)"));
+        lines.push(t!("Last {days} day(s)", days = days));
         lines.extend(model_lines(&models));
         lines.push(format!(
-            "  total {tokens} tokens in {} turn(s){}",
-            rows.len(),
+            "  {}{}",
+            t!(
+                "total {tokens} tokens in {turns} turn(s)",
+                tokens = tokens,
+                turns = rows.len()
+            ),
             crate::commands::cost_text(cost)
         ));
         if cost.is_some_and(|(_, estimated)| estimated) {
-            lines.push(
-                "  ≈ is an estimate from list prices; configure [budgets] pricing for exact charges"
-                    .into(),
-            );
+            lines.push(format!(
+                "  {}",
+                t!("≈ is an estimate from list prices; configure [budgets] pricing for exact charges")
+            ));
         }
     }
     let limit_lines = rate_limit_lines(&limits);
     if !limit_lines.is_empty() {
-        lines.push("Rate limits the provider last reported:".into());
+        lines.push(t!("Rate limits the provider last reported:").into());
         lines.extend(limit_lines);
     }
     if let Some((provider, account)) = account {
-        lines.push(format!("Account ({provider})"));
+        lines.push(t!("Account ({provider})", provider = provider));
         match account {
             Ok(Some(account)) => lines.extend(account_lines(&account)),
-            Ok(None) => lines.push(
-                "  this provider publishes no account endpoint; its console shows the balance"
-                    .into(),
-            ),
-            Err(error) => return fail(format!("account: {error}")),
+            Ok(None) => lines.push(format!(
+                "  {}",
+                t!("this provider publishes no account endpoint; its console shows the balance")
+            )),
+            Err(error) => return fail(t!("account: {error}", error = error)),
         }
     }
     print(lines)
@@ -565,6 +629,9 @@ pub async fn run_insights(args: &[String]) -> i32 {
     if flag("--help") || flag("-h") {
         println!("{USAGE}");
         return 0;
+    }
+    if flag("--json") {
+        starlings_i18n::use_english();
     }
     let (days, store) = match days(args).and_then(|days| Ok((days, Store::open()?))) {
         Ok(found) => found,

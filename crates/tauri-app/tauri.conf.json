@@ -15,7 +15,8 @@
         "minWidth": 800,
         "minHeight": 600,
         "resizable": true,
-        "decorations": true
+        "decorations": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

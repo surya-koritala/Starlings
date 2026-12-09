@@ -85,10 +85,13 @@ read from, never which key is trusted:
 | `stable` | the built-in address (`releases/latest/download/latest.json`) |
 | `preview` | `releases/download/preview/latest.json`, then the built-in address |
 
-An `endpoint` must be an `https://` address and is tried before the others.
-Preview builds do not carry desktop installers today (see
-[DESKTOP_DISTRIBUTION.md](DESKTOP_DISTRIBUTION.md)), so the preview channel
-currently resolves to the stable manifest.
+An `endpoint` must be an `https://` address and is tried before the others;
+for a copy of the release workflow's update feed on another host, set it to
+`https://HOST/stable/latest.json` or `https://HOST/preview/latest.json`.
+The preview address answers once a maintainer uploads the feed's
+`preview/latest.json` to the `preview` release (see
+[DESKTOP_DISTRIBUTION.md](DESKTOP_DISTRIBUTION.md#update-channels)); until
+then the preview channel resolves to the stable manifest.
 
 ## Terminal pane
 
@@ -134,6 +137,18 @@ dashboard address and token; the server must list the app's origin
 (`tauri://localhost`, or `http://tauri.localhost` on Windows) in
 `[dashboard] allowed_origins`. "Use the local
 backend" switches back.
+
+"Through SSH" reaches a server that listens only on its own loopback
+address: the app runs `ssh -N -L` (with your SSH keys and agent; it never
+asks for a password) from a free local port to the dashboard port there,
+uses the forwarded address as the backend, and opens the tunnel again at
+the next start. `STARLINGS_SSH` names another `ssh` program.
+
+## Pet
+
+Preferences → Pet puts the terminal chat's pet (`chat.pet`, `/pet`) in a
+corner of the window; it looks busy while a turn runs. A click hides it
+until the next start.
 
 ## Not available
 

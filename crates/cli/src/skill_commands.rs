@@ -20,6 +20,7 @@ use kernel::package::{
 };
 use kernel::skills::{SkillBundle, SkillRecord, SkillScope, SkillSigner, SkillStore};
 use serde_json::{json, Value};
+use starlings_i18n::t;
 
 /// Usage text for the skill commands.
 pub const SKILL_USAGE: &str = "skill commands (local; see docs/SKILLS.md):\n\
@@ -55,7 +56,7 @@ fn error(message: impl std::fmt::Display) -> SkillCommandError {
 }
 
 fn usage_error() -> SkillCommandError {
-    SkillCommandError(format!("usage error\n{SKILL_USAGE}"))
+    SkillCommandError(format!("{}\n{SKILL_USAGE}", t!("usage error")))
 }
 
 #[derive(Default)]
@@ -99,14 +100,32 @@ fn parse(arguments: &[String]) -> Result<Options, SkillCommandError> {
 }
 
 fn read_file(path: &str, limit: usize, label: &str) -> Result<Vec<u8>, SkillCommandError> {
-    let file = std::fs::File::open(path)
-        .map_err(|source| error(format!("failed to open {label} {path}: {source}")))?;
+    let file = std::fs::File::open(path).map_err(|source| {
+        error(t!(
+            "failed to open {label} {path}: {error}",
+            label = label,
+            path = path,
+            error = source
+        ))
+    })?;
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|source| error(format!("failed to read {label} {path}: {source}")))?;
+        .map_err(|source| {
+            error(t!(
+                "failed to read {label} {path}: {error}",
+                label = label,
+                path = path,
+                error = source
+            ))
+        })?;
     if bytes.len() > limit {
-        return Err(error(format!("{label} {path} exceeds {limit} bytes")));
+        return Err(error(t!(
+            "{label} {path} exceeds {limit} bytes",
+            label = label,
+            path = path,
+            limit = limit
+        )));
     }
     Ok(bytes)
 }
@@ -127,13 +146,23 @@ fn write_new(
     #[cfg(not(unix))]
     let _ = private;
     let mut file = open.open(path).map_err(|source| {
-        error(format!(
-            "failed to create {label} {path} without overwriting an existing file: {source}"
+        error(t!(
+            "failed to create {label} {path} without overwriting an existing file: {error}",
+            label = label,
+            path = path,
+            error = source
         ))
     })?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|source| error(format!("failed to write {label} {path}: {source}")))
+        .map_err(|source| {
+            error(t!(
+                "failed to write {label} {path}: {error}",
+                label = label,
+                path = path,
+                error = source
+            ))
+        })
 }
 
 fn record_json(record: &SkillRecord) -> Value {
@@ -196,9 +225,10 @@ fn open_store(options: &Options) -> Result<Store, SkillCommandError> {
         config.data_dir = data_dir.into();
     }
     let kernel = kernel::AgentKernelImpl::from_config(&config).map_err(|source| {
-        error(format!(
-            "cannot open the data directory {} (is a Starlings process using it?): {source}",
-            config.data_dir.display()
+        error(t!(
+            "cannot open the data directory {path} (is a Starlings process using it?): {error}",
+            path = config.data_dir.display(),
+            error = source
         ))
     })?;
     let context = kernel.context_manager.clone();
@@ -219,7 +249,7 @@ fn scope(options: &Options) -> Result<Option<SkillScope>, SkillCommandError> {
         .as_deref()
         .map(|text| {
             SkillScope::parse(text)
-                .ok_or_else(|| error("SCOPE must be global, project:KEY or agent:AGENT_ID"))
+                .ok_or_else(|| error(t!("SCOPE must be global, project:KEY or agent:AGENT_ID")))
         })
         .transpose()
 }
@@ -270,7 +300,7 @@ fn fetch_git(source: &str) -> Result<(tempfile::TempDir, std::path::PathBuf), Sk
         None => (source, None),
     };
     if url.starts_with('-') || url.contains(char::is_whitespace) {
-        return Err(error("not a repository URL"));
+        return Err(error(t!("not a repository URL")));
     }
     let temp = tempfile::tempdir().map_err(error)?;
     let checkout = temp.path().join("repo");
@@ -290,9 +320,13 @@ fn fetch_git(source: &str) -> Result<(tempfile::TempDir, std::path::PathBuf), Sk
         .arg(&checkout)
         .env("GIT_TERMINAL_PROMPT", "0")
         .status()
-        .map_err(|source| error(format!("cannot run git: {source}")))?;
+        .map_err(|source| error(t!("cannot run git: {error}", error = source)))?;
     if !status.success() {
-        return Err(error(format!("git clone of {url} failed ({status})")));
+        return Err(error(t!(
+            "git clone of {url} failed ({status})",
+            url = url,
+            status = status
+        )));
     }
     let directory = match subdir {
         Some(subdir) => {
@@ -300,14 +334,16 @@ fn fetch_git(source: &str) -> Result<(tempfile::TempDir, std::path::PathBuf), Sk
                 .split('/')
                 .any(|part| part == ".." || part.starts_with('.'))
             {
-                return Err(error("the subdirectory must stay inside the repository"));
+                return Err(error(t!(
+                    "the subdirectory must stay inside the repository"
+                )));
             }
             checkout.join(subdir)
         }
         None => checkout,
     };
     if !directory.is_dir() {
-        return Err(error("the repository has no such directory"));
+        return Err(error(t!("the repository has no such directory")));
     }
     Ok((temp, directory))
 }
@@ -341,9 +377,9 @@ fn install_collection(
 ) -> Result<Value, SkillCommandError> {
     let skills = skill_directories(directory);
     if skills.is_empty() {
-        return Err(error(format!(
-            "{} holds no SKILL.md, neither at its top nor in */SKILL.md or skills/*/SKILL.md",
-            directory.display()
+        return Err(error(t!(
+            "{path} holds no SKILL.md, neither at its top nor in */SKILL.md or skills/*/SKILL.md",
+            path = directory.display()
         )));
     }
     let store = open_store(options)?;
@@ -381,8 +417,8 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
         "keygen" => {
             let [publisher, key_id, private_file, public_file] = exactly(&options)?;
             let (key, pkcs8) = PackageSigningKey::generate(&publisher, &key_id).map_err(error)?;
-            write_new(&private_file, &pkcs8, "private signing key", true)?;
-            write_new(&public_file, &key.public_key(), "public key", false)?;
+            write_new(&private_file, &pkcs8, t!("private signing key"), true)?;
+            write_new(&public_file, &key.public_key(), t!("public key"), false)?;
             Ok(
                 json!({"publisher": publisher, "key_id": key_id, "private_key": private_file, "public_key": public_file}),
             )
@@ -392,18 +428,18 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
             let (Some(key_file), Some(publisher), Some(key_id)) =
                 (&options.key, &options.publisher, &options.key_id)
             else {
-                return Err(error(
-                    "pack needs --key, --publisher and --key-id: a skill archive is always signed",
-                ));
+                return Err(error(t!(
+                    "pack needs --key, --publisher and --key-id: a skill archive is always signed"
+                )));
             };
-            let pkcs8 = read_file(key_file, 16 * 1024, "private signing key")?;
+            let pkcs8 = read_file(key_file, 16 * 1024, t!("private signing key"))?;
             let key = PackageSigningKey::from_pkcs8(publisher, key_id, &pkcs8).map_err(error)?;
             let bundle = SkillBundle::from_dir(&directory).map_err(error)?;
             let archive = bundle.sign(&key).map_err(error)?;
             let out = options.out.clone().unwrap_or_else(|| {
                 format!("{}-{}.skill.agent", bundle.manifest.name, bundle.version)
             });
-            write_new(&out, &archive, "skill archive", false)?;
+            write_new(&out, &archive, t!("skill archive"), false)?;
             let mut result = bundle_json(&bundle);
             result["archive"] = json!(out);
             result["signer"] = json!(format!("{key_id} ({publisher})"));
@@ -412,7 +448,7 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
         }
         "verify" => {
             let [archive_file] = exactly(&options)?;
-            let archive = read_file(&archive_file, MAX_ARCHIVE_BYTES, "skill archive")?;
+            let archive = read_file(&archive_file, MAX_ARCHIVE_BYTES, t!("skill archive"))?;
             let (key_id, publisher) = PackageArchive::identity(&archive)
                 .map(|(key_id, publisher)| (key_id.to_string(), publisher.to_string()))
                 .map_err(error)?;
@@ -421,7 +457,7 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
                     tenant_id: String::new(),
                     key_id: key_id.clone(),
                     publisher: publisher.clone(),
-                    public_key: read_file(public_key_file, 4 * 1024, "public key")?,
+                    public_key: read_file(public_key_file, 4 * 1024, t!("public key"))?,
                     status: "trusted".into(),
                     valid_from: DateTime::<Utc>::UNIX_EPOCH.to_rfc3339(),
                     valid_until: None,
@@ -434,8 +470,10 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
                         .trusted_key(&store.tenant, &key_id)
                         .map_err(error)?
                         .ok_or_else(|| {
-                            error(format!(
-                                "the archive is signed with key {key_id} ({publisher}), which is not trusted here; installing it would mark the skill unsigned and untrusted"
+                            error(t!(
+                                "the archive is signed with key {key_id} ({publisher}), which is not trusted here; installing it would mark the skill unsigned and untrusted",
+                                key_id = key_id,
+                                publisher = publisher
                             ))
                         })?
                 }
@@ -459,7 +497,7 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
                     &PackageTrustInput {
                         publisher: publisher.clone(),
                         key_id: key_id.clone(),
-                        public_key: read_file(&public_key_file, 4 * 1024, "public key")?,
+                        public_key: read_file(&public_key_file, 4 * 1024, t!("public key"))?,
                         valid_from: Utc::now(),
                         valid_until: None,
                         supersedes: None,
@@ -496,7 +534,7 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
                     .skills
                     .install_unsigned(&store.tenant, "system", &bundle, scope)
             } else {
-                let archive = read_file(&source, MAX_ARCHIVE_BYTES, "skill archive")?;
+                let archive = read_file(&source, MAX_ARCHIVE_BYTES, t!("skill archive"))?;
                 store
                     .skills
                     .install_archive(&store.tenant, "system", &archive, scope)
@@ -579,7 +617,7 @@ pub fn run(arguments: &[String]) -> Result<Value, SkillCommandError> {
                 .skills
                 .export_archive(&store.tenant, scope.as_ref(), &name)
                 .map_err(error)?;
-            write_new(&out, &archive, "skill archive", false)?;
+            write_new(&out, &archive, t!("skill archive"), false)?;
             Ok(json!({"name": name, "archive": out, "bytes": archive.len()}))
         }
         _ => Err(usage_error()),
