@@ -50,11 +50,29 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 - Fewer tokens per request: tool definitions no longer carry their
   security declaration (the gate enforces it), and the agent messaging and
   delegation tools are loaded with `tool_search` instead of being offered by
-  default (tool definitions 4,181 -> 2,650 tokens per request). The default
-  system prompt now asks for independent calls in one reply, a check before
-  answering, workspace-relative file paths and short answers. On 30 small
-  coding and research tasks with Claude Haiku 5.5: 90% -> 100% passed,
-  tokens per task 52k -> 40k, cost per passed task down 25%.
+  default (tool definitions 4,181 -> 2,650 tokens per request); `[agent]
+  messaging_tools = true` offers them by default again. The default system
+  prompt now asks for independent calls in one reply, a check before
+  answering and short answers; `[agent] system_prompt` replaces it. Read-only
+  research agents, flock leads, gateway chats and scheduled jobs keep the
+  earlier plain prompt.
+- Providers: fallback chains (`[[fallback]]`), credential pools
+  (`[provider] api_key_envs`), per-task models (`[models]`), Claude on Amazon
+  Bedrock and Google Vertex AI, OpenRouter routing and more hosted presets
+  (`docs/PROVIDERS.md`). An SSH run backend for commands, and container
+  isolation through Docker Desktop on macOS (`docs/SANDBOX.md`).
+- Desktop chat and a web dashboard (`starlings-server` with
+  `STARLINGS_SERVER_WEB`, loopback with a token) on one shared chat backend:
+  turns, approvals, questions, steering, sessions, memory, skills, MCP,
+  usage and setup. Their Jobs view lists the profile's scheduled jobs and
+  can pause, resume and remove them.
+- Output limit: a request to a model whose output maximum is known may
+  return up to 32,000 tokens by default (4,096 before; never above the
+  model's maximum), and `[provider] max_output_tokens` sets it. A reply cut
+  off at the limit never runs its unfinished tool call: the model is told to
+  take smaller steps, at most 3 times a turn, and the stops are counted in
+  the receipt (`output_limit_stops`). `[provider] thinking = "off" |
+  "adaptive"` for Claude models that take it (`docs/PROVIDERS.md`).
 - One-line installers and a preview channel: `curl -fsSL .../scripts/install.sh | sh`
   (Linux, macOS; POSIX `sh`) and `irm .../scripts/install.ps1 | iex` (Windows)
   pick the archive for the platform from the newest release on the `stable` or

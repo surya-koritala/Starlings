@@ -1309,6 +1309,8 @@ pub struct AgentKernelImpl {
     reasoning_effort: std::sync::RwLock<Option<crate::connector::ReasoningEffort>>,
     /// `[provider] max_output_tokens`.
     provider_output_limit: std::sync::RwLock<Option<u32>>,
+    /// `[agent] system_prompt`: replaces the built-in default system prompt.
+    default_system_prompt: std::sync::RwLock<Option<String>>,
     /// Per-agent reasoning effort; an entry (even `None`) overrides the
     /// kernel default.
     agent_reasoning_effort: DashMap<AgentId, Option<crate::connector::ReasoningEffort>>,
@@ -1800,6 +1802,10 @@ impl AgentKernelImpl {
             .provider_output_limit
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = config.provider.max_output_tokens;
+        kernel.set_default_system_prompt(config.agent.system_prompt.clone());
+        kernel
+            .tool_registry
+            .set_offer_messaging_tools(config.agent.messaging_tools);
         Ok(kernel)
     }
 
@@ -2134,6 +2140,7 @@ impl AgentKernelImpl {
             project_instructions: std::sync::RwLock::new(None),
             reasoning_effort: std::sync::RwLock::new(None),
             provider_output_limit: std::sync::RwLock::new(None),
+            default_system_prompt: std::sync::RwLock::new(None),
             agent_reasoning_effort: DashMap::new(),
             prompt_cache: std::sync::atomic::AtomicBool::new(true),
             auxiliary_provider: std::sync::RwLock::new(None),
@@ -6303,7 +6310,7 @@ impl AgentKernelImpl {
             self.tool_registry.clone(),
             self.context_manager.clone(),
             self.syscall_gate.clone(),
-            crate::execution::DEFAULT_SYSTEM_PROMPT.into(),
+            self.default_system_prompt(),
         );
         if let Some((conversation_id, messages)) = restored_history {
             executor = executor.with_restored_history(conversation_id, messages);
@@ -6949,6 +6956,35 @@ impl AgentKernelImpl {
     /// provider's prompt cache, since the process started.
     pub fn prompt_cache_totals(&self) -> PromptCacheTotals {
         self.prompt_cache_counters.totals()
+    }
+
+    /// The system prompt an agent starts with when nothing sets its own:
+    /// `[agent] system_prompt`, or the built-in default.
+    pub fn default_system_prompt(&self) -> String {
+        self.default_system_prompt
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| crate::execution::DEFAULT_SYSTEM_PROMPT.into())
+    }
+
+    /// Replace the default system prompt of agents whose conversation has
+    /// not started yet; `None` or blank text restores the built-in one.
+    pub fn set_default_system_prompt(&self, prompt: Option<String>) {
+        *self
+            .default_system_prompt
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            prompt.filter(|prompt| !prompt.trim().is_empty());
+    }
+
+    /// Give `agent_id` the plain system prompt instead of the default one.
+    /// The default describes work in a user's workspace (change files, run
+    /// the tests); an agent that only reads, or that answers a chat or a
+    /// scheduled run, is not told to do that.
+    pub async fn use_plain_system_prompt(&self, agent_id: AgentId) -> Result<(), KernelError> {
+        self.set_agent_system_prompt(agent_id, crate::execution::PLAIN_SYSTEM_PROMPT)
+            .await
     }
 
     /// Give `agent_id` a system prompt for its role, replacing the default

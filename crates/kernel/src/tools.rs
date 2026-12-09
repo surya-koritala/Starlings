@@ -705,6 +705,8 @@ pub struct ToolRegistry {
     offer_all_builtin: std::sync::atomic::AtomicBool,
     /// When set, models are also offered [`BROWSER_TOOL_NAMES`].
     offer_browser: std::sync::atomic::AtomicBool,
+    /// When set, models are also offered [`MESSAGING_TOOL_NAMES`].
+    offer_messaging: std::sync::atomic::AtomicBool,
     /// Which groups of [`DESKTOP_TOOL_NAMES`] models are offered.
     offer_desktop: std::sync::atomic::AtomicU8,
     /// When set, models are also offered [`COMPUTER_USE_TOOL_NAMES`].
@@ -750,7 +752,19 @@ pub trait SandboxView: Send + Sync {
     fn contains_command(&self, agent: AgentId, parameters: &serde_json::Value) -> bool;
 }
 
-/// The built-in tools offered to a model by default (25). Every other built-in
+/// The agent messaging and delegation tools. They need another agent to talk
+/// to, so a model loads them with [`TOOL_SEARCH`] unless `[agent]
+/// messaging_tools = true` offers them by default
+/// ([`ToolRegistry::set_offer_messaging_tools`]).
+pub const MESSAGING_TOOL_NAMES: [&str; 5] = [
+    "send_agent_message",
+    "check_inbox",
+    "delegate_task",
+    "complete_delegation",
+    "discover_agents",
+];
+
+/// The built-in tools offered to a model by default (20). Every other built-in
 /// stays registered and callable — it is only left out of the offered set so
 /// the model's tool list stays small, and [`TOOL_SEARCH`] loads it on demand.
 /// Tools from MCP servers, packages and `tools.toml` are always offered.
@@ -811,6 +825,7 @@ impl ToolRegistry {
             inspection_commands: dashmap::DashSet::new(),
             offer_all_builtin: std::sync::atomic::AtomicBool::new(false),
             offer_browser: std::sync::atomic::AtomicBool::new(false),
+            offer_messaging: std::sync::atomic::AtomicBool::new(false),
             offer_desktop: std::sync::atomic::AtomicU8::new(0),
             offer_computer_use: std::sync::atomic::AtomicBool::new(false),
             call_assessor: std::sync::OnceLock::new(),
@@ -2190,6 +2205,14 @@ impl ToolRegistry {
             .store(offer, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Offer the agent messaging and delegation tools to models (in addition
+    /// to the core set). Registration and authorization are unaffected either
+    /// way.
+    pub fn set_offer_messaging_tools(&self, offer: bool) {
+        self.offer_messaging
+            .store(offer, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The argument text of a call as observers may see it: identical to the
     /// arguments except that values the call's assessment marks secret are
     /// replaced by `[redacted sha256:…]`.
@@ -2423,6 +2446,10 @@ impl ToolRegistry {
                 .offer_browser
                 .load(std::sync::atomic::Ordering::Relaxed)
                 && BROWSER_TOOL_NAMES.contains(&name))
+            || (self
+                .offer_messaging
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && MESSAGING_TOOL_NAMES.contains(&name))
             || self.desktop_tool_offered(name)
             || (self
                 .offer_computer_use
@@ -5295,14 +5322,12 @@ mod default_toolset_tests {
             "browse_url",
             "kv_put",
             "stat_path",
-            // Messaging and delegation need another agent; a model that has
-            // one loads them with `tool_search`.
-            "send_agent_message",
-            "check_inbox",
-            "delegate_task",
-            "complete_delegation",
-            "discover_agents",
-        ] {
+        ]
+        .into_iter()
+        // Messaging and delegation need another agent; a model that has
+        // one loads them with `tool_search`.
+        .chain(MESSAGING_TOOL_NAMES)
+        {
             assert!(registry.has_tool(name), "{name} must stay registered");
             assert!(!core.contains(&name.to_string()));
         }
@@ -5350,6 +5375,20 @@ mod default_toolset_tests {
         let with_custom = offered(&registry, &gate, agent).await;
         assert_eq!(with_custom.len(), CORE_TOOL_NAMES.len() + 1);
         assert!(with_custom.contains(&"team_lookup".to_string()));
+
+        // `[agent] messaging_tools = true` puts the messaging and delegation
+        // tools back in the default set.
+        registry.set_offer_messaging_tools(true);
+        let with_messaging = offered(&registry, &gate, agent).await;
+        assert_eq!(
+            with_messaging.len(),
+            with_custom.len() + MESSAGING_TOOL_NAMES.len()
+        );
+        for name in MESSAGING_TOOL_NAMES {
+            assert!(with_messaging.contains(&name.to_string()), "{name}");
+        }
+        registry.set_offer_messaging_tools(false);
+        assert_eq!(offered(&registry, &gate, agent).await, with_custom);
 
         registry.set_offer_all_builtin_tools(true);
         assert_eq!(

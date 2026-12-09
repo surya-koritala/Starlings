@@ -299,8 +299,17 @@ impl Gateway {
     }
 
     async fn job_thread(&self, job: &ScheduledJob) -> Result<AgentId, String> {
+        // A run has nobody at a workspace: it keeps the plain system prompt
+        // (set again here because a restart builds the executor anew).
+        let plain = |agent: AgentId| async move {
+            self.kernel
+                .use_plain_system_prompt(agent)
+                .await
+                .map_err(|error| error.to_string())
+        };
         if let Some(agent) = job.agent_id.as_deref().and_then(|id| id.parse().ok()) {
             if self.kernel.get_agent_status(agent).is_ok() {
+                plain(agent).await?;
                 return Ok(agent);
             }
         }
@@ -325,6 +334,7 @@ impl Gateway {
             .context_manager
             .set_scheduled_job_agent(&job.id, agent)
             .map_err(store_error)?;
+        plain(agent).await?;
         Ok(agent)
     }
 

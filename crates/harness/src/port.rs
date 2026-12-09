@@ -1344,6 +1344,12 @@ impl KernelPort for InProcessKernel {
         };
         let configure = async {
             self.kernel.set_agent_turn_limits(child, limits).await?;
+            if spec.read_only {
+                // The default prompt is for an agent that changes files and
+                // runs the tests; a research agent (a flock lead included)
+                // only reads.
+                self.kernel.use_plain_system_prompt(child).await?;
+            }
             match spec.tools {
                 Some(tools) => {
                     self.kernel

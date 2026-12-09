@@ -1495,6 +1495,30 @@ pub struct Config {
     /// system prompt.
     #[serde(default)]
     pub project_instructions: ProjectInstructionSettings,
+    /// `[agent]`: what an agent starts with when nothing sets its own.
+    #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
+    pub agent: AgentSettings,
+}
+
+/// `[agent]`: the defaults of an agent's prompt and tool list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSettings {
+    /// Replaces the built-in default system prompt
+    /// ([`crate::execution::DEFAULT_SYSTEM_PROMPT`]). An agent given a prompt
+    /// for its role keeps that one. Blank text keeps the built-in prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    /// Offer the agent messaging and delegation tools
+    /// ([`crate::tools::MESSAGING_TOOL_NAMES`]) by default instead of
+    /// leaving them to `tool_search`.
+    pub messaging_tools: bool,
+}
+
+impl AgentSettings {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// Provider id under which the auxiliary model of `[models] auxiliary` is
@@ -1938,6 +1962,7 @@ impl Default for Config {
             models: ModelsSettings::default(),
             fallback: Vec::new(),
             project_instructions: ProjectInstructionSettings::default(),
+            agent: AgentSettings::default(),
         }
     }
 }
@@ -3107,6 +3132,23 @@ mod tests {
         let parsed: Config = toml::from_str(&toml_str).unwrap();
         assert_eq!(parsed.default_model, "claude-3");
         assert_eq!(parsed.get_api_key("anthropic"), Some("sk-ant-xxx"));
+    }
+
+    #[test]
+    fn agent_defaults_are_optional() {
+        let base =
+            "llm_provider = \"local\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n";
+        let plain = Config::from_toml(base).unwrap();
+        assert_eq!(plain.agent, AgentSettings::default());
+        assert!(!toml::to_string(&plain).unwrap().contains("[agent]"));
+        let set = Config::from_toml(&format!(
+            "{base}[agent]\nsystem_prompt = \"Answer in French.\"\nmessaging_tools = true\n"
+        ))
+        .unwrap()
+        .agent;
+        assert_eq!(set.system_prompt.as_deref(), Some("Answer in French."));
+        assert!(set.messaging_tools);
+        assert!(Config::from_toml(&format!("{base}[agent]\nprompt = \"x\"\n")).is_err());
     }
 
     #[test]

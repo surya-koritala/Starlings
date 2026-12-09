@@ -564,6 +564,23 @@ max_bytes = 32768
 # auxiliary = "small-model-id"   # triage and forced summaries; see Model requests
 ```
 
+## Default system prompt and tools
+
+An agent that no one gave a prompt for its role starts with a short default
+system prompt: use the tools, ask for independent calls in one reply, check
+the work before answering, keep the answer short. The orchestrator's agents
+have their own prompt. Agents that prompt does not describe keep a plain
+one-line prompt instead: read-only sub-agents (research, a flock's lead),
+gateway chats and scheduled jobs.
+
+```toml
+[agent]
+# system_prompt = "..."     # replaces the default system prompt
+# messaging_tools = true    # offer send_agent_message, check_inbox, discover_agents,
+#                           # delegate_task and complete_delegation by default
+#                           # instead of through tool_search
+```
+
 ## Configuration
 
 ```toml

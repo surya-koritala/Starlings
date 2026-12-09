@@ -23,7 +23,8 @@ it. This page lists the built-in set.
   needs with `tool_search` (below). The agent messaging and delegation
   tools (`send_agent_message`, `check_inbox`, `discover_agents`,
   `delegate_task`, `complete_delegation`) are among them: they need another
-  agent to talk to. A model is shown each tool's name,
+  agent to talk to; `[agent] messaging_tools = true` offers them by default.
+  A model is shown each tool's name,
   description and parameters; the security declaration is enforced by the
   gate and is not sent with every request.
   `ToolRegistry::set_offer_all_builtin_tools(true)` offers everything. Tools

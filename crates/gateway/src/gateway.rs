@@ -370,7 +370,16 @@ impl Gateway {
         key: &str,
         owner: &str,
     ) -> Result<AgentId, String> {
+        // A chat is not work in a workspace: it keeps the plain system
+        // prompt (set again here because a restart builds the executor anew).
+        let plain = |thread: AgentId| async move {
+            self.kernel
+                .use_plain_system_prompt(thread)
+                .await
+                .map_err(|error| error.to_string())
+        };
         if let Some(thread) = self.state().threads.get(key).and_then(|id| id.parse().ok()) {
+            plain(thread).await?;
             return Ok(thread);
         }
         let profile = self
@@ -406,6 +415,7 @@ impl Gateway {
         AgentConnector::connect(&*self.kernel.connector, agent, &self.provider)
             .await
             .map_err(|error| error.to_string())?;
+        plain(agent).await?;
         State::update(&self.state_path, |state| {
             state.threads.insert(key.to_string(), agent.to_string())
         })?;

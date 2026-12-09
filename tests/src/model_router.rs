@@ -928,6 +928,65 @@ async fn an_agent_system_prompt_can_be_set_for_its_role() {
     assert!(!system.contains(kernel::execution::DEFAULT_SYSTEM_PROMPT));
 }
 
+async fn system_text(server: &MockServer, index: usize) -> String {
+    chat_bodies(server).await[index]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The default system prompt is what an agent with no prompt of its own
+/// gets; configuration replaces it, and an agent that only reads or answers
+/// a chat is given the plain one.
+#[tokio::test]
+async fn the_default_system_prompt_is_replaceable_and_not_for_every_agent() {
+    use kernel::execution::{DEFAULT_SYSTEM_PROMPT, PLAIN_SYSTEM_PROMPT};
+    assert!(!DEFAULT_SYSTEM_PROMPT.contains("relative"));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(text("done"))
+        .mount(&server)
+        .await;
+    let (kernel, agent) =
+        kernel_with(&server, schema_tier(), ProviderToolSettings::default()).await;
+    assert_eq!(kernel.default_system_prompt(), DEFAULT_SYSTEM_PROMPT);
+    kernel.send_message(agent.id, "hello").await.unwrap();
+    assert!(system_text(&server, 0)
+        .await
+        .contains(DEFAULT_SYSTEM_PROMPT));
+
+    kernel.use_plain_system_prompt(agent.id).await.unwrap();
+    kernel.send_message(agent.id, "again").await.unwrap();
+    let system = system_text(&server, 1).await;
+    assert!(system.contains(PLAIN_SYSTEM_PROMPT), "{system}");
+    assert!(!system.contains(DEFAULT_SYSTEM_PROMPT), "{system}");
+
+    // `[agent] system_prompt` is the default of agents created after it.
+    kernel.set_default_system_prompt(Some("Answer in one sentence.".into()));
+    let other = kernel
+        .create_agent_full(AgentConfig {
+            name: "second".into(),
+            task: "test".into(),
+            llm_provider: PROVIDER.into(),
+            permission_profile: "full-access".into(),
+            priority: Priority::default(),
+            sandbox_config: None,
+        })
+        .await
+        .unwrap();
+    kernel.send_message(other.id, "hello").await.unwrap();
+    let system = system_text(&server, 2).await;
+    assert!(system.contains("Answer in one sentence."), "{system}");
+    assert!(!system.contains(DEFAULT_SYSTEM_PROMPT), "{system}");
+    kernel.set_default_system_prompt(Some("  ".into()));
+    assert_eq!(kernel.default_system_prompt(), DEFAULT_SYSTEM_PROMPT);
+}
+
 /// A reply slower than the turn watchdog's 30 s bound. Before the executor
 /// reported a provider wait as activity, the watchdog killed the agent
 /// mid-call and its next turn failed with "Invalid state transition from
