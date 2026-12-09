@@ -87,9 +87,23 @@ domain policy applies to the URLs the tools open and land on.
 | `browser_use` | A Browser Use cloud browser, stopped when the session closes | `BROWSER_USE_API_KEY` (or `api_key_env`) |
 | `firecrawl` | A Firecrawl cloud browser session, deleted when the session closes | `FIRECRAWL_API_KEY` (or `api_key_env`) |
 | `lightpanda` | The Lightpanda engine (`lightpanda serve`), started per session | `executable`, or `endpoint` of a running engine; `engine_args` |
+| `camofox` | A Camofox server (Camoufox, an anti-detection Firefox) driven over its REST API; each session gets its own user id, deleted with its cookies when the session closes | `endpoint` (default `http://127.0.0.1:9377`), `endpoint_key_env` naming the variable with its API key (default `CAMOFOX_API_KEY`) when the server wants one; a build with the `browser` feature |
 
 `api_url`, `session_timeout_secs` and `session_options` (extra fields of the
 session request, for example `{ proxies = true }`) tune the cloud backends.
+
+With `camofox`, the server's snapshot gives element refs but no DOM facts.
+The facts the classifier needs are read from the page by matching each
+element's role, accessible name and position among equal elements; an
+element that cannot be matched unambiguously gets no ref. Because the
+server acts on its own ref rather than on the element the facts came from,
+every `click`, `type` and `press` on a Camofox element is classified
+`unknown` and needs an exact approval. Not available with Camofox:
+`browser_select`, element screenshots (`browser_screenshot` with `ref`),
+`browser_cdp`, `browser_dialog`, `browser_vault` fill, `browser_press` with a
+`ref` for keys other than Enter and Space on a control, and the `frame`
+argument; elements inside iframes are not listed. These answer "this
+browser backend does not support the operation".
 
 To attach to your own Chrome, start it with remote debugging and point the
 kernel at it:
@@ -186,8 +200,8 @@ carries page content, has `"trust": "untrusted_web_content"`.
 |---|---|---|---|
 | `browser_navigate` | `url` | yes | `url`, `title`, `blocked_requests` |
 | `browser_back` | | yes | as navigate |
-| `browser_snapshot` | | yes | `outline`, `node_count`, `truncated`, `blocked_requests` |
-| `browser_read` | `ref?` | yes | `text` (at most 16 KiB of characters), `truncated` |
+| `browser_snapshot` | | yes | `outline`, `node_count`, `truncated`, `frames`, `blocked_requests` |
+| `browser_read` | `ref?`, `frame?` | yes | `text` (at most 16 KiB of characters), `truncated` |
 | `browser_wait` | `text?`, `ref?`, `ms?`, `timeout_ms?` | yes | `found`, `waited_ms` (at most 15 s) |
 | `browser_screenshot` | `ref?` | yes | `path` (`browser-screenshots/screenshot-NNNN.png` in the workspace), `bytes`, `sha256` |
 | `browser_click` | `ref` | no | `action_class`, `rule`, `approval`, `element` |
@@ -195,8 +209,8 @@ carries page content, has `"trust": "untrusted_web_content"`.
 | `browser_select` | `ref`, `value` | no | as click |
 | `browser_press` | `key`, `ref?` | no | as click |
 | `browser_dialog` | `action` (`accept`/`dismiss`), `prompt_text?` | no | `handled` (the dialog's kind and text), `accepted` |
-| `browser_cdp` | `method`, `params?` | no | `method`, `result` (or `result_text` cut to `script_max_result_bytes`), `url` |
-| `browser_exec` | `script` | no | `result` (the JSON value the script returns), `url` |
+| `browser_cdp` | `method`, `params?`, `frame?` | no | `method`, `result` (or `result_text` cut to `script_max_result_bytes`), `url`, `frame` |
+| `browser_exec` | `script`, `frame?` | no | `result` (the JSON value the script returns), `url`, `frame` |
 | `browser_vault` | `action` (`list`/`fill`), `name?`, `submit?` | no | `logins` (names, hosts, user names), or `username_filled`, `password_filled`, `submitted` |
 
 Not shipped: tabs (`browser_tabs`, `browser_close_tab`), upload and download
@@ -207,8 +221,8 @@ executor may run read-only calls of one turn side by side.
 
 ### Snapshot and refs
 
-`browser_snapshot` returns the accessibility tree of the main frame as an
-indented outline, one line per meaningful node:
+`browser_snapshot` returns the accessibility tree of the page and its
+iframes as an indented outline, one line per meaningful node:
 
 ```text
 - heading "Search results"
@@ -224,6 +238,38 @@ indented outline, one line per meaningful node:
 - Quotes in page text are replaced, so page text cannot forge a `[ref=…]`
   marker outside the quoted name.
 - Elements are addressed by ref only. There are no coordinate arguments.
+
+### Frames
+
+Elements inside iframes, same-origin or cross-origin, are part of the
+snapshot. Each frame's content starts with a line such as
+`- frame "f2 pay.example"`, and its elements get refs like any other, so
+`click`, `type`, `select`, `press`, `read` and `screenshot` act on them.
+`frames` in the snapshot result lists every iframe: its ref (`f1`, `f2`, …),
+its parent frame, its host, its URL and `status` (`ok` or `refused` with a
+`reason`).
+
+- The domain policy applies to each frame's own host and to every frame
+  above it. A frame from a denied host (or inside one) is listed with its
+  host only: its URL and content are not shown, and nothing in it can be
+  read, scripted or driven. A frame on `about:blank`, `about:srcdoc`,
+  `data:` or `blob:` takes its parent's host.
+- `browser_read`, `browser_exec` and `browser_cdp` take an optional `frame`
+  (a frame ref from the latest snapshot) to work in that frame. A script in
+  a frame runs in an isolated world: it sees the frame's DOM, not the
+  variables of the frame's own scripts. `browser_cdp` with `frame` goes to
+  the session that holds the frame (the page's own for a same-process
+  frame). Like element refs, frame refs are void after a `browser_exec` or
+  `browser_cdp` call (the page may have changed): take a new snapshot.
+- The approval context of an element in a frame carries `frame_host`, and
+  the frame's ref and host are part of the context of a frame-scoped
+  `browser_exec` or `browser_cdp`, so a grant is bound to that frame.
+- Before acting, the frame is checked again on the live page: if it is gone
+  or now on another host, or that host is denied, the call is refused.
+- Cross-process (site-isolated) frames are reached over a second DevTools
+  connection to the browser. Where that connection cannot be made (a
+  `wss://` cloud address), those frames are not listed. At most 32 frames
+  are read per page.
 
 ## Consequential actions
 
@@ -302,8 +348,8 @@ The highest class among the matching rules wins. This table is generated from
 - A script on the page can do anything on any click. The classifier sees the
   element and its form, not the handlers attached to it. The domain policy
   still bounds where data can go.
-- Only the main frame is in the snapshot. Content inside iframes cannot be
-  referenced.
+- Keys and typed text go to the focused element of the page, which in a
+  frame is the element the tool focused first.
 - Clicks are dispatched to the element through the DOM, not as pointer events
   at coordinates. Pages that need real pointer movement or drag will not work.
 - No tabs, uploads, downloads, dialog handling, or file choosers.

@@ -82,7 +82,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `browser_exec` | Run JavaScript in the page as the body of an async function and return the JSON value it returns (use `return`; `await` works) | browser | CAP_NET_ACCESS, CAP_EXEC | none | no | no |
 | `browser_navigate` | Open an http(s) URL in the agent's browser | browser | CAP_NET_ACCESS | none | yes | no |
 | `browser_press` | Press one key: Enter, Space, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp or PageDown | browser | CAP_NET_ACCESS, CAP_EXEC | none | no | no |
-| `browser_read` | Read the visible text of the page, or of one element given its ref | browser | CAP_NET_ACCESS | none | yes | no |
+| `browser_read` | Read the visible text of the page, of one iframe given its frame ref, or of one element given its ref | browser | CAP_NET_ACCESS | none | yes | no |
 | `browser_screenshot` | Save a PNG of the viewport, or of one element given its ref, into the workspace | browser | CAP_NET_ACCESS | none | yes | no |
 | `browser_select` | Choose an option, by value or label, in the select element with the given ref | browser | CAP_NET_ACCESS, CAP_EXEC | none | no | no |
 | `browser_snapshot` | Read the current page as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=e12] | browser | CAP_NET_ACCESS | none | yes | no |
