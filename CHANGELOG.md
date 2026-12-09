@@ -10,6 +10,28 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Providers: presets for 30 more hosted services (MiniMax, Moonshot/Kimi,
+  Z.AI, Alibaba Model Studio, DeepInfra, NVIDIA NIM, Ollama Cloud, Vercel AI
+  Gateway, Novita, Nebius, GMI, Arcee, Upstage, StepFun, Tencent TokenHub,
+  Xiaomi, Kilo Code, OpenCode, Actual, Nous Portal, Qwen Portal, Command Code,
+  Ramp Router, Meta AI and more), each in `starlings setup` and `doctor` with
+  a request-shape fixture; `[providers.NAME]` providers of your own; Bedrock
+  replies stream, models other than Claude go through Converse, and
+  guardrails apply; Gemini on Vertex; the Responses API (`[provider] api`);
+  `headers`, `extra_body` and `service_tier` (OpenAI priority, Anthropic
+  fast); `minimal`, `xhigh` and `max` reasoning effort; an external ACP agent
+  as the model (`acp-agent`) (`docs/PROVIDERS.md`).
+- `starlings login`, `logout` and `auth`: OAuth sign-in (PKCE with a loopback
+  redirect, device flow, refresh) with tokens in the credential store, stored
+  key pools with priorities and `pool_strategy`; subscription-account sign-in
+  is a framework behind `[auth] subscription_sign_in`, off by default
+  (`docs/AUTH.md`).
+- `starlings usage` (rate limits from reply headers, account credit),
+  `starlings models --refresh` with `[model_catalog]` (context windows and list
+  prices from a models.dev catalog and overrides), `starlings local` (hardware
+  check, GGUF download, local server).
+- Mixture of agents: `/moa [PRESET] PROMPT`, `starlings moa` and
+  `[moa.presets]`, with traces and a privacy filter (`docs/MOA.md`).
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup
