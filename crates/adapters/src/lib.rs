@@ -112,6 +112,7 @@ pub(crate) async fn provider_http_error(
     response: reqwest::Response,
 ) -> kernel::ConnectorError {
     let status = response.status();
+    rate_limits::record(provider, status, response.headers());
     let id = request_id(response.headers());
     let retry_after = retry_after_ms(response.headers());
     let detail = bounded_response_body(response).await;
@@ -300,7 +301,9 @@ mod usage_conversion_tests {
 }
 
 pub mod anthropic;
+mod aws_eventstream;
 pub mod azure_openai;
+pub mod bedrock_converse;
 pub mod credential_pool;
 pub mod deepseek;
 pub mod gemini;
@@ -308,6 +311,7 @@ pub mod gemini;
 pub mod http;
 
 pub mod groq;
+pub mod hosted_presets;
 pub mod huggingface;
 pub mod local;
 mod model_discovery;
@@ -318,6 +322,8 @@ pub mod on_device;
 pub mod openai;
 mod openai_chat;
 pub mod openai_compatible;
+pub mod openai_responses;
+pub mod rate_limits;
 pub mod sigv4;
 pub mod streaming;
 pub mod vllm;

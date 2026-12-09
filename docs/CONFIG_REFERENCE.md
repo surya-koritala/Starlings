@@ -21,6 +21,68 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 |---|---|---|
 | `allow_workspace_hooks` | boolean | `false` |
 | `api_keys` | table of string | `{}` |
+
+## `[approvals]`
+
+| Key | Type | Default |
+|---|---|---|
+| `approvals.always_allow` | list of tables | unset |
+
+## `[approvals.always_allow[]]`
+
+| Key | Type | Default |
+|---|---|---|
+| `approvals.always_allow[].argv` | list of string | unset |
+| `approvals.always_allow[].digest` | string, optional | unset |
+| `approvals.always_allow[].options` | list of string | unset |
+| `approvals.always_allow[].path` | string, optional | unset |
+| `approvals.always_allow[].tool` | string | unset |
+| `approvals.always_allow[].workspace` | string, optional | unset |
+
+## `[approvals]`
+
+| Key | Type | Default |
+|---|---|---|
+| `approvals.mode` | one of manual, smart, off | unset |
+| `approvals.screen_timeout_secs` | integer | unset |
+| `approvals.smart_deny` | one of deny, ask | unset |
+
+## `[auth]`
+
+| Key | Type | Default |
+|---|---|---|
+| `auth.adopt_external_logins` | boolean | `false` |
+| `auth.open_browser` | boolean | `true` |
+| `auth.providers` | table of tables | unset |
+
+## `[auth.providers.<name>]`
+
+| Key | Type | Default |
+|---|---|---|
+| `auth.providers.<name>.authorize_url` | string, optional | unset |
+| `auth.providers.<name>.client_id` | string, optional | unset |
+| `auth.providers.<name>.client_secret_env` | string, optional | unset |
+| `auth.providers.<name>.device_url` | string, optional | unset |
+| `auth.providers.<name>.flow` | string, optional | unset |
+| `auth.providers.<name>.provider` | string, optional | unset |
+| `auth.providers.<name>.redirect_path` | string, optional | unset |
+| `auth.providers.<name>.redirect_port` | integer, optional | unset |
+| `auth.providers.<name>.scopes` | list of string | unset |
+| `auth.providers.<name>.subscription` | boolean, optional | unset |
+| `auth.providers.<name>.token_url` | string, optional | unset |
+
+## `[auth]`
+
+| Key | Type | Default |
+|---|---|---|
+| `auth.refresh_margin_secs` | integer | `300` |
+| `auth.subscription_sign_in` | boolean | `false` |
+| `auth.timeout_secs` | integer | `0` |
+
+## Top level
+
+| Key | Type | Default |
+|---|---|---|
 | `azure_api_version` | string, optional | unset |
 | `azure_deployment` | string, optional | unset |
 | `azure_endpoint` | string, optional | unset |
@@ -121,6 +183,12 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `budgets.tenant_tokens_per_min` | integer | `0` |
 | `budgets.tpm` | integer | `3600000` |
 | `budgets.usd_per_1k_tokens` | number | `0.0` |
+
+## Top level
+
+| Key | Type | Default |
+|---|---|---|
+| `chat` | table of value | unset |
 
 ## `[cluster_raft]`
 
@@ -356,6 +424,16 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `huggingface_base_url` | string, optional | unset |
 | `llm_provider` | string | `""` |
 
+## `[local_models]`
+
+| Key | Type | Default |
+|---|---|---|
+| `local_models.context_size` | integer | `0` |
+| `local_models.dir` | string, optional | unset |
+| `local_models.hub_url` | string | `"https://huggingface.co"` |
+| `local_models.port` | integer | `8080` |
+| `local_models.server_command` | list of string | `["llama-server"]` |
+
 ## `[logging]`
 
 | Key | Type | Default |
@@ -461,13 +539,68 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `memory.consolidation_max_judge_calls` | integer | `20` |
 | `memory.prompt_max_entries` | integer | `8` |
 | `memory.prompt_token_budget` | integer | `1024` |
+| `memory.query_rewrite` | boolean | `true` |
 | `memory.recall_each_turn` | boolean | `false` |
 | `memory.review_interval_turns` | integer | `10` |
+
+## `[moa]`
+
+| Key | Type | Default |
+|---|---|---|
+| `moa.default_preset` | string, optional | unset |
+| `moa.enabled` | boolean | `true` |
+| `moa.min_references` | integer | `1` |
+| `moa.presets` | table of tables | unset |
+
+## `[moa.presets.<name>]`
+
+| Key | Type | Default |
+|---|---|---|
+| `moa.presets.<name>.aggregator` | string, optional | unset |
+| `moa.presets.<name>.aggregator_prompt` | string, optional | unset |
+| `moa.presets.<name>.reference_prompt` | string, optional | unset |
+| `moa.presets.<name>.references` | list of string | unset |
+
+## `[moa]`
+
+| Key | Type | Default |
+|---|---|---|
+| `moa.privacy_filter` | string | `"off"` |
+| `moa.reference_max_output_tokens` | integer, optional | unset |
+| `moa.reference_timeout_secs` | integer | `0` |
+| `moa.save_traces` | boolean | `true` |
+
+## `[model_catalog]`
+
+| Key | Type | Default |
+|---|---|---|
+| `model_catalog.enabled` | boolean | `true` |
+| `model_catalog.overrides` | table of tables | unset |
+
+## `[model_catalog.overrides.<name>]`
+
+| Key | Type | Default |
+|---|---|---|
+| `model_catalog.overrides.<name>.cached_price` | number, optional | unset |
+| `model_catalog.overrides.<name>.context_window` | integer, optional | unset |
+| `model_catalog.overrides.<name>.input_price` | number, optional | unset |
+| `model_catalog.overrides.<name>.max_output_tokens` | integer, optional | unset |
+| `model_catalog.overrides.<name>.output_price` | number, optional | unset |
+| `model_catalog.overrides.<name>.tool_calls` | boolean, optional | unset |
+| `model_catalog.overrides.<name>.vision` | boolean, optional | unset |
+
+## `[model_catalog]`
+
+| Key | Type | Default |
+|---|---|---|
+| `model_catalog.ttl_hours` | integer | `24` |
+| `model_catalog.url` | string | `"https://models.dev/api.json"` |
 
 ## `[models]`
 
 | Key | Type | Default |
 |---|---|---|
+| `models.approval` | string, optional | unset |
 | `models.auxiliary` | string, optional | unset |
 | `models.compaction` | string, optional | unset |
 | `models.flock_follower` | string, optional | unset |
@@ -530,12 +663,17 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | Key | Type | Default |
 |---|---|---|
 | `project_instructions.enabled` | boolean | `true` |
+| `project_instructions.injection_scan` | one of off, warn, block | `"warn"` |
 | `project_instructions.max_bytes` | integer | `32768` |
+| `project_instructions.subdirectory_hints` | boolean | `true` |
 
 ## `[provider]`
 
 | Key | Type | Default |
 |---|---|---|
+| `provider.acp_command` | list of string | unset |
+| `provider.acp_permission` | string, optional | unset |
+| `provider.api` | string, optional | unset |
 | `provider.api_key_env` | string, optional | unset |
 | `provider.api_key_envs` | list of string | unset |
 | `provider.base_url` | string, optional | unset |
@@ -560,6 +698,10 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 |---|---|---|
 | `provider.context_bytes_per_token` | integer | `3` |
 | `provider.core_tools` | list of string | `["read_file","write_file","edit_file","list_directory","search_files","create_directory","run_command","git_status","...` |
+| `provider.extra_body` | table of value | unset |
+| `provider.guardrail_id` | string, optional | unset |
+| `provider.guardrail_version` | string, optional | unset |
+| `provider.headers` | table of string | unset |
 | `provider.max_offered_tools` | integer | `25` |
 | `provider.max_output_tokens` | integer, optional | unset |
 
@@ -570,20 +712,25 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `provider.openrouter.allow_fallbacks` | boolean, optional | unset |
 | `provider.openrouter.data_collection` | string, optional | unset |
 | `provider.openrouter.ignore` | list of string | unset |
+| `provider.openrouter.min_coding_score` | value, optional | unset |
 | `provider.openrouter.models` | list of string | unset |
 | `provider.openrouter.only` | list of string | unset |
 | `provider.openrouter.order` | list of string | unset |
 | `provider.openrouter.require_parameters` | boolean, optional | unset |
+| `provider.openrouter.response_cache` | boolean, optional | unset |
+| `provider.openrouter.response_cache_ttl` | integer, optional | unset |
 | `provider.openrouter.sort` | string, optional | unset |
 
 ## `[provider]`
 
 | Key | Type | Default |
 |---|---|---|
+| `provider.pool_strategy` | string, optional | unset |
 | `provider.project` | string, optional | unset |
 | `provider.prompt_caching` | boolean | `true` |
-| `provider.reasoning_effort` | one of low, medium, high, optional | unset |
+| `provider.reasoning_effort` | one of minimal, low, medium, high, xhigh, max, optional | unset |
 | `provider.region` | string, optional | unset |
+| `provider.service_tier` | string, optional | unset |
 | `provider.thinking` | one of off, adaptive, optional | unset |
 | `provider.tool_mode` | one of auto, native, json-schema, prompt | `"auto"` |
 
@@ -600,6 +747,43 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `provider_routing.<name>.allow_local_to_cloud` | boolean | unset |
 | `provider_routing.<name>.required_region` | string, optional | unset |
 | `provider_routing.<name>.tool_incompatible_primary` | one of degraded-shim, reject | unset |
+
+## Top level
+
+| Key | Type | Default |
+|---|---|---|
+| `providers` | table of tables | unset |
+
+## `[providers.<name>]`
+
+| Key | Type | Default |
+|---|---|---|
+| `providers.<name>.api` | string, optional | unset |
+| `providers.<name>.api_key_env` | string, optional | unset |
+| `providers.<name>.base_url` | string, optional | unset |
+
+## `[providers.<name>.capabilities]`
+
+| Key | Type | Default |
+|---|---|---|
+| `providers.<name>.capabilities.context_window` | integer, optional | unset |
+| `providers.<name>.capabilities.forced_tool_choice` | boolean, optional | unset |
+| `providers.<name>.capabilities.json_schema_output` | boolean, optional | unset |
+| `providers.<name>.capabilities.max_output_tokens` | integer, optional | unset |
+| `providers.<name>.capabilities.prompt_caching` | boolean, optional | unset |
+| `providers.<name>.capabilities.reasoning_content` | boolean, optional | unset |
+| `providers.<name>.capabilities.reasoning_effort` | one of none, reasoning_effort, reasoning, native, optional | unset |
+| `providers.<name>.capabilities.tool_calls` | boolean, optional | unset |
+| `providers.<name>.capabilities.vision` | boolean, optional | unset |
+
+## `[providers.<name>]`
+
+| Key | Type | Default |
+|---|---|---|
+| `providers.<name>.extra_body` | table of value | unset |
+| `providers.<name>.headers` | table of string | unset |
+| `providers.<name>.kind` | string | unset |
+| `providers.<name>.model` | string, optional | unset |
 
 ## `[receipts]`
 
@@ -625,62 +809,18 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `run.worktree` | boolean | `false` |
 | `run.yolo` | boolean | `false` |
 
-## `[sandbox]`
+## Top level
 
 | Key | Type | Default |
 |---|---|---|
-| `sandbox.allowed_network_hosts` | list of string | `[]` |
-| `sandbox.allowed_ports` | list of integer | `[]` |
-| `sandbox.bwrap_path` | string, optional | unset |
+| `sandbox` | table of value | unset |
 
-## `[sandbox.contained_commands]`
+## `[secrets]`
 
 | Key | Type | Default |
 |---|---|---|
-| `sandbox.contained_commands.approve` | boolean | `true` |
-| `sandbox.contained_commands.workspaces` | list of string | `[]` |
-
-## `[sandbox]`
-
-| Key | Type | Default |
-|---|---|---|
-| `sandbox.denied_network_hosts` | list of string | `[]` |
-
-## `[sandbox.escalation]`
-
-| Key | Type | Default |
-|---|---|---|
-| `sandbox.escalation.network_hosts` | list of string | `[]` |
-| `sandbox.escalation.writable_roots` | list of string | `[]` |
-
-## `[sandbox]`
-
-| Key | Type | Default |
-|---|---|---|
-| `sandbox.forwarder_path` | string, optional | unset |
-| `sandbox.isolation` | one of auto, filesystem, process, ssh | `"auto"` |
-| `sandbox.readonly_paths` | list of string | `[]` |
-
-## `[sandbox.ssh]`
-
-| Key | Type | Default |
-|---|---|---|
-| `sandbox.ssh.allowed_hosts` | list of string | unset |
-| `sandbox.ssh.host` | string | unset |
-| `sandbox.ssh.identity_file` | string, optional | unset |
-| `sandbox.ssh.known_hosts_file` | string, optional | unset |
-| `sandbox.ssh.port` | integer, optional | unset |
-| `sandbox.ssh.remote_dir` | string, optional | unset |
-| `sandbox.ssh.ssh_path` | string, optional | unset |
-| `sandbox.ssh.timeout_secs` | integer, optional | unset |
-| `sandbox.ssh.user` | string, optional | unset |
-
-## `[sandbox]`
-
-| Key | Type | Default |
-|---|---|---|
-| `sandbox.supervisor_path` | string, optional | unset |
-| `sandbox.workspace_root` | string, optional | unset |
+| `secrets.env` | table of string | unset |
+| `secrets.provider_key` | string, optional | unset |
 
 ## Top level
 
@@ -712,8 +852,8 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `skills.archive_after_days` | integer | `30` |
 | `skills.enabled` | boolean | `true` |
 | `skills.offer_propose` | boolean | `false` |
-| `skills.prompt_max_skills` | integer | `32` |
-| `skills.prompt_token_budget` | integer | `1024` |
+| `skills.prompt_max_skills` | integer | `64` |
+| `skills.prompt_token_budget` | integer | `2048` |
 | `skills.restrict_to_declared` | boolean, optional | unset |
 | `skills.review_tool_calls` | integer | `10` |
 | `skills.stale_after_days` | integer | `14` |

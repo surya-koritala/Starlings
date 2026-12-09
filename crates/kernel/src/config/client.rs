@@ -165,8 +165,8 @@ pub struct RunSettings {
     pub pass_session_id: bool,
     /// Where a conversation comes from, recorded with it (`--source`).
     pub source: String,
-    /// Answer every approval request of an interactive session with yes
-    /// (`--yolo`).
+    /// Run with `[approvals] mode = "off"`: approval requests are answered
+    /// with yes (`--yolo`, the same as `--approvals off`).
     pub yolo: bool,
     /// File a headless run writes its usage and cost to (`--usage-file`).
     pub usage_file: Option<PathBuf>,

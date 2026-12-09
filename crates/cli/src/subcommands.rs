@@ -10,12 +10,12 @@ use std::time::Duration;
 use harness_server::ConversationHub;
 use kernel::config::client::RunSettings;
 use kernel::config::Config;
-use kernel::conversation::{ConversationError, TurnImage, TurnMode};
+use kernel::conversation::{ConversationError, TurnMode};
 use kernel::{AgentId, AgentKernelImpl};
 
 use crate::config_schema::nearest;
 use crate::run_flags::{self, Profile};
-use crate::session::{run_turn, run_turn_with_images, Terminal, TurnReport};
+use crate::session::{run_turn, run_turn_images, Terminal, TurnReport};
 
 /// The commands' part of `starlings --help`.
 pub const USAGE: &str = "\
@@ -356,11 +356,11 @@ pub async fn prepare_conversation(
             .map_err(|error| error.to_string())?;
     }
     if config.run.pass_session_id {
-        run_flags::load_instructions(
+        crate::session::load_project_instructions(
             kernel,
             instructions_enabled,
             here.as_deref(),
-            config.project_instructions.max_bytes,
+            &config.project_instructions,
             run_flags::prompt_notes(config, "cli", Some(thread)),
         )
         .await;
@@ -377,18 +377,18 @@ pub async fn run_budgeted_turn(
     prompt: &str,
     mode: TurnMode,
     terminal: &mut Terminal<'_>,
-    images: Vec<TurnImage>,
+    images: Vec<kernel::vision::ImageInput>,
     run: &RunSettings,
 ) -> Result<TurnReport, ConversationError> {
     if run.budget_seconds == 0 {
-        return run_turn_with_images(hub, thread, prompt, mode, terminal, images).await;
+        return run_turn_images(hub, thread, prompt, mode, terminal, images).await;
     }
     let budget = Duration::from_secs(run.budget_seconds);
     let notice = budget.mul_f64(f64::from(run.budget_notice_percent.min(100)) / 100.0);
     let interrupt = std::sync::Arc::clone(&terminal.interrupt);
     let started = std::time::Instant::now();
     let stopped = {
-        let turn = run_turn_with_images(hub, thread, prompt, mode, terminal, images);
+        let turn = run_turn_images(hub, thread, prompt, mode, terminal, images);
         tokio::pin!(turn);
         let mut noticed = notice >= budget;
         loop {

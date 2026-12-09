@@ -146,7 +146,8 @@ impl SecurityAction {
             ) => Some(Self::Network),
             (
                 ResourceType::Application,
-                "launch" | "close" | "send_input" | "read_output" | "process_kill",
+                "launch" | "close" | "send_input" | "read_output" | "process_kill"
+                | "process_input",
             ) => Some(Self::Execute),
             (ResourceType::Application, "process_list") => Some(Self::Read),
             (ResourceType::Application, "install" | "uninstall") => Some(Self::PackageInstall),
@@ -1925,11 +1926,14 @@ impl ToolRegistry {
             // A call that asks for a sandbox escalation, another working
             // directory (it changes what relative arguments name) or a
             // background job needs its own grant.
-            if ["escalation", "cwd", "background"].iter().any(|key| {
-                parameters
-                    .get(key)
-                    .is_some_and(|value| !value.is_null() && value != false)
-            }) {
+            if ["escalation", "cwd", "background", "pty"]
+                .iter()
+                .any(|key| {
+                    parameters
+                        .get(key)
+                        .is_some_and(|value| !value.is_null() && value != false)
+                })
+            {
                 eligible = false;
             }
             let mut argv = Vec::new();
@@ -2732,7 +2736,7 @@ impl ToolRegistry {
 
         self.register(ToolBinding {
             name: "run_command".into(),
-            description: "Run `command` with `args` in the sandbox, without a shell. Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_kill).".into(),
+            description: "Run `command` with `args` in the sandbox, without a shell. Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_kill, process_input); pty gives it a terminal.".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2740,6 +2744,7 @@ impl ToolRegistry {
                     "args": {"type": "array", "items": {"type": "string"}},
                     "cwd": {"type": "string", "description": "workspace subdirectory"},
                     "background": {"type": "boolean"},
+                    "pty": {"type": "boolean", "description": "run under a pseudo-terminal"},
                     "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30},
                     "escalation": crate::process_sandbox::escalation_parameter_schema()
                 },
@@ -2779,6 +2784,24 @@ impl ToolRegistry {
             security: ToolSecurity::constant(SecurityAction::Execute, "process:self").sandboxed(),
         })
         .expect("built-in process_kill security declaration must be valid");
+
+        self.register(ToolBinding {
+            name: "process_input".into(),
+            description: "Type `input` into a background command started with pty (a prompt, a REPL); a newline is added unless newline is false".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "input": {"type": "string"},
+                    "newline": {"type": "boolean"}
+                },
+                "required": ["process_id", "input"]
+            }),
+            resource_type: ResourceType::Application,
+            operation: "process_input".into(),
+            security: ToolSecurity::constant(SecurityAction::Execute, "process:self").sandboxed(),
+        })
+        .expect("built-in process_input security declaration must be valid");
 
         self.register_command_tool(
             ToolBinding {
@@ -5065,7 +5088,7 @@ impl ToolRegistry {
             resource_type: ResourceType::Memory,
             operation: "conversation_search".into(),
             security: ToolSecurity::constant(SecurityAction::Read, "conversations:tenant"),
-            parameters_schema: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"conversation":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}),
+            parameters_schema: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"conversation":{"type":"string"},"offset":{"type":"integer","minimum":0},"summarize":{"type":"boolean"}},"additionalProperties":false}),
         })
         .expect("built-in session_search declaration must be valid");
         // Confirming an entry makes it trusted, so it is the one memory

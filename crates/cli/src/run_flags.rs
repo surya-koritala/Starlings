@@ -399,7 +399,7 @@ pub fn resolve_toolsets(
 
 /// Read `paths` as turn images. The media type comes from the file's first
 /// bytes, so a wrong extension does not matter.
-pub fn load_images(paths: &[PathBuf]) -> Result<Vec<TurnImage>, String> {
+pub fn load_images(paths: &[PathBuf]) -> Result<Vec<kernel::vision::ImageInput>, String> {
     let images: Vec<TurnImage> = paths
         .iter()
         .map(|path| {
@@ -420,8 +420,7 @@ pub fn load_images(paths: &[PathBuf]) -> Result<Vec<TurnImage>, String> {
             Ok(TurnImage::from_bytes(media_type, &bytes))
         })
         .collect::<Result<_, String>>()?;
-    kernel::conversation::turn_images(&images).map_err(|error| error.message)?;
-    Ok(images)
+    kernel::conversation::turn_images(&images).map_err(|error| error.message)
 }
 
 /// The lines added to the system prompt for this conversation: the client
@@ -455,52 +454,6 @@ pub fn prompt_notes(
         ));
     }
     notes
-}
-
-/// Project instruction files (when `enabled`) plus `notes`, loaded into
-/// every agent's system prompt. Returns one line per source for the
-/// terminal.
-pub async fn load_instructions(
-    kernel: &AgentKernelImpl,
-    enabled: bool,
-    working_dir: Option<&Path>,
-    max_bytes: usize,
-    notes: Vec<(String, String)>,
-) -> Vec<String> {
-    if notes.is_empty() {
-        return crate::session::load_project_instructions(kernel, enabled, working_dir, max_bytes)
-            .await;
-    }
-    let mut lines = Vec::new();
-    // Outermost first: the notes are cut last when the files do not fit.
-    let mut sources = match (enabled, working_dir) {
-        (true, Some(directory)) => harness::instructions::discover(
-            &harness::instructions::workspace_root(directory),
-            directory,
-        ),
-        _ => Vec::new(),
-    };
-    if !enabled {
-        lines.push("Project instructions: off".to_string());
-    }
-    let extra: usize = notes.iter().map(|(_, text)| text.len()).sum();
-    sources.extend(notes.into_iter().map(|(path, text)| {
-        kernel::execution::ProjectInstructionSource {
-            path,
-            content: text.into_bytes(),
-        }
-    }));
-    let instructions =
-        kernel::execution::ProjectInstructions::from_sources(sources, max_bytes + extra);
-    if let Some(instructions) = &instructions {
-        lines.extend(
-            harness::instructions::describe(instructions)
-                .into_iter()
-                .map(|file| format!("Project instructions: {file}")),
-        );
-    }
-    kernel.set_project_instructions(instructions).await;
-    lines
 }
 
 /// The messages of `[run] prefill_messages_file`.
@@ -789,7 +742,7 @@ mod tests {
         std::fs::write(&png, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]).unwrap();
         let text = directory.path().join("notes.png");
         std::fs::write(&text, "not an image").unwrap();
-        assert_eq!(load_images(&[png]).unwrap()[0].media_type, "image/png");
+        assert_eq!(load_images(&[png]).unwrap()[0].media_type(), "image/png");
         assert!(load_images(&[text]).unwrap_err().contains("not a PNG"));
     }
 }

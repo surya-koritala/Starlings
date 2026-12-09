@@ -826,7 +826,7 @@ pub fn secrets(source: Source, home: &Path) -> Vec<(&'static str, &'static str, 
                 }
             }
         }
-        for known in crate::providers::KNOWN_PROVIDERS {
+        for known in crate::providers::KNOWN_PROVIDERS.iter() {
             if found.iter().any(|(provider, _, _)| *provider == known.id) {
                 continue;
             }

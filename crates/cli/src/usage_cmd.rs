@@ -1,8 +1,13 @@
 //! `starlings usage` and `starlings insights`: tokens, cost and activity
-//! over days, from the usage the kernel records for every turn, and the
-//! account limits a provider reports for its key.
+//! over days, from the usage the kernel records for every turn; the rate
+//! limits the provider reported in its replies (kept by sessions in
+//! `<data_dir>/rate_limits.json`); and, for providers with an account
+//! endpoint, the account's credit or balance.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+use adapters::rate_limits::{RateLimitSnapshot, Window};
 
 use kernel::config::Config;
 use kernel::context::{ModelUsageTotal, UsageRow};
@@ -12,10 +17,11 @@ use crate::sessions_cmd::{in_zone, Entry, Store};
 
 pub const USAGE: &str = "\
 Usage:
-  starlings usage [--days N] [--provider NAME] [--model ID] [--json]
-                                     Tokens and cost per model (default: 30 days)
-  starlings usage --account [--json] What the provider reports for the configured key:
-                                     credit, limits and usage
+  starlings usage [--days N] [--provider ID] [--model ID] [--account] [--json]
+                                     Tokens and cost per model (default: 30 days) and
+                                     the rate limits the provider last reported;
+                                     --account also asks the provider for the account's
+                                     credit or balance (openrouter, deepseek)
   starlings insights [--days N] [--source TAG] [--json]
                                      Activity over days: conversations, models, tools,
                                      busiest days and hours (default: 30 days)";
@@ -271,133 +277,153 @@ impl Insights {
     }
 }
 
-/// What a provider reports about the account behind a key.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Account {
-    pub provider: String,
-    pub label: Option<String>,
-    /// Spent so far, in USD.
-    pub used_usd: Option<f64>,
-    /// The key's spending limit, in USD; `None` is no limit.
-    pub limit_usd: Option<f64>,
-    pub remaining_usd: Option<f64>,
-    /// Requests allowed per interval, as the provider words it.
-    pub rate_limit: Option<String>,
+/// Where sessions keep the rate limits they saw.
+pub fn rate_limit_path(config: &Config) -> std::path::PathBuf {
+    config.data_dir.join("rate_limits.json")
 }
 
-/// Ask the configured provider about its key's account. Only providers
-/// with such an endpoint answer; the others say so.
-pub async fn account(config: &Config) -> Result<Account, String> {
-    let provider = config.llm_provider.as_str();
-    let key = config
-        .get_api_key(provider)
-        .map(str::to_string)
-        .or_else(|| {
-            crate::providers::known_provider(provider)
-                .and_then(crate::providers::key_variable)
-                .and_then(|variable| std::env::var(variable).ok())
-        })
-        .ok_or_else(|| format!("no key is configured for '{provider}'"))?;
-    let base = config.provider.base_url.clone();
-    let client = adapters::http::client();
-    let get = |url: String| {
-        let request = client
-            .get(url)
-            .bearer_auth(&key)
-            .timeout(std::time::Duration::from_secs(20));
-        async move {
-            let response = request.send().await.map_err(|error| error.to_string())?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(format!("the provider answered {status}"));
-            }
-            response
-                .json::<Value>()
-                .await
-                .map_err(|error| error.to_string())
-        }
+fn window_text(name: &str, window: &Window) -> Option<String> {
+    let remaining = window.remaining?;
+    let mut text = match window.limit {
+        Some(limit) => format!("{name} {remaining} of {limit} left"),
+        None => format!("{name} {remaining} left"),
     };
-    match provider {
-        "openrouter" => {
-            let base = base.unwrap_or_else(|| "https://openrouter.ai/api/v1".into());
-            let body = get(format!("{}/key", base.trim_end_matches('/'))).await?;
-            let data = &body["data"];
-            Ok(Account {
-                provider: provider.into(),
-                label: data["label"].as_str().map(str::to_string),
-                used_usd: data["usage"].as_f64(),
-                limit_usd: data["limit"].as_f64(),
-                remaining_usd: data["limit_remaining"].as_f64(),
-                rate_limit: data["rate_limit"]["requests"].as_u64().map(|requests| {
-                    format!(
-                        "{requests} requests per {}",
-                        data["rate_limit"]["interval"].as_str().unwrap_or("interval")
-                    )
-                }),
-            })
-        }
-        "deepseek" => {
-            let base = base.unwrap_or_else(|| "https://api.deepseek.com".into());
-            let body = get(format!("{}/user/balance", base.trim_end_matches('/'))).await?;
-            let balance = body["balance_infos"]
-                .as_array()
-                .and_then(|infos| {
-                    infos
-                        .iter()
-                        .find(|info| info["currency"] == "USD")
-                        .or(infos.first())
-                })
-                .and_then(|info| info["total_balance"].as_str()?.parse::<f64>().ok());
-            Ok(Account {
-                provider: provider.into(),
-                label: None,
-                used_usd: None,
-                limit_usd: None,
-                remaining_usd: balance,
-                rate_limit: None,
-            })
-        }
-        other => Err(format!(
-            "'{other}' has no account endpoint for an API key: its console shows credit and limits. `starlings usage` shows what this installation used."
-        )),
+    if let Some(reset) = &window.reset {
+        text.push_str(&format!(" (resets {reset})"));
     }
+    Some(text)
 }
 
-impl Account {
-    pub fn render(&self) -> Vec<String> {
-        let money =
-            |value: Option<f64>| value.map_or("-".to_string(), |value| format!("${value:.2}"));
-        let mut lines = vec![format!(
-            "{}{}",
-            self.provider,
-            self.label
-                .as_ref()
-                .map(|label| format!(" ({label})"))
-                .unwrap_or_default()
-        )];
-        lines.push(format!("  used       {}", money(self.used_usd)));
-        lines.push(format!(
-            "  limit      {}",
-            self.limit_usd
-                .map_or("none".to_string(), |limit| format!("${limit:.2}"))
-        ));
-        lines.push(format!("  remaining  {}", money(self.remaining_usd)));
-        if let Some(rate) = &self.rate_limit {
-            lines.push(format!("  rate       {rate}"));
-        }
-        lines
-    }
-
-    pub fn json(&self) -> Value {
-        json!({
-            "provider": self.provider,
-            "label": self.label,
-            "used_usd": self.used_usd,
-            "limit_usd": self.limit_usd,
-            "remaining_usd": self.remaining_usd,
-            "rate_limit": self.rate_limit,
+/// One line per provider that reported limits.
+pub fn rate_limit_lines(snapshots: &BTreeMap<String, RateLimitSnapshot>) -> Vec<String> {
+    snapshots
+        .iter()
+        .map(|(provider, seen)| {
+            let mut parts: Vec<String> = [
+                window_text("requests", &seen.requests),
+                window_text("tokens", &seen.tokens),
+                window_text("input tokens", &seen.input_tokens),
+                window_text("output tokens", &seen.output_tokens),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if seen.limited > 0 {
+                parts.push(format!(
+                    "limited {} time(s){}",
+                    seen.limited,
+                    seen.retry_after_secs
+                        .map(|seconds| format!(", last asked to wait {seconds} s"))
+                        .unwrap_or_default()
+                ));
+            }
+            format!("  {provider}: {} [{}]", parts.join("; "), seen.at)
         })
+        .collect()
+}
+
+/// The limits this process has seen, for `/usage` in a session.
+pub fn session_rate_limit_lines() -> Vec<String> {
+    let lines = rate_limit_lines(&adapters::rate_limits::snapshots());
+    if lines.is_empty() {
+        return lines;
     }
+    std::iter::once("  rate limits the provider reported:".to_string())
+        .chain(lines.into_iter().map(|line| format!("  {line}")))
+        .collect()
+}
+
+async fn get_json(url: &str, key: &str) -> Result<serde_json::Value, String> {
+    let response = adapters::http::client()
+        .get(url)
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the provider: {}", error.without_url()))?;
+    if !response.status().is_success() {
+        return Err(format!("the provider answered HTTP {}", response.status()));
+    }
+    response.json().await.map_err(|error| error.to_string())
+}
+
+/// The account's credit or balance, for providers with an account
+/// endpoint. `Ok(None)` for the others.
+pub async fn account(config: &Config) -> Result<Option<serde_json::Value>, String> {
+    let provider = config.llm_provider.as_str();
+    let default_base = match provider {
+        "openrouter" => adapters::openai_compatible::OPENROUTER_BASE_URL,
+        "deepseek" => "https://api.deepseek.com",
+        _ => return Ok(None),
+    };
+    let key =
+        crate::providers::configured_key(config).ok_or_else(|| format!("no key for {provider}"))?;
+    let base = config.provider.base_url.as_deref().unwrap_or(default_base);
+    let base = base.trim_end_matches('/');
+    Ok(Some(match provider {
+        "openrouter" => {
+            let key_info = get_json(&format!("{base}/key"), &key).await?;
+            let data = &key_info["data"];
+            // Credits need a management scope on some keys; without it the
+            // key's own usage is still shown.
+            let credits = get_json(&format!("{base}/credits"), &key).await.ok();
+            let credits = credits.as_ref().map(|credits| &credits["data"]);
+            serde_json::json!({
+                "provider": provider,
+                "key_usage_usd": data["usage"],
+                "key_limit_usd": data["limit"],
+                "key_limit_remaining_usd": data["limit_remaining"],
+                "free_tier": data["is_free_tier"],
+                "total_credits_usd": credits.map(|credits| credits["total_credits"].clone()),
+                "total_usage_usd": credits.map(|credits| credits["total_usage"].clone()),
+            })
+        }
+        _ => {
+            let balance = get_json(&format!("{base}/user/balance"), &key).await?;
+            serde_json::json!({
+                "provider": provider,
+                "available": balance["is_available"],
+                "balances": balance["balance_infos"],
+            })
+        }
+    }))
+}
+
+fn account_lines(account: &serde_json::Value) -> Vec<String> {
+    let money = |value: &serde_json::Value| value.as_f64().map(|value| format!("${value:.2}"));
+    let mut lines = Vec::new();
+    if let Some(usage) = money(&account["key_usage_usd"]) {
+        lines.push(format!(
+            "  this key has used {usage}{}",
+            match (
+                money(&account["key_limit_usd"]),
+                money(&account["key_limit_remaining_usd"])
+            ) {
+                (Some(limit), Some(left)) => format!(" of its {limit} limit ({left} left)"),
+                _ => " (no limit set on the key)".into(),
+            }
+        ));
+    }
+    if let (Some(credits), Some(used)) = (
+        account["total_credits_usd"].as_f64(),
+        account["total_usage_usd"].as_f64(),
+    ) {
+        lines.push(format!(
+            "  account credit ${credits:.2}, used ${used:.2}, left ${:.2}",
+            credits - used
+        ));
+    }
+    for balance in account["balances"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "  balance {} {}",
+            balance["total_balance"].as_str().unwrap_or("?"),
+            balance["currency"].as_str().unwrap_or_default()
+        ));
+    }
+    if account["available"] == false {
+        lines.push("  the account cannot make requests (no balance)".into());
+    }
+    lines
 }
 
 fn value_of<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -436,27 +462,18 @@ fn fail(error: impl std::fmt::Display) -> i32 {
 }
 
 /// Run `starlings usage ...`; returns the exit code.
+pub async fn run(args: &[String]) -> i32 {
+    run_usage(args).await
+}
+
+/// Run `starlings usage ...`; returns the exit code.
 pub async fn run_usage(args: &[String]) -> i32 {
     let flag = |name: &str| args.iter().any(|argument| argument == name);
     if flag("--help") || flag("-h") {
         println!("{USAGE}");
         return 0;
     }
-    if flag("--account") {
-        let mut config = match Config::try_load() {
-            Ok(config) => config,
-            Err(error) => return fail(error),
-        };
-        if let Some(provider) = value_of(args, "--provider") {
-            config.llm_provider = provider.to_string();
-        }
-        crate::providers::complete_for_run(&mut config);
-        return match account(&config).await {
-            Ok(account) if flag("--json") => print(vec![account.json().to_string()]),
-            Ok(account) => print(account.render()),
-            Err(error) => fail(error),
-        };
-    }
+    let provider = value_of(args, "--provider");
     let (days, store) = match days(args).and_then(|days| Ok((days, Store::open()?))) {
         Ok(found) => found,
         Err(error) => return fail(error),
@@ -467,38 +484,77 @@ pub async fn run_usage(args: &[String]) -> i32 {
         .context_manager
         .usage_since(&since(days))
         .into_iter()
-        .filter(|row| value_of(args, "--provider").is_none_or(|provider| row.provider == provider))
+        .filter(|row| provider.is_none_or(|provider| row.provider == provider))
         .filter(|row| value_of(args, "--model").is_none_or(|model| row.model == model))
         .collect();
     let models = by_model(&rows);
     let cost = total_cost(&models);
     let tokens: u64 = rows.iter().map(|row| row.tokens).sum();
+    let mut limits = adapters::rate_limits::read_persisted(&rate_limit_path(&store.config));
+    if let Some(provider) = provider {
+        limits.retain(|id, _| id.as_str() == provider);
+    }
+    let account = if flag("--account") {
+        let mut config = store.config.clone();
+        if let Some(provider) = provider.filter(|provider| *provider != config.llm_provider) {
+            config.llm_provider = provider.to_string();
+            config.provider = kernel::config::ProviderSettings::default();
+        }
+        crate::providers::complete_for_run(&mut config);
+        Some((config.llm_provider.clone(), account(&config).await))
+    } else {
+        None
+    };
     if flag("--json") {
-        return print(vec![json!({
+        let mut document = json!({
             "days": days,
             "turns": rows.len(),
             "total_tokens": tokens,
             "cost_usd": cost.map(|(cost, _)| cost),
             "cost_is_estimate": cost.map(|(_, estimated)| estimated),
             "models": models.iter().map(model_json).collect::<Vec<_>>(),
-        })
-        .to_string()]);
+            "rate_limits": limits,
+        });
+        if let Some((provider, account)) = &account {
+            document["provider"] = json!(provider);
+            document["account"] = json!(account.as_ref().ok().cloned().flatten());
+            document["account_error"] = json!(account.as_ref().err());
+        }
+        return print(vec![document.to_string()]);
     }
+    let mut lines = Vec::new();
     if rows.is_empty() {
-        return print(vec![format!("No usage in the last {days} day(s).")]);
+        lines.push(format!("No usage in the last {days} day(s)."));
+    } else {
+        lines.push(format!("Last {days} day(s)"));
+        lines.extend(model_lines(&models));
+        lines.push(format!(
+            "  total {tokens} tokens in {} turn(s){}",
+            rows.len(),
+            crate::commands::cost_text(cost)
+        ));
+        if cost.is_some_and(|(_, estimated)| estimated) {
+            lines.push(
+                "  ≈ is an estimate from list prices; configure [budgets] pricing for exact charges"
+                    .into(),
+            );
+        }
     }
-    let mut lines = vec![format!("Last {days} day(s)")];
-    lines.extend(model_lines(&models));
-    lines.push(format!(
-        "  total {tokens} tokens in {} turn(s){}",
-        rows.len(),
-        crate::commands::cost_text(cost)
-    ));
-    if cost.is_some_and(|(_, estimated)| estimated) {
-        lines.push(
-            "  ≈ is an estimate from list prices; configure [budgets] pricing for exact charges"
-                .into(),
-        );
+    let limit_lines = rate_limit_lines(&limits);
+    if !limit_lines.is_empty() {
+        lines.push("Rate limits the provider last reported:".into());
+        lines.extend(limit_lines);
+    }
+    if let Some((provider, account)) = account {
+        lines.push(format!("Account ({provider})"));
+        match account {
+            Ok(Some(account)) => lines.extend(account_lines(&account)),
+            Ok(None) => lines.push(
+                "  this provider publishes no account endpoint; its console shows the balance"
+                    .into(),
+            ),
+            Err(error) => return fail(format!("account: {error}")),
+        }
     }
     print(lines)
 }
@@ -607,18 +663,65 @@ mod tests {
             .contains("No usage was recorded"));
     }
 
+    #[test]
+    fn limits_are_shown_per_provider_with_what_was_reported() {
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(
+            "openai".to_string(),
+            RateLimitSnapshot {
+                requests: Window {
+                    limit: Some(500),
+                    remaining: Some(498),
+                    reset: Some("120ms".into()),
+                },
+                tokens: Window {
+                    remaining: Some(29_000),
+                    ..Window::default()
+                },
+                limited: 2,
+                retry_after_secs: Some(7),
+                at: "2026-12-09T10:00:00Z".into(),
+                ..RateLimitSnapshot::default()
+            },
+        );
+        let lines = rate_limit_lines(&snapshots);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("requests 498 of 500 left (resets 120ms)"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("tokens 29000 left"));
+        assert!(lines[0].contains("limited 2 time(s), last asked to wait 7 s"));
+        assert!(rate_limit_lines(&BTreeMap::new()).is_empty());
+    }
+
     #[tokio::test]
-    async fn an_account_is_read_from_the_providers_key_endpoint() {
+    async fn the_account_endpoints_are_read_with_the_key_and_others_have_none() {
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/key"))
-            .and(header("authorization", "Bearer sk-or-test"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
-                "label": "sk-or-...abc", "usage": 12.5, "limit": 50.0, "limit_remaining": 37.5,
-                "rate_limit": {"requests": 200, "interval": "10s"}
-            }})))
+            .and(header("authorization", "Bearer or-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {"usage": 1.25, "limit": 10.0, "limit_remaining": 8.75, "is_free_tier": false}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/credits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {"total_credits": 20.0, "total_usage": 4.5}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/balance"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "is_available": true,
+                "balance_infos": [{"currency": "USD", "total_balance": "3.10"}]
+            })))
             .mount(&server)
             .await;
         let mut config = Config {
@@ -626,17 +729,24 @@ mod tests {
             ..Config::default()
         };
         config.provider.base_url = Some(server.uri());
-        config.set_api_key("openrouter", "sk-or-test".into());
-        let found = account(&config).await.unwrap();
-        assert_eq!(found.remaining_usd, Some(37.5));
-        assert_eq!(found.rate_limit.as_deref(), Some("200 requests per 10s"));
-        assert!(found.render().join("\n").contains("remaining  $37.50"));
+        config.set_api_key("openrouter", "or-key".into());
+        let openrouter = account(&config).await.unwrap().unwrap();
+        let lines = account_lines(&openrouter).join("\n");
+        assert!(
+            lines.contains("used $1.25 of its $10.00 limit ($8.75 left)"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("account credit $20.00, used $4.50, left $15.50"),
+            "{lines}"
+        );
+
+        config.llm_provider = "deepseek".into();
+        config.set_api_key("deepseek", "ds-key".into());
+        let deepseek = account(&config).await.unwrap().unwrap();
+        assert_eq!(account_lines(&deepseek), vec!["  balance 3.10 USD"]);
 
         config.llm_provider = "anthropic".into();
-        config.set_api_key("anthropic", "sk-ant".into());
-        assert!(account(&config)
-            .await
-            .unwrap_err()
-            .contains("no account endpoint"));
+        assert_eq!(account(&config).await.unwrap(), None);
     }
 }

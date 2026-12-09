@@ -10,6 +10,86 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Plugins: programs that speak JSON-RPC on standard input and output (MCP
+  plus `starlings/` methods) and add tools, slash commands, hooks, a model
+  provider (`llm_provider = "plugin:NAME"`), a gateway chat platform, an
+  external memory provider or skills. They run in the process sandbox; an
+  MCP server is a tools plugin as it is. `starlings plugin
+  list|search|install|show|enable|disable|update|remove|validate|adopt|new|index`,
+  `plugin.toml` manifests, JSON or TOML indexes by URL, git repository or
+  directory (`[plugins] indexes`), a content scan before install, and what a
+  manifest asks for (variables, hosts, paths, approval) is shown and granted
+  by the user (`[security] mode`, `--yes`, `--grant-path`, `--grant-env`,
+  `[plugins.NAME]`); variables other than locale, time zone, terminal and
+  `HOME`/`USER`/`PATH`/`TMPDIR` are granted only by name, and a
+  plugin's chat platform is named `plugin:NAME`. One example plugin of each kind in `examples/plugins/`
+  (`docs/PLUGINS.md`).
+- Skills hub: `starlings skill search|browse|install NAME|audit|update|diff|reset|publish|tap|bundle|curate`
+  against the shipped library, indexes, git repositories and directories,
+  with an audit before every install; `/skills search|install|...`,
+  enabled skills as slash commands, `/learn`, and skills from
+  `[skills] external_dirs` and a workspace's `.agents/skills`. The starter
+  library grows to 30 skills, and 65 optional skills in 21 categories ship
+  in the binary (`docs/SKILLS.md`).
+- External memory providers (`[external_memory]`: Mem0, Honcho, Zep, a
+  generic HTTP service, a local file or a plugin), consulted before each
+  turn and told about each finished one; recall queries are rewritten
+  without a model; `session_search` hits carry a quoted summary;
+  `starlings journey` and `/journey`; `SOUL.md` and `/personality`;
+  `.cursorrules` and `.cursor/rules/` as instruction files, and a list of
+  instruction files in subdirectories (`docs/MEMORY.md`, `docs/HARNESS.md`).
+- Chat: about seventy more slash commands in the terminal, line REPL, desktop
+  and web chat, among them `/queue`, `/goal`, `/loop`, `/bg`, `/btw`,
+  `/steer`, `/save`, `/title`, `/branch`, `/copy`, `/context`, `/diff`,
+  `/worktree`, `/tools`, `/approvals`, `/reasoning`, `/skin`, `/init`,
+  `/review` and `/insights`; `!command` runs a shell command and hands its
+  output to the agent, `@path` and `@url` add a file or page to a message,
+  Ctrl+G writes the message in `$EDITOR`, Ctrl+V attaches a clipboard image,
+  bare `/model` opens a model picker, Esc Esc browses earlier prompts, and
+  the goal, loop, queue, background work and todo list are shown above the
+  input. Every behaviour is a `[chat]` setting (`docs/CHAT.md`). Commands of
+  features a build lacks (voice, plugins, mixture of agents, the task board,
+  gateway controls) say so instead of failing.
+- Run backends: `[sandbox] isolation` (or `starlings --backend NAME` for one
+  run) selects `ssh`, `docker`, `apptainer`/`singularity`, `modal`, `daytona`,
+  `vercel`, `device` (`starlings device serve` on another computer), an exec
+  `gateway` or an operator `plugin` driver. Every backend syncs the workspace
+  both ways so file tools and commands see the same files, and runs
+  background commands with exit notifications, `pty` commands with
+  `process_input`, and `sudo` with its password on standard input only (`docs/SANDBOX.md`).
+- `[approvals]`: `mode = "manual" | "smart" | "off"` (`--approvals`,
+  `/approvals`); `smart` has a second model screen each request, approving
+  clear calls, denying dangerous ones and putting the rest to you; permanent
+  `always_allow` rules match exact commands or paths (`docs/APPROVALS.md`).
+- `starlings security audit [--fail-on LEVEL] [--json]` lists settings that
+  weaken security, each with its fix.
+- `[secrets]`: the provider key and environment variables read from
+  1Password (`op://`) or Bitwarden (`bw://`) at start.
+- `[project_instructions] injection_scan = "warn" | "block" | "off"`: project
+  instruction files are scanned for prompt injection and invisible text.
+
+- Providers: presets for 30 more hosted services (MiniMax, Moonshot/Kimi,
+  Z.AI, Alibaba Model Studio, DeepInfra, NVIDIA NIM, Ollama Cloud, Vercel AI
+  Gateway, Novita, Nebius, GMI, Arcee, Upstage, StepFun, Tencent TokenHub,
+  Xiaomi, Kilo Code, OpenCode, Actual, Nous Portal, Qwen Portal, Command Code,
+  Ramp Router, Meta AI and more), each in `starlings setup` and `doctor` with
+  a request-shape fixture; `[providers.NAME]` providers of your own; Bedrock
+  replies stream, models other than Claude go through Converse, and
+  guardrails apply; Gemini on Vertex; the Responses API (`[provider] api`);
+  `headers`, `extra_body` and `service_tier` (OpenAI priority, Anthropic
+  fast); `minimal`, `xhigh` and `max` reasoning effort; an external ACP agent
+  as the model (`acp-agent`) (`docs/PROVIDERS.md`).
+- `starlings login`, `logout` and `auth`: OAuth sign-in (PKCE with a loopback
+  redirect, device flow, refresh) with tokens in the credential store, stored
+  key pools with priorities and `pool_strategy`; subscription-account sign-in
+  is a framework behind `[auth] subscription_sign_in`, off by default
+  (`docs/AUTH.md`).
+- `starlings usage` (rate limits from reply headers, account credit),
+  `starlings models --refresh` with `[model_catalog]` (context windows and list
+  prices from a models.dev catalog and overrides), `starlings local` (hardware
+  check, GGUF download, local server).
+- Mixture of agents: `/moa [PRESET] PROMPT`, `starlings moa` and
+  `[moa.presets]`, with traces and a privacy filter (`docs/MOA.md`).
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup

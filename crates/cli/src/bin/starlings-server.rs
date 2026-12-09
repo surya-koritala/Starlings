@@ -301,7 +301,8 @@ async fn main() {
         &kernel,
         config.project_instructions.enabled,
         Some(workspace.as_path()),
-        config.project_instructions.max_bytes,
+        &config.project_instructions,
+        starlings_cli::run_flags::prompt_notes(&config, "server", None),
     )
     .await
     {

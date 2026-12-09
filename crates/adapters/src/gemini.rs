@@ -20,6 +20,40 @@ pub struct GeminiAdapter {
     api_key: String,
     base_url: String,
     model: String,
+    vertex: Option<VertexRoute>,
+}
+
+/// Gemini served by Vertex AI: the same request body under a project and
+/// region, authenticated with a Google Cloud access token.
+#[derive(Clone)]
+struct VertexRoute {
+    project: String,
+    region: String,
+    token: std::sync::Arc<crate::anthropic::VertexToken>,
+}
+
+/// Where a model method lives and how the request is authenticated.
+async fn route(
+    client: &reqwest::Client,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    vertex: Option<&VertexRoute>,
+    model: &str,
+    method: &str,
+) -> Result<reqwest::RequestBuilder, ConnectorError> {
+    let base = base_url.trim_end_matches('/');
+    Ok(match vertex {
+        None => client
+            .post(format!("{base}/v1beta/models/{model}:{method}"))
+            .header("x-goog-api-key", api_key),
+        Some(vertex) => client
+            .post(format!(
+                "{base}/v1/projects/{}/locations/{}/publishers/google/models/{model}:{method}",
+                vertex.project, vertex.region
+            ))
+            .bearer_auth(vertex.token.get(provider).await?),
+    })
 }
 
 impl GeminiAdapter {
@@ -30,6 +64,31 @@ impl GeminiAdapter {
             api_key,
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
+            vertex: None,
+        }
+    }
+
+    /// Gemini on Google Vertex AI in `project` and `region` (or `global`).
+    pub fn vertex(
+        project: impl Into<String>,
+        region: impl Into<String>,
+        token: crate::anthropic::VertexToken,
+    ) -> Self {
+        let region = region.into();
+        let host = if region == "global" {
+            "aiplatform.googleapis.com".to_string()
+        } else {
+            format!("{region}-aiplatform.googleapis.com")
+        };
+        Self {
+            id: "vertex".to_string(),
+            base_url: format!("https://{host}"),
+            vertex: Some(VertexRoute {
+                project: project.into(),
+                region,
+                token: std::sync::Arc::new(token),
+            }),
+            ..Self::new(String::new())
         }
     }
 
@@ -50,6 +109,7 @@ struct GeminiSession {
     api_key: String,
     base_url: String,
     model: String,
+    vertex: Option<VertexRoute>,
 }
 
 impl GeminiSession {
@@ -65,15 +125,17 @@ impl GeminiSession {
         if let Some(max_output_tokens) = options.max_output_tokens {
             body["generationConfig"] = serde_json::json!({"maxOutputTokens": max_output_tokens});
         }
-        let request = self
-            .client
-            .post(format!(
-                "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
-                self.base_url.trim_end_matches('/'),
-                self.model
-            ))
-            .header("x-goog-api-key", &self.api_key)
-            .json(&body);
+        let request = route(
+            &self.client,
+            &self.provider_id,
+            &self.base_url,
+            &self.api_key,
+            self.vertex.as_ref(),
+            &self.model,
+            "streamGenerateContent?alt=sse",
+        )
+        .await?
+        .json(&body);
         let state = protocol::GeminiStream::new(self.provider_id.clone(), self.model.clone());
         crate::streaming::send_native_sse_controlled(
             &self.provider_id,
@@ -118,21 +180,23 @@ impl LlmSession for GeminiSession {
         // The key travels in `x-goog-api-key`, never the query string: reqwest
         // renders the request URL into its `Display`, so a key in the URL would
         // reach transport error text, logs, and wire clients verbatim.
-        let url = format!(
-            "{}/v1beta/models/{}:generateContent",
-            self.base_url, self.model
-        );
-
-        let result = self
-            .client
-            .post(&url)
-            .header("x-goog-api-key", &self.api_key)
-            .json(&body)
-            .send()
-            .await;
+        let result = route(
+            &self.client,
+            &self.provider_id,
+            &self.base_url,
+            &self.api_key,
+            self.vertex.as_ref(),
+            &self.model,
+            "generateContent",
+        )
+        .await?
+        .json(&body)
+        .send()
+        .await;
 
         match result {
             Ok(resp) if resp.status().is_success() => {
+                crate::rate_limits::record(&self.provider_id, resp.status(), resp.headers());
                 let bytes = protocol::response_bytes(resp).await?;
                 let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
                     ConnectorError::ProtocolError("invalid Gemini response JSON".into())
@@ -211,7 +275,11 @@ impl LlmProviderAdapter for GeminiAdapter {
         &self.id
     }
     fn name(&self) -> &str {
-        "Google Gemini"
+        if self.vertex.is_some() {
+            "Gemini on Google Vertex AI"
+        } else {
+            "Google Gemini"
+        }
     }
     fn provider_type(&self) -> ProviderType {
         ProviderType::Cloud
@@ -227,7 +295,8 @@ impl LlmProviderAdapter for GeminiAdapter {
             native_streaming: true,
             tool_calls: true,
             parallel_tool_calls: true,
-            model_discovery: true,
+            // Vertex lists models in its console, not through this API.
+            model_discovery: self.vertex.is_none(),
             // Every current Gemini model reads images; a listing or an
             // operator override can still turn it off for one model.
             vision: true,
@@ -238,6 +307,12 @@ impl LlmProviderAdapter for GeminiAdapter {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
+        if self.vertex.is_some() {
+            return Err(ConnectorError::unsupported(
+                self.id.clone(),
+                "model discovery is not supported by this adapter",
+            ));
+        }
         crate::model_discovery::list_gemini(
             &self.id,
             &self.base_url,
@@ -270,6 +345,7 @@ impl LlmProviderAdapter for GeminiAdapter {
             api_key: self.api_key.clone(),
             base_url: self.base_url.clone(),
             model: self.model.clone(),
+            vertex: self.vertex.clone(),
         }))
     }
 

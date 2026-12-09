@@ -111,8 +111,8 @@ address and starting capabilities filled in; they link no vendor code.
 | `fireworks` | `https://api.fireworks.ai/inference/v1` (`FIREWORKS_BASE_URL`) | required: `FIREWORKS_API_KEY` | native tools, JSON-schema output | Default `accounts/fireworks/models/llama-v3p3-70b-instruct` |
 | `cerebras` | `https://api.cerebras.ai/v1` (`CEREBRAS_BASE_URL`) | required: `CEREBRAS_API_KEY` | native tools, JSON-schema output | Default `gpt-oss-120b` |
 | `perplexity` | `https://api.perplexity.ai` (`PERPLEXITY_BASE_URL`) | required: `PERPLEXITY_API_KEY` or `PPLX_API_KEY` | prompt-tier tools, JSON-schema output | Default `sonar-pro`; Sonar answers with web search and has no model listing |
-| `bedrock` | `https://bedrock-runtime.<region>.amazonaws.com` | `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key), else `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`) signed with SigV4 | native tools, prompt caching, effort | Claude on Amazon Bedrock. Region from `[provider] region`, `AWS_REGION`, `AWS_DEFAULT_REGION`, else `us-east-1`. Default model `global.anthropic.claude-sonnet-4-5-20250929-v1:0`. Replies arrive whole (no event stream) |
-| `vertex` | `https://<region>-aiplatform.googleapis.com/v1` (`global`: `aiplatform.googleapis.com`) | `GOOGLE_VERTEX_ACCESS_TOKEN`, else `gcloud auth print-access-token` (reused for 45 minutes) | native tools, streaming, prompt caching, effort | Claude on Vertex AI. Project from `[provider] project`, `ANTHROPIC_VERTEX_PROJECT_ID` or `GOOGLE_CLOUD_PROJECT` (required); region from `[provider] region`, `CLOUD_ML_REGION`, else `global`. Default model `claude-sonnet-4-5@20250929` |
+| `bedrock` | `https://bedrock-runtime.<region>.amazonaws.com` | `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key), else `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`) signed with SigV4 | native tools, prompt caching, effort | Claude through the Messages API, any other model (Nova, Llama, Mistral, ...) through Converse; both stream over the AWS event stream. Region from `[provider] region`, `AWS_REGION`, `AWS_DEFAULT_REGION`, else `us-east-1`. Default model `global.anthropic.claude-sonnet-4-5-20250929-v1:0`. `[provider] guardrail_id` (and `guardrail_version`, `DRAFT` when unset) applies a guardrail to every request |
+| `vertex` | `https://<region>-aiplatform.googleapis.com/v1` (`global`: `aiplatform.googleapis.com`) | `GOOGLE_VERTEX_ACCESS_TOKEN`, else `gcloud auth print-access-token` (reused for 45 minutes) | native tools, streaming, prompt caching, effort | Claude on Vertex AI; a model whose id starts with `gemini` goes to Gemini on Vertex. Project from `[provider] project`, `ANTHROPIC_VERTEX_PROJECT_ID` or `GOOGLE_CLOUD_PROJECT` (required); region from `[provider] region`, `CLOUD_ML_REGION`, else `global`. Default model `claude-sonnet-4-5@20250929` |
 
 Each hosted preset knows the context window and vision of its well-known
 models (`HOSTED_PRESETS` in `crates/adapters/src/openai_compatible.rs`), used
@@ -123,6 +123,151 @@ any of them. `/cost` uses list prices for the default models of OpenAI, xAI,
 DeepSeek, Groq, Mistral and Perplexity and for Claude under its Anthropic,
 Bedrock (`us.anthropic.…-v1:0`) and Vertex (`…@date`) names; any other model
 shows no estimate unless a price is configured.
+
+### More hosted presets
+
+Further services that speak the chat-completions API, each the same generic
+adapter with its address and key variables filled in
+(`crates/adapters/src/hosted_presets.rs`; the request each sends is checked
+against `crates/adapters/src/fixtures/hosted_presets.json`). Every one is in
+`starlings setup` under "More", is selected with `starlings setup --provider
+ID`, and is checked by `starlings doctor`. The address can be replaced with
+`[provider] base_url` or `<ID>_BASE_URL` (dashes become underscores:
+`AI_GATEWAY_BASE_URL`).
+
+| `llm_provider` | Name | Default address | Key variables | Default model | Tools | JSON schema |
+|---|---|---|---|---|---|---|
+| `minimax` | MiniMax | `https://api.minimax.io/v1` | `MINIMAX_API_KEY` | `MiniMax-M4` | native | yes |
+| `minimax-cn` | MiniMax (China) | `https://api.minimaxi.com/v1` | `MINIMAX_CN_API_KEY`, `MINIMAX_API_KEY` | `MiniMax-M4` | native | yes |
+| `moonshot` | Moonshot AI (Kimi) | `https://api.moonshot.ai/v1` | `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `kimi-k3` | native | yes |
+| `moonshot-cn` | Moonshot AI (China) | `https://api.moonshot.cn/v1` | `MOONSHOT_CN_API_KEY`, `KIMI_CN_API_KEY` | `kimi-k3` | native | yes |
+| `kimi-coding` | Kimi coding plan | `https://api.kimi.com/coding/v1` | `KIMI_CODING_API_KEY`, `KIMI_API_KEY` | `kimi-k3` | native | yes |
+| `zai` | Z.AI (GLM) | `https://api.z.ai/api/paas/v4` | `ZAI_API_KEY`, `Z_AI_API_KEY`, `GLM_API_KEY` | `glm-5.3` | native | yes |
+| `alibaba` | Alibaba Cloud Model Studio | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` | `qwen3.8-max` | native | yes |
+| `alibaba-cn` | Alibaba Cloud Model Studio (China) | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_CN_API_KEY`, `DASHSCOPE_API_KEY` | `qwen3.8-max` | native | yes |
+| `alibaba-coding-plan` | Alibaba Cloud coding plan | `https://coding-intl.dashscope.aliyuncs.com/v1` | `ALIBABA_CODING_PLAN_API_KEY`, `DASHSCOPE_API_KEY` | `qwen3-coder-plus` | native | yes |
+| `deepinfra` | DeepInfra | `https://api.deepinfra.com/v1/openai` | `DEEPINFRA_API_KEY` | none: set `default_model` | native | yes |
+| `nvidia` | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` | `nvidia/nemotron-3-super-120b-a12b` | native | yes |
+| `ollama-cloud` | Ollama Cloud | `https://ollama.com/v1` | `OLLAMA_API_KEY` | none: set `default_model` | native | yes |
+| `ai-gateway` | Vercel AI Gateway | `https://ai-gateway.vercel.sh/v1` | `AI_GATEWAY_API_KEY` | none: set `default_model` | native | yes |
+| `novita` | Novita AI | `https://api.novita.ai/openai/v1` | `NOVITA_API_KEY` | `moonshotai/kimi-k2.5` | native | yes |
+| `nebius-token-factory` | Nebius Token Factory | `https://api.tokenfactory.nebius.com/v1` | `NEBIUS_API_KEY`, `NEBIUS_TOKEN_FACTORY_API_KEY` | none: set `default_model` | native | yes |
+| `gmi` | GMI Cloud | `https://api.gmi-serving.com/v1` | `GMI_API_KEY` | `zai-org/GLM-5.1-FP8` | native | yes |
+| `arcee` | Arcee AI | `https://api.arcee.ai/api/v1` | `ARCEEAI_API_KEY` | `trinity-large-preview` | native | yes |
+| `upstage` | Upstage | `https://api.upstage.ai/v1` | `UPSTAGE_API_KEY` | `solar-pro3` | native | yes |
+| `stepfun` | StepFun | `https://api.stepfun.ai/step_plan/v1` | `STEPFUN_API_KEY` | `step-3.7-flash` | native | yes |
+| `tencent-tokenhub` | Tencent TokenHub | `https://tokenhub.tencentmaas.com/v1` | `TOKENHUB_API_KEY` | `hy3` | native | yes |
+| `xiaomi` | Xiaomi MiMo | `https://api.xiaomimimo.com/v1` | `XIAOMI_API_KEY` | `mimo-v2.6-pro` | native | yes |
+| `kilocode` | Kilo Code gateway | `https://api.kilo.ai/api/gateway` | `KILOCODE_API_KEY` | `anthropic/claude-sonnet-4.6` | native | yes |
+| `opencode-zen` | OpenCode Zen | `https://opencode.ai/zen/v1` | `OPENCODE_ZEN_API_KEY` | `kimi-k3` | native | yes |
+| `opencode-go` | OpenCode Go | `https://opencode.ai/zen/go/v1` | `OPENCODE_GO_API_KEY` | `kimi-k3` | native | yes |
+| `actual` | Actual | `https://api.actual.inc/v1` | `ACTUAL_API_KEY` | none: set `default_model` | native | yes |
+| `nous` | Nous Portal | `https://inference-api.nousresearch.com/v1` | `NOUS_API_KEY` | none: set `default_model` | native | yes |
+| `qwen-oauth` | Qwen Portal | `https://portal.qwen.ai/v1` | `QWEN_API_KEY` | none: set `default_model` | native | yes |
+| `commandcode` | Command Code | `https://api.commandcode.ai/provider/v1` | `COMMANDCODE_API_KEY` | none: set `default_model` | native | yes |
+| `router` | Ramp Router | `https://api.router.com/v1` | `RAMP_ROUTER_API_KEY`, `ROUTER_API_KEY` | none: set `default_model` | native | yes |
+| `meta-ai` | Meta AI | `https://api.meta.ai/v1` | `META_API_KEY`, `META_MODEL_API_KEY` | none: set `default_model` | native | yes |
+
+A model's context window comes from the provider's listing, then from the
+window of its model family (`family_context_window`), then from the model
+catalog below. `meta-ai` and `router` speak the Responses API. `nous` and
+`qwen-oauth` take an API key here; signing in with those accounts is a
+subscription sign-in (`docs/AUTH.md`).
+
+### Microsoft Foundry
+
+`llm_provider = "azure-foundry"` talks to the OpenAI-compatible endpoint of a
+Foundry resource: set `[provider] base_url` (or `AZURE_FOUNDRY_BASE_URL`), for
+example `https://<resource>.services.ai.azure.com/openai/v1`, the deployment
+as `default_model`, and the key in `AZURE_FOUNDRY_API_KEY` (sent in the
+`api-key` header). `azure-openai` stays the adapter for classic Azure OpenAI
+deployments.
+
+### OpenRouter response cache and coding-score floor
+
+`[provider.openrouter] response_cache = true` (with `response_cache_ttl`, 1 to
+86400 seconds) asks OpenRouter to answer an identical request from its cache;
+`min_coding_score` (0 to 1) sets the floor of its code router
+(`openrouter/pareto-code`). Both are unset by default.
+
+### Your own providers
+
+`[providers.NAME]` adds a provider selected by name, as `llm_provider`, as
+`NAME:MODEL` in `[models]`, `/model` and `/moa`, or in a `[[fallback]]` entry:
+
+```toml
+llm_provider = "corp"
+
+[providers.corp]
+kind = "openai-compatible"           # any built-in provider; empty is openai-compatible
+base_url = "https://llm.corp.example/v1"
+api_key_env = "CORP_LLM_KEY"         # else the key `starlings auth add corp` stored
+model = "corp-large"
+# api = "responses"
+headers = { "x-team" = "search" }
+extra_body = { metadata = { app = "starlings" } }
+capabilities = { context_window = 262144, vision = true }
+```
+
+### Request extras, service tiers and the Responses API
+
+These `[provider]` keys apply to the configured provider:
+
+- `headers`: extra headers on every request.
+- `extra_body`: extra fields on every request body of OpenAI-compatible
+  providers; they never replace `messages`, `tools` or `model`.
+- `service_tier`: `priority`, `flex`, `default` or `auto` for OpenAI and
+  compatible services (sent as `service_tier`); `fast` for Anthropic models
+  that have a fast mode.
+- `api = "responses"`: use the Responses API instead of chat completions
+  (`openai`, `xai`, the presets and `openai-compatible`).
+- `reasoning_effort`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; a
+  level a model lacks becomes the nearest one it has.
+
+### An external ACP agent as the model
+
+`llm_provider = "acp-agent"` with `[provider] acp_command = ["agent",
+"--acp"]` starts an agent that speaks the Agent Client Protocol on its
+standard streams for each request and sends the conversation as one prompt.
+That agent decides its own tool use outside this runtime's checks, so its
+permission requests are refused unless `[provider] acp_permission = "allow"`,
+and no file or terminal capability is offered to it.
+
+### Rate limits and account usage
+
+The rate-limit headers of every reply (`x-ratelimit-*`, `anthropic-ratelimit-*`)
+are kept per provider in `<data_dir>/rate_limits.json`. `starlings usage
+[--provider ID] [--json]` shows them, with the account credit or balance for
+providers that publish an account endpoint (OpenRouter, DeepSeek).
+
+### Model catalog
+
+`[model_catalog]` fills in the context window, output limit and list price of
+a model that neither a built-in hint nor the provider's listing describes:
+
+```toml
+[model_catalog]
+enabled = true
+url = "https://models.dev/api.json"   # or a mirror in that format
+ttl_hours = 24
+
+[model_catalog.overrides."corp-large"]
+context_window = 262144
+input_price = 1.0                     # USD per million tokens
+output_price = 4.0
+```
+
+The catalog is downloaded by `starlings models --refresh`, and by `starlings
+models` when the copy is older than `ttl_hours`; never when a session starts.
+`/cost` uses its prices for models without a built-in one.
+
+### Local model files
+
+`starlings local hardware` reports memory and graphics memory and the largest
+model file that fits; `starlings local download REPO [FILE]` downloads a GGUF
+file from the hub (`[local_models] hub_url`); `starlings local run NAME` serves
+it with `[local_models] server_command` (`llama-server` by default) on
+`[local_models] port`, for the `llamacpp` provider.
 
 ### Fallback chains
 
@@ -180,15 +325,19 @@ comes first; `[provider] api_key_envs` names variables that hold the others:
 api_key_envs = ["OPENAI_API_KEY_2", "OPENAI_API_KEY_3"]
 ```
 
-Requests go to the first key that is not cooling down, so a prompt cache tied
+With the default strategy, requests go to the first key that is not cooling down, so a prompt cache tied
 to the account stays warm. A key that answers 429 cools down for the
 retry-after it gave (a minute without one) and the same request is sent at
 once with the next key; a key that is rejected (401), or whose account has no
 credit (402), cools down for an hour. When every key is cooling down the rate
 limit comes back with the shortest retry-after. All keys reach the same
 endpoint and model under the same provider id, so budgets, receipts and the
-gate see one provider. Keys are read from the environment only and never
-written to the configuration. `starlings doctor` reports how many are set.
+gate see one provider. `starlings auth add PROVIDER --label NAME` stores a
+further key in the credential store (never in the configuration); stored keys
+follow the `api_key_envs` ones, in the order `starlings auth priority` sets.
+`[provider] pool_strategy` picks the key a request starts with: `fill_first`
+(the default, above), `round_robin`, `random` or `least_used`. `starlings
+doctor` reports how many keys are set.
 
 ### Per-task models
 

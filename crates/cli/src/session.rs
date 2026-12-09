@@ -47,7 +47,9 @@ pub fn headless_prompt(args: &[String], piped: Option<&str>) -> Option<String> {
                 command = args.get(index + 1).cloned();
                 index += 1;
             }
-            "--conversation" | "--output" | "--reasoning-effort" => index += 1,
+            "--conversation" | "--output" | "--reasoning-effort" | "--backend" | "--approvals" => {
+                index += 1
+            }
             "--" => {
                 if positional.is_none() {
                     positional = args.get(index + 1).cloned();
@@ -85,33 +87,73 @@ pub fn workspace_sandbox(
 }
 
 /// Load the project instruction files for an agent working in
-/// `working_dir` into every agent's system prompt, and say which were used:
-/// one line for the terminal per file, or one line saying none were (or that
-/// loading is off). The lines never contain file text.
+/// `working_dir` into every agent's system prompt, followed by `notes`
+/// (`(name, text)` lines the client adds: where its answer is shown, the
+/// conversation ID), and say which were used: one line for the terminal per
+/// file, or one line saying none were (or that loading is off). The lines
+/// never contain file text.
 pub async fn load_project_instructions(
     kernel: &kernel::AgentKernelImpl,
     enabled: bool,
     working_dir: Option<&std::path::Path>,
-    max_bytes: usize,
+    settings: &kernel::config::ProjectInstructionSettings,
+    notes: Vec<(String, String)>,
 ) -> Vec<String> {
-    if !enabled {
-        kernel.set_project_instructions(None).await;
-        return vec!["Project instructions: off".into()];
-    }
-    let Some(working_dir) = working_dir else {
-        return vec!["Project instructions: none (no working directory)".into()];
-    };
-    match harness::instructions::load(working_dir, max_bytes) {
-        Some(instructions) => {
-            let lines = harness::instructions::describe(&instructions)
-                .into_iter()
-                .map(|file| format!("Project instructions: {file}"))
-                .collect();
-            kernel.set_project_instructions(Some(instructions)).await;
-            lines
+    use kernel::execution::{ProjectInstructionSource, ProjectInstructions};
+    use kernel::injection_scan::{scan, ScanAction};
+    let extra: usize = notes.iter().map(|(_, text)| text.len()).sum();
+    let notes: Vec<ProjectInstructionSource> = notes
+        .into_iter()
+        .map(|(path, text)| ProjectInstructionSource {
+            path,
+            content: text.into_bytes(),
+        })
+        .collect();
+    let mut lines = Vec::new();
+    let instructions = match (enabled, working_dir) {
+        (true, Some(working_dir)) => {
+            harness::instructions::load_with(working_dir, settings.max_bytes + extra, notes)
         }
-        None => vec!["Project instructions: none found".into()],
+        (true, None) => {
+            lines.push("Project instructions: none (no working directory)".to_string());
+            ProjectInstructions::from_sources(notes, extra)
+        }
+        (false, _) => {
+            lines.push("Project instructions: off".to_string());
+            ProjectInstructions::from_sources(notes, extra)
+        }
+    };
+    let Some(instructions) = instructions else {
+        kernel.set_project_instructions(None).await;
+        if lines.is_empty() {
+            lines.push("Project instructions: none found".into());
+        }
+        return lines;
+    };
+    lines.extend(
+        harness::instructions::describe(&instructions)
+            .into_iter()
+            .map(|file| format!("Project instructions: {file}")),
+    );
+    let found = match settings.injection_scan {
+        ScanAction::Off => Vec::new(),
+        _ => scan(&instructions.text),
+    };
+    for line in &found {
+        lines.push(format!(
+            "Project instructions: possible prompt injection: {line}"
+        ));
     }
+    if settings.injection_scan == ScanAction::Block && !found.is_empty() {
+        kernel.set_project_instructions(None).await;
+        lines.push(
+            "Project instructions: left out ([project_instructions] injection_scan = \"block\")"
+                .into(),
+        );
+        return lines;
+    }
+    kernel.set_project_instructions(Some(instructions)).await;
+    lines
 }
 
 /// Reads one line for a prompt; `None` at end of input.
@@ -764,24 +806,20 @@ pub async fn run_turn(
     mode: TurnMode,
     terminal: &mut Terminal<'_>,
 ) -> Result<TurnReport, ConversationError> {
-    run_turn_with_images(hub, thread, input, mode, terminal, Vec::new()).await
+    run_turn_images(hub, thread, input, mode, terminal, Vec::new()).await
 }
 
-/// Whether approval requests are answered with yes without asking
-/// (`--yolo`, `[run] yolo`).
-static AUTO_APPROVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether `[approvals] mode` is `off` (`--yolo`, `[run] yolo`, `/yolo`).
+fn approvals_off(hub: &ConversationHub) -> bool {
+    hub.approvals().mode == kernel::approvals::ApprovalMode::Off
+}
 
-/// Answer every tool and plan approval of this process's turns with yes.
-/// The operator asked for it; each call still gets its own exact grant and
+/// The answer a client gives `request` itself when `[approvals] mode` is
+/// `off`: tool calls the hub left open and plans are approved; questions
+/// still go to the person. Each call still gets its own exact grant and
 /// passes every other stage of the gate.
-pub fn set_auto_approve(on: bool) {
-    AUTO_APPROVE.store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// The answer [`set_auto_approve`] gives `request`; `None` for a question
-/// or when it is off.
-pub fn auto_answer(request: &ServerRequest) -> Option<ServerRequestAnswer> {
-    if !AUTO_APPROVE.load(std::sync::atomic::Ordering::SeqCst) {
+pub fn auto_answer(hub: &ConversationHub, request: &ServerRequest) -> Option<ServerRequestAnswer> {
+    if !approvals_off(hub) {
         return None;
     }
     match request.body {
@@ -793,9 +831,9 @@ pub fn auto_answer(request: &ServerRequest) -> Option<ServerRequestAnswer> {
 }
 
 /// What a client that reads no input declares: nothing, or approvals when
-/// they are answered automatically.
-pub fn headless_capabilities() -> ClientCapabilities {
-    let approve = AUTO_APPROVE.load(std::sync::atomic::Ordering::SeqCst);
+/// `[approvals] mode` is `off` and they are answered automatically.
+pub fn headless_capabilities(hub: &ConversationHub) -> ClientCapabilities {
+    let approve = approvals_off(hub);
     ClientCapabilities {
         tool_approvals: approve,
         plan_approvals: approve,
@@ -803,22 +841,22 @@ pub fn headless_capabilities() -> ClientCapabilities {
     }
 }
 
-/// [`run_turn`] with `images` attached to the input.
-pub async fn run_turn_with_images(
+/// [`run_turn`], with images on the input (direct turns only).
+pub async fn run_turn_images(
     hub: &ConversationHub,
     thread: AgentId,
     input: &str,
     mode: TurnMode,
     terminal: &mut Terminal<'_>,
-    images: Vec<kernel::conversation::TurnImage>,
+    images: Vec<kernel::vision::ImageInput>,
 ) -> Result<TurnReport, ConversationError> {
     let client = if terminal.read_line.is_some() {
         ClientCapabilities::interactive()
     } else {
-        headless_capabilities()
+        headless_capabilities(hub)
     };
     let mut turn = hub
-        .start_local_turn_attached(thread, input, mode, client, false, images)
+        .start_local_turn_images(thread, input, mode, client, false, images)
         .await?;
     let turn_id = turn.turn_id().to_string();
     let mut verification = None;
@@ -884,7 +922,7 @@ pub async fn run_turn_with_images(
                 }
             }
             LocalEvent::Request(request) => {
-                if let Some(answer) = auto_answer(&request) {
+                if let Some(answer) = auto_answer(hub, &request) {
                     let _ = writeln!(
                         terminal.progress,
                         "\x1b[90m  ✓ approved without asking (yolo)\x1b[0m"

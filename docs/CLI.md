@@ -26,7 +26,7 @@ every key with its default.
 | `--image PATH` | Attach an image (repeatable) | |
 | `--max-turns N` | At most N model steps per turn | `budgets.max_steps` |
 | `--run-budget SECONDS` | Wall-clock budget of a headless run; the model is told to wrap up first | `run.budget_seconds` |
-| `--yolo` | Answer every approval request with yes | `run.yolo` |
+| `--yolo` | Run with `[approvals] mode = "off"`: approval requests are answered with yes (the same as `--approvals off`) | `run.yolo` |
 | `--pass-session-id` | Tell the model its conversation ID | `run.pass_session_id` |
 | `--source TAG` | Record where the conversation comes from | `run.source` |
 | `--usage-file PATH` | Write the run's tokens and cost as JSON | `run.usage_file` |
@@ -46,7 +46,7 @@ An unknown option or command is answered with the nearest known one.
 | `starlings doctor [--call] [--fix] [--ack CHECK] [--json]` | Checks with a fix each; `--fix` makes the repairs that need no decision |
 | `starlings sessions list\|rename\|export\|import\|delete\|prune\|archive\|pin\|stats\|optimize\|repair` | Saved conversations. `export --format json\|markdown\|trajectory`; `prune --older-than DAYS` keeps pinned ones |
 | `starlings resume [ID\|TITLE]` | Continue a conversation (the latest without a name) |
-| `starlings usage [--days N] [--account]` | Tokens and cost per model over days; `--account` asks the provider about the key's credit and limits (OpenRouter and DeepSeek publish this) |
+| `starlings usage [--days N] [--provider ID] [--model ID] [--account]` | Tokens and cost per model over days, and the rate limits the provider last reported in its replies; `--account` also asks the provider about the account's credit or balance (OpenRouter and DeepSeek publish this) |
 | `starlings insights [--days N]` | Conversations, models, tools, busiest days and hours |
 | `starlings worktree list\|prune\|restore` | Worktrees made by `-w` |
 | `starlings tools list\|enable\|disable` | Which tools are registered (`run.disabled_tools`) |

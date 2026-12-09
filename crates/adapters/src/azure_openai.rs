@@ -106,6 +106,7 @@ impl LlmSession for AzureSession {
 
         match result {
             Ok(resp) if resp.status().is_success() => {
+                crate::rate_limits::record(&self.provider_id, resp.status(), resp.headers());
                 let json: serde_json::Value = resp
                     .json()
                     .await

@@ -243,9 +243,34 @@ impl MemoryResourceProvider {
                 crate::context::MAX_SESSION_HITS,
             )
             .map_err(storage)?;
+        // Each hit carries a short extractive summary unless the caller
+        // passes `summarize: false`.
+        let summarize = parameters
+            .get("summarize")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let hits: Vec<Value> = hits
+            .into_iter()
+            .map(|hit| {
+                let summary = summarize
+                    .then(|| {
+                        self.context
+                            .read_tenant_conversation(agent, &hit.conversation, 0)
+                            .ok()
+                            .flatten()
+                    })
+                    .flatten()
+                    .map(|(messages, _)| crate::context::summarize_conversation(&messages, query));
+                let mut hit = serde_json::to_value(hit).unwrap_or(Value::Null);
+                if let Some(summary) = summary {
+                    hit["summary"] = json!(summary);
+                }
+                hit
+            })
+            .collect();
         Ok(json!({
             "results": hits,
-            "note": "Earlier conversations of this user, best match first. Pass `conversation` to read one.",
+            "note": "Earlier conversations of this user, best match first, each with a summary quoted from it. Pass `conversation` to read one.",
             "trust": trust,
         }))
     }
@@ -377,7 +402,7 @@ impl ResourceProvider for MemoryResourceProvider {
                 "skill_load" => &["agent", "name"],
                 "skill_file" => &["agent", "name", "path", "offset"],
                 "skill_propose" => &["agent", "name", "description", "body"],
-                "conversation_search" => &["agent", "query", "conversation", "offset"],
+                "conversation_search" => &["agent", "query", "conversation", "offset", "summarize"],
                 "job_schedule" => &["agent", "schedule", "prompt", "deliver"],
                 "tool_search" => return Err(failed(
                     "tool_search loads tools into an agent turn; it is answered by the agent loop",

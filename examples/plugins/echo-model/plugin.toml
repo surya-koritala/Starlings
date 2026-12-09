@@ -1,0 +1,14 @@
+name = "echo-model"
+version = "1.0.0"
+description = "Provider: a model that repeats the last message, for trying Starlings offline"
+license = "Apache-2.0"
+
+# llm_provider = "plugin:echo-model" selects it.
+[run]
+command = "python3"
+args = ["{plugin_dir}/main.py"]
+
+[provider]
+models = ["echo-1"]
+context_window = 8192
+tools = false
