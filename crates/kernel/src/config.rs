@@ -1498,6 +1498,11 @@ pub struct Config {
     /// `[agent]`: what an agent starts with when nothing sets its own.
     #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
     pub agent: AgentSettings,
+    /// `[chat]`: settings of the interactive clients (skin, editor, display,
+    /// quick commands). The kernel only carries the table; the clients read
+    /// it (`docs/CHAT.md`).
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub chat: toml::Table,
 }
 
 /// `[agent]`: the defaults of an agent's prompt and tool list.
@@ -1963,6 +1968,7 @@ impl Default for Config {
             fallback: Vec::new(),
             project_instructions: ProjectInstructionSettings::default(),
             agent: AgentSettings::default(),
+            chat: toml::Table::new(),
         }
     }
 }
