@@ -74,7 +74,7 @@
   {/if}
   {#if hooks}
     <h2>{$t('Hooks')}</h2>
-    <pre class="pg-pre">{hooks.lines.join('\n')}</pre>
+    {#each hooks.lines as line}<p class="hook-line">{line}</p>{/each}
     {#each hooks.problems as problem}<p class="pg-error">{problem}</p>{/each}
   {/if}
   <h2>{$t('Health checks')}</h2>
@@ -102,4 +102,5 @@
 <style>
   .docs { columns: 2 14rem; padding-left: 1.2rem; margin: 0; }
   .docs a { color: var(--accent); }
+  .hook-line { margin: 0; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
