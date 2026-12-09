@@ -321,9 +321,20 @@ pub struct ApiServer {
 }
 
 fn resolve_key(settings: &ApiSettings, dir: &Path) -> Result<(String, bool), String> {
-    if let Some(key) = std::env::var(&settings.key_env)
+    resolve_key_in(settings.key.as_deref(), &settings.key_env, dir)
+}
+
+/// The key from `key_env`, else `key`, else the one kept in `dir/key`,
+/// else a new one written there (owner-only). `true` when it was generated
+/// now.
+pub(crate) fn resolve_key_in(
+    key: Option<&str>,
+    key_env: &str,
+    dir: &Path,
+) -> Result<(String, bool), String> {
+    if let Some(key) = std::env::var(key_env)
         .ok()
-        .or_else(|| settings.key.clone())
+        .or_else(|| key.map(str::to_string))
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
     {
