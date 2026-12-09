@@ -199,7 +199,8 @@ mod tests {
                 // srcdoc of the main frame takes the page's host.
                 ("f4", None, "shop.example", true),
                 ("f5", Some("f1"), "evil.example", false),
-                ("f6", None, "", false),
+                // An unknown parent is refused whatever the frame's host.
+                ("f6", None, "shop.example", false),
             ]
         );
         let denied = views[1].report();
