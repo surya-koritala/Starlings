@@ -12,12 +12,21 @@ use crate::providers::{known_provider, provider_from_config, register_providers}
 pub const USAGE: &str = "/model                     Show the model and the provider's other models
 /model MODEL               Use MODEL of the same provider for the rest of the conversation
 /model PROVIDER:MODEL      Use another provider (its key from setup or the environment)
+/model --for TASK [MODEL]  Show or set the model of one task: auxiliary (memory and skill
+                           reviews, triage, summaries), compaction, subagent, flock-lead,
+                           flock-follower; MODEL may be PROVIDER:MODEL, `default` clears it
 ... --save                 Also write the choice to the configuration file";
 
 /// A parsed `/model` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelCommand {
     Show,
+    /// `/model --for TASK [MODEL]`: the model of one task.
+    Task {
+        task: String,
+        model: Option<String>,
+        save: bool,
+    },
     Switch {
         provider: Option<String>,
         model: Option<String>,
@@ -34,14 +43,31 @@ pub fn parse(line: &str) -> Option<Result<ModelCommand, String>> {
     }
     let mut save = false;
     let mut target = None;
-    for word in words {
+    let mut task = None;
+    while let Some(word) = words.next() {
         match word {
             "--save" => save = true,
+            "--for" => {
+                let Some(name) = words.next().map(|name| name.replace('-', "_")) else {
+                    return Some(Err(format!("--for needs a task\n{USAGE}")));
+                };
+                if !kernel::config::MODEL_TASKS.contains(&name.as_str()) {
+                    return Some(Err(format!("unknown task '{name}'\n{USAGE}")));
+                }
+                task = Some(name);
+            }
             _ if word.starts_with('-') || target.is_some() => {
                 return Some(Err(format!("unknown argument '{word}'\n{USAGE}")))
             }
             _ => target = Some(word),
         }
+    }
+    if let Some(task) = task {
+        return Some(Ok(ModelCommand::Task {
+            task,
+            model: target.map(str::to_string),
+            save,
+        }));
     }
     Some(Ok(match target {
         None if save => return Some(Err(format!("--save needs a model\n{USAGE}"))),
@@ -73,6 +99,9 @@ pub async fn run(
     config_path: &Path,
 ) -> String {
     match command {
+        ModelCommand::Task { task, model, save } => {
+            set_task_model(kernel, config, &task, model, save, config_path)
+        }
         ModelCommand::Show => match crate::models::list_models(config).await {
             Ok(listing) => format!(
                 "{}{}",
@@ -140,6 +169,97 @@ pub async fn run(
     }
 }
 
+/// Show or set the model of `task`. auxiliary, compaction and subagent
+/// apply to agents started from now on in this session; the flock roles
+/// apply to the next `starlings flock run`, so they are written when saved.
+fn set_task_model(
+    kernel: &AgentKernelImpl,
+    config: &mut Config,
+    task: &str,
+    model: Option<String>,
+    save: bool,
+    config_path: &Path,
+) -> String {
+    let Some(model) = model else {
+        return match config.models.task(task) {
+            Some(spec) => format!("{task}: {spec}"),
+            None => format!(
+                "{task}: the main model ({} {}). Set one with /model --for {task} MODEL.",
+                config.llm_provider, config.default_model
+            ),
+        };
+    };
+    let model = (model != "default").then_some(model);
+    let mut next = config.clone();
+    next.models.set_task(task, model.clone());
+    let registered = match task {
+        "auxiliary" => {
+            kernel.set_auxiliary_provider(None);
+            crate::providers::register_auxiliary_model(kernel, &next);
+            kernel.auxiliary_provider().is_some()
+        }
+        "compaction" => {
+            let id = crate::providers::register_task_model(kernel, &next, task);
+            let found = id.is_some();
+            kernel.set_compaction_provider(id);
+            found
+        }
+        "subagent" => {
+            let id = crate::providers::register_task_model(kernel, &next, task);
+            let found = id.is_some();
+            kernel.set_subagent_provider(id);
+            found
+        }
+        _ => true,
+    };
+    if model.is_some() && !registered {
+        return format!("{task} was not changed: that model's provider cannot be set up (key or address missing).");
+    }
+    let mut text = match &model {
+        Some(model) => format!("{task} now uses {model}."),
+        None => format!("{task} now uses the main model."),
+    };
+    if save || task.starts_with("flock_") {
+        match write_task_model(config_path, task, model.as_deref()) {
+            Ok(()) => text.push_str(&format!(" Saved to {}.", config_path.display())),
+            Err(error) => text.push_str(&format!(" Not saved: {error}")),
+        }
+    }
+    *config = next;
+    text
+}
+
+/// Write `[models] <task>` (or remove it) in the configuration at `path`,
+/// keeping every other line.
+pub fn write_task_model(path: &Path, task: &str, model: Option<&str>) -> Result<(), String> {
+    let existing = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut document: toml_edit::DocumentMut = existing
+        .parse()
+        .map_err(|error| format!("the configuration is not valid TOML: {error}"))?;
+    match model {
+        Some(model) => {
+            if !document.contains_key("models") {
+                document["models"] = toml_edit::table();
+            }
+            document["models"][task] = toml_edit::value(model);
+        }
+        None => {
+            if let Some(table) = document
+                .get_mut("models")
+                .and_then(|item| item.as_table_like_mut())
+            {
+                table.remove(task);
+            }
+        }
+    }
+    let text = document.to_string();
+    Config::from_toml(&text)
+        .map_err(|error| format!("the new configuration does not load: {error}"))?;
+    kernel::config::write_owner_only_atomic(path, text.as_bytes())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +293,24 @@ mod tests {
                 save: false
             }))
         );
+        assert_eq!(
+            parse("/model --for flock-lead groq:llama-3.3-70b-versatile --save"),
+            Some(Ok(ModelCommand::Task {
+                task: "flock_lead".into(),
+                model: Some("groq:llama-3.3-70b-versatile".into()),
+                save: true
+            }))
+        );
+        assert_eq!(
+            parse("/model --for compaction"),
+            Some(Ok(ModelCommand::Task {
+                task: "compaction".into(),
+                model: None,
+                save: false
+            }))
+        );
+        assert!(parse("/model --for nothing m").unwrap().is_err());
+        assert!(parse("/model --for").unwrap().is_err());
         assert!(parse("/model a b").unwrap().is_err());
         assert!(parse("/model --save").unwrap().is_err());
     }

@@ -344,6 +344,10 @@ pub struct RunReceipt {
     /// their digests. Empty when none were loaded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_instructions: Vec<crate::execution::ProjectInstructionFile>,
+    /// Providers that failed during the run and were failed over from, in
+    /// order, with the error each returned. Absent when none failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_failovers: Vec<crate::connector::ProviderFailover>,
 }
 
 /// One context compaction of a run (see `docs/CONTEXT_PRESSURE.md`). The full
@@ -1359,6 +1363,7 @@ struct TapState {
     model_id: Option<String>,
     compactions: Vec<ReceiptCompaction>,
     hooks: Vec<ReceiptHookRun>,
+    provider_failovers: Vec<crate::connector::ProviderFailover>,
 }
 
 /// The kernel's internal event tap for one turn. It observes the executor
@@ -1512,6 +1517,9 @@ impl TurnObserver for TurnTap {
             state.provider_id = Some(call.provider_id.to_string());
             state.model_id = Some(call.model_id.to_string());
         }
+        state
+            .provider_failovers
+            .extend(call.failovers.iter().cloned());
     }
 
     fn on_hook_run(&self, run: &crate::hooks::HookRun) {
@@ -1674,9 +1682,11 @@ impl<'a> TurnAudit<'a> {
         kernel.turn_audit.active.remove(&self.agent_id);
         let compactions = std::mem::take(&mut self.tap.lock().compactions);
         let hooks;
+        let provider_failovers;
         let (tool_calls, tool_content, files_changed, observed_stop, tier, provider_id, model_id) = {
             let mut state = self.tap.lock();
             hooks = std::mem::take(&mut state.hooks);
+            provider_failovers = std::mem::take(&mut state.provider_failovers);
             (
                 std::mem::take(&mut state.tool_calls),
                 std::mem::take(&mut state.tool_content),
@@ -1815,6 +1825,7 @@ impl<'a> TurnAudit<'a> {
                 .project_instructions()
                 .map(|instructions| instructions.files.clone())
                 .unwrap_or_default(),
+            provider_failovers,
         };
         let stored = kernel.sign_and_store_receipt(self.agent_id, &mut receipt);
         if let Err(error) = &stored {

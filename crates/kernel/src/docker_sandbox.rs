@@ -156,18 +156,33 @@ fn hardened_run_args(
     Ok(args)
 }
 
+/// `docker info` fields the daemon check reads.
+const DAEMON_INFO_FORMAT: &str = "{{json .SecurityOptions}} {{.OperatingSystem}}";
+
+/// Whether the daemon described by `info` ([`DAEMON_INFO_FORMAT`]) cannot
+/// act as root on this machine: a rootless daemon, or, on macOS, Docker
+/// Desktop, whose daemon is root only inside its own virtual machine.
+fn daemon_is_isolated(info: &str, macos: bool) -> bool {
+    let info = info.to_ascii_lowercase();
+    info.contains("rootless") || (macos && info.contains("docker desktop"))
+}
+
 async fn docker_is_rootless() -> Result<(), String> {
     let output = tokio::process::Command::new("docker")
-        .args(["info", "--format", "{{json .SecurityOptions}}"])
+        .args(["info", "--format", DAEMON_INFO_FORMAT])
         .output()
         .await
         .map_err(|_| "rootless Docker is unavailable".to_string())?;
     if !output.status.success()
-        || !String::from_utf8_lossy(&output.stdout)
-            .to_ascii_lowercase()
-            .contains("rootless")
+        || !daemon_is_isolated(
+            &String::from_utf8_lossy(&output.stdout),
+            cfg!(target_os = "macos"),
+        )
     {
-        return Err("container isolation requires a rootless Docker daemon".into());
+        return Err(
+            "container isolation requires a rootless Docker daemon (on macOS, Docker Desktop)"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -339,19 +354,20 @@ pub async fn execute_hardened(
 
 /// Remove containers left by an abruptly terminated Starlings process. This is
 /// intentionally label-scoped (every filter must match) and runs only against
-/// a verified rootless daemon.
-#[cfg(target_os = "linux")]
+/// a verified rootless (or, on macOS, virtual-machine) daemon.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cleanup_filter_best_effort(filters: &[String]) {
     static ROOTLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let rootless = *ROOTLESS.get_or_init(|| {
         std::process::Command::new("docker")
-            .args(["info", "--format", "{{json .SecurityOptions}}"])
+            .args(["info", "--format", DAEMON_INFO_FORMAT])
             .output()
             .is_ok_and(|info| {
                 info.status.success()
-                    && String::from_utf8_lossy(&info.stdout)
-                        .to_ascii_lowercase()
-                        .contains("rootless")
+                    && daemon_is_isolated(
+                        &String::from_utf8_lossy(&info.stdout),
+                        cfg!(target_os = "macos"),
+                    )
             })
     });
     if !rootless {
@@ -380,7 +396,7 @@ fn cleanup_filter_best_effort(filters: &[String]) {
 
 /// Remove sandbox containers a crashed run of the runtime namespace `owner`
 /// left behind. Containers of every other runtime, live or not, are kept.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn cleanup_orphans_best_effort(owner: &str) {
     cleanup_filter_best_effort(&[
         format!("label={SANDBOX_LABEL}"),
@@ -388,9 +404,25 @@ pub fn cleanup_orphans_best_effort(owner: &str) {
     ]);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn cleanup_agent_best_effort(agent_id: AgentId) {
     cleanup_filter_best_effort(&[format!("label=starlings.agent={agent_id}")]);
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    #[test]
+    fn a_rootful_linux_daemon_is_refused_and_docker_desktop_is_accepted_on_macos() {
+        let rootful = r#"["name=apparmor","name=seccomp,profile=builtin"] Ubuntu 24.04 LTS"#;
+        let rootless =
+            r#"["name=seccomp,profile=builtin","name=rootless","name=cgroupns"] Ubuntu 24.04 LTS"#;
+        let desktop = r#"["name=seccomp,profile=builtin","name=cgroupns"] Docker Desktop"#;
+        assert!(!super::daemon_is_isolated(rootful, false));
+        assert!(!super::daemon_is_isolated(rootful, true));
+        assert!(super::daemon_is_isolated(rootless, false));
+        assert!(!super::daemon_is_isolated(desktop, false));
+        assert!(super::daemon_is_isolated(desktop, true));
+    }
 }
 
 #[cfg(test)]

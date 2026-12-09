@@ -301,6 +301,7 @@ mod usage_conversion_tests {
 
 pub mod anthropic;
 pub mod azure_openai;
+pub mod credential_pool;
 pub mod deepseek;
 pub mod gemini;
 
@@ -315,6 +316,7 @@ pub mod on_device;
 pub mod openai;
 mod openai_chat;
 pub mod openai_compatible;
+pub mod sigv4;
 pub mod streaming;
 pub mod vllm;
 

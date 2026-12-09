@@ -91,37 +91,9 @@ impl LlmSession for AzureSession {
         tools: &[ToolDefinition],
         options: LlmRequestOptions,
     ) -> Result<LlmResponse, ConnectorError> {
-        let msgs: Vec<serde_json::Value> =
-            messages
-                .iter()
-                .map(|m| {
-                    let mut obj = serde_json::json!({"role": m.role, "content": m.content});
-                    if let Some(ref id) = m.tool_call_id {
-                        obj["tool_call_id"] = serde_json::json!(id);
-                    }
-                    if let Some(ref tcs) = m.tool_calls {
-                        obj["tool_calls"] =
-                            serde_json::json!(tcs.iter().map(|tc| serde_json::json!({
-                    "id": tc.id, "type": "function",
-                    "function": {"name": tc.name, "arguments": tc.arguments.to_string()}
-                })).collect::<Vec<_>>());
-                    }
-                    obj
-                })
-                .collect();
-
-        let mut body = serde_json::json!({ "messages": msgs });
-
-        if !tools.is_empty() {
-            let tool_defs: Vec<serde_json::Value> = tools.iter().map(|t| serde_json::json!({
-                "type": "function",
-                "function": {"name": t.name, "description": t.description, "parameters": t.parameters}
-            })).collect();
-            body["tools"] = serde_json::json!(tool_defs);
-        }
-        if let Some(max_output_tokens) = options.max_output_tokens {
-            body["max_tokens"] = serde_json::json!(max_output_tokens);
-        }
+        // The shared chat body: tool history, image parts, effort and the
+        // output bound in the chat-completions shape.
+        let body = crate::openai_chat::request(&messages, tools, options, None);
 
         let result = self
             .client
@@ -267,6 +239,10 @@ impl LlmProviderAdapter for AzureOpenAiAdapter {
     }
     fn provider_type(&self) -> ProviderType {
         ProviderType::Cloud
+    }
+    fn sends_image_attachments(&self) -> bool {
+        // The shared request builder turns attachments into image content.
+        true
     }
     fn capabilities(&self) -> kernel::connector::ProviderCapabilities {
         kernel::connector::ProviderCapabilities {

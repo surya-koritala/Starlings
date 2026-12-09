@@ -246,6 +246,12 @@ impl AgentKernelImpl {
                 .as_ref()
                 .and_then(|(provider, _)| provider.clone())
                 .or(spec.llm_provider)
+                .or_else(|| {
+                    verifier
+                        .is_none()
+                        .then(|| self.subagent_provider())
+                        .flatten()
+                })
                 .unwrap_or_else(|| parent_config.llm_provider.clone()),
             permission_profile: if spec.read_only {
                 "read-only".to_string()

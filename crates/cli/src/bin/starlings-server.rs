@@ -286,7 +286,7 @@ async fn main() {
     let mut config = config;
     starlings_cli::credentials::hydrate(&mut config);
     register_providers(&kernel, &config);
-    starlings_cli::providers::register_auxiliary_model(&kernel, &config);
+    starlings_cli::providers::register_task_models(&kernel, &config);
     // The starter skill library, and curation of self-written skills.
     if let Err(error) = kernel.maintain_skills() {
         tracing::warn!(%error, "skills were not maintained");

@@ -631,7 +631,16 @@ impl AgentExecutor {
             self.max_output_tokens_per_request = summary_output_cap;
         }
         self.suppress_token_events = true;
+        // A model configured for compaction writes the summary, through the
+        // same admission and accounting.
+        let primary = self
+            .compaction_session
+            .take()
+            .map(|session| std::mem::replace(&mut self.session, session));
         let call = self.observed_send(&[]).await;
+        if let Some(primary) = primary {
+            self.compaction_session = Some(std::mem::replace(&mut self.session, primary));
+        }
         self.suppress_token_events = false;
         self.max_output_tokens_per_request = saved_output_cap;
         self.turn_shape = saved_shape;

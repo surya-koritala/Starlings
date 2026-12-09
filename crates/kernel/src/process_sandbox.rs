@@ -77,6 +77,9 @@ pub enum DefaultIsolation {
     /// Filesystem confinement plus the native process sandbox for commands
     /// (Linux bubblewrap, macOS Seatbelt, Windows AppContainer).
     Process,
+    /// Workspace-confined file tools; commands run on the host of
+    /// `[sandbox.ssh]` over SSH.
+    Ssh,
 }
 
 /// Whether this host's native process sandbox can run commands with
@@ -191,6 +194,9 @@ pub struct ProcessSandboxSettings {
     /// configuration file.
     #[serde(skip)]
     pub protected_host_paths: Vec<PathBuf>,
+    /// `[sandbox.ssh]`: the remote host for `isolation = "ssh"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<crate::ssh_sandbox::SshSettings>,
 }
 
 /// One additional permission a command call asks for.

@@ -1447,6 +1447,11 @@ pub trait LlmSession: Send + Sync {
         None
     }
 
+    /// Providers the latest successful call failed over from, in order.
+    fn last_failovers(&self) -> Vec<ProviderFailover> {
+        Vec::new()
+    }
+
     /// Number of provider attempts used by the latest successful call.
     fn last_attempts(&self) -> Option<u32> {
         None
@@ -1686,6 +1691,32 @@ pub trait AgentConnector: Send + Sync {
     fn list_providers(&self) -> Vec<ProviderInfo>;
 }
 
+/// A provider the failover chain moved past on the way to the one that
+/// answered, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderFailover {
+    pub provider_id: ProviderId,
+    /// The error it returned (provider diagnostics are already redacted).
+    pub error: String,
+}
+
+/// Longest error text kept in a [`ProviderFailover`].
+const MAX_FAILOVER_ERROR_BYTES: usize = 512;
+
+impl ProviderFailover {
+    fn new(provider_id: ProviderId, error: &ConnectorError) -> Self {
+        let mut error = error.to_string();
+        if error.len() > MAX_FAILOVER_ERROR_BYTES {
+            let mut end = MAX_FAILOVER_ERROR_BYTES;
+            while !error.is_char_boundary(end) {
+                end -= 1;
+            }
+            error.truncate(end);
+        }
+        Self { provider_id, error }
+    }
+}
+
 /// Outcome of a resilient send: the response plus which provider served it.
 #[derive(Debug, Clone)]
 pub struct SendOutcome {
@@ -1696,6 +1727,8 @@ pub struct SendOutcome {
     pub model_id: String,
     /// Total number of attempts made across all providers tried.
     pub attempts: u32,
+    /// Providers that failed before `served_by` answered, in order.
+    pub failovers: Vec<ProviderFailover>,
     pub tool_degradation: Option<ProviderToolDegradation>,
 }
 
@@ -1759,6 +1792,8 @@ struct ProviderSend<'a> {
     degradation_session: &'a DegradationSession,
     /// Hold the (tool-free) reply to this schema.
     structured: Option<&'a StructuredOutput>,
+    /// A failover target rather than the primary.
+    backup: bool,
 }
 
 struct FailoverControls<'a> {
@@ -2261,6 +2296,7 @@ impl AgentConnectorImpl {
         let chain = self.failover_chain(primary);
         let mut total_attempts: u32 = 0;
         let mut last_err: Option<ConnectorError> = None;
+        let mut failovers = Vec::new();
         let routing_policy = self.routing_policy(primary);
         let ephemeral_session = DegradationSession::new(None);
         let degradation_session = controls.degradation_session.unwrap_or(&ephemeral_session);
@@ -2339,6 +2375,7 @@ impl AgentConnectorImpl {
                         tool_settings: &tool_settings,
                         degradation_session,
                         structured: controls.structured.filter(|_| tools.is_empty()),
+                        backup: provider_index > 0,
                     },
                     &mut total_attempts,
                     controls.observed_attempts,
@@ -2355,6 +2392,7 @@ impl AgentConnectorImpl {
                         served_by: provider_id,
                         model_id: outcome.model_id,
                         attempts: total_attempts,
+                        failovers,
                         tool_degradation: degradation_session.latest(),
                     });
                 }
@@ -2375,6 +2413,7 @@ impl AgentConnectorImpl {
                             breaker.record_failure();
                         }
                     }
+                    failovers.push(ProviderFailover::new(provider_id.clone(), &error));
                     last_err = Some(error);
                 }
             }
@@ -2453,7 +2492,33 @@ impl AgentConnectorImpl {
             // Against the session, which labels the metadata it writes: a
             // provider registered under another id (a role such as
             // `flock-follower`) wraps sessions that keep their own id.
-            validate_provider_history(request.messages, session.provider_id(), &model_id)?;
+            // A backup was not the provider that wrote earlier replay state:
+            // that state is dropped for it, as a provider drops state it did
+            // not write. The primary still fails closed on foreign state.
+            let foreign = |message: &StandardMessage| {
+                message.provider_metadata.as_ref().is_some_and(|metadata| {
+                    metadata.provider_id() != session.provider_id().as_str()
+                        || metadata.model_id() != model_id
+                })
+            };
+            let stripped: Vec<StandardMessage>;
+            let history = if request.backup && request.messages.iter().any(foreign) {
+                stripped = request
+                    .messages
+                    .iter()
+                    .cloned()
+                    .map(|mut message| {
+                        if foreign(&message) {
+                            message.provider_metadata = None;
+                        }
+                        message
+                    })
+                    .collect();
+                &stripped[..]
+            } else {
+                request.messages
+            };
+            validate_provider_history(history, session.provider_id(), &model_id)?;
             // Effort and cache breakpoints follow what the serving model
             // reports, so a failover target that lacks them never sees them.
             let options = request.options.resolved_for(&match session.model_info() {
@@ -2510,8 +2575,8 @@ impl AgentConnectorImpl {
             let mut messages = match request.tier {
                 // The constrained tier talks to a model without tool roles in
                 // its template, so earlier calls and results become text.
-                Some(ToolCallTier::JsonSchema) => flatten_tool_history(request.messages),
-                _ => request.messages.to_vec(),
+                Some(ToolCallTier::JsonSchema) => flatten_tool_history(history),
+                _ => history.to_vec(),
             };
             if !system_note.is_empty() {
                 messages.insert(0, StandardMessage::system(system_note));
@@ -2720,6 +2785,7 @@ impl AgentConnectorImpl {
             model_info,
             configured_model: configured_model.clone(),
             last_attribution: RwLock::new((provider_id.clone(), configured_model)),
+            last_failovers: RwLock::new(Vec::new()),
             last_attempts: std::sync::atomic::AtomicU32::new(0),
             degradation: DegradationSession::new(Some(agent_id)),
             schema_bounds_refused: std::sync::atomic::AtomicBool::new(false),
@@ -2838,6 +2904,7 @@ struct ResilientSession {
     model_info: ModelInfo,
     configured_model: String,
     last_attribution: RwLock<(ProviderId, String)>,
+    last_failovers: RwLock<Vec<ProviderFailover>>,
     last_attempts: std::sync::atomic::AtomicU32,
     degradation: DegradationSession,
     /// Set once the provider has refused a schema that carried count or
@@ -2879,6 +2946,10 @@ impl ResilientSession {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (outcome.served_by, outcome.model_id);
+        *self
+            .last_failovers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome.failovers;
         Ok(outcome.response)
     }
 }
@@ -2941,6 +3012,10 @@ impl LlmSession for ResilientSession {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (outcome.served_by, outcome.model_id);
+        *self
+            .last_failovers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome.failovers;
         Ok(outcome.response)
     }
 
@@ -2977,6 +3052,10 @@ impl LlmSession for ResilientSession {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (outcome.served_by, outcome.model_id);
+        *self
+            .last_failovers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome.failovers;
         Ok(outcome.response)
     }
 
@@ -3084,6 +3163,10 @@ impl LlmSession for ResilientSession {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (outcome.served_by, outcome.model_id);
+        *self
+            .last_failovers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome.failovers;
         Ok(outcome.response)
     }
 
@@ -3178,6 +3261,13 @@ impl LlmSession for ResilientSession {
     fn validate_tool_policy(&self, tools: &[ToolDefinition]) -> Result<(), ConnectorError> {
         self.connector
             .validate_primary_tool_policy(&self.primary, tools)
+    }
+
+    fn last_failovers(&self) -> Vec<ProviderFailover> {
+        self.last_failovers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn last_attribution(&self) -> Option<(ProviderId, String)> {
@@ -4660,7 +4750,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_replay_history_does_not_reach_an_incompatible_backup() {
+    async fn native_replay_history_is_dropped_for_a_backup_and_the_primary_still_fails_closed() {
         let connector = fast_connector();
         let primary_attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let backup_attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -4696,18 +4786,44 @@ mod tests {
             )
             .unwrap(),
         );
+        // The backup never sees the primary's replay state: it is dropped
+        // before validation, as a provider drops state it did not write.
+        let outcome = connector
+            .send_with_failover(
+                &"primary".into(),
+                vec![history.clone()],
+                &[],
+                SendMode::NonStreaming,
+            )
+            .await
+            .expect("the backup answers without the foreign state");
+        assert_eq!(outcome.served_by, "backup");
+        assert!(primary_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(backup_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The primary itself still refuses replay state written by another.
+        let mut foreign = history;
+        foreign.provider_metadata = Some(
+            ProviderMessageMetadata::new(
+                "backup".into(),
+                "backup-model".into(),
+                serde_json::json!({"parts": [{"text": "other"}]}),
+            )
+            .unwrap(),
+        );
+        connector.set_backup(&"primary".into(), &"primary".into());
         let error = connector
             .send_with_failover(
                 &"primary".into(),
-                vec![history],
+                vec![foreign],
                 &[],
                 SendMode::NonStreaming,
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, ConnectorError::ProtocolError(_)));
-        assert!(primary_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0);
-        assert_eq!(backup_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            matches!(error, ConnectorError::ProtocolError(_)),
+            "{error:?}"
+        );
     }
 
     fn policy_tools() -> Vec<ToolDefinition> {
