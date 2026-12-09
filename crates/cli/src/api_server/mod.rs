@@ -447,7 +447,7 @@ impl ApiServer {
             ),
             (
                 "Access-Control-Allow-Headers".into(),
-                "Authorization, Content-Type, Idempotency-Key, X-Starlings-Session-Id".into(),
+                "Authorization, Content-Type, X-Api-Key, X-Starlings-Session-Id".into(),
             ),
             (
                 "Access-Control-Expose-Headers".into(),
