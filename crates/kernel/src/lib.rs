@@ -6,6 +6,7 @@ mod accounting_integrity;
 pub mod agent;
 pub mod agent_package;
 pub mod agent_struct;
+pub mod approvals;
 pub mod auth;
 pub mod browser;
 pub mod budget;
@@ -38,6 +39,7 @@ pub mod function_calling;
 pub mod hooks;
 pub mod indexer;
 pub mod init_system;
+pub mod injection_scan;
 pub mod ipc;
 pub mod llm_sched;
 pub mod mac;
@@ -65,6 +67,7 @@ pub mod rate_limit;
 pub mod receipt;
 pub mod remote_backup;
 pub mod resources;
+pub mod run_backend;
 pub mod runtime;
 pub mod sandbox;
 pub mod scheduler;
@@ -239,9 +242,10 @@ pub enum IsolationLevel {
     Process,
     /// Container-level isolation (Linux namespaces / Windows containers).
     Container,
-    /// Commands run on an allow-listed remote host over SSH
-    /// ([`crate::ssh_sandbox`]); file tools stay confined to the local
-    /// workspace as with `Filesystem`.
+    /// Commands run on the selected run backend ([`crate::run_backend`]:
+    /// an SSH host, a kept container, a cloud sandbox, another computer);
+    /// file tools stay confined to the local workspace, which is synced
+    /// with the backend around each command.
     Remote,
 }
 
@@ -1149,6 +1153,7 @@ impl ResourceProvider for BuiltinAppProvider {
             "launch".into(),
             "process_list".into(),
             "process_kill".into(),
+            "process_input".into(),
         ]
     }
     async fn execute(
@@ -1156,7 +1161,7 @@ impl ResourceProvider for BuiltinAppProvider {
         operation: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ResourceError> {
-        if matches!(operation, "process_list" | "process_kill") {
+        if matches!(operation, "process_list" | "process_kill" | "process_input") {
             return Err(ResourceError::OperationFailed(
                 "background commands exist only in the native process sandbox".into(),
             ));
@@ -7775,6 +7780,7 @@ impl AgentKernelImpl {
             Err(error) => tracing::warn!(%error, "could not mark earlier session rules revoked"),
         }
         self.enable_background_review();
+        crate::run_backend::install_exit_notifier(self);
         let runtime = crate::runtime::KernelRuntime::new(self.clone());
         let _handles = runtime.start();
         // Handles are intentionally dropped — `running` flag drives the loop
@@ -10641,9 +10647,9 @@ mod tests {
         let provider = BuiltinAppProvider;
         assert_eq!(
             provider.supported_operations(),
-            vec!["launch", "process_list", "process_kill"]
+            vec!["launch", "process_list", "process_kill", "process_input"]
         );
-        for operation in ["process_list", "process_kill"] {
+        for operation in ["process_list", "process_kill", "process_input"] {
             let error = provider
                 .execute(operation, &serde_json::json!({}))
                 .await

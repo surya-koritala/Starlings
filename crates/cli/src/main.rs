@@ -73,8 +73,13 @@ USAGE:
                                      files and MCP servers, untrusted until you enable them
   starlings gateway [setup|pair|status]  Talk to the agent from Telegram, Discord, Slack or
                                      email (starlings gateway --help, docs/GATEWAY.md)
+  starlings device serve [OPTIONS]   Run a hosted agent's commands on this computer
+                                     (starlings device --help, docs/SANDBOX.md)
   starlings jobs add|list|remove|pause|resume|run-now
                                      Scheduled prompts, run by the gateway (starlings jobs --help)
+  starlings approvals test TOOL [JSON]  What [approvals] does with that call
+  starlings security audit [--fail-on LEVEL] [--json]
+                                     Settings that weaken security, each with its fix
   starlings profile list|create|use|delete
                                      Separate configurations, data and keys
 
@@ -93,6 +98,12 @@ OPTIONS:
   --reasoning-effort <LEVEL>     Ask the model for low, medium or high reasoning effort
                                  where it supports a setting (default: [provider]
                                  reasoning_effort, else the provider's own)
+  --backend <NAME>               Run commands on this backend for this run: process, ssh,
+                                 docker, apptainer, modal, daytona, vercel, device, gateway
+                                 or plugin (default: [sandbox] isolation; docs/SANDBOX.md)
+  --approvals <MODE>             Approval mode for this run: manual, smart (a second model
+                                 screens each call) or off (default: [approvals] mode)
+  --yolo                         The same as --approvals off
   --no-project-instructions      Do not add AGENTS.md / CLAUDE.md files to the prompt
   --plain                        Use the line REPL instead of the full-screen chat
   --profile <NAME>               Use profile NAME (also STARLINGS_PROFILE)
@@ -107,8 +118,11 @@ operator client for an already-running kernel.";
 /// Options `starlings` understands. Anything else beginning with `-` is a usage
 /// error: without this the argument fell through and was treated as a prompt,
 /// so a typo booted the kernel and persisted an agent row.
-const KNOWN_FLAGS: [&str; 12] = [
+const KNOWN_FLAGS: [&str; 15] = [
     "-c",
+    "--approvals",
+    "--yolo",
+    "--backend",
     "--plain",
     "--conversation",
     "--output",
@@ -137,7 +151,11 @@ fn unrecognized_flag(argv: &[String]) -> Option<&str> {
             }
             if matches!(
                 argument,
-                "-c" | "--conversation" | "--output" | "--reasoning-effort"
+                "-c" | "--conversation"
+                    | "--output"
+                    | "--reasoning-effort"
+                    | "--backend"
+                    | "--approvals"
             ) {
                 index += 1;
             }
@@ -145,6 +163,21 @@ fn unrecognized_flag(argv: &[String]) -> Option<&str> {
         index += 1;
     }
     None
+}
+
+/// The value after `flag`, if the flag is given; a missing value is a usage
+/// error.
+fn flag_value(argv: &[String], flag: &str) -> Option<String> {
+    let index = argv.iter().position(|argument| argument == flag)?;
+    match argv.get(index + 1) {
+        Some(value) => Some(value.clone()),
+        None => usage_error(&format!("{flag} needs a value")),
+    }
+}
+
+fn usage_error(message: &str) -> ! {
+    eprintln!("starlings: {message}\n\n{USAGE}");
+    std::process::exit(2);
 }
 
 /// The `--reasoning-effort` value, if given; an invalid one is a usage
@@ -221,6 +254,11 @@ async fn run(argv: Vec<String>) {
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
+        Some("approvals") => {
+            std::process::exit(starlings_cli::security_cmd::run_approvals(&argv[2..]))
+        }
+        Some("security") => std::process::exit(starlings_cli::security_cmd::run(&argv[2..])),
+        Some("device") => std::process::exit(starlings_cli::device_cmd::run(&argv[2..]).await),
         Some("jobs") => std::process::exit(starlings_cli::gateway_cmd::run_jobs(&argv[2..]).await),
         Some("gateway") => {
             logging::init_logging_to_stderr();
@@ -327,6 +365,20 @@ async fn run(argv: Vec<String>) {
         let _ = std::fs::create_dir_all(&config.data_dir);
         let _ = logging::redirect_to_file(&config.data_dir.join("starlings.log"));
     }
+    // `--backend NAME`: where this run's commands go.
+    if let Some(name) = flag_value(&argv, "--backend") {
+        config.sandbox.isolation =
+            kernel::run_backend::parse_isolation(&name).unwrap_or_else(|error| usage_error(&error));
+    }
+    // `--approvals MODE`: how this run's approval requests are answered.
+    if let Some(mode) = flag_value(&argv, "--approvals") {
+        config.approvals.mode = mode
+            .parse()
+            .unwrap_or_else(|error: String| usage_error(&error));
+    }
+    if argv.iter().any(|argument| argument == "--yolo") {
+        config.approvals.mode = kernel::approvals::ApprovalMode::Off;
+    }
     // Startup failures (unwritable data dir, corrupt DB, unreachable provider)
     // degrade to a clear message + non-zero exit rather than a panic backtrace.
     let kernel = match AgentKernelImpl::from_config(&config) {
@@ -376,7 +428,7 @@ async fn run(argv: Vec<String>) {
         &kernel,
         instructions_enabled,
         std::env::current_dir().ok().as_deref(),
-        config.project_instructions.max_bytes,
+        &config.project_instructions,
     )
     .await
     {

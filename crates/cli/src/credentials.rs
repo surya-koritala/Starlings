@@ -178,6 +178,7 @@ pub fn key_source(config: &Config) -> Option<String> {
 /// when neither the configuration file nor the environment supplies one.
 /// Never save a configuration after this: the key would be written to it.
 pub fn hydrate(config: &mut Config) {
+    crate::secret_store::apply(config);
     let provider = config.llm_provider.clone();
     let Some(known) = known_provider(&provider) else {
         return;

@@ -1468,6 +1468,17 @@ pub struct Config {
     /// See `docs/SANDBOX.md`.
     #[serde(default)]
     pub sandbox: crate::process_sandbox::ProcessSandboxSettings,
+    /// `[secrets]`: keys read from 1Password (`op://`) or Bitwarden
+    /// (`bw://`) at start. See `docs/APPROVALS.md`.
+    #[serde(default, skip_serializing_if = "SecretsSettings::is_default")]
+    pub secrets: SecretsSettings,
+    /// `[approvals]`: who answers calls that need approval (`manual`,
+    /// `smart`, `off`) and permanent allow rules. See `docs/APPROVALS.md`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::approvals::ApprovalSettings::is_default"
+    )]
+    pub approvals: crate::approvals::ApprovalSettings,
     /// Operator hooks (`[[hooks]]`): programs run in the process sandbox
     /// before and after tool calls, at turn end and at session start. See
     /// `docs/HOOKS.md`.
@@ -1526,6 +1537,28 @@ impl AgentSettings {
     }
 }
 
+/// `[secrets]`: secrets kept in a password manager. A reference is
+/// `op://VAULT/ITEM/FIELD` (read with the 1Password `op` command) or
+/// `bw://ITEM[/FIELD]` (the Bitwarden `bw` command; the field defaults to
+/// `password`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecretsSettings {
+    /// The configured provider's API key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_key: Option<String>,
+    /// Environment variables set at start from references (tokens named by
+    /// `token_env`, `api_key_env`, ...).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl SecretsSettings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 /// Provider id under which the auxiliary model of `[models] auxiliary` is
 /// registered. `[orchestrator.verifier] provider` may name it.
 pub const AUXILIARY_PROVIDER_ID: &str = "auxiliary";
@@ -1546,6 +1579,10 @@ pub struct ModelsSettings {
     /// Model sub-agents run on when their spawn names none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent: Option<String>,
+    /// Model that screens calls in `[approvals] mode = "smart"`; else the
+    /// auxiliary model, else the agent's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
     /// Model of a flock's lead (`starlings flock run`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flock_lead: Option<String>,
@@ -1558,6 +1595,7 @@ pub struct ModelsSettings {
 /// the configured provider, or `PROVIDER:MODEL`.
 pub const MODEL_TASKS: &[&str] = &[
     "auxiliary",
+    "approval",
     "compaction",
     "subagent",
     "flock_lead",
@@ -1574,6 +1612,7 @@ impl ModelsSettings {
     pub fn task(&self, task: &str) -> Option<&str> {
         match task {
             "auxiliary" => self.auxiliary.as_deref(),
+            "approval" => self.approval.as_deref(),
             "compaction" => self.compaction.as_deref(),
             "subagent" => self.subagent.as_deref(),
             "flock_lead" => self.flock_lead.as_deref(),
@@ -1588,6 +1627,7 @@ impl ModelsSettings {
     pub fn set_task(&mut self, task: &str, model: Option<String>) -> bool {
         let slot = match task {
             "auxiliary" => &mut self.auxiliary,
+            "approval" => &mut self.approval,
             "compaction" => &mut self.compaction,
             "subagent" => &mut self.subagent,
             "flock_lead" => &mut self.flock_lead,
@@ -1611,6 +1651,9 @@ pub struct ProjectInstructionSettings {
     pub enabled: bool,
     /// Most bytes of file text placed in the prompt, across all files.
     pub max_bytes: usize,
+    /// Scan the files for prompt injection: `warn` (default; report and
+    /// use them), `block` (report and leave them out) or `off`.
+    pub injection_scan: crate::injection_scan::ScanAction,
 }
 
 impl Default for ProjectInstructionSettings {
@@ -1618,6 +1661,7 @@ impl Default for ProjectInstructionSettings {
         Self {
             enabled: true,
             max_bytes: DEFAULT_PROJECT_INSTRUCTIONS_MAX_BYTES,
+            injection_scan: crate::injection_scan::ScanAction::Warn,
         }
     }
 }
@@ -1961,6 +2005,8 @@ impl Default for Config {
             storage_encryption: StorageEncryptionConfig::default(),
             cluster_raft: ClusterRaftConfig::default(),
             sandbox: crate::process_sandbox::ProcessSandboxSettings::default(),
+            approvals: crate::approvals::ApprovalSettings::default(),
+            secrets: SecretsSettings::default(),
             hooks: Vec::new(),
             allow_workspace_hooks: false,
             orchestrator: OrchestratorSettings::default(),
