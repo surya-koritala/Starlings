@@ -82,7 +82,13 @@ fn start_turn(
         while let Some(event) = turn.next().await {
             let event = match event {
                 LocalEvent::Item(item) => TurnEvent::Item(item),
-                LocalEvent::Request(request) => TurnEvent::Request(request),
+                LocalEvent::Request(request) => match crate::session::auto_answer(&request) {
+                    Some(answer) => {
+                        let _ = hub.answer(thread, request.request_id.clone(), answer).await;
+                        continue;
+                    }
+                    None => TurnEvent::Request(request),
+                },
             };
             let _ = updates.send(ChatUpdate::Turn(Box::new(event)));
         }

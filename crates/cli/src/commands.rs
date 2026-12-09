@@ -239,6 +239,10 @@ pub fn sessions(
     found
         .into_iter()
         .map(|(mut session, conversation)| {
+            if let Some(title) = crate::sessions_cmd::title_of(kernel, session.thread) {
+                session.title = title;
+                return session;
+            }
             session.title = kernel
                 .context_manager
                 .load_conversation(&conversation)
@@ -266,8 +270,8 @@ pub fn when(rfc3339: &str) -> String {
     let Ok(time) = chrono::DateTime::parse_from_rfc3339(rfc3339) else {
         return rfc3339.to_string();
     };
-    let local = time.with_timezone(&chrono::Local);
-    let today = chrono::Local::now().date_naive();
+    let local = crate::sessions_cmd::in_zone(time);
+    let today = crate::sessions_cmd::in_zone(chrono::Utc::now()).date_naive();
     match (today - local.date_naive()).num_days() {
         0 => local.format("today %H:%M").to_string(),
         1 => local.format("yesterday %H:%M").to_string(),

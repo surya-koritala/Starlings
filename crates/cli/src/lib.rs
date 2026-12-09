@@ -18,10 +18,16 @@ pub mod chat;
 pub mod cluster;
 /// Slash commands shared by the chat and the line REPL.
 pub mod commands;
+/// `starlings config`: get, set, list, edit and check the configuration file.
+pub mod config_cmd;
+/// Every configuration key, read off the configuration structs.
+pub mod config_schema;
 /// Where provider keys entered in setup are kept.
 pub mod credentials;
 /// `starlings doctor`: checks with a fix for each problem.
 pub mod doctor;
+/// `starlings doctor --fix` and `--ack`.
+pub mod doctor_fix;
 /// First-run guidance when no model provider is configured.
 pub mod first_run;
 /// `starlings gateway` (chat platforms) and `starlings jobs` (scheduled jobs).
@@ -30,6 +36,8 @@ pub mod gateway_cmd;
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
+/// `starlings lsp`: diagnostics from installed language servers.
+pub mod lsp_cmd;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
@@ -56,15 +64,30 @@ pub mod profile_cmd;
 pub mod providers;
 /// Rendering and answering `ask_user` questions in the interactive session.
 pub mod questions;
+/// `starlings logs`, `dump`, `status`, `prompt-size` and `debug`.
+pub mod report_cmd;
 /// The interactive session's `/checkpoints`, `/rewind` and `/undo` commands.
 pub mod rewind;
+/// The per-run options of `starlings` (`-m`, `--continue`, `-t`, `--image`, ...).
+pub mod run_flags;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;
+/// `starlings sessions` and the lookup behind `--continue` / `--resume`.
+pub mod sessions_cmd;
 /// `starlings setup` and `starlings model`.
 pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
+
+/// Dispatch of the subcommands in this library; completion and console.
+pub mod subcommands;
+/// `starlings usage` and `starlings insights`.
+pub mod usage_cmd;
+/// `starlings project`, `verify`, `clipboard`, `checkpoints` and `tools`.
+pub mod workspace_cmd;
+/// `-w/--worktree` and `starlings worktree`.
+pub mod worktree_cmd;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///

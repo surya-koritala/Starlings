@@ -44,7 +44,7 @@ OPTIONS:
 
 const DOCTOR_USAGE: &str = "\
 Usage:
-  starlings doctor [--call] [--json] [--config <FILE>]
+  starlings doctor [--call] [--fix] [--ack <CHECK>] [--json] [--config <FILE>]
 
 Check the configuration, the API key (never shown), that the provider answers
 and lists the model, the process sandbox of this platform, the data directory
@@ -52,7 +52,11 @@ and its disk, MCP servers, and git. Each problem comes with its fix. Exit
 status 1 when something must be fixed before a run.
 
 OPTIONS:
-  --call             Also make one short model call
+  --call             Also make one short model call (also --live)
+  --fix              First make the repairs that need no decision: create the data
+                     directory, make the configuration and key files readable by
+                     you only, rewrite settings that have a newer spelling
+  --ack <CHECK>      Show the warning of CHECK as information from now on
   --json             Print the checks as JSON
   --config <FILE>    Check this configuration file instead of the default";
 
@@ -162,7 +166,8 @@ pub async fn run_doctor(args: &[String]) -> i32 {
     if relative_config_path("doctor") {
         return 1;
     }
-    let (mut call, mut json) = (false, false);
+    let (mut call, mut json, mut fix) = (false, false, false);
+    let mut acknowledge = Vec::new();
     let mut path = kernel::config::config_file_path();
     let mut index = 2;
     while index < args.len() {
@@ -171,8 +176,13 @@ pub async fn run_doctor(args: &[String]) -> i32 {
                 println!("{DOCTOR_USAGE}");
                 return 0;
             }
-            "--call" => call = true,
+            "--call" | "--live" => call = true,
             "--json" => json = true,
+            "--fix" => fix = true,
+            "--ack" => match value(args, &mut index) {
+                Some(name) => acknowledge.push(name),
+                None => return usage_error("doctor", "--ack needs a check's name", DOCTOR_USAGE),
+            },
             "--config" => match value(args, &mut index) {
                 Some(given) => path = PathBuf::from(given),
                 None => return usage_error("doctor", "--config needs a file", DOCTOR_USAGE),
@@ -187,7 +197,25 @@ pub async fn run_doctor(args: &[String]) -> i32 {
         }
         index += 1;
     }
-    let checks = starlings_cli::doctor::run(&path, call).await;
+    if fix {
+        let done = starlings_cli::doctor_fix::apply(&path);
+        for line in &done {
+            eprintln!("fixed: {line}");
+        }
+        if done.is_empty() {
+            eprintln!("Nothing could be fixed automatically.");
+        }
+    }
+    let mut checks = starlings_cli::doctor::run(&path, call).await;
+    checks.extend(starlings_cli::doctor_fix::checks(&path));
+    if let Ok(config) = kernel::config::Config::try_load_from(&path) {
+        for name in &acknowledge {
+            if let Err(error) = starlings_cli::doctor_fix::acknowledge(&config, name) {
+                eprintln!("starlings: {error}");
+            }
+        }
+        starlings_cli::doctor_fix::apply_acknowledged(&config, &mut checks);
+    }
     if json {
         println!(
             "{}",

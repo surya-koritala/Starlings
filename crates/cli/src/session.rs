@@ -764,12 +764,62 @@ pub async fn run_turn(
     mode: TurnMode,
     terminal: &mut Terminal<'_>,
 ) -> Result<TurnReport, ConversationError> {
+    run_turn_with_images(hub, thread, input, mode, terminal, Vec::new()).await
+}
+
+/// Whether approval requests are answered with yes without asking
+/// (`--yolo`, `[run] yolo`).
+static AUTO_APPROVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Answer every tool and plan approval of this process's turns with yes.
+/// The operator asked for it; each call still gets its own exact grant and
+/// passes every other stage of the gate.
+pub fn set_auto_approve(on: bool) {
+    AUTO_APPROVE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The answer [`set_auto_approve`] gives `request`; `None` for a question
+/// or when it is off.
+pub fn auto_answer(request: &ServerRequest) -> Option<ServerRequestAnswer> {
+    if !AUTO_APPROVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    match request.body {
+        ServerRequestBody::ToolApproval { .. } | ServerRequestBody::PlanApproval { .. } => {
+            Some(ServerRequestAnswer::Approve)
+        }
+        ServerRequestBody::UserQuestion { .. } => None,
+    }
+}
+
+/// What a client that reads no input declares: nothing, or approvals when
+/// they are answered automatically.
+pub fn headless_capabilities() -> ClientCapabilities {
+    let approve = AUTO_APPROVE.load(std::sync::atomic::Ordering::SeqCst);
+    ClientCapabilities {
+        tool_approvals: approve,
+        plan_approvals: approve,
+        ..ClientCapabilities::default()
+    }
+}
+
+/// [`run_turn`] with `images` attached to the input.
+pub async fn run_turn_with_images(
+    hub: &ConversationHub,
+    thread: AgentId,
+    input: &str,
+    mode: TurnMode,
+    terminal: &mut Terminal<'_>,
+    images: Vec<kernel::conversation::TurnImage>,
+) -> Result<TurnReport, ConversationError> {
     let client = if terminal.read_line.is_some() {
         ClientCapabilities::interactive()
     } else {
-        ClientCapabilities::default()
+        headless_capabilities()
     };
-    let mut turn = hub.start_local_turn(thread, input, mode, client).await?;
+    let mut turn = hub
+        .start_local_turn_attached(thread, input, mode, client, false, images)
+        .await?;
     let turn_id = turn.turn_id().to_string();
     let mut verification = None;
     let mut report: Option<Report> = None;
@@ -834,6 +884,19 @@ pub async fn run_turn(
                 }
             }
             LocalEvent::Request(request) => {
+                if let Some(answer) = auto_answer(&request) {
+                    let _ = writeln!(
+                        terminal.progress,
+                        "\x1b[90m  ✓ approved without asking (yolo)\x1b[0m"
+                    );
+                    if let Err(refused) =
+                        hub.answer(thread, request.request_id.clone(), answer).await
+                    {
+                        let refused = sanitize_lines(&refused.to_string()).into_owned();
+                        let _ = writeln!(terminal.progress, "  ✗ {refused}");
+                    }
+                    continue;
+                }
                 let Some(read_line) = terminal.read_line.as_mut() else {
                     // A headless client declared no capabilities, so the
                     // server raises no requests; stop rather than wait.
