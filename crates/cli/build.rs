@@ -26,6 +26,7 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=STARLINGS_WEB_UI_DIST");
+    println!("cargo:rerun-if-env-changed=STARLINGS_REQUIRE_WEB_UI");
     let dist = std::env::var_os("STARLINGS_WEB_UI_DIST")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -36,6 +37,12 @@ fn main() {
         println!("cargo:rerun-if-changed={}", dist.display());
         walk(&dist, &dist, &mut files);
         files.sort();
+    }
+    if files.is_empty() && std::env::var_os("STARLINGS_REQUIRE_WEB_UI").is_some() {
+        panic!(
+            "STARLINGS_REQUIRE_WEB_UI is set but {} has no built web UI: run `npm ci && npm run build` in crates/tauri-app/ui",
+            dist.display()
+        );
     }
     let mut code = String::from("pub static ASSETS: &[(&str, &[u8])] = &[\n");
     for (name, path) in &files {

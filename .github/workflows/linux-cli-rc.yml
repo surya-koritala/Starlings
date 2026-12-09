@@ -103,10 +103,21 @@ jobs:
         with:
           # Off the PR critical path; restore only, never consume cache budget.
           save-if: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: crates/tauri-app/ui/package-lock.json
+      - name: Build the web dashboard that starlings-server embeds
+        working-directory: crates/tauri-app/ui
+        run: |
+          npm ci
+          npm run build
       - name: Set deterministic build inputs
         run: |
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=--remap-path-prefix=${GITHUB_WORKSPACE}=." >> "$GITHUB_ENV"
+          echo "STARLINGS_REQUIRE_WEB_UI=1" >> "$GITHUB_ENV"
       - name: Build twice from clean target directories at one stable path
         run: |
           CARGO_TARGET_DIR=target-repro cargo build --release --locked --target "$TARGET" -p starlings-cli --bins -p starlings-tui -p coding-agent --bin starlings-code

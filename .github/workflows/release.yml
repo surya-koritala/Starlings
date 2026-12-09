@@ -340,6 +340,18 @@ jobs:
         with:
           # Off the PR critical path; restore only, never consume cache budget.
           save-if: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: crates/tauri-app/ui/package-lock.json
+      - name: Build the web dashboard that starlings-server embeds
+        working-directory: crates/tauri-app/ui
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
       - name: Set deterministic build inputs
         run: |
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
@@ -350,6 +362,8 @@ jobs:
             rustflags="${rustflags} -C link-arg=/Brepro"
           fi
           echo "RUSTFLAGS=${rustflags}" >> "$GITHUB_ENV"
+          # starlings-server must carry the web dashboard; the build fails without it.
+          echo "STARLINGS_REQUIRE_WEB_UI=1" >> "$GITHUB_ENV"
       - name: Build twice from clean target directories at one stable path
         run: |
           CARGO_TARGET_DIR=target-repro cargo build --release --locked --target "${{ matrix.target }}" -p starlings-cli --bins -p starlings-tui -p coding-agent --bin starlings-code
@@ -392,6 +406,7 @@ jobs:
           cp LICENSE NOTICE dist/licenses/
           python scripts/build_third_party_licenses.py --target "${{ matrix.target }}" \
             --package starlings-cli --package starlings-tui --package coding-agent \
+            --npm-ui crates/tauri-app/ui \
             --title "starlings-${ARTIFACT_VERSION}-${{ matrix.target }}.zip" \
             --output dist/licenses/THIRD-PARTY-LICENSES.txt
           python scripts/build_cli_archive.py --source dist/stage --license-dir dist/licenses \
