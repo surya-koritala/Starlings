@@ -206,6 +206,28 @@ impl std::str::FromStr for ReasoningEffort {
     }
 }
 
+/// Whether a model thinks before it answers, where the provider has such a
+/// setting. `None` where an [`Option`] of it is used means the model's
+/// default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingMode {
+    /// No thinking, on a model that can turn it off.
+    Off,
+    /// The model decides when and how much to think.
+    Adaptive,
+}
+
+impl ThinkingMode {
+    /// The configuration spelling: `off` or `adaptive`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
 /// The request parameter through which a model takes a
 /// [`ReasoningEffort`]. This describes a protocol shape, not a vendor: the
 /// connector resolves it from the serving model's capabilities and the

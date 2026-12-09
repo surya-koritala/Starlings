@@ -1130,6 +1130,16 @@ pub struct ProviderSettings {
     /// it can take one. Unset keeps the provider's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<crate::connector::ReasoningEffort>,
+    /// Output-token limit for each model request. Set, it replaces
+    /// `[budgets] max_output_tokens_per_request` as the allowance the kernel
+    /// reserves, and an adapter that knows its model's documented maximum
+    /// sends no more than that. Unset keeps the budget's value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Thinking mode (`off` or `adaptive`) asked of a model that has the
+    /// setting. Unset keeps the model's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<crate::connector::ThinkingMode>,
 }
 
 fn default_true() -> bool {
@@ -1148,6 +1158,8 @@ impl Default for ProviderSettings {
             capabilities: crate::connector::CapabilityOverrides::default(),
             prompt_caching: true,
             reasoning_effort: None,
+            max_output_tokens: None,
+            thinking: None,
         }
     }
 }
@@ -1174,6 +1186,9 @@ impl ProviderSettings {
         }
         if !(1..=8).contains(&self.context_bytes_per_token) {
             return Err("context_bytes_per_token must be between 1 and 8".into());
+        }
+        if self.max_output_tokens == Some(0) {
+            return Err("max_output_tokens must be greater than zero when set".into());
         }
         self.capabilities.validate()
     }
@@ -2811,6 +2826,35 @@ mod tests {
         let parsed: Config = toml::from_str(&toml_str).unwrap();
         assert_eq!(parsed.default_model, "claude-3");
         assert_eq!(parsed.get_api_key("anthropic"), Some("sk-ant-xxx"));
+    }
+
+    #[test]
+    fn provider_output_limit_and_thinking_are_optional_and_validated() {
+        let base = "llm_provider = \"anthropic\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n";
+        let plain = Config::from_toml(base).unwrap().provider;
+        assert_eq!((plain.max_output_tokens, plain.thinking), (None, None));
+        let set = Config::from_toml(&format!(
+            "{base}[provider]\nmax_output_tokens = 32000\nthinking = \"adaptive\"\nreasoning_effort = \"medium\"\n"
+        ))
+        .unwrap()
+        .provider;
+        assert_eq!(set.max_output_tokens, Some(32_000));
+        assert_eq!(set.thinking, Some(crate::connector::ThinkingMode::Adaptive));
+        assert_eq!(
+            set.reasoning_effort,
+            Some(crate::connector::ReasoningEffort::Medium)
+        );
+        let off = Config::from_toml(&format!("{base}[provider]\nthinking = \"off\"\n")).unwrap();
+        assert_eq!(
+            off.provider.thinking,
+            Some(crate::connector::ThinkingMode::Off)
+        );
+        assert!(Config::from_toml(&format!("{base}[provider]\nthinking = \"enabled\"\n")).is_err());
+        let zero = ProviderSettings {
+            max_output_tokens: Some(0),
+            ..Default::default()
+        };
+        assert!(zero.validate().unwrap_err().contains("max_output_tokens"));
     }
 
     #[test]

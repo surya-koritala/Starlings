@@ -406,7 +406,39 @@ parent's). It is sent only to a model that reports a setting.
 [provider]
 prompt_caching = true        # default; false sends no breakpoints
 reasoning_effort = "medium"  # low | medium | high; omit for the provider default
+# max_output_tokens = 32000  # output limit per request; omit for [budgets] max_output_tokens_per_request (4096)
+# thinking = "adaptive"      # off | adaptive; omit for the model's default
 ```
+
+**Output limit and thinking (Anthropic).** Without these keys a request is
+what it was before: `max_tokens` of at most 4096 and no `thinking` field.
+
+- `max_output_tokens` replaces `[budgets] max_output_tokens_per_request` as
+  the allowance reserved for each request and is sent as `max_tokens`, never
+  above the model's documented maximum (128,000 for Claude Opus 4.6 and
+  later, Sonnet 4.6 and later, Haiku 5.5, Fable and Mythos; 64,000 for Haiku
+  4.5, Sonnet 4.5 and Opus 4.5; 4096 for older models). Thinking counts
+  toward it. A request above 16,000 output tokens is always streamed. One
+  reply is held to 256 KiB for replay, so a limit near the maximum can end
+  in "stream exceeds the replay byte limit" on a very long reply.
+- `thinking = "adaptive"` sends `{"type": "adaptive"}`: the model decides
+  when and how much to think, and `reasoning_effort` sets the depth. A token
+  budget is never sent (current models reject it), so the setting is left
+  out for a model that thinks only with a budget (Haiku 4.5, Sonnet 4.5,
+  Opus 4.5 and older). Claude Haiku 5.5, Opus 5 and later, Sonnet 5 and
+  later, Fable and Mythos already think adaptively when the field is absent;
+  Opus 4.6 to 4.8 and Sonnet 4.6 think only when asked.
+- `thinking = "off"` sends `{"type": "disabled"}`, and thinking blocks from
+  earlier turns are not sent back. Claude Opus 5.5, Sonnet 5.5, Fable and
+  Mythos reject it: there the setting is left out with a warning, and
+  `reasoning_effort = "low"` is the way to less thinking.
+- `reasoning_effort` is sent as `output_config.effort`. The default when
+  unset is the model's own: `medium` on Claude Haiku 5.5 and Opus 5.5, `high`
+  on the others. Haiku 4.5, Sonnet 4.5 and older models reject the setting:
+  leave it unset for them, or set `[provider.capabilities] reasoning_effort =
+  "none"`.
+- Thinking blocks a model returns are sent back unchanged with the tool
+  results of the same conversation.
 
 ### Response differences the shared parser accepts
 

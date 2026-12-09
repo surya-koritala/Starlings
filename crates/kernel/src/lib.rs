@@ -1718,9 +1718,15 @@ impl AgentKernelImpl {
                 "MAC enforcement is DISABLED by local configuration; tool policy is permissive"
             );
         }
+        // `[provider] max_output_tokens` is the per-request output allowance
+        // when set, so admission reserves what the provider may be sent.
+        let mut budgets = config.budgets.clone();
+        if let Some(limit) = config.provider.max_output_tokens {
+            budgets.max_output_tokens_per_request = limit;
+        }
         let kernel = Self::with_context_manager_clock_and_lease(
             context_manager,
-            &config.budgets,
+            &budgets,
             mac_enforcing,
             &mac_rules,
             Arc::new(crate::quota_clock::SystemQuotaClock::new()),

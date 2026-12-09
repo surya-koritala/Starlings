@@ -81,12 +81,81 @@ fn image_blocks(message: &StandardMessage) -> Vec<Value> {
         .collect()
 }
 
+/// Operator settings for the requests of one adapter. The default changes
+/// nothing: 4096 output tokens at most and no thinking setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestSettings {
+    /// Output-token limit per request; sent as `max_tokens`, never above the
+    /// model's documented maximum.
+    pub max_output_tokens: Option<u32>,
+    /// Thinking mode; `None` leaves the choice to the model.
+    pub thinking: Option<ThinkingMode>,
+}
+
+/// `max_tokens` when no limit is configured.
+const DEFAULT_MAX_TOKENS: u32 = 4096;
+/// Above this many output tokens a request must stream: a unary response
+/// that long outlives HTTP timeouts.
+pub(super) const UNARY_MAX_TOKENS: u64 = 16_000;
+
+/// What the Messages API documents for a model id, where the request shape
+/// depends on it. An id this table does not know gets the current rules and
+/// no output ceiling of its own.
+struct ModelRules {
+    /// Largest `max_tokens` the model takes.
+    max_output: Option<u32>,
+    /// Takes `thinking: {"type": "adaptive"}` (older models think only with
+    /// a token budget, which is never sent).
+    adaptive: bool,
+    /// Takes `thinking: {"type": "disabled"}`.
+    disable: bool,
+}
+
+fn model_rules(model: &str) -> ModelRules {
+    let id = model.to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|name| id.contains(name));
+    let rules = |max_output, adaptive, disable| ModelRules {
+        max_output,
+        adaptive,
+        disable,
+    };
+    if has(&["fable", "mythos", "opus-5-5", "sonnet-5-5"]) {
+        // Thinking cannot be turned off; effort is the control.
+        rules(Some(128_000), true, false)
+    } else if has(&[
+        "opus-5",
+        "sonnet-5",
+        "haiku-5-5",
+        "opus-4-8",
+        "opus-4-7",
+        "opus-4-6",
+        "sonnet-4-6",
+    ]) {
+        rules(Some(128_000), true, true)
+    } else if has(&["haiku-4-5", "sonnet-4-5", "opus-4-5"]) {
+        rules(Some(64_000), false, true)
+    } else if has(&[
+        "claude-2",
+        "claude-3",
+        "opus-4-1",
+        "opus-4-0",
+        "sonnet-4-0",
+        "opus-4-2",
+        "sonnet-4-2",
+    ]) {
+        rules(Some(DEFAULT_MAX_TOKENS), false, true)
+    } else {
+        rules(None, true, true)
+    }
+}
+
 pub(super) fn request(
     messages: &[StandardMessage],
     tools: &[ToolDefinition],
     provider: &str,
     model: &str,
     options: LlmRequestOptions,
+    settings: RequestSettings,
     stream: bool,
 ) -> Result<Value, ConnectorError> {
     validate_provider_history(messages, provider, model)?;
@@ -185,17 +254,64 @@ pub(super) fn request(
     if !results.is_empty() {
         output.push(json!({"role": "user", "content": results}));
     }
-    let replays_thinking = output.iter().any(|message| {
-        message["content"].as_array().is_some_and(|blocks| {
-            blocks.iter().any(|block| {
-                matches!(
-                    block["type"].as_str(),
-                    Some("thinking" | "redacted_thinking")
-                )
-            })
-        })
+    let rules = model_rules(model);
+    let thinking = settings.thinking.filter(|mode| {
+        let taken = match mode {
+            ThinkingMode::Adaptive => rules.adaptive,
+            ThinkingMode::Off => rules.disable,
+        };
+        if !taken {
+            tracing::warn!(
+                target: "starlings::thinking",
+                provider,
+                model,
+                thinking = mode.as_str(),
+                "the model does not take this thinking setting; it is not sent"
+            );
+        }
+        taken
     });
-    let mut body = json!({"model": model, "messages": output, "max_tokens": options.max_output_tokens.unwrap_or(4096).min(4096)});
+    let is_thinking = |block: &Value| {
+        matches!(
+            block["type"].as_str(),
+            Some("thinking" | "redacted_thinking")
+        )
+    };
+    if thinking == Some(ThinkingMode::Off) {
+        // Thinking blocks are replayed only with thinking on: without them
+        // the request needs no binding control, which disabled thinking
+        // does not take.
+        for message in &mut output {
+            if let Some(blocks) = message["content"].as_array_mut() {
+                blocks.retain(|block| !is_thinking(block));
+            }
+        }
+        output.retain(|message| {
+            message["content"]
+                .as_array()
+                .is_none_or(|blocks| !blocks.is_empty())
+        });
+    }
+    let replays_thinking = output.iter().any(|message| {
+        message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(is_thinking))
+    });
+    // Without a configured limit the request is what it always was. With
+    // one, the kernel's per-request allowance applies up to that limit and
+    // the model's documented maximum.
+    let max_tokens = match settings.max_output_tokens {
+        None => options
+            .max_output_tokens
+            .unwrap_or(DEFAULT_MAX_TOKENS)
+            .min(DEFAULT_MAX_TOKENS),
+        Some(limit) => options
+            .max_output_tokens
+            .unwrap_or(limit)
+            .min(limit)
+            .min(rules.max_output.unwrap_or(u32::MAX)),
+    };
+    let mut body = json!({"model": model, "messages": output, "max_tokens": max_tokens});
     if replays_thinking {
         // Current models (Claude Opus 5.5, Claude Haiku 5.5 and later) bind
         // each thinking block to the system prompt, tools and messages
@@ -203,12 +319,17 @@ pub(super) fn request(
         // 400. The orchestrator's phases and the flock's lead change the
         // system prompt and tools within one conversation, so such blocks
         // are dropped instead (the model reasons again). Only models that
-        // think without being asked return blocks here, and all of them
-        // take adaptive thinking.
+        // think without being asked, or were asked to with the adaptive
+        // setting, return blocks here.
         body["thinking"] = json!({
             "type": "adaptive",
             "block_binding": {"prefix_mismatch_behavior": "drop_block"}
         });
+    } else if let Some(mode) = thinking {
+        body["thinking"] = json!({"type": match mode {
+            ThinkingMode::Adaptive => "adaptive",
+            ThinkingMode::Off => "disabled",
+        }});
     }
     if stream {
         body["stream"] = json!(true);

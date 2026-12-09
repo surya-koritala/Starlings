@@ -256,4 +256,311 @@ mod tests {
             serde_json::json!({"type": "ephemeral"})
         );
     }
+
+    use crate::anthropic::RequestSettings;
+
+    fn sse(events: &[serde_json::Value]) -> String {
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect()
+    }
+
+    fn text_stream() -> String {
+        use serde_json::json;
+        sse(&[
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 3, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+            json!({"type": "message_stop"}),
+        ])
+    }
+
+    /// One request through an adapter with `settings`; the body it sent.
+    async fn sent_body(
+        model: &str,
+        settings: RequestSettings,
+        options: LlmRequestOptions,
+        streaming: bool,
+    ) -> serde_json::Value {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"stream": true}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(text_stream()))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 2}
+            })))
+            .with_priority(6)
+            .mount(&server)
+            .await;
+        let adapter = AnthropicAdapter::new("k".into())
+            .with_base_url(server.uri())
+            .with_model(model.into())
+            .with_request_settings(settings);
+        let options = options.resolved_for(&adapter.capabilities());
+        let session = adapter.create_session().await.unwrap();
+        let messages = vec![StandardMessage::user("go")];
+        let response = if streaming {
+            session
+                .send_streaming_with_options(messages, &[], options)
+                .await
+        } else {
+            session.send_with_options(messages, &[], options).await
+        }
+        .unwrap();
+        assert_eq!(response.content, "done");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].headers.get("anthropic-beta").is_none());
+        serde_json::from_slice(&requests[0].body).unwrap()
+    }
+
+    fn allowance(tokens: u32) -> LlmRequestOptions {
+        LlmRequestOptions {
+            max_output_tokens: Some(tokens),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_default_request_keeps_4096_and_no_thinking_setting() {
+        for options in [LlmRequestOptions::default(), allowance(50_000)] {
+            let body = sent_body(
+                "claude-haiku-5-5",
+                RequestSettings::default(),
+                options,
+                true,
+            )
+            .await;
+            assert_eq!(body["max_tokens"], 4096, "{body}");
+            assert!(body.get("thinking").is_none(), "{body}");
+            assert!(body.get("output_config").is_none(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_sends_configured_limit_adaptive_thinking_and_effort() {
+        let settings = RequestSettings {
+            max_output_tokens: Some(32_000),
+            thinking: Some(ThinkingMode::Adaptive),
+        };
+        let options = LlmRequestOptions {
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            ..allowance(32_000)
+        };
+        let body = sent_body("claude-haiku-5-5", settings, options, true).await;
+        assert_eq!(body["max_tokens"], 32_000, "{body}");
+        assert_eq!(body["stream"], true, "{body}");
+        // Adaptive only: a token budget is rejected by current models.
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({"type": "adaptive"}),
+            "{body}"
+        );
+        // Effort sits inside `output_config`, not at the top level.
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({"effort": "medium"}),
+            "{body}"
+        );
+        assert!(body.get("effort").is_none(), "{body}");
+        // A smaller per-request allowance (a compaction summary) still wins.
+        let body = sent_body("claude-haiku-5-5", settings, allowance(1_024), true).await;
+        assert_eq!(body["max_tokens"], 1_024, "{body}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_caps_the_limit_at_the_documented_model_maximum() {
+        let settings = RequestSettings {
+            max_output_tokens: Some(500_000),
+            thinking: Some(ThinkingMode::Adaptive),
+        };
+        let effort = LlmRequestOptions {
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..Default::default()
+        };
+        for (model, max, adaptive) in [
+            ("claude-haiku-5-5", 128_000, true),
+            ("claude-opus-5-5", 128_000, true),
+            ("claude-sonnet-5-5", 128_000, true),
+            ("anthropic.claude-opus-4-8", 128_000, true),
+            // These think only with a token budget, which is never sent.
+            ("claude-haiku-4-5-20251001", 64_000, false),
+            ("claude-3-5-sonnet-20241022", 4_096, false),
+        ] {
+            let body = sent_body(model, settings, effort, true).await;
+            assert_eq!(body["max_tokens"], max, "{model}: {body}");
+            assert_eq!(body.get("thinking").is_some(), adaptive, "{model}: {body}");
+            assert_eq!(body["output_config"]["effort"], "high", "{model}: {body}");
+            assert!(
+                body["thinking"].get("budget_tokens").is_none(),
+                "{model}: {body}"
+            );
+        }
+        // An id the table does not know is sent what was configured.
+        let body = sent_body("gateway-model", settings, effort, true).await;
+        assert_eq!(body["max_tokens"], 500_000, "{body}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_streams_a_unary_request_with_a_large_limit() {
+        let settings = RequestSettings {
+            max_output_tokens: Some(32_000),
+            thinking: None,
+        };
+        let body = sent_body("claude-haiku-5-5", settings, allowance(32_000), false).await;
+        assert_eq!(body["stream"], true, "{body}");
+        assert_eq!(body["max_tokens"], 32_000, "{body}");
+        let body = sent_body("claude-haiku-5-5", settings, allowance(16_000), false).await;
+        assert!(body.get("stream").is_none(), "{body}");
+        assert_eq!(body["max_tokens"], 16_000, "{body}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_turns_thinking_off_only_where_the_model_allows_it() {
+        let settings = RequestSettings {
+            max_output_tokens: None,
+            thinking: Some(ThinkingMode::Off),
+        };
+        let none = LlmRequestOptions::default();
+        let body = sent_body("claude-haiku-5-5", settings, none, true).await;
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({"type": "disabled"}),
+            "{body}"
+        );
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+            let body = sent_body(model, settings, none, true).await;
+            assert!(body.get("thinking").is_none(), "{model}: {body}");
+        }
+    }
+
+    /// Adaptive thinking from the first request: the signed thinking block
+    /// the model returns with a tool call goes back unchanged with the tool
+    /// result, and with thinking off it is left out.
+    #[tokio::test]
+    async fn anthropic_replays_thinking_blocks_unchanged_between_tool_turns() {
+        use serde_json::json;
+        use wiremock::matchers::{body_partial_json, header};
+        let first = sse(&[
+            json!({"type": "message_start", "message": {}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-1"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "opaque"}}),
+            json!({"type": "content_block_stop", "index": 1}),
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"a\"}"}}),
+            json!({"type": "content_block_stop", "index": 2}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+            json!({"type": "message_stop"}),
+        ]);
+        let tools = vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }];
+        let settings = |thinking| RequestSettings {
+            max_output_tokens: Some(32_000),
+            thinking: Some(thinking),
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({"thinking": {"type": "adaptive"}, "max_tokens": 32_000}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(first))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let adapter = |thinking| {
+            AnthropicAdapter::new("k".into())
+                .with_base_url(server.uri())
+                .with_model("claude-haiku-5-5".into())
+                .with_request_settings(settings(thinking))
+        };
+        let session = adapter(ThinkingMode::Adaptive)
+            .create_session()
+            .await
+            .unwrap();
+        let user = StandardMessage::user("read a");
+        let response = session
+            .send_streaming_with_options(vec![user.clone()], &tools, allowance(32_000))
+            .await
+            .unwrap();
+        let request = &server.received_requests().await.unwrap()[0];
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent["thinking"], json!({"type": "adaptive"}), "{sent}");
+        assert!(request.headers.get("anthropic-beta").is_none());
+        let blocks = response.provider_metadata.as_ref().unwrap().payload()["blocks"].clone();
+        assert_eq!(
+            blocks,
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig-1"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a"}}
+            ])
+        );
+        let mut assistant = StandardMessage::assistant("");
+        assistant.tool_calls = Some(response.tool_calls);
+        assistant.provider_metadata = response.provider_metadata;
+        let history = vec![
+            user,
+            assistant,
+            StandardMessage::tool_result("toolu_1", "contents"),
+        ];
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(header("anthropic-beta", "thinking-binding-controls-2026-08-01"))
+            .and(body_partial_json(json!({
+                "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+                "messages": [
+                    {"role": "user", "content": "read a"},
+                    {"role": "assistant", "content": blocks},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "contents"}]}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(text_stream()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        session
+            .send_streaming_with_options(history.clone(), &tools, allowance(32_000))
+            .await
+            .unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(sent["messages"][1]["content"], blocks, "{sent}");
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(text_stream()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        adapter(ThinkingMode::Off)
+            .create_session()
+            .await
+            .unwrap()
+            .send_streaming_with_options(history, &tools, allowance(32_000))
+            .await
+            .unwrap();
+        let request = &server.received_requests().await.unwrap()[0];
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent["thinking"], json!({"type": "disabled"}), "{sent}");
+        assert_eq!(sent["messages"][1]["content"], json!([blocks[2]]), "{sent}");
+        assert!(request.headers.get("anthropic-beta").is_none());
+    }
 }

@@ -6,12 +6,15 @@ use kernel::{ConnectorError, ProviderId};
 #[path = "anthropic_protocol.rs"]
 mod protocol;
 
+pub use protocol::RequestSettings;
+
 pub struct AnthropicAdapter {
     id: ProviderId,
     client: reqwest::Client,
     api_key: String,
     base_url: String,
     model: String,
+    settings: RequestSettings,
 }
 
 impl AnthropicAdapter {
@@ -22,7 +25,15 @@ impl AnthropicAdapter {
             api_key,
             base_url: "https://api.anthropic.com/v1".to_string(),
             model: "claude-3-5-sonnet-20241022".to_string(),
+            settings: RequestSettings::default(),
         }
+    }
+
+    /// The output limit and thinking mode sent with every request (the
+    /// `[provider]` keys `max_output_tokens` and `thinking`).
+    pub fn with_request_settings(mut self, settings: RequestSettings) -> Self {
+        self.settings = settings;
+        self
     }
 
     /// Register under `id` instead of `anthropic`.
@@ -48,6 +59,7 @@ struct AnthropicSession {
     api_key: String,
     base_url: String,
     model: String,
+    settings: RequestSettings,
 }
 
 impl AnthropicSession {
@@ -79,6 +91,7 @@ impl AnthropicSession {
             &self.provider_id,
             &self.model,
             options,
+            self.settings,
             true,
         )?;
         let request = self.post(&body).json(&body);
@@ -122,8 +135,22 @@ impl LlmSession for AnthropicSession {
             &self.provider_id,
             &self.model,
             options,
+            self.settings,
             false,
         )?;
+        if body["max_tokens"].as_u64() > Some(protocol::UNARY_MAX_TOKENS) {
+            // A reply this long must stream; the caller still gets one
+            // complete response.
+            return self
+                .stream(
+                    messages,
+                    tools,
+                    options,
+                    &tokio_util::sync::CancellationToken::new(),
+                    None,
+                )
+                .await;
+        }
 
         let result = self.post(&body).json(&body).send().await;
 
@@ -311,6 +338,7 @@ impl LlmProviderAdapter for AnthropicAdapter {
             api_key: self.api_key.clone(),
             base_url: self.base_url.clone(),
             model: self.model.clone(),
+            settings: self.settings,
         }))
     }
 

@@ -541,7 +541,12 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
         }
         "anthropic" => {
             let key = api_key(config, "anthropic", &["ANTHROPIC_API_KEY"])?;
-            let mut adapter = AnthropicAdapter::new(key).with_model(model(config));
+            let mut adapter = AnthropicAdapter::new(key)
+                .with_model(model(config))
+                .with_request_settings(adapters::anthropic::RequestSettings {
+                    max_output_tokens: config.provider.max_output_tokens,
+                    thinking: config.provider.thinking,
+                });
             if let Some(url) = config.provider.base_url.clone() {
                 adapter = adapter.with_base_url(url);
             }
