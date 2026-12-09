@@ -206,7 +206,7 @@ impl Gateway {
     ) {
         let name = platform.name();
         let key = format!("{name}:{chat}");
-        let text = text.trim().to_string();
+        let mut text = text.trim().to_string();
         // `/command@botname argument` in group chats.
         let command = text
             .split_whitespace()
@@ -252,6 +252,24 @@ impl Gateway {
             }
             return;
         }
+        let voice = self
+            .kernel
+            .resource_broker
+            .drivers()
+            .settings()
+            .voice
+            .clone();
+        let spoke = match self.hear(&*platform, &chat, &voice, &attachments).await {
+            Some(heard) if text.is_empty() => {
+                text = heard;
+                true
+            }
+            Some(heard) => {
+                text = format!("{text}\n\n{heard}");
+                true
+            }
+            None => false,
+        };
         match command.as_deref().unwrap_or_default() {
             "/help" | "/start" => return self.say(&*platform, &chat, HELP).await,
             "/stop" => {
@@ -356,7 +374,7 @@ impl Gateway {
         let gateway = Arc::clone(self);
         tokio::spawn(async move {
             gateway
-                .run_turn(platform, chat, key, thread, owner, input)
+                .run_turn(platform, chat, key, thread, owner, (input, spoke))
                 .await
         });
     }
@@ -422,6 +440,93 @@ impl Gateway {
         Ok(agent)
     }
 
+    /// The words of the voice messages among `attachments`
+    /// (`[voice] voice_messages`), marked as transcribed. A transcription
+    /// that fails is said in the chat; the file is still saved.
+    async fn hear(
+        &self,
+        platform: &dyn Platform,
+        chat: &str,
+        voice: &kernel::drivers::sound::VoiceSettings,
+        attachments: &[Attachment],
+    ) -> Option<String> {
+        use kernel::drivers::sound;
+        if !voice.enabled || !voice.voice_messages {
+            return None;
+        }
+        let mut heard = Vec::new();
+        for attachment in attachments
+            .iter()
+            .filter(|attachment| sound::is_audio_name(&attachment.name))
+        {
+            match sound::transcribe(
+                voice,
+                &kernel::drivers::DirectHttp,
+                &attachment.bytes,
+                &attachment.name,
+                &sound::TranscribeOptions::default(),
+                None,
+            )
+            .await
+            {
+                Ok(transcript) if !transcript.text.trim().is_empty() => {
+                    heard.push(transcript.text.trim().to_string())
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.say(
+                        platform,
+                        chat,
+                        &format!("Could not transcribe the voice message: {error}"),
+                    )
+                    .await
+                }
+            }
+        }
+        (!heard.is_empty()).then(|| format!("[Voice message, transcribed] {}", heard.join(" ")))
+    }
+
+    /// Speak `text` and send it as audio after the written reply when
+    /// `[voice] auto_tts` asks for it.
+    async fn speak(
+        &self,
+        platform: &dyn Platform,
+        chat: &str,
+        voice: &kernel::drivers::sound::VoiceSettings,
+        spoke: bool,
+        text: &str,
+    ) {
+        use kernel::drivers::sound;
+        if !sound::speaks_reply(voice, spoke) || text.trim().is_empty() {
+            return;
+        }
+        let spoken = sound::speak(
+            voice,
+            &kernel::drivers::DirectHttp,
+            text,
+            &sound::SpeakOptions::default(),
+            false,
+        )
+        .await;
+        let sent = match spoken {
+            Ok((audio, _)) => {
+                platform
+                    .send_audio(
+                        chat,
+                        &Attachment {
+                            name: format!("reply.{}", audio.extension()),
+                            bytes: audio.bytes,
+                        },
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
+            tracing::warn!(%error, platform = platform.name(), "spoken reply not sent");
+        }
+    }
+
     /// Write `attachments` into the thread's workspace and say where they
     /// are in the input.
     fn with_attachments(
@@ -475,7 +580,8 @@ impl Gateway {
         key: String,
         thread: AgentId,
         owner: String,
-        input: String,
+        // The message, and whether the person spoke it (a voice message).
+        (input, spoke): (String, bool),
     ) {
         let turn_id = uuid::Uuid::new_v4().to_string();
         lock(&self.chats).entry(key.clone()).or_default().turn = Some((thread, turn_id.clone()));
@@ -535,13 +641,24 @@ impl Gateway {
                     content,
                     ..
                 } => {
+                    let answered = !content.trim().is_empty();
                     let text = match stop_reason {
-                        _ if !content.trim().is_empty() => content,
+                        _ if answered => content,
                         StopReason::Interrupted => "(stopped)".into(),
                         StopReason::Completed => "(no answer)".into(),
                         other => format!("(the turn ended: {other:?})"),
                     };
                     reply.finish(&text).await;
+                    if answered {
+                        let voice = self
+                            .kernel
+                            .resource_broker
+                            .drivers()
+                            .settings()
+                            .voice
+                            .clone();
+                        self.speak(&*platform, &chat, &voice, spoke, &text).await;
+                    }
                     break;
                 }
                 _ => {}

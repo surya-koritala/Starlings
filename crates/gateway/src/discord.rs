@@ -250,6 +250,32 @@ impl Platform for Discord {
         Ok(Sent(message["id"].as_str().unwrap_or_default().to_string()))
     }
 
+    async fn send_audio(&self, chat: &str, audio: &Attachment) -> Result<(), String> {
+        let path = format!("/channels/{chat}/messages");
+        let form = reqwest::multipart::Form::new()
+            .text(
+                "payload_json",
+                json!({"attachments": [{"id": 0, "filename": audio.name}]}).to_string(),
+            )
+            .part(
+                "files[0]",
+                reqwest::multipart::Part::bytes(audio.bytes.clone()).file_name(audio.name.clone()),
+            );
+        let response = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bot {}", self.token))
+            .multipart(form)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|_| format!("{path}: request failed"))?;
+        if !response.status().is_success() {
+            return Err(format!("{path}: {}", response.status()));
+        }
+        Ok(())
+    }
+
     async fn edit(
         &self,
         chat: &str,

@@ -340,6 +340,7 @@ impl App {
             orchestrated: false,
             dry_run: false,
             workspace: self.workspace.clone(),
+            voice: Default::default(),
         };
         chat.refresh_model();
         chat

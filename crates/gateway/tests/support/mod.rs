@@ -138,6 +138,11 @@ impl TelegramMock {
         }
     }
 
+    /// Deliver a raw `message` update.
+    pub fn push_message(&self, update: Value) {
+        self.push(update);
+    }
+
     fn push(&self, update: Value) {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let mut update = update;

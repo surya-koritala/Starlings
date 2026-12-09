@@ -153,9 +153,11 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `skill_read` | Read one bundled reference file of a skill | read | none | none | yes | no |
 | `spawn_agent` | Delegate one self-contained task to a sub-agent and get its result | ipc | none | none | yes | no |
 | `stat_path` | Read bounded file or directory metadata inside your workspace | read | none | none | yes | no |
+| `text_to_speech` | Turn text into speech and save the audio file | net | CAP_NET_ACCESS | none | no | no |
 | `todo_read` | Read your todo list | read | none | none | yes | yes |
 | `todo_write` | Replace your todo list (your working plan) | write | CAP_FILE_WRITE | none | yes | yes |
 | `tool_search` | Load more tools by `names` or keyword `query` (neither: list them); call them from your next step | read | none | none | yes | yes |
+| `transcribe_audio` | Transcribe an audio file of the workspace (speech to text) | net | CAP_NET_ACCESS | none | no | no |
 | `ui_act` | Act on the element with the given ref: press (its default action), set_value (replace its text; needs value), select, focus, expand or scroll | desktop | CAP_EXEC | none | no | no |
 | `ui_apps` | List the application windows you may control: window id, application, title, focus and size | desktop | CAP_EXEC | none | yes | no |
 | `ui_click_at` | Last resort: click at window-relative pixel coordinates in the focused window | desktop | CAP_EXEC | none | no | no |

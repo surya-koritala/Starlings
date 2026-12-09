@@ -74,6 +74,11 @@ pub trait Platform: Send + Sync {
         text: &str,
         buttons: &[Button],
     ) -> Result<(), String>;
+    /// Send an audio file (a spoken reply). A platform that cannot answers
+    /// an error and the reply stays text only.
+    async fn send_audio(&self, _chat: &str, _audio: &Attachment) -> Result<(), String> {
+        Err(format!("{} replies are text only", self.name()))
+    }
 }
 
 /// `text` cut into pieces of at most `max` bytes, at line ends where

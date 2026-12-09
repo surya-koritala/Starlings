@@ -69,6 +69,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "the task board shared with the agents",
     ),
     (
+        crate::voice_cmd::SLASH_USAGE,
+        "voice mode: speak a message, hear the replies",
+    ),
+    (
         "/dry-run [on|off]",
         "judge changing tool calls instead of running them",
     ),
@@ -116,6 +120,8 @@ pub struct Chat {
     pub orchestrated: bool,
     pub dry_run: bool,
     pub workspace: Option<std::path::PathBuf>,
+    /// Voice mode (`/voice`).
+    pub voice: Arc<crate::voice_cmd::VoiceMode>,
 }
 
 /// A saved conversation.
@@ -415,6 +421,14 @@ impl Chat {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
             "/mcp" => self.mcp().await,
+            "/voice" => {
+                let (lines, turn) =
+                    crate::voice_cmd::slash(&self.voice, &self.config.voice, argument).await;
+                Outcome {
+                    lines,
+                    effect: turn.map_or(Effect::None, Effect::Turn),
+                }
+            }
             "/toolsets" => Outcome::text(crate::toolsets_cmd::slash_toolsets(
                 &self.kernel,
                 &self.config,
