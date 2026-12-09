@@ -58,6 +58,7 @@ rustls = { workspace = true }
 ring = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
+semver = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
