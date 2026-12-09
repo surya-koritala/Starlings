@@ -1920,6 +1920,19 @@ async fn iframes_are_snapshotted_driven_and_bound_by_the_domain_policy() {
     assert!(site
         .logged()
         .contains(&"cdp DOM.getDocument in A".to_string()));
+    // A call that ran a script or command voids the snapshot's refs.
+    let stale = call(
+        &kernel,
+        agent,
+        "browser_read",
+        serde_json::json!({"frame": "f1"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(stale.contains("stale frame"), "{stale}");
+    call(&kernel, agent, "browser_snapshot", serde_json::json!({}))
+        .await
+        .unwrap();
     let scripted = call(
         &kernel,
         agent,
