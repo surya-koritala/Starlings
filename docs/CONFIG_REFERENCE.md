@@ -116,11 +116,30 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 |---|---|---|
 | `browser.allowed_hosts` | list of string | `[]` |
 | `browser.allowed_ports` | list of integer | `[]` |
+| `browser.api_key_env` | string, optional | unset |
+| `browser.api_url` | string, optional | unset |
+| `browser.attach_launch` | boolean | `false` |
+| `browser.attach_port` | integer | `9222` |
+| `browser.backend` | one of local, attach, browserbase, browser_use, firecrawl, lightpanda, camofox | `"local"` |
+| `browser.cdp_url` | string, optional | unset |
 | `browser.denied_hosts` | list of string | `[]` |
 | `browser.enabled` | boolean | `false` |
+| `browser.endpoint` | string, optional | unset |
+| `browser.endpoint_key_env` | string, optional | unset |
+| `browser.engine_args` | list of string | `[]` |
+| `browser.engine_proxy` | boolean | `true` |
 | `browser.executable` | string, optional | unset |
 | `browser.idle_timeout_secs` | integer | `300` |
 | `browser.no_sandbox` | boolean | `false` |
+| `browser.profile_dir` | string, optional | unset |
+| `browser.project_id` | string, optional | unset |
+| `browser.project_id_env` | string, optional | unset |
+| `browser.script_approval` | one of none, user | `"none"` |
+| `browser.script_max_result_bytes` | integer | `65536` |
+| `browser.script_timeout_secs` | integer | `20` |
+| `browser.session_options` | value | unset |
+| `browser.session_timeout_secs` | integer | `0` |
+| `browser.vault_approval` | one of none, user | `"none"` |
 
 ## `[budgets]`
 
@@ -304,6 +323,17 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `cluster_raft.voter_ids` | list of integer | `[]` |
 | `cluster_raft.voter_set_generation` | integer | `0` |
 
+## `[code_execution]`
+
+| Key | Type | Default |
+|---|---|---|
+| `code_execution.allowed_tools` | list of string | unset |
+| `code_execution.enabled` | boolean | unset |
+| `code_execution.interpreter` | string | unset |
+| `code_execution.max_output_bytes` | integer | unset |
+| `code_execution.max_tool_calls` | integer | unset |
+| `code_execution.timeout_secs` | integer | unset |
+
 ## `[computer_use]`
 
 | Key | Type | Default |
@@ -372,6 +402,12 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `desktop.raw_input` | boolean | `false` |
 | `desktop.session` | one of current, isolated | `"current"` |
 
+## `[desktop_ui]`
+
+| Key | Type | Default |
+|---|---|---|
+| `desktop_ui.enabled` | boolean | unset |
+
 ## `[display]`
 
 | Key | Type | Default |
@@ -438,6 +474,20 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 |---|---|---|
 | `huggingface_api_mode` | one of text-generation, chat-completions | `"text-generation"` |
 | `huggingface_base_url` | string, optional | unset |
+
+## `[integrations]`
+
+| Key | Type | Default |
+|---|---|---|
+| `integrations.discord_actions` | list of string | unset |
+| `integrations.discord_api_url` | string, optional | unset |
+| `integrations.discord_timeout_secs` | integer | unset |
+| `integrations.discord_token_env` | string, optional | unset |
+
+## Top level
+
+| Key | Type | Default |
+|---|---|---|
 | `llm_provider` | string | `""` |
 
 ## `[local_models]`
@@ -569,6 +619,98 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `mcp.servers[].transport` | one of stdio, http, sse | unset |
 | `mcp.servers[].trust_read_only_hints` | boolean | unset |
 | `mcp.servers[].url` | string, optional | unset |
+
+## `[media.image]`
+
+| Key | Type | Default |
+|---|---|---|
+| `media.image.aspect_ratio` | string, optional | unset |
+| `media.image.download` | boolean, optional | unset |
+| `media.image.max_download_bytes` | integer, optional | unset |
+| `media.image.model` | string, optional | unset |
+| `media.image.n` | integer, optional | unset |
+| `media.image.output_dir` | string, optional | unset |
+| `media.image.poll_interval_ms` | integer, optional | unset |
+| `media.image.provider` | string, optional | unset |
+| `media.image.providers` | table of tables | unset |
+
+## `[media.image.providers.<name>]`
+
+| Key | Type | Default |
+|---|---|---|
+| `media.image.providers.<name>.api_key_env` | string, optional | unset |
+| `media.image.providers.<name>.endpoint` | string, optional | unset |
+| `media.image.providers.<name>.image_model` | string, optional | unset |
+| `media.image.providers.<name>.model` | string, optional | unset |
+| `media.image.providers.<name>.options` | table of value | unset |
+| `media.image.providers.<name>.token_file` | string, optional | unset |
+
+## `[media.image]`
+
+| Key | Type | Default |
+|---|---|---|
+| `media.image.quality` | string, optional | unset |
+| `media.image.size` | string, optional | unset |
+| `media.image.timeout_secs` | integer, optional | unset |
+
+## `[media.video]`
+
+| Key | Type | Default |
+|---|---|---|
+| `media.video.aspect_ratio` | string, optional | unset |
+| `media.video.download` | boolean, optional | unset |
+| `media.video.duration_secs` | integer, optional | unset |
+| `media.video.max_download_bytes` | integer, optional | unset |
+| `media.video.model` | string, optional | unset |
+| `media.video.output_dir` | string, optional | unset |
+| `media.video.poll_interval_ms` | integer, optional | unset |
+| `media.video.provider` | string, optional | unset |
+| `media.video.providers` | table of tables | unset |
+
+## `[media.video.providers.<name>]`
+
+| Key | Type | Default |
+|---|---|---|
+| `media.video.providers.<name>.api_key_env` | string, optional | unset |
+| `media.video.providers.<name>.endpoint` | string, optional | unset |
+| `media.video.providers.<name>.image_model` | string, optional | unset |
+| `media.video.providers.<name>.model` | string, optional | unset |
+| `media.video.providers.<name>.options` | table of value | unset |
+| `media.video.providers.<name>.token_file` | string, optional | unset |
+
+## `[media.video]`
+
+| Key | Type | Default |
+|---|---|---|
+| `media.video.resolution` | string, optional | unset |
+| `media.video.timeout_secs` | integer, optional | unset |
+
+## `[media.vision]`
+
+| Key | Type | Default |
+|---|---|---|
+| `media.vision.auto_shrink` | boolean, optional | unset |
+| `media.vision.download_timeout_secs` | integer, optional | unset |
+| `media.vision.ffmpeg_command` | list of string | unset |
+| `media.vision.frame_interval_secs` | integer, optional | unset |
+| `media.vision.frames` | integer, optional | unset |
+| `media.vision.max_calls_per_image` | integer, optional | unset |
+| `media.vision.max_download_bytes` | integer, optional | unset |
+| `media.vision.max_image_bytes` | integer, optional | unset |
+| `media.vision.max_images_per_turn` | integer, optional | unset |
+| `media.vision.max_output_tokens` | integer, optional | unset |
+| `media.vision.max_source_bytes` | integer, optional | unset |
+| `media.vision.prompt` | string, optional | unset |
+| `media.vision.provider` | string, optional | unset |
+| `media.vision.replay_images` | integer, optional | unset |
+| `media.vision.resize_command` | list of string | unset |
+| `media.vision.resize_timeout_secs` | integer, optional | unset |
+| `media.vision.video_api_key_env` | string, optional | unset |
+| `media.vision.video_endpoint` | string, optional | unset |
+| `media.vision.video_max_bytes` | integer, optional | unset |
+| `media.vision.video_model` | string, optional | unset |
+| `media.vision.video_native` | boolean, optional | unset |
+| `media.vision.video_timeout_secs` | integer, optional | unset |
 
 ## `[memory]`
 
@@ -928,11 +1070,53 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `storage_encryption.required` | boolean | `false` |
 | `storage_encryption.retired_key_paths` | list of string | `[]` |
 
+## `[task_board]`
+
+| Key | Type | Default |
+|---|---|---|
+| `task_board.enabled` | boolean | unset |
+| `task_board.list_limit` | integer | unset |
+| `task_board.max_attachment_bytes` | integer | unset |
+| `task_board.stale_action` | one of flag, requeue | unset |
+| `task_board.stale_after_seconds` | integer | unset |
+
+## `[terminal]`
+
+| Key | Type | Default |
+|---|---|---|
+| `terminal.background_lifetime_secs` | integer | unset |
+| `terminal.max_background_processes` | integer | unset |
+| `terminal.shell` | string, optional | unset |
+
 ## Top level
 
 | Key | Type | Default |
 |---|---|---|
 | `timezone` | string, optional | unset |
+
+## `[tools.files]`
+
+| Key | Type | Default |
+|---|---|---|
+| `tools.files.fuzzy_match` | boolean | unset |
+| `tools.files.lint` | table of list of string | unset |
+| `tools.files.lint_builtin` | boolean | unset |
+| `tools.files.read_dedup` | boolean | unset |
+| `tools.files.stale_write_guard` | boolean | unset |
+
+## `[tools.loop_guard]`
+
+| Key | Type | Default |
+|---|---|---|
+| `tools.loop_guard.enabled` | boolean | unset |
+| `tools.loop_guard.stop_after` | integer | unset |
+| `tools.loop_guard.warn_after` | integer | unset |
+| `tools.loop_guard.window` | integer | unset |
+
+## Top level
+
+| Key | Type | Default |
+|---|---|---|
 | `toolsets` | table of list of string | unset |
 
 ## `[updates]`
@@ -944,14 +1128,134 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `updates.check` | boolean | `true` |
 | `updates.interval_hours` | integer | `24` |
 
+## `[voice]`
+
+| Key | Type | Default |
+|---|---|---|
+| `voice.auto_tts` | string | unset |
+| `voice.command_timeout_seconds` | integer | unset |
+| `voice.enabled` | boolean | unset |
+| `voice.play_command` | list of string | unset |
+| `voice.providers` | table of tables | unset |
+
+## `[voice.providers.<name>]`
+
+| Key | Type | Default |
+|---|---|---|
+| `voice.providers.<name>.api_key_env` | string, optional | unset |
+| `voice.providers.<name>.binary` | string, optional | unset |
+| `voice.providers.<name>.convert_command` | list of string | unset |
+| `voice.providers.<name>.enabled` | boolean | unset |
+| `voice.providers.<name>.endpoint` | string, optional | unset |
+| `voice.providers.<name>.format` | string, optional | unset |
+| `voice.providers.<name>.kind` | string, optional | unset |
+| `voice.providers.<name>.language` | string, optional | unset |
+| `voice.providers.<name>.model` | string, optional | unset |
+| `voice.providers.<name>.model_path` | string, optional | unset |
+| `voice.providers.<name>.options` | table of value | unset |
+| `voice.providers.<name>.stt_command` | list of string | unset |
+| `voice.providers.<name>.stt_model` | string, optional | unset |
+| `voice.providers.<name>.stt_stream_command` | list of string | unset |
+| `voice.providers.<name>.tts_command` | list of string | unset |
+| `voice.providers.<name>.voice` | string, optional | unset |
+
+## `[voice]`
+
+| Key | Type | Default |
+|---|---|---|
+| `voice.record_command` | list of string | unset |
+| `voice.record_seconds` | integer | unset |
+| `voice.record_stop` | string | unset |
+| `voice.request_timeout_seconds` | integer | unset |
+| `voice.silence_seconds` | integer | unset |
+| `voice.speak_replies` | boolean | unset |
+| `voice.stream_play_command` | list of string | unset |
+| `voice.stream_record_command` | list of string | unset |
+
+## `[voice.stt]`
+
+| Key | Type | Default |
+|---|---|---|
+| `voice.stt.language` | string, optional | unset |
+| `voice.stt.max_file_bytes` | integer | unset |
+| `voice.stt.model` | string, optional | unset |
+| `voice.stt.prompt` | string, optional | unset |
+| `voice.stt.provider` | string, optional | unset |
+| `voice.stt.segment_seconds` | integer | unset |
+| `voice.stt.streaming` | value | unset |
+
+## `[voice.tts]`
+
+| Key | Type | Default |
+|---|---|---|
+| `voice.tts.chunk_chars` | integer | unset |
+| `voice.tts.format` | string, optional | unset |
+| `voice.tts.max_text_length` | integer | unset |
+| `voice.tts.model` | string, optional | unset |
+| `voice.tts.provider` | string, optional | unset |
+| `voice.tts.speed_percent` | integer | unset |
+| `voice.tts.stream_chunk_chars` | integer | unset |
+| `voice.tts.streaming` | value | unset |
+| `voice.tts.voice` | string, optional | unset |
+
+## `[voice]`
+
+| Key | Type | Default |
+|---|---|---|
+| `voice.voice_messages` | boolean | unset |
+
+## `[voice.wake_word]`
+
+| Key | Type | Default |
+|---|---|---|
+| `voice.wake_word.command` | list of string | unset |
+| `voice.wake_word.enabled` | boolean | unset |
+| `voice.wake_word.engine` | string | unset |
+| `voice.wake_word.match_text` | string | unset |
+| `voice.wake_word.model_dir` | string, optional | unset |
+| `voice.wake_word.model_url` | string, optional | unset |
+| `voice.wake_word.models` | list of string | unset |
+| `voice.wake_word.phrases` | list of string | unset |
+| `voice.wake_word.python` | string, optional | unset |
+| `voice.wake_word.threshold_percent` | integer | unset |
+| `voice.wake_word.timeout_seconds` | integer | unset |
+| `voice.wake_word.window_seconds` | integer | unset |
+
+## `[web_extract]`
+
+| Key | Type | Default |
+|---|---|---|
+| `web_extract.api_key_env` | string, optional | unset |
+| `web_extract.endpoint` | string, optional | unset |
+| `web_extract.max_chars` | integer | unset |
+| `web_extract.max_urls` | integer | unset |
+| `web_extract.provider` | one of builtin, firecrawl, tavily, exa, parallel | unset |
+| `web_extract.session_summary_input_chars` | integer | unset |
+| `web_extract.session_summary_max_conversations` | integer | unset |
+| `web_extract.session_summary_max_tokens` | integer | unset |
+| `web_extract.summarize` | boolean | unset |
+| `web_extract.summarize_input_chars` | integer | unset |
+| `web_extract.summarize_over_chars` | integer | unset |
+| `web_extract.summary_max_tokens` | integer | unset |
+| `web_extract.timeout_secs` | integer | unset |
+| `web_extract.x_search_api_key_env` | string, optional | unset |
+| `web_extract.x_search_endpoint` | string, optional | unset |
+| `web_extract.x_search_model` | string | unset |
+| `web_extract.x_search_timeout_secs` | integer | unset |
+
 ## `[web_search]`
 
 | Key | Type | Default |
 |---|---|---|
 | `web_search.api_key_env` | string, optional | unset |
+| `web_search.cache_max_entries` | integer, optional | unset |
+| `web_search.cache_ttl_secs` | integer, optional | unset |
 | `web_search.endpoint` | string, optional | unset |
+| `web_search.fallback` | list of one of searxng, brave, tavily, exa, ddg, duckduckgo, firecrawl, parallel, perplexity, keenable, openai, xai, optional | unset |
+| `web_search.keyless` | boolean, optional | unset |
 | `web_search.max_results` | integer, optional | unset |
-| `web_search.provider` | one of searxng, brave, tavily, exa | unset |
+| `web_search.model` | string, optional | unset |
+| `web_search.provider` | one of searxng, brave, tavily, exa, ddg, duckduckgo, firecrawl, parallel, perplexity, keenable, openai, xai, optional | unset |
 | `web_search.timeout_secs` | integer, optional | unset |
 
 ## Top level
