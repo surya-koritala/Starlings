@@ -15,6 +15,45 @@ use crate::manifest::{PlatformSpec, PluginManifest};
 /// How long one poll may wait for messages.
 const POLL_WAIT: Duration = Duration::from_secs(25);
 
+/// The gateway name of plugin `plugin`'s platform.
+pub fn platform_name(plugin: &str) -> String {
+    format!("{}{plugin}", crate::PLUGIN_PREFIX)
+}
+
+/// The platforms of `manifests` (those with a `[platform]` table), each
+/// over the channel `channel` opens. One whose plugin is named like a
+/// built-in platform, or whose name `taken` (the platforms already
+/// registered) or an earlier plugin already uses, is refused and reported.
+pub fn plugin_platforms<'a>(
+    manifests: impl IntoIterator<Item = &'a PluginManifest>,
+    taken: &[&str],
+    channel: impl Fn(&str) -> Result<Arc<dyn PluginChannel>, String>,
+) -> (Vec<PluginPlatform>, Vec<String>) {
+    let mut names: Vec<String> = taken.iter().map(|name| name.to_string()).collect();
+    let (mut platforms, mut problems) = (Vec::new(), Vec::new());
+    for manifest in manifests
+        .into_iter()
+        .filter(|manifest| manifest.platform.is_some())
+    {
+        let name = platform_name(&manifest.name);
+        if gateway::config::PLATFORMS.contains(&manifest.name.as_str()) || names.contains(&name) {
+            problems.push(format!(
+                "plugin '{}': its platform name collides with a built-in or registered platform; not started",
+                manifest.name
+            ));
+            continue;
+        }
+        match channel(&manifest.name).and_then(|channel| PluginPlatform::new(manifest, channel)) {
+            Ok(platform) => {
+                names.push(name);
+                platforms.push(platform);
+            }
+            Err(error) => problems.push(format!("plugin '{}': {error}", manifest.name)),
+        }
+    }
+    (platforms, problems)
+}
+
 /// The platform of one plugin.
 pub struct PluginPlatform {
     name: &'static str,
@@ -26,7 +65,9 @@ pub struct PluginPlatform {
 
 impl PluginPlatform {
     /// The platform of `manifest` (which must have a `[platform]` table).
-    /// Its name is the plugin's.
+    /// Its name is `plugin:<plugin name>`: the gateway keys owners,
+    /// allow-lists, pairing and user identities by platform name, so a
+    /// plugin can never share them with a built-in platform.
     pub fn new(manifest: &PluginManifest, channel: Arc<dyn PluginChannel>) -> Result<Self, String> {
         let spec = manifest
             .platform
@@ -35,7 +76,7 @@ impl PluginPlatform {
         Ok(Self {
             // A platform lives as long as the process; the gateway's trait
             // wants a static name.
-            name: Box::leak(manifest.name.clone().into_boxed_str()),
+            name: Box::leak(platform_name(&manifest.name).into_boxed_str()),
             spec,
             channel,
             idle: Duration::from_millis(500),
@@ -174,7 +215,7 @@ mod tests {
                 .unwrap()
                 .with_idle(Duration::from_millis(5)),
         );
-        assert_eq!(platform.name(), "example-chat");
+        assert_eq!(platform.name(), "plugin:example-chat");
         assert!(platform.edits() && !platform.buttons());
         assert_eq!(platform.max_len(), 200);
 
@@ -233,5 +274,35 @@ mod tests {
             inbound(&json!({"type": "typing", "chat": "c", "user": "u"})),
             None
         );
+    }
+
+    #[test]
+    fn plugin_platforms_are_namespaced_and_collisions_refused() {
+        let chat = |name: &str| {
+            PluginManifest::parse(&format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\n[run]\ncommand = \"x\"\n[platform]\n"
+            ))
+            .unwrap()
+        };
+        let tools = PluginManifest::parse(
+            "name = \"tools-only\"\nversion = \"1.0.0\"\n[run]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        let manifests = [
+            chat("telegram"),
+            chat("loopback"),
+            chat("registered"),
+            chat("loopback"),
+            tools,
+        ];
+        let (platforms, problems) = plugin_platforms(
+            &manifests,
+            &["telegram", "slack", "plugin:registered"],
+            |_| Ok(Arc::new(LocalChannel::default()) as Arc<dyn PluginChannel>),
+        );
+        let names: Vec<&str> = platforms.iter().map(|platform| platform.name()).collect();
+        assert_eq!(names, ["plugin:loopback"]);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().all(|problem| problem.contains("collides")));
     }
 }

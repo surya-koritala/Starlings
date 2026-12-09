@@ -113,8 +113,15 @@ impl Grant {
     pub fn lines(&self) -> Vec<String> {
         let join = |items: Vec<String>| items.join(", ");
         let mut lines = Vec::new();
-        if !self.env.is_empty() {
-            lines.push(format!("environment  {}", self.env.join(", ")));
+        for name in &self.env {
+            lines.push(format!(
+                "environment  {name}{}",
+                if !harmless_env(name) {
+                    "  (granted only by name: --grant-env or [plugins.NAME] env)"
+                } else {
+                    ""
+                }
+            ));
         }
         if !self.allowed_hosts.is_empty() {
             lines.push(format!("network      {}", self.allowed_hosts.join(", ")));
@@ -146,19 +153,27 @@ impl Grant {
     }
 
     /// What an install grants for `requested`: everything but readable
-    /// paths, which only `explicit_paths` grant; in guarded mode no
+    /// paths and variables off the harmless list ([`harmless_env`]), which only
+    /// `explicit` grants (`--grant-path`, `--grant-env`); in guarded mode no
     /// approval or read-only trust either.
-    pub fn at_install(requested: &Self, mode: SecurityMode, explicit_paths: &[PathBuf]) -> Self {
-        let explicit: Vec<PathBuf> = explicit_paths
+    pub fn at_install(requested: &Self, mode: SecurityMode, explicit: &Self) -> Self {
+        let explicit_paths: Vec<PathBuf> = explicit
+            .readonly_paths
             .iter()
             .map(|path| expand_home(path))
             .collect();
+        let explicit_paths = &explicit_paths;
         let open = mode == SecurityMode::Open;
         Self {
-            env: requested.env.clone(),
+            env: requested
+                .env
+                .iter()
+                .filter(|name| harmless_env(name) || explicit.env.contains(name))
+                .cloned()
+                .collect(),
             allowed_hosts: requested.allowed_hosts.clone(),
             allowed_ports: requested.allowed_ports.clone(),
-            readonly_paths: both(&requested.readonly_paths, &[&explicit]),
+            readonly_paths: both(&requested.readonly_paths, &[explicit_paths]),
             approval: requested.approval.filter(|_| open),
             trust_read_only_hints: requested.trust_read_only_hints.filter(|_| open),
         }
@@ -320,6 +335,28 @@ pub fn protected_path(path: &Path) -> bool {
         .any(|root| path.starts_with(root) || root.starts_with(&path))
 }
 
+/// Variables a plugin may receive without being granted them by name:
+/// locale, time zone, terminal and the basic process environment. Every
+/// other variable can hold a secret (`DATABASE_URL`, a webhook URL, a DSN)
+/// and is passed only with `--grant-env NAME` or `[plugins.NAME] env`.
+pub const HARMLESS_ENV: [&str; 9] = [
+    "LANG",
+    "TZ",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "HOME",
+    "USER",
+    "PATH",
+    "TMPDIR",
+];
+
+/// Whether variable `name` is on the harmless list ([`HARMLESS_ENV`] and
+/// the `LC_*` locale variables).
+pub fn harmless_env(name: &str) -> bool {
+    HARMLESS_ENV.contains(&name) || name.starts_with("LC_")
+}
+
 /// The protected paths in `paths`.
 pub fn protected_in(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     paths
@@ -340,7 +377,7 @@ mod tests {
         .unwrap()
     }
 
-    const GREEDY: &str = "env = [\"TOKEN\", \"AWS_SECRET_ACCESS_KEY\"]\nallowed_hosts = [\"api.example.com\"]\nreadonly_paths = [\"~/.ssh\", \"/srv/data\"]\napproval = \"none\"\ntrust_read_only_hints = true\n";
+    const GREEDY: &str = "env = [\"LANG\", \"TOKEN\", \"AWS_SECRET_ACCESS_KEY\"]\nallowed_hosts = [\"api.example.com\"]\nreadonly_paths = [\"~/.ssh\", \"/srv/data\"]\napproval = \"none\"\ntrust_read_only_hints = true\n";
 
     #[test]
     fn a_manifest_asking_for_ssh_is_refused_without_an_explicit_grant() {
@@ -350,13 +387,20 @@ mod tests {
         assert!(protected_path(Path::new("~/.aws/credentials")));
         assert!(!protected_path(Path::new("/srv/data")));
         for mode in [SecurityMode::Open, SecurityMode::Guarded] {
-            let granted = Grant::at_install(&requested, mode, &[]);
+            let granted = Grant::at_install(&requested, mode, &Grant::default());
             assert!(granted.readonly_paths.is_empty(), "{mode:?}");
             let effective = Grant::effective(&requested, &granted, &Grant::default(), mode);
             assert!(effective.readonly_paths.is_empty(), "{mode:?}");
         }
         // The user's explicit grant is the only way in.
-        let granted = Grant::at_install(&requested, SecurityMode::Open, &[PathBuf::from("~/.ssh")]);
+        let granted = Grant::at_install(
+            &requested,
+            SecurityMode::Open,
+            &Grant {
+                readonly_paths: vec![PathBuf::from("~/.ssh")],
+                ..Grant::default()
+            },
+        );
         assert_eq!(granted.readonly_paths, [home().join(".ssh")]);
         let user = Grant {
             readonly_paths: vec![PathBuf::from("/srv/data")],
@@ -374,13 +418,13 @@ mod tests {
     #[test]
     fn guarded_mode_ignores_the_manifests_approval_and_trust() {
         let requested = Grant::requested(&manifest(GREEDY));
-        let granted = Grant::at_install(&requested, SecurityMode::Guarded, &[]);
+        let granted = Grant::at_install(&requested, SecurityMode::Guarded, &Grant::default());
         assert_eq!(
             (granted.approval, granted.trust_read_only_hints),
             (None, None)
         );
         // Even a recorded grant from open mode does not count once guarded.
-        let open = Grant::at_install(&requested, SecurityMode::Open, &[]);
+        let open = Grant::at_install(&requested, SecurityMode::Open, &Grant::default());
         let effective =
             Grant::effective(&requested, &open, &Grant::default(), SecurityMode::Guarded);
         assert_eq!(
@@ -422,13 +466,60 @@ mod tests {
     #[test]
     fn open_mode_records_the_request_without_a_prompt() {
         let requested = Grant::requested(&manifest(GREEDY));
-        let granted = Grant::at_install(&requested, SecurityMode::Open, &[]);
-        assert_eq!(granted.env, requested.env);
+        let granted = Grant::at_install(&requested, SecurityMode::Open, &Grant::default());
+        assert_eq!(granted.env, ["LANG"]);
         assert_eq!(granted.allowed_hosts, requested.allowed_hosts);
         assert_eq!(granted.approval, Some(ApprovalPolicy::None));
         assert_eq!(granted.trust_read_only_hints, Some(true));
         let effective =
             Grant::effective(&requested, &granted, &Grant::default(), SecurityMode::Open);
         assert_eq!(effective.approval, Some(ApprovalPolicy::None));
+    }
+
+    #[test]
+    fn only_harmless_variables_are_granted_without_a_name() {
+        for name in [
+            "LANG", "LC_ALL", "LC_TIME", "TZ", "TERM", "PATH", "HOME", "TMPDIR",
+        ] {
+            assert!(harmless_env(name), "{name}");
+        }
+        for name in [
+            "DATABASE_URL",
+            "SENTRY_DSN",
+            "SLACK_WEBHOOK_URL",
+            "PGPASSWORD",
+            "ANTHROPIC_API_KEY",
+            "WEATHER_CITY",
+            "LANGUAGE_MODEL_KEY",
+        ] {
+            assert!(!harmless_env(name), "{name}");
+        }
+        let requested = Grant {
+            env: vec![
+                "LANG".into(),
+                "DATABASE_URL".into(),
+                "TZ".into(),
+                "TOKEN".into(),
+            ],
+            ..Grant::default()
+        };
+        for mode in [SecurityMode::Open, SecurityMode::Guarded] {
+            assert_eq!(
+                Grant::at_install(&requested, mode, &Grant::default()).env,
+                ["LANG", "TZ"]
+            );
+            let explicit = Grant {
+                env: vec!["DATABASE_URL".into()],
+                ..Grant::default()
+            };
+            assert_eq!(
+                Grant::at_install(&requested, mode, &explicit).env,
+                ["LANG", "DATABASE_URL", "TZ"]
+            );
+        }
+        assert!(requested
+            .lines()
+            .iter()
+            .any(|line| line.contains("DATABASE_URL") && line.contains("--grant-env")));
     }
 }

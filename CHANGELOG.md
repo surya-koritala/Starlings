@@ -10,6 +10,34 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Plugins: programs that speak JSON-RPC on standard input and output (MCP
+  plus `starlings/` methods) and add tools, slash commands, hooks, a model
+  provider (`llm_provider = "plugin:NAME"`), a gateway chat platform, an
+  external memory provider or skills. They run in the process sandbox; an
+  MCP server is a tools plugin as it is. `starlings plugin
+  list|search|install|show|enable|disable|update|remove|validate|adopt|new|index`,
+  `plugin.toml` manifests, JSON or TOML indexes by URL, git repository or
+  directory (`[plugins] indexes`), a content scan before install, and what a
+  manifest asks for (variables, hosts, paths, approval) is shown and granted
+  by the user (`[security] mode`, `--yes`, `--grant-path`, `--grant-env`,
+  `[plugins.NAME]`); variables other than locale, time zone, terminal and
+  `HOME`/`USER`/`PATH`/`TMPDIR` are granted only by name, and a
+  plugin's chat platform is named `plugin:NAME`. One example plugin of each kind in `examples/plugins/`
+  (`docs/PLUGINS.md`).
+- Skills hub: `starlings skill search|browse|install NAME|audit|update|diff|reset|publish|tap|bundle|curate`
+  against the shipped library, indexes, git repositories and directories,
+  with an audit before every install; `/skills search|install|...`,
+  enabled skills as slash commands, `/learn`, and skills from
+  `[skills] external_dirs` and a workspace's `.agents/skills`. The starter
+  library grows to 30 skills, and 65 optional skills in 21 categories ship
+  in the binary (`docs/SKILLS.md`).
+- External memory providers (`[external_memory]`: Mem0, Honcho, Zep, a
+  generic HTTP service, a local file or a plugin), consulted before each
+  turn and told about each finished one; recall queries are rewritten
+  without a model; `session_search` hits carry a quoted summary;
+  `starlings journey` and `/journey`; `SOUL.md` and `/personality`;
+  `.cursorrules` and `.cursor/rules/` as instruction files, and a list of
+  instruction files in subdirectories (`docs/MEMORY.md`, `docs/HARNESS.md`).
 - Chat: about seventy more slash commands in the terminal, line REPL, desktop
   and web chat, among them `/queue`, `/goal`, `/loop`, `/bg`, `/btw`,
   `/steer`, `/save`, `/title`, `/branch`, `/copy`, `/context`, `/diff`,
@@ -62,32 +90,6 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   check, GGUF download, local server).
 - Mixture of agents: `/moa [PRESET] PROMPT`, `starlings moa` and
   `[moa.presets]`, with traces and a privacy filter (`docs/MOA.md`).
-- Plugins: programs that speak JSON-RPC on standard input and output (MCP
-  plus `starlings/` methods) and add tools, slash commands, hooks, a model
-  provider (`llm_provider = "plugin:NAME"`), a gateway chat platform, an
-  external memory provider or skills. They run in the process sandbox; an
-  MCP server is a tools plugin as it is. `starlings plugin
-  list|search|install|show|enable|disable|update|remove|validate|adopt|new|index`,
-  `plugin.toml` manifests, JSON or TOML indexes by URL, git repository or
-  directory (`[plugins] indexes`), a content scan before install, and what a
-  manifest asks for (variables, hosts, paths, approval) is shown and granted
-  by the user (`[security] mode`, `--yes`, `--grant-path`,
-  `[plugins.NAME]`). One example plugin of each kind in `examples/plugins/`
-  (`docs/PLUGINS.md`).
-- Skills hub: `starlings skill search|browse|install NAME|audit|update|diff|reset|publish|tap|bundle|curate`
-  against the shipped library, indexes, git repositories and directories,
-  with an audit before every install; `/skills search|install|...`,
-  enabled skills as slash commands, `/learn`, and skills from
-  `[skills] external_dirs` and a workspace's `.agents/skills`. The starter
-  library grows to 30 skills, and 65 optional skills in 21 categories ship
-  in the binary (`docs/SKILLS.md`).
-- External memory providers (`[external_memory]`: Mem0, Honcho, Zep, a
-  generic HTTP service, a local file or a plugin), consulted before each
-  turn and told about each finished one; recall queries are rewritten
-  without a model; `session_search` hits carry a quoted summary;
-  `starlings journey` and `/journey`; `SOUL.md` and `/personality`;
-  `.cursorrules` and `.cursor/rules/` as instruction files, and a list of
-  instruction files in subdirectories (`docs/MEMORY.md`, `docs/HARNESS.md`).
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup
