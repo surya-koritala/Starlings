@@ -26,12 +26,17 @@
 //! adapts the extension methods to the kernel's and the gateway's traits
 //! ([`provider`], [`platform`], [`memory`]).
 
+pub mod bundled;
+pub mod catalog;
+pub mod context;
 pub mod example;
 pub mod grant;
 pub mod host;
+pub mod idle;
 pub mod index;
 pub mod manifest;
 pub mod memory;
+pub mod pack;
 pub mod platform;
 pub mod provider;
 pub mod scan;
@@ -65,8 +70,14 @@ pub struct PluginSettings {
     /// What the content scan does at install: `warn` (default), `block`
     /// or `off`.
     pub scan: scan::ScanMode,
-    /// Fetch every plugin again when an interactive session starts.
+    /// Fetch every plugin again when a session or the gateway starts, at
+    /// most every `auto_update_hours`.
     pub auto_update: bool,
+    /// Least hours between two automatic updates (default 24); the
+    /// gateway also updates on this period while it runs.
+    pub auto_update_hours: u64,
+    /// How long a fetched catalog listing is reused, in hours (default 24).
+    pub catalog_cache_hours: u64,
     /// `[plugins.<name>]`: what the user grants a plugin beyond its
     /// install-time grant (see [`grant`]).
     #[serde(flatten)]
@@ -78,9 +89,15 @@ impl Default for PluginSettings {
         Self {
             enabled: true,
             dir: None,
-            indexes: vec![index::DEFAULT_INDEX.to_string()],
+            indexes: vec![
+                index::DEFAULT_INDEX.to_string(),
+                bundled::BUILTIN_SOURCE.to_string(),
+                "mcp-registry".to_string(),
+            ],
             scan: scan::ScanMode::Warn,
             auto_update: false,
+            auto_update_hours: 24,
+            catalog_cache_hours: 24,
             grants: Default::default(),
         }
     }
@@ -157,7 +174,14 @@ mod tests {
     fn settings_default_to_on_with_the_default_index_and_a_warning_scan() {
         let settings: PluginSettings = toml::from_str("").unwrap();
         assert!(settings.enabled && !settings.auto_update);
-        assert_eq!(settings.indexes, [index::DEFAULT_INDEX]);
+        assert_eq!(
+            settings.indexes,
+            [index::DEFAULT_INDEX, "builtin", "mcp-registry"]
+        );
+        assert_eq!(
+            (settings.auto_update_hours, settings.catalog_cache_hours),
+            (24, 24)
+        );
         assert_eq!(settings.scan, scan::ScanMode::Warn);
         let custom: PluginSettings = toml::from_str(
             "enabled = false\ndir = \"/srv/plugins\"\nindexes = [\"https://github.com/o/r\", \"/srv/index.json\"]\nscan = \"block\"\n",

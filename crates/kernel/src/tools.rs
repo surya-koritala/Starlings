@@ -138,7 +138,7 @@ impl SecurityAction {
             (
                 ResourceType::Memory,
                 "store" | "update" | "retract" | "confirm" | "kv_put" | "todo_write"
-                | "skill_propose" | "job_schedule",
+                | "skill_propose" | "skill_manage" | "job_schedule",
             ) => Some(Self::Write),
             (
                 ResourceType::Network,
@@ -4898,6 +4898,9 @@ pub const SKILL_TOOL_NAMES: [&str; 2] = ["skill", "skill_read"];
 pub const SESSION_SEARCH_TOOL: &str = "session_search";
 /// Tool with which an agent drafts a skill for the user to review.
 pub const SKILL_PROPOSE_TOOL: &str = "skill_propose";
+/// Tool with which an agent creates, edits, patches and deletes the skills
+/// it wrote itself.
+pub const SKILL_MANAGE_TOOL: &str = "skill_manage";
 /// Tool with which an agent asks to create a scheduled job.
 pub const SCHEDULE_JOB_TOOL: &str = "schedule_job";
 
@@ -4958,6 +4961,27 @@ impl ToolRegistry {
             security: ToolSecurity::constant(SecurityAction::Write, "skill:store"),
         })
         .expect("built-in skill_propose declaration must be valid");
+        self.register(ToolBinding {
+            name: SKILL_MANAGE_TOOL.into(),
+            description: "Manage the skills you wrote: create a draft (disabled until the user enables it), or edit, patch or delete one you wrote. Skills others wrote or installed cannot be changed.".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "edit", "patch", "delete"]},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "body": {"type": "string"},
+                    "old": {"type": "string"},
+                    "new": {"type": "string"}
+                },
+                "required": ["action", "name"],
+                "additionalProperties": false
+            }),
+            resource_type: ResourceType::Memory,
+            operation: "skill_manage".into(),
+            security: ToolSecurity::constant(SecurityAction::Write, "skill:store"),
+        })
+        .expect("built-in skill_manage declaration must be valid");
     }
 
     /// Register the memory, key/value and todo-free data tools.

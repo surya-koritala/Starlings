@@ -130,6 +130,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | no |
 | `session_search` | Search your earlier conversations with this user by words; pass `conversation` (an id from the results) to read one | read | none | none | yes | no |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
+| `skill_manage` | Manage the skills you wrote: create a draft (disabled until the user enables it), or edit, patch or delete one you wrote | write | CAP_FILE_WRITE | none | no | no |
 | `skill_propose` | Draft a skill from a procedure that worked | write | CAP_FILE_WRITE | none | no | no |
 | `skill_read` | Read one bundled reference file of a skill | read | none | none | yes | no |
 | `spawn_agent` | Delegate one self-contained task to a sub-agent and get its result | ipc | none | none | yes | no |

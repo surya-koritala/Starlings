@@ -220,6 +220,11 @@ async fn serve() -> i32 {
         let gateway = Arc::clone(&gateway);
         tokio::spawn(async move { gateway.schedule(Duration::from_secs(1)).await })
     };
+    // Plugin idle tasks and automatic plugin updates, once a minute.
+    let _plugin_timer = tokio::spawn(crate::extensions::plugin_timer(
+        Arc::clone(&kernel),
+        Duration::from_secs(60),
+    ));
     // The HTTP API in the same process, when `[api_server] enabled = true`.
     match crate::api_server::ApiSettings::load(&kernel::config::config_file_path()) {
         Ok(api) if api.enabled => {

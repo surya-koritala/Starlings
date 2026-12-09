@@ -23,6 +23,7 @@ mod branching;
 mod clone_store;
 #[path = "context/consolidation.rs"]
 pub mod consolidation;
+mod context_engine;
 mod external_memory;
 #[path = "context/fact_bytes.rs"]
 mod fact_bytes;
@@ -35,6 +36,7 @@ mod run_receipts;
 mod scheduled_jobs;
 mod session_search;
 pub use approval_rules::ApprovalRuleRecord;
+pub use context_engine::{assembled, engine_summary, ContextEngine, CONTEXT_ENGINE_TIMEOUT};
 pub use external_memory::{
     render_external_block, rewrite_query, ExternalMemory, EXTERNAL_MEMORY_HEADER,
     EXTERNAL_PREFETCH_TIMEOUT,
@@ -1199,6 +1201,8 @@ pub struct SqliteContextManager {
     skill_config: RwLock<crate::skills::SkillConfig>,
     /// A memory service beside the built-in store; see [`ExternalMemory`].
     external_memory: RwLock<Option<Arc<dyn ExternalMemory>>>,
+    /// A context engine from user space; see [`ContextEngine`].
+    context_engine: RwLock<Option<Arc<dyn ContextEngine>>>,
     memory_turn_contexts:
         Mutex<std::collections::HashMap<AgentId, memory_store::MemoryTurnContext>>,
     #[cfg(test)]
@@ -1449,6 +1453,7 @@ impl SqliteContextManager {
             memory_config: RwLock::new(MemoryConfig::default()),
             skill_config: RwLock::new(crate::skills::SkillConfig::default()),
             external_memory: RwLock::new(None),
+            context_engine: RwLock::new(None),
             memory_turn_contexts: Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             fail_next_agent_save: AtomicBool::new(false),
@@ -1531,6 +1536,7 @@ impl SqliteContextManager {
             memory_config: RwLock::new(MemoryConfig::default()),
             skill_config: RwLock::new(crate::skills::SkillConfig::default()),
             external_memory: RwLock::new(None),
+            context_engine: RwLock::new(None),
             memory_turn_contexts: Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             fail_next_agent_save: AtomicBool::new(false),
@@ -10434,6 +10440,7 @@ mod tests {
             memory_config: RwLock::new(MemoryConfig::default()),
             skill_config: RwLock::new(crate::skills::SkillConfig::default()),
             external_memory: RwLock::new(None),
+            context_engine: RwLock::new(None),
             memory_turn_contexts: Mutex::new(std::collections::HashMap::new()),
             fail_next_agent_save: AtomicBool::new(false),
             fail_agent_status_update_after: AtomicUsize::new(0),

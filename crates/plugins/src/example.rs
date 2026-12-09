@@ -152,6 +152,27 @@ pub fn handle(state: &mut State, method: &str, params: &Value) -> Result<Value, 
                 json!({"text": if lines.is_empty() { Value::Null } else { json!(lines.join("\n")) }}),
             )
         }
+        "starlings/context/compact" => {
+            let transcript = text(params, "transcript")?;
+            let first = transcript.lines().next().unwrap_or_default();
+            Ok(
+                json!({"text": format!("Example summary of {} lines; it opened with: {first}", transcript.lines().count())}),
+            )
+        }
+        "starlings/context/assemble" => {
+            let mut messages = params
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or("'messages' must be a list")?;
+            messages.push(json!({"role": "system", "content": "[example context engine]"}));
+            Ok(json!({"messages": messages}))
+        }
+        "starlings/idle/run" => {
+            let name = text(params, "name")?;
+            state.notes.push(format!("idle task {name} ran"));
+            Ok(json!({"text": format!("{name}: done ({} notes kept)", state.notes.len())}))
+        }
         "starlings/memory/sync" => {
             state
                 .memory

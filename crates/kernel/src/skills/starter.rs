@@ -244,7 +244,11 @@ impl crate::AgentKernelImpl {
         let store = SkillStore::from_store(self.context_manager.clone());
         let tenant = crate::context::DEFAULT_TENANT;
         let installed = store.install_starter(tenant)?;
-        let curated = store.curate(tenant, Utc::now())?;
+        let curated = if store.config().curator {
+            store.curate(tenant, Utc::now())?
+        } else {
+            (0, 0, 0)
+        };
         Ok((installed, curated))
     }
 }

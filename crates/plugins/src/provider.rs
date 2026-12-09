@@ -43,7 +43,13 @@ impl PluginProvider {
         let spec = manifest
             .provider
             .clone()
-            .ok_or_else(|| format!("plugin '{}' is not a model provider", manifest.name))?;
+            .or_else(|| manifest.delegation.clone())
+            .ok_or_else(|| {
+                format!(
+                    "plugin '{}' is neither a model provider nor a delegation backend",
+                    manifest.name
+                )
+            })?;
         let model = if model.is_empty() {
             spec.models.first().cloned().unwrap_or_default()
         } else {

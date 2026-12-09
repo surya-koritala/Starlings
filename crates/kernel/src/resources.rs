@@ -167,7 +167,7 @@ pub(crate) fn provider_target_spec(
         (ResourceType::Memory, "conversation_search") => {
             Some(ProviderTargetSpec::Constant("conversations:tenant"))
         }
-        (ResourceType::Memory, "skill_load" | "skill_file" | "skill_propose") => {
+        (ResourceType::Memory, "skill_load" | "skill_file" | "skill_propose" | "skill_manage") => {
             Some(ProviderTargetSpec::Constant("skill:store"))
         }
         (ResourceType::Memory, "kv_get" | "kv_put" | "kv_stat") => {

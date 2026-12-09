@@ -31,11 +31,18 @@ pub enum PluginKind {
     Memory,
     /// Skills shipped in the plugin's `skills/` directory.
     Skills,
+    /// Pages of the web dashboard (`[[pages]]`).
+    Pages,
+    /// A context engine: writes compaction summaries and may assemble the
+    /// prompt (`[context_engine]`).
+    Context,
+    /// A delegation backend sub-agents run on (`[delegation]`).
+    Delegation,
 }
 
 impl PluginKind {
     /// Every kind, in listing order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Tools,
         Self::Commands,
         Self::Hooks,
@@ -43,6 +50,9 @@ impl PluginKind {
         Self::Platform,
         Self::Memory,
         Self::Skills,
+        Self::Pages,
+        Self::Context,
+        Self::Delegation,
     ];
 
     /// The name used in manifests, indexes and listings.
@@ -55,6 +65,9 @@ impl PluginKind {
             Self::Platform => "platform",
             Self::Memory => "memory",
             Self::Skills => "skills",
+            Self::Pages => "pages",
+            Self::Context => "context",
+            Self::Delegation => "delegation",
         }
     }
 
@@ -183,6 +196,56 @@ pub struct MemorySpec {
     pub description: String,
 }
 
+/// One `[[pages]]` entry: a page of the web dashboard, an HTML file of the
+/// plugin served in a sandbox (no scripts' access to the dashboard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageSpec {
+    /// Name in the page's address: lower-case letters, digits and `-`.
+    pub name: String,
+    /// Title in the dashboard's list of pages.
+    pub title: String,
+    /// The HTML file, relative to the plugin directory.
+    pub file: String,
+}
+
+/// `[context_engine]`: the plugin writes the summary of a compacted span
+/// (`starlings/context/compact`) and, with `assemble`, may rewrite the
+/// messages of each model call (`starlings/context/assemble`). Selected with
+/// `[context] engine = "plugin:<name>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextEngineSpec {
+    pub compact: bool,
+    pub assemble: bool,
+}
+
+impl Default for ContextEngineSpec {
+    fn default() -> Self {
+        Self {
+            compact: true,
+            assemble: false,
+        }
+    }
+}
+
+/// One `[[idle_tasks]]` entry: work the program does when asked
+/// (`starlings/idle/run`) at most every `every_minutes`, while the gateway
+/// runs or by `starlings plugin idle-tasks run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleTaskSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_idle_minutes")]
+    pub every_minutes: u64,
+}
+
+fn default_idle_minutes() -> u64 {
+    60
+}
+
 /// A plugin's manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +281,17 @@ pub struct PluginManifest {
     /// `[memory]`: present (even empty) when the plugin is a memory provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemorySpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_engine: Option<ContextEngineSpec>,
+    /// `[delegation]`: a backend sub-agents run on, selected with
+    /// `[delegation] backend = "plugin:<name>"`; the same methods as a
+    /// provider (`starlings/provider/complete`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<ProviderSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_tasks: Vec<IdleTaskSpec>,
 }
 
 /// Whether `name` can name a plugin (the rule of MCP server names).
@@ -305,10 +379,33 @@ impl PluginManifest {
                 return Err("a hook needs a command".into());
             }
         }
+        for page in &self.pages {
+            if !valid_command_name(&page.name)
+                || page.file.is_empty()
+                || page.file.starts_with('/')
+                || page.file.split(['/', '\\']).any(|part| part == "..")
+            {
+                return Err(format!(
+                    "page '{}' needs a lower-case name and a file inside the plugin",
+                    page.name
+                ));
+            }
+        }
+        for task in &self.idle_tasks {
+            if !valid_command_name(&task.name) || task.every_minutes == 0 {
+                return Err(format!(
+                    "idle task '{}' needs a lower-case name and every_minutes above 0",
+                    task.name
+                ));
+            }
+        }
         for (section, present) in [
             ("provider", self.provider.is_some()),
             ("platform", self.platform.is_some()),
             ("memory", self.memory.is_some()),
+            ("context_engine", self.context_engine.is_some()),
+            ("delegation", self.delegation.is_some()),
+            ("idle_tasks", !self.idle_tasks.is_empty()),
         ] {
             if present && !extension {
                 return Err(format!(
@@ -316,9 +413,12 @@ impl PluginManifest {
                 ));
             }
         }
-        if let Some(provider) = &self.provider {
-            if provider.models.is_empty() {
-                return Err("[provider] needs at least one model in `models`".into());
+        for (section, spec) in [
+            ("provider", &self.provider),
+            ("delegation", &self.delegation),
+        ] {
+            if spec.as_ref().is_some_and(|spec| spec.models.is_empty()) {
+                return Err(format!("[{section}] needs at least one model in `models`"));
             }
         }
         let mut derived = Vec::new();
@@ -340,6 +440,15 @@ impl PluginManifest {
         }
         if self.memory.is_some() {
             derived.push(PluginKind::Memory);
+        }
+        if !self.pages.is_empty() {
+            derived.push(PluginKind::Pages);
+        }
+        if self.context_engine.is_some() {
+            derived.push(PluginKind::Context);
+        }
+        if self.delegation.is_some() {
+            derived.push(PluginKind::Delegation);
         }
         if self.kinds.is_empty() {
             self.kinds = derived;

@@ -101,6 +101,7 @@ pub async fn load_project_instructions(
 ) -> Vec<String> {
     use kernel::execution::{ProjectInstructionSource, ProjectInstructions};
     use kernel::injection_scan::{scan, ScanAction};
+    let notes = crate::run_flags::preload_skills(kernel, notes);
     let extra: usize = notes.iter().map(|(_, text)| text.len()).sum();
     let notes: Vec<ProjectInstructionSource> = notes
         .into_iter()

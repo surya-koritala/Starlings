@@ -149,8 +149,23 @@ async fn respond(
     cache: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    respond_with(stream, status, content_type, cache, "", body).await
+}
+
+/// A plugin page runs in a sandbox: an opaque origin with no access to the
+/// dashboard's storage or token, and no network.
+const PLUGIN_PAGE_HEADERS: &str = "Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:\r\n";
+
+async fn respond_with(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    cache: &str,
+    extra: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n{SECURITY_HEADERS}\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n{SECURITY_HEADERS}{extra}\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -273,6 +288,28 @@ async fn handle(mut stream: TcpStream, app: Arc<App>, options: &WebOptions) -> s
                 .to_string();
             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
             stream_call(stream, app, command, args).await
+        }
+        ("GET", path) if path == "/plugins" || path.starts_with("/plugins/") => {
+            let page = match path.trim_start_matches("/plugins").trim_matches('/') {
+                "" => Some(crate::extensions::plugin_pages_index().into_bytes()),
+                rest => rest
+                    .split_once('/')
+                    .and_then(|(plugin, page)| crate::extensions::plugin_page(plugin, page)),
+            };
+            match page {
+                Some(body) => {
+                    respond_with(
+                        &mut stream,
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "no-store",
+                        PLUGIN_PAGE_HEADERS,
+                        &body,
+                    )
+                    .await
+                }
+                None => error(&mut stream, "404 Not Found", "no such plugin page").await,
+            }
         }
         ("GET", path) => {
             let name = path.trim_start_matches('/');

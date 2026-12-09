@@ -2830,6 +2830,9 @@ impl AgentExecutor {
             if skills.config().offer_propose {
                 names.push(crate::tools::SKILL_PROPOSE_TOOL);
             }
+            if skills.config().offer_manage {
+                names.push(crate::tools::SKILL_MANAGE_TOOL);
+            }
             for name in names {
                 if tools.iter().all(|tool| tool.name != name)
                     && self.syscall_gate.tool_visible_to_agent(self.agent_id, name)
@@ -3817,7 +3820,16 @@ impl AgentExecutor {
             )));
         }
         // Filter messages: remove tool results that don't have a preceding tool_calls message
-        let clean_messages = self.clean_messages();
+        let clean_messages = if self.auxiliary_call {
+            self.clean_messages()
+        } else {
+            crate::context::assembled(
+                self.context_manager.context_engine(),
+                &self.conversation_id,
+                self.clean_messages(),
+            )
+            .await
+        };
         let structured = self.structured_output(tools).cloned();
         let estimated_input_tokens = self
             .estimate_prompt_tokens(&clean_messages)

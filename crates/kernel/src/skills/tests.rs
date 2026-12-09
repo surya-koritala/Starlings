@@ -555,6 +555,7 @@ fn the_prompt_listing_is_bounded_and_separates_untrusted_skills() {
         use_count: 0,
         last_used_at: None,
         lifecycle: Default::default(),
+        pinned: false,
     };
     let config = SkillConfig::default();
     let mut disabled = record("hidden", SkillTrust::Trusted, "never listed");
@@ -1069,4 +1070,122 @@ fn the_starter_library_installs_once_trusted_and_respects_a_disabled_skill() {
         .remove(TENANT, "system", None, "code-review")
         .unwrap();
     assert_eq!(rig.store.install_starter(TENANT).unwrap(), 0);
+}
+
+#[test]
+fn skill_manage_changes_only_the_agents_own_skills_and_never_widens_them() {
+    let rig = rig();
+    let other = agent(&rig);
+    let owner = agent(&rig);
+    let call = |agent, parameters: serde_json::Value| rig.store.tool_manage(agent, &parameters);
+    let created = call(
+        owner,
+        serde_json::json!({"action": "create", "name": "tidy-notes", "description": "Tidy notes.", "body": "1. Sort the notes.\n"}),
+    )
+    .unwrap();
+    assert_eq!(created["enabled"], false);
+    // The user enables it; the agent's edit keeps it enabled and untrusted.
+    rig.store
+        .set_enabled(TENANT, "system", None, "tidy-notes", true)
+        .unwrap();
+    let edited = call(
+        owner,
+        serde_json::json!({"action": "edit", "name": "tidy-notes", "body": "1. Sort the notes by date.\n2. Merge duplicates.\n"}),
+    )
+    .unwrap();
+    assert_eq!(edited["enabled"], true);
+    let record = rig.store.get(TENANT, None, "tidy-notes").unwrap();
+    assert_eq!(record.trust, SkillTrust::Untrusted);
+    assert_eq!(record.version.to_string(), "0.1.1");
+    assert!(record.effective_tools().is_empty(), "an edit adds no tools");
+    let patched = call(
+        owner,
+        serde_json::json!({"action": "patch", "name": "tidy-notes", "old": "by date", "new": "by topic"}),
+    )
+    .unwrap();
+    assert_eq!(patched["version"], "0.1.2");
+    let bundle = rig
+        .store
+        .bundle(TENANT, &rig.store.get(TENANT, None, "tidy-notes").unwrap())
+        .unwrap();
+    assert!(bundle.body.contains("by topic"));
+    assert!(call(
+        owner,
+        serde_json::json!({"action": "patch", "name": "tidy-notes", "old": "absent", "new": "x"})
+    )
+    .is_err());
+    // Another agent's skill, a trusted skill and a starter skill are refused.
+    assert!(call(
+        other,
+        serde_json::json!({"action": "delete", "name": "tidy-notes"})
+    )
+    .is_err());
+    rig.store.install_starter(TENANT).unwrap();
+    assert!(call(
+        owner,
+        serde_json::json!({"action": "delete", "name": "write-tests"})
+    )
+    .is_err());
+    rig.store
+        .set_user_trust(TENANT, "system", None, "tidy-notes", true)
+        .unwrap();
+    assert!(call(
+        owner,
+        serde_json::json!({"action": "delete", "name": "tidy-notes"})
+    )
+    .is_err());
+    rig.store
+        .set_user_trust(TENANT, "system", None, "tidy-notes", false)
+        .unwrap();
+    assert_eq!(
+        call(
+            owner,
+            serde_json::json!({"action": "delete", "name": "tidy-notes"})
+        )
+        .unwrap()["deleted"],
+        "tidy-notes"
+    );
+    assert!(rig.store.get(TENANT, None, "tidy-notes").is_err());
+}
+
+#[test]
+fn the_curator_skips_pinned_skills_and_archives_on_request() {
+    let rig = rig();
+    let agent = agent(&rig);
+    rig.store
+        .write_self_written(
+            agent,
+            &SelfWrittenSkill {
+                name: "release-notes-draft".into(),
+                description: "Draft release notes from merged changes.".into(),
+                body: "1. List merged changes.\n2. Group them.\n".into(),
+                tools: Vec::new(),
+            },
+            &SkillWritingContext::default(),
+        )
+        .unwrap();
+    let pinned = rig
+        .store
+        .set_pinned(TENANT, "user", "release-notes-draft", true)
+        .unwrap();
+    assert!(pinned.pinned);
+    let later = Utc::now() + chrono::Duration::days(365);
+    assert_eq!(rig.store.curate(TENANT, later).unwrap(), (0, 0, 0));
+    rig.store
+        .set_pinned(TENANT, "user", "release-notes-draft", false)
+        .unwrap();
+    assert_eq!(
+        rig.store.curate(TENANT, later).unwrap().1,
+        1,
+        "archived by disuse once unpinned"
+    );
+    rig.store
+        .set_enabled(TENANT, "user", None, "release-notes-draft", true)
+        .unwrap();
+    let archived = rig
+        .store
+        .archive(TENANT, "user", "release-notes-draft")
+        .unwrap();
+    assert!(!archived.enabled);
+    assert_eq!(archived.lifecycle, SkillLifecycle::Archived);
 }

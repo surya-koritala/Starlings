@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 /// Usage of the plugin commands.
 pub const PLUGIN_USAGE: &str = "starlings plugin <COMMAND> (docs/PLUGINS.md):\n\
   list                               installed plugins\n\
-  search [QUERY] [--kind KIND]       plugins the indexes offer\n\
+  search [QUERY] [--kind KIND] [--limit N]   plugins the indexes offer (default 50 shown)\n\
   install NAME|DIR|GIT_URL[#SUBDIR]  install (enabled) from an index, a directory or a repository\n\
           [--disabled] [--force] [--index INDEX] [--yes] [--grant-path PATH]... [--grant-env NAME]...\n\
                                      shows what it asks for (variables, hosts, paths, approval);\n\
@@ -33,8 +33,19 @@ pub const PLUGIN_USAGE: &str = "starlings plugin <COMMAND> (docs/PLUGINS.md):\n\
   adopt NAME                         accept files edited in place\n\
   new NAME [--dir DIR]               write a starter plugin to edit\n\
   index list|add SOURCE|remove SOURCE    the indexes searched\n\
+  browse [INDEX] [--kind KIND] [--page N]   what each index offers, by kind, and its entries\n\
+  check-updates [NAME]               whether a newer version is at the source (update --check)\n\
+  doctor [NAME]                      check programs, files, grants and the sandbox\n\
+  capabilities [NAME]                what each plugin adds and what it was granted\n\
+  config NAME [KEY VALUE...] [--unset KEY]   the user's grants under [plugins.NAME]\n\
+                                     (env, allowed_hosts, allowed_ports, readonly_paths,\n\
+                                     approval, trust_read_only_hints)\n\
+  pack NAME|DIR [--out FILE]         one .splugin.json file to share; install takes it\n\
+  export [--out FILE] | import FILE  the installed set (sources, enabled, grants)\n\
+  idle-tasks [list] | run [PLUGIN/]TASK | due   periodic plugin work (the gateway runs it)\n\
   Options: --json prints JSON. KIND is tools, commands, hooks, provider, platform, memory or skills.\n\
-  An index is a URL of an index.json, a git repository or a directory.";
+  An index is a URL of an index.json, a git repository, a directory, `builtin` (bundled\n\
+  plugins), `mcp-registry[:URL]` (the MCP server registry) or `github-topic:TOPIC`.";
 
 struct Arguments {
     positional: Vec<String>,
@@ -48,6 +59,10 @@ struct Arguments {
     yes: bool,
     grant_paths: Vec<std::path::PathBuf>,
     grant_env: Vec<String>,
+    limit: Option<String>,
+    page: Option<String>,
+    out: Option<String>,
+    unset: Option<String>,
 }
 
 fn parse(arguments: &[String]) -> Result<Arguments, String> {
@@ -63,6 +78,10 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
         yes: false,
         grant_paths: Vec::new(),
         grant_env: Vec::new(),
+        limit: None,
+        page: None,
+        out: None,
+        unset: None,
     };
     let mut iterator = arguments.iter();
     while let Some(argument) = iterator.next() {
@@ -104,6 +123,10 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
             "--kind" => &mut parsed.kind,
             "--index" => &mut parsed.index,
             "--dir" => &mut parsed.dir,
+            "--limit" => &mut parsed.limit,
+            "--page" => &mut parsed.page,
+            "--out" => &mut parsed.out,
+            "--unset" => &mut parsed.unset,
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             _ => {
                 parsed.positional.push(argument.clone());
@@ -478,7 +501,7 @@ async fn find_in_indexes(
     settings: &PluginSettings,
     only: Option<&str>,
     name: &str,
-) -> Result<(Location, String), String> {
+) -> Result<(Location, String, Option<tempfile::TempDir>), String> {
     let locations: Vec<String> = match only {
         Some(index) => vec![index.to_string()],
         None => settings.indexes.clone(),
@@ -491,7 +514,8 @@ async fn find_in_indexes(
             .iter()
             .find(|plugin| plugin.name == name)
         {
-            return Ok((loaded.resolve(&entry.source)?, loaded.location.clone()));
+            let (location, keep) = loaded.materialize(entry)?;
+            return Ok((location, loaded.location.clone(), keep));
         }
     }
     let mut message = format!("no index lists a plugin named '{name}' (`starlings plugin search`)");
@@ -599,6 +623,8 @@ async fn run_command(
                 })
                 .collect();
             hits.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.name.cmp(&right.1.name)));
+            let total = hits.len();
+            hits.truncate(limit(arguments, 50)?);
             let mut lines: Vec<String> = hits
                 .iter()
                 .map(|(_, entry, _)| {
@@ -624,12 +650,16 @@ async fn run_command(
             if lines.is_empty() {
                 lines.push("No plugins found.".into());
             } else {
-                lines.push("* installed. `starlings plugin install NAME` installs one.".into());
+                lines.push(format!(
+                    "{} of {total} shown (--limit N). * installed. `starlings plugin install NAME` installs one.",
+                    hits.len()
+                ));
             }
             lines.extend(problems.iter().cloned());
             Ok((
                 json!({
                     "plugins": hits.iter().map(|(_, entry, index)| entry_json(entry, index, installed.contains(&entry.name))).collect::<Vec<_>>(),
+                    "total": total,
                     "problems": problems,
                 }),
                 lines,
@@ -637,15 +667,15 @@ async fn run_command(
         }
         "install" => {
             let source = one("a plugin name, directory or repository")?;
-            let location = Location::parse(source);
+            let mut location = Location::parse(source);
             let named = plugins::manifest::valid_name(source) && !Path::new(source).exists();
-            let location = if named {
-                find_in_indexes(settings, arguments.index.as_deref(), source)
-                    .await?
-                    .0
-            } else {
-                location
-            };
+            let mut _keep = None;
+            if named {
+                let (found, _, keep) =
+                    find_in_indexes(settings, arguments.index.as_deref(), source).await?;
+                location = found;
+                _keep = keep;
+            }
             let (scan_mode, force, enabled) = (settings.scan, arguments.force, !arguments.disabled);
             let installer = store.clone();
             let installed = tokio::task::spawn_blocking(move || {
@@ -913,8 +943,636 @@ async fn run_command(
             }
             Ok((json!({"indexes": indexes}), indexes.clone()))
         }
+        "browse" => browse(arguments, settings).await,
+        "check-updates" => {
+            let mut check = parse(&arguments.positional)?;
+            check.check = true;
+            Box::pin(run_command("update", &check, settings)).await
+        }
+        "doctor" => doctor(arguments, settings),
+        "capabilities" => capabilities(arguments, settings),
+        "config" => plugin_config(arguments, settings),
+        "pack" => {
+            let target = one("a plugin name or directory")?;
+            let directory = if Path::new(target).join(MANIFEST_FILE).is_file() {
+                Path::new(target).to_path_buf()
+            } else {
+                store.get(target)?;
+                store.directory(target)
+            };
+            let packed = plugins::pack::pack(&directory)?;
+            let name = packed["name"].as_str().unwrap_or_default().to_string();
+            let out = arguments.out.clone().unwrap_or_else(|| {
+                format!(
+                    "{name}-{}{}",
+                    packed["version"].as_str().unwrap_or_default(),
+                    plugins::pack::PACK_SUFFIX
+                )
+            });
+            std::fs::write(
+                &out,
+                serde_json::to_string(&packed).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| format!("{out}: {error}"))?;
+            Ok((
+                json!({"name": name, "file": out, "digest": packed["digest"]}),
+                vec![format!(
+                    "Wrote {out}. `starlings plugin install {out}` installs it."
+                )],
+            ))
+        }
+        "export" => {
+            let plugins: Vec<Value> = store
+                .list()?
+                .into_iter()
+                .map(|plugin| {
+                    json!({"name": plugin.name, "version": plugin.version, "source": plugin.source, "enabled": plugin.enabled, "grant": plugin.grant})
+                })
+                .collect();
+            let document = json!({"format": EXPORT_FORMAT, "plugins": plugins});
+            let mut lines = vec![format!("{} plugins.", plugins.len())];
+            if let Some(out) = &arguments.out {
+                std::fs::write(
+                    out,
+                    serde_json::to_string_pretty(&document).unwrap_or_default(),
+                )
+                .map_err(|error| format!("{out}: {error}"))?;
+                lines.push(format!(
+                    "Wrote {out}. `starlings plugin import {out}` installs them elsewhere."
+                ));
+            } else {
+                lines.push(serde_json::to_string_pretty(&document).unwrap_or_default());
+            }
+            Ok((document, lines))
+        }
+        "import" => import(one("an export file")?, settings).await,
+        "idle-tasks" => idle_tasks(arguments, settings).await,
         other => Err(format!("unknown command '{other}'")),
     }
+}
+
+const EXPORT_FORMAT: &str = "starlings-plugins/1";
+
+fn limit(arguments: &Arguments, default: usize) -> Result<usize, String> {
+    match &arguments.limit {
+        Some(value) => value
+            .parse()
+            .map_err(|_| format!("--limit needs a number, not '{value}'")),
+        None => Ok(default),
+    }
+}
+
+/// `plugin browse`: what each index offers by kind, or one index's entries
+/// a page at a time.
+async fn browse(
+    arguments: &Arguments,
+    settings: &PluginSettings,
+) -> Result<(Value, Vec<String>), String> {
+    let kind = match &arguments.kind {
+        Some(kind) => {
+            Some(PluginKind::parse(kind).ok_or_else(|| format!("unknown kind '{kind}'"))?)
+        }
+        None => None,
+    };
+    let only = arguments.positional.first().or(arguments.index.as_ref());
+    let locations: Vec<String> = match only {
+        Some(index) => vec![index.clone()],
+        None => settings.indexes.clone(),
+    };
+    let (indexes, problems) = index::load_all(&locations).await;
+    let mut lines = Vec::new();
+    let mut values = Vec::new();
+    let mut total = 0;
+    for loaded in &indexes {
+        let entries: Vec<&PluginEntry> = loaded
+            .index
+            .plugins
+            .iter()
+            .filter(|entry| kind.is_none_or(|kind| entry.kinds.contains(&kind)))
+            .collect();
+        total += entries.len();
+        let mut by_kind = std::collections::BTreeMap::new();
+        for entry in &entries {
+            for kind in &entry.kinds {
+                *by_kind.entry(kind.as_str()).or_insert(0usize) += 1;
+            }
+        }
+        lines.push(format!(
+            "{}: {} plugins ({})",
+            loaded.location,
+            entries.len(),
+            by_kind
+                .iter()
+                .map(|(kind, count)| format!("{kind} {count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        let mut listed = Vec::new();
+        if only.is_some() {
+            let per_page = limit(arguments, 50)?.max(1);
+            let page: usize = arguments
+                .page
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| "--page needs a number".to_string())?
+                .unwrap_or(1)
+                .max(1);
+            let mut sorted = entries.clone();
+            sorted.sort_by(|left, right| left.name.cmp(&right.name));
+            for entry in sorted.iter().skip((page - 1) * per_page).take(per_page) {
+                lines.push(format!(
+                    "  {:<32} {:<10} {}",
+                    entry.name, entry.version, entry.description
+                ));
+                listed.push(entry_json(entry, &loaded.location, false));
+            }
+            lines.push(format!(
+                "  page {page} of {}",
+                entries.len().div_ceil(per_page).max(1)
+            ));
+        }
+        values.push(json!({"index": loaded.location, "count": entries.len(), "kinds": by_kind, "plugins": listed}));
+    }
+    lines.push(format!("{total} plugins in all."));
+    lines.extend(problems.iter().cloned());
+    Ok((
+        json!({"indexes": values, "total": total, "problems": problems}),
+        lines,
+    ))
+}
+
+/// Whether `program` can be started: a path that exists, or a name on `PATH`.
+fn program_found(program: &str) -> bool {
+    let path = Path::new(program);
+    if program.contains(['/', '\\']) {
+        return path.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|directory| {
+            directory.join(program).is_file() || directory.join(format!("{program}.exe")).is_file()
+        })
+    })
+}
+
+fn selected<'a>(
+    arguments: &'a Arguments,
+    store: &plugins::PluginStore,
+) -> Result<Vec<plugins::store::InstalledPlugin>, String> {
+    match arguments.positional.first() {
+        Some(name) => Ok(vec![store.get(name)?]),
+        None => store.list(),
+    }
+}
+
+/// `plugin doctor`: what would stop each plugin from working.
+fn doctor(
+    arguments: &Arguments,
+    settings: &PluginSettings,
+) -> Result<(Value, Vec<String>), String> {
+    let store = settings.store();
+    let mode = plugins::grant::load_security_mode();
+    let sandbox = kernel::process_sandbox::availability(
+        &kernel::process_sandbox::ProcessSandboxSettings::default(),
+    )
+    .err();
+    let configured: Vec<String> = kernel::config::Config::try_load()
+        .map(|config| {
+            config
+                .mcp
+                .servers
+                .into_iter()
+                .map(|server| server.name)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut values = Vec::new();
+    let mut problems_total = 0;
+    for plugin in selected(arguments, &store)? {
+        let mut problems = Vec::new();
+        let directory = store.directory(&plugin.name);
+        match plugins::PluginManifest::load(&directory) {
+            Err(error) => problems.push(format!("manifest: {error}")),
+            Ok(manifest) => {
+                if !store.intact(&plugin) {
+                    problems.push("its files changed since install; it does not load (`plugin adopt` after reading the change)".into());
+                }
+                if let Some(run) = &manifest.run {
+                    if !run.command.is_empty() {
+                        let command = run.command.replace(
+                            plugins::manifest::PLUGIN_DIR_PLACEHOLDER,
+                            &directory.to_string_lossy(),
+                        );
+                        let command = if command.starts_with("./") {
+                            directory.join(&command[2..]).to_string_lossy().into_owned()
+                        } else {
+                            command
+                        };
+                        if !program_found(&command) {
+                            problems.push(format!("program '{}' is not found", run.command));
+                        }
+                        if let Some(reason) = &sandbox {
+                            problems.push(format!("the process sandbox is unavailable, so its program cannot start: {reason}"));
+                        }
+                    }
+                    if configured.contains(&manifest.name) {
+                        problems.push(format!("an MCP server in the configuration is also called '{}'; the plugin is skipped", manifest.name));
+                    }
+                }
+                for hook in &manifest.hooks {
+                    if let Some(program) = hook.command.first() {
+                        if !program.contains(plugins::manifest::PLUGIN_DIR_PLACEHOLDER)
+                            && !program_found(program)
+                        {
+                            problems.push(format!("hook program '{program}' is not found"));
+                        }
+                    }
+                }
+                for page in &manifest.pages {
+                    if !directory.join(&page.file).is_file() {
+                        problems.push(format!("page '{}': {} is missing", page.name, page.file));
+                    }
+                }
+                let requested = plugins::grant::Grant::requested(&manifest);
+                let user = settings
+                    .grants
+                    .get(&plugin.name)
+                    .cloned()
+                    .unwrap_or_default();
+                let effective =
+                    plugins::grant::Grant::effective(&requested, &plugin.grant, &user, mode);
+                for line in effective.missing(&requested) {
+                    problems.push(format!("not granted: {line}"));
+                }
+            }
+        }
+        problems_total += problems.len();
+        lines.push(format!(
+            "{} {}: {}",
+            if problems.is_empty() { "ok " } else { "!! " },
+            plugin.name,
+            if plugin.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        ));
+        lines.extend(problems.iter().map(|problem| format!("     {problem}")));
+        values.push(json!({"name": plugin.name, "enabled": plugin.enabled, "problems": problems}));
+    }
+    if values.is_empty() {
+        lines.push("No plugins installed.".into());
+    } else {
+        lines.push(format!("{problems_total} problems."));
+    }
+    Ok((
+        json!({"plugins": values, "problems": problems_total}),
+        lines,
+    ))
+}
+
+/// `plugin capabilities`: what each plugin adds and what it was granted.
+fn capabilities(
+    arguments: &Arguments,
+    settings: &PluginSettings,
+) -> Result<(Value, Vec<String>), String> {
+    let store = settings.store();
+    let mode = plugins::grant::load_security_mode();
+    let mut lines = Vec::new();
+    let mut values = Vec::new();
+    for plugin in selected(arguments, &store)? {
+        let Ok(manifest) = store.manifest(&plugin.name) else {
+            continue;
+        };
+        let mut adds = Vec::new();
+        if manifest.run.is_some() {
+            adds.push(format!("tools mcp__{}__*", manifest.name));
+        }
+        adds.extend(
+            manifest
+                .commands
+                .iter()
+                .map(|command| format!("command /{}", command.name)),
+        );
+        adds.extend(manifest.hooks.iter().map(|hook| {
+            format!(
+                "hook {} {}",
+                hook.event.as_str(),
+                hook.tool.clone().unwrap_or_default()
+            )
+        }));
+        if let Some(provider) = &manifest.provider {
+            adds.push(format!(
+                "provider plugin:{} ({})",
+                manifest.name,
+                provider.models.join(", ")
+            ));
+        }
+        if manifest.platform.is_some() {
+            adds.push(format!("platform plugin:{}", manifest.name));
+        }
+        if manifest.memory.is_some() {
+            adds.push(format!("memory provider plugin:{}", manifest.name));
+        }
+        adds.extend(
+            manifest
+                .pages
+                .iter()
+                .map(|page| format!("page /plugins/{}/{}", manifest.name, page.name)),
+        );
+        if let Some(engine) = &manifest.context_engine {
+            adds.push(format!(
+                "context engine (compact {}, assemble {})",
+                engine.compact, engine.assemble
+            ));
+        }
+        if manifest.delegation.is_some() {
+            adds.push("delegation backend".into());
+        }
+        adds.extend(
+            manifest
+                .idle_tasks
+                .iter()
+                .map(|task| format!("idle task {} every {} min", task.name, task.every_minutes)),
+        );
+        if store.directory(&plugin.name).join("skills").is_dir() {
+            adds.push("skills".into());
+        }
+        let requested = plugins::grant::Grant::requested(&manifest);
+        let user = settings
+            .grants
+            .get(&plugin.name)
+            .cloned()
+            .unwrap_or_default();
+        let granted =
+            plugins::grant::Grant::effective(&requested, &plugin.grant, &user, mode).lines();
+        lines.push(format!("{} {}", plugin.name, plugin.version));
+        lines.extend(
+            adds.iter()
+                .map(|line| format!("  adds     {}", printable(line))),
+        );
+        lines.extend(
+            granted
+                .iter()
+                .map(|line| format!("  granted  {}", printable(line))),
+        );
+        values.push(
+            json!({"name": plugin.name, "kinds": manifest.kinds, "adds": adds, "granted": granted}),
+        );
+    }
+    Ok((json!({"plugins": values}), lines))
+}
+
+/// `plugin config NAME [KEY VALUE...] [--unset KEY]`: the user's grants
+/// under `[plugins.NAME]`, kept with the configuration file's comments.
+fn plugin_config(
+    arguments: &Arguments,
+    settings: &PluginSettings,
+) -> Result<(Value, Vec<String>), String> {
+    const KEYS: [&str; 6] = [
+        "env",
+        "allowed_hosts",
+        "allowed_ports",
+        "readonly_paths",
+        "approval",
+        "trust_read_only_hints",
+    ];
+    let (name, rest) = arguments
+        .positional
+        .split_first()
+        .ok_or("config needs a plugin name")?;
+    settings.store().get(name)?;
+    let path = kernel::config::config_file_path();
+    if !rest.is_empty() || arguments.unset.is_some() {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let mut document: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let plugins_table = document
+            .entry("plugins")
+            .or_insert_with(toml_edit::table)
+            .as_table_mut()
+            .ok_or("[plugins] is not a table")?;
+        let table = plugins_table
+            .entry(name)
+            .or_insert_with(toml_edit::table)
+            .as_table_mut()
+            .ok_or_else(|| format!("[plugins.{name}] is not a table"))?;
+        if let Some(key) = &arguments.unset {
+            table.remove(key);
+        }
+        if let Some((key, values)) = rest.split_first() {
+            if !KEYS.contains(&key.as_str()) {
+                return Err(format!("unknown key '{key}': {}", KEYS.join(", ")));
+            }
+            let value = match key.as_str() {
+                "approval" => toml_edit::value(
+                    values
+                        .first()
+                        .ok_or("approval needs none, user or administrator")?
+                        .as_str(),
+                ),
+                "trust_read_only_hints" => {
+                    toml_edit::value(values.first().map(String::as_str) == Some("true"))
+                }
+                "allowed_ports" => {
+                    let ports: Result<toml_edit::Array, String> = values
+                        .iter()
+                        .map(|port| {
+                            port.parse::<i64>()
+                                .map_err(|_| format!("'{port}' is not a port"))
+                        })
+                        .collect();
+                    toml_edit::value(ports?)
+                }
+                _ => toml_edit::value(
+                    values
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<toml_edit::Array>(),
+                ),
+            };
+            table.insert(key, value);
+        }
+        // The edited table must still read as a grant before it is written.
+        let check: toml::Table =
+            toml::from_str(&document.to_string()).map_err(|error| error.to_string())?;
+        if let Some(toml::Value::Table(plugins_table)) = check.get("plugins") {
+            toml::Value::Table(plugins_table.clone())
+                .try_into::<PluginSettings>()
+                .map_err(|error| format!("invalid [plugins.{name}]: {error}"))?;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&path, document.to_string())
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    let settings = PluginSettings::load()?;
+    let grant = settings.grants.get(name).cloned().unwrap_or_default();
+    let mut lines = vec![format!("[plugins.{name}] in {}:", path.display())];
+    lines.extend(
+        grant
+            .lines()
+            .iter()
+            .map(|line| format!("  {}", printable(line))),
+    );
+    if grant.is_empty() {
+        lines.push(
+            "  (nothing granted here; install-time grants are in `plugin capabilities`)".into(),
+        );
+    }
+    Ok((json!({"name": name, "grant": grant}), lines))
+}
+
+/// `plugin import FILE`: install an exported set.
+async fn import(file: &str, settings: &PluginSettings) -> Result<(Value, Vec<String>), String> {
+    let text = std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
+    let document: Value =
+        serde_json::from_str(&text).map_err(|error| format!("{file}: {error}"))?;
+    if document.get("format").and_then(Value::as_str) != Some(EXPORT_FORMAT) {
+        return Err(format!("{file} is not a {EXPORT_FORMAT} export"));
+    }
+    let store = settings.store();
+    let mut lines = Vec::new();
+    let mut values = Vec::new();
+    for entry in document
+        .get("plugins")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let name = entry["name"].as_str().unwrap_or_default().to_string();
+        let source = entry["source"].as_str().unwrap_or_default().to_string();
+        let enabled = entry["enabled"].as_bool().unwrap_or(true);
+        let (installer, scan) = (store.clone(), settings.scan);
+        let location = Location::parse(&source);
+        let installed =
+            tokio::task::spawn_blocking(move || installer.install(&location, enabled, scan, false))
+                .await
+                .map_err(|error| error.to_string())?;
+        match installed {
+            Ok(installed) => {
+                let grant: plugins::grant::Grant =
+                    serde_json::from_value(entry["grant"].clone()).unwrap_or_default();
+                store.set_grant(&installed.plugin.name, grant)?;
+                lines.push(format!(
+                    "{} {}: installed from {source}",
+                    installed.plugin.name, installed.plugin.version
+                ));
+                values.push(json!({"name": installed.plugin.name, "installed": true}));
+            }
+            Err(error) => {
+                lines.push(format!("{name}: not installed: {error}"));
+                values.push(json!({"name": name, "installed": false, "error": error}));
+            }
+        }
+    }
+    Ok((json!({"plugins": values}), lines))
+}
+
+/// `plugin idle-tasks`: list them, run one, or run every task that is due.
+async fn idle_tasks(
+    arguments: &Arguments,
+    settings: &PluginSettings,
+) -> Result<(Value, Vec<String>), String> {
+    let store = settings.store();
+    let (enabled, _) = store.enabled(&settings.grants, plugins::grant::load_security_mode());
+    let runs = plugins::idle::last_runs(store.root());
+    match arguments
+        .positional
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] | ["list"] => {
+            let mut lines = Vec::new();
+            let mut values = Vec::new();
+            for (manifest, _) in &enabled {
+                for task in &manifest.idle_tasks {
+                    let key = format!("{}/{}", manifest.name, task.name);
+                    let last = runs.get(&key).map(|at| at.to_rfc3339());
+                    lines.push(format!(
+                        "{key:<36} every {:>5} min  last run {}",
+                        task.every_minutes,
+                        last.clone().unwrap_or_else(|| "never".into())
+                    ));
+                    values.push(json!({"task": key, "every_minutes": task.every_minutes, "last_run": last, "description": task.description}));
+                }
+            }
+            if lines.is_empty() {
+                lines.push("No enabled plugin has idle tasks.".into());
+            }
+            Ok((json!({"tasks": values}), lines))
+        }
+        ["run", _] | ["due"] => {
+            let task = arguments
+                .positional
+                .last()
+                .map(String::as_str)
+                .unwrap_or_default();
+            let wanted: Vec<(String, String)> = if arguments.positional.len() == 1 {
+                plugins::idle::due(
+                    enabled.iter().map(|(manifest, _)| manifest),
+                    &runs,
+                    chrono::Utc::now(),
+                )
+            } else {
+                let (plugin, name) = match task.split_once('/') {
+                    Some((plugin, name)) => (plugin.to_string(), name.to_string()),
+                    None => {
+                        let owner = enabled
+                            .iter()
+                            .find(|(manifest, _)| {
+                                manifest.idle_tasks.iter().any(|spec| spec.name == task)
+                            })
+                            .ok_or_else(|| {
+                                format!("no enabled plugin has an idle task '{task}'")
+                            })?;
+                        (owner.0.name.clone(), task.to_string())
+                    }
+                };
+                vec![(plugin, name)]
+            };
+            let (kernel, problems) = plugin_kernel()?;
+            let mut lines: Vec<String> = problems;
+            let mut values = Vec::new();
+            for (plugin, name) in wanted {
+                let channel = plugins::host::McpChannel::new(kernel.mcp().clone(), &plugin);
+                let said = plugins::idle::run(store.root(), &plugin, &name, channel.as_ref()).await;
+                lines.push(format!(
+                    "{plugin}/{name}: {}",
+                    said.clone()
+                        .unwrap_or_else(|error| format!("failed: {error}"))
+                ));
+                values.push(json!({"task": format!("{plugin}/{name}"), "result": said.as_ref().ok(), "error": said.err()}));
+            }
+            if values.is_empty() {
+                lines.push("Nothing is due.".into());
+            }
+            Ok((json!({"ran": values}), lines))
+        }
+        _ => Err("usage: plugin idle-tasks [list] | run [PLUGIN/]TASK | due".into()),
+    }
+}
+
+/// A kernel with no data directory that runs the enabled plugins' programs,
+/// for commands that talk to a plugin outside a session.
+fn plugin_kernel() -> Result<(kernel::AgentKernelImpl, Vec<String>), String> {
+    let mut config = kernel::config::Config::default();
+    let mut loaded = plugins::Loaded::from_config_file();
+    let problems = loaded.apply(&mut config);
+    let kernel = kernel::AgentKernelImpl::new().map_err(|error| error.to_string())?;
+    kernel
+        .configure_mcp(config.mcp)
+        .map_err(|error| error.to_string())?;
+    Ok((kernel, problems))
 }
 
 /// `starlings plugin ...`: run the command and return the exit status.
@@ -964,6 +1622,48 @@ pub fn auto_update() -> Vec<String> {
     if !settings.enabled || !settings.auto_update {
         return Vec::new();
     }
+    update_all(&settings)
+}
+
+const AUTO_UPDATE_STAMP: &str = ".auto-update";
+
+/// Whether `[plugins] auto_update` is on and the last automatic update is
+/// at least `auto_update_hours` old (or never happened).
+pub fn auto_update_due(settings: &PluginSettings, now: std::time::SystemTime) -> bool {
+    if !settings.enabled || !settings.auto_update {
+        return false;
+    }
+    let period = std::time::Duration::from_secs(settings.auto_update_hours.saturating_mul(3600));
+    std::fs::metadata(settings.store().root().join(AUTO_UPDATE_STAMP))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|last| now.duration_since(last).ok())
+        .is_none_or(|age| age >= period)
+}
+
+/// Start an automatic update in the background when one is due; what it
+/// changes loads from the next start. Called when a session or the
+/// gateway starts and on the gateway's timer.
+pub fn spawn_auto_update() -> Option<std::thread::JoinHandle<Vec<String>>> {
+    let settings = PluginSettings::load().ok()?;
+    if !auto_update_due(&settings, std::time::SystemTime::now()) {
+        return None;
+    }
+    let stamp = settings.store().root().join(AUTO_UPDATE_STAMP);
+    let _ = std::fs::create_dir_all(settings.store().root());
+    let _ = std::fs::write(&stamp, chrono::Utc::now().to_rfc3339());
+    Some(std::thread::spawn(move || {
+        let lines = update_all(&settings);
+        for line in &lines {
+            tracing::info!(target: "starlings::plugins", "{line}");
+        }
+        lines
+    }))
+}
+
+/// Fetch every installed plugin again; one line per plugin that changed or
+/// failed.
+fn update_all(settings: &PluginSettings) -> Vec<String> {
     let store = settings.store();
     store
         .list()

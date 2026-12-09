@@ -352,6 +352,7 @@ impl ResourceProvider for MemoryResourceProvider {
             "skill_load",
             "skill_file",
             "skill_propose",
+            "skill_manage",
             "conversation_search",
             "job_schedule",
         ]
@@ -402,6 +403,15 @@ impl ResourceProvider for MemoryResourceProvider {
                 "skill_load" => &["agent", "name"],
                 "skill_file" => &["agent", "name", "path", "offset"],
                 "skill_propose" => &["agent", "name", "description", "body"],
+                "skill_manage" => &[
+                    "agent",
+                    "action",
+                    "name",
+                    "description",
+                    "body",
+                    "old",
+                    "new",
+                ],
                 "conversation_search" => &["agent", "query", "conversation", "offset", "summarize"],
                 "job_schedule" => &["agent", "schedule", "prompt", "deliver"],
                 "tool_search" => return Err(failed(
@@ -721,6 +731,9 @@ impl ResourceProvider for MemoryResourceProvider {
                     .tool_propose(agent, name, description, body)
                     .map_err(|error| failed(&error.to_string()))
             }
+            "skill_manage" => crate::skills::SkillStore::from_store(self.context.clone())
+                .tool_manage(agent, parameters)
+                .map_err(|error| failed(&error.to_string())),
             _ => Err(failed("unsupported memory operation")),
         }
     }

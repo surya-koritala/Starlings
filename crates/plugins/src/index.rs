@@ -30,6 +30,65 @@ pub struct PluginEntry {
     pub license: Option<String>,
     pub homepage: Option<String>,
     pub tags: Vec<String>,
+    /// For a catalog entry with no repository of its own (an MCP server):
+    /// the `[run]` of the manifest written at install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::manifest::RunSpec>,
+}
+
+/// `version` as a semantic version: as it is, padded (`1.2` -> `1.2.0`),
+/// or `0.0.0`.
+pub fn semantic_version(version: &str) -> String {
+    let version = version.trim().trim_start_matches('v');
+    if semver::Version::parse(version).is_ok() {
+        return version.to_string();
+    }
+    let padded = match version.split('.').count() {
+        1 => format!("{version}.0.0"),
+        2 => format!("{version}.0"),
+        _ => String::new(),
+    };
+    if semver::Version::parse(&padded).is_ok() {
+        padded
+    } else {
+        "0.0.0".into()
+    }
+}
+
+impl PluginEntry {
+    /// The manifest a catalog entry installs as (`None` for an entry that
+    /// points at a directory or repository).
+    pub fn generated_manifest(&self) -> Option<String> {
+        let run = self.run.clone()?;
+        let mut description: String = self
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        while description.len() > 300 {
+            description.pop();
+        }
+        let manifest = PluginManifest {
+            name: self.name.clone(),
+            version: semantic_version(&self.version),
+            description,
+            license: self.license.clone(),
+            homepage: self.homepage.clone(),
+            kinds: vec![PluginKind::Tools],
+            protocol: crate::manifest::PluginProtocol::Mcp,
+            run: Some(run),
+            commands: Vec::new(),
+            hooks: Vec::new(),
+            provider: None,
+            platform: None,
+            memory: None,
+            pages: Vec::new(),
+            context_engine: None,
+            delegation: None,
+            idle_tasks: Vec::new(),
+        };
+        toml::to_string(&manifest).ok()
+    }
 }
 
 /// A skill an index offers.
@@ -143,6 +202,7 @@ impl Index {
                     license: manifest.license,
                     homepage: manifest.homepage,
                     tags: Vec::new(),
+                    run: None,
                 });
             }
         }
@@ -210,6 +270,37 @@ impl LoadedIndex {
         }
     }
 
+    /// Where plugin `entry` can be installed from: a written manifest for a
+    /// catalog entry or a bundled plugin (kept in the returned directory,
+    /// removed when it is dropped), else its resolved `source`.
+    pub fn materialize(
+        &self,
+        entry: &PluginEntry,
+    ) -> Result<(Location, Option<tempfile::TempDir>), String> {
+        let files: Vec<(String, String)> = if let Some(name) = entry
+            .source
+            .strip_prefix(crate::bundled::BUILTIN_SOURCE)
+            .and_then(|rest| rest.strip_prefix(':'))
+        {
+            crate::bundled::files(name)
+                .ok_or_else(|| format!("no bundled plugin is called '{name}'"))?
+        } else if let Some(manifest) = entry.generated_manifest() {
+            vec![(MANIFEST_FILE.to_string(), manifest)]
+        } else {
+            return Ok((self.resolve(&entry.source)?, None));
+        };
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = directory.path().join(&entry.name);
+        for (path, text) in files {
+            let file = root.join(&path);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            std::fs::write(&file, text).map_err(|error| error.to_string())?;
+        }
+        Ok((Location::Path(root), Some(directory)))
+    }
+
     /// Where an entry's `source` is.
     pub fn resolve(&self, entry_source: &str) -> Result<Location, String> {
         let location = Location::parse(entry_source);
@@ -270,6 +361,13 @@ fn from_directory(location: &str, fetched: Fetched) -> Result<LoadedIndex, Strin
 
 /// Read the index at `location`.
 pub async fn load(location: &str) -> Result<LoadedIndex, String> {
+    if location == crate::bundled::BUILTIN_SOURCE {
+        return Ok(LoadedIndex::built_in(location, crate::bundled::index()));
+    }
+    if let Some(catalog) = crate::catalog::Catalog::parse(location) {
+        let index = crate::catalog::load(&catalog, location, crate::catalog::ttl()).await?;
+        return Ok(LoadedIndex::built_in(location, index));
+    }
     match Location::parse(location) {
         Location::Http(url) => {
             let text = source::http_text(&url).await?;

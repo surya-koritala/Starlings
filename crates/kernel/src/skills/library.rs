@@ -663,12 +663,16 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 141] = [
     (
         "software-development",
         "legacy-code-characterization",
-        include_str!("../../optional-skills/software-development/legacy-code-characterization/SKILL.md"),
+        include_str!(
+            "../../optional-skills/software-development/legacy-code-characterization/SKILL.md"
+        ),
     ),
     (
         "software-development",
         "merge-conflict-resolution",
-        include_str!("../../optional-skills/software-development/merge-conflict-resolution/SKILL.md"),
+        include_str!(
+            "../../optional-skills/software-development/merge-conflict-resolution/SKILL.md"
+        ),
     ),
     (
         "software-development",
@@ -688,7 +692,9 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 141] = [
     (
         "software-development",
         "typescript-project-setup",
-        include_str!("../../optional-skills/software-development/typescript-project-setup/SKILL.md"),
+        include_str!(
+            "../../optional-skills/software-development/typescript-project-setup/SKILL.md"
+        ),
     ),
     (
         "web-development",

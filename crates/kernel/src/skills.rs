@@ -741,6 +741,9 @@ pub struct SkillRecord {
     /// Active, stale or archived by disuse.
     #[serde(default, skip_serializing_if = "SkillLifecycle::is_active")]
     pub lifecycle: SkillLifecycle,
+    /// Kept out of curation by disuse (`curator pin`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Where a flock's skill stands.
@@ -909,6 +912,11 @@ pub struct SkillConfig {
     /// skill. Off by default; the tool is registered and callable either way.
     #[serde(default)]
     pub offer_propose: bool,
+    /// Also offer `skill_manage` (create, edit, patch and delete the
+    /// agent's own skills) to models whose agent has an enabled skill. On
+    /// by default.
+    #[serde(default = "default_true")]
+    pub offer_manage: bool,
     /// After this many tool calls since the last skill review, a background
     /// review may write a skill or patch one it wrote. 0 turns it off.
     #[serde(default = "default_review_tool_calls")]
@@ -916,6 +924,10 @@ pub struct SkillConfig {
     /// Days without use after which a self-written skill is marked stale.
     #[serde(default = "default_stale_after_days")]
     pub stale_after_days: u32,
+    /// Run the disuse curation at start-up (`curator pause` turns it off;
+    /// `curator run` still runs it).
+    #[serde(default = "default_true")]
+    pub curator: bool,
     /// Days without use after which a self-written skill is archived.
     #[serde(default = "default_archive_after_days")]
     pub archive_after_days: u32,
@@ -959,6 +971,8 @@ impl Default for SkillConfig {
             offer_propose: false,
             review_tool_calls: default_review_tool_calls(),
             stale_after_days: default_stale_after_days(),
+            offer_manage: true,
+            curator: true,
             archive_after_days: default_archive_after_days(),
             starter: true,
             open: false,
@@ -1351,6 +1365,7 @@ impl SkillStore {
             use_count: 0,
             last_used_at: None,
             lifecycle: SkillLifecycle::Active,
+            pinned: false,
         };
         let mut connection = self.store.locked_conn();
         let transaction = connection

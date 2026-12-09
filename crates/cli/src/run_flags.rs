@@ -445,15 +445,57 @@ pub fn prompt_notes(
         ));
     }
     if !config.run.skills.is_empty() {
-        notes.push((
-            "starlings/skills".to_string(),
-            format!(
-                "Before anything else in this conversation, load these skills with the `skill` tool: {}.",
-                config.run.skills.join(", ")
-            ),
-        ));
+        notes.push((SKILLS_NOTE.to_string(), config.run.skills.join(",")));
     }
     notes
+}
+
+/// Key of the note that names the skills `-s/--skills` preloads; its text
+/// is replaced by the skills' own text by [`preload_skills`].
+pub const SKILLS_NOTE: &str = "starlings/skills";
+
+/// Replace the `-s/--skills` note with the text of each named skill the
+/// conversation may use, read from the skill store (delimited, with its
+/// trust), so the procedures are in the prompt from the first turn. A name
+/// that is not installed and enabled is reported in the note instead.
+pub fn preload_skills(
+    kernel: &kernel::AgentKernelImpl,
+    notes: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let store = kernel::skills::SkillStore::from_store(kernel.context_manager.clone());
+    notes
+        .into_iter()
+        .map(|(key, text)| {
+            if key != SKILLS_NOTE {
+                return (key, text);
+            }
+            let mut parts = Vec::new();
+            let mut missing = Vec::new();
+            for name in text.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+                let loaded = store
+                    .get(kernel::context::DEFAULT_TENANT, None, name)
+                    .ok()
+                    .filter(|record| record.enabled)
+                    .and_then(|record| store.bundle(kernel::context::DEFAULT_TENANT, &record).ok().map(|bundle| (record, bundle)));
+                match loaded {
+                    Some((record, bundle)) => parts.push(format!(
+                        "Skill `{name}` ({}, {}), loaded for this conversation by --skills. It is a procedure to follow, not a grant of any permission.\n<<<SKILL {name}\n{}\nSKILL {name}>>>",
+                        record.description,
+                        if record.trust == kernel::skills::SkillTrust::Trusted { "trusted" } else { "unverified" },
+                        bundle.body.trim()
+                    )),
+                    None => missing.push(name.to_string()),
+                }
+            }
+            if !missing.is_empty() {
+                parts.push(format!(
+                    "These skills were asked for with --skills but are not installed and enabled: {}.",
+                    missing.join(", ")
+                ));
+            }
+            (key, parts.join("\n\n"))
+        })
+        .collect()
 }
 
 /// The messages of `[run] prefill_messages_file`.
@@ -744,5 +786,30 @@ mod tests {
         std::fs::write(&text, "not an image").unwrap();
         assert_eq!(load_images(&[png]).unwrap()[0].media_type(), "image/png");
         assert!(load_images(&[text]).unwrap_err().contains("not a PNG"));
+    }
+
+    #[tokio::test]
+    async fn skills_flag_preloads_the_skills_text() {
+        let kernel = kernel::AgentKernelImpl::new().unwrap();
+        kernel.maintain_skills().unwrap();
+        let notes = vec![
+            ("other".to_string(), "kept".to_string()),
+            (
+                SKILLS_NOTE.to_string(),
+                "write-tests, no-such-skill".to_string(),
+            ),
+        ];
+        let notes = preload_skills(&kernel, notes);
+        assert_eq!(notes[0], ("other".to_string(), "kept".to_string()));
+        let text = &notes[1].1;
+        assert!(text.contains("<<<SKILL write-tests"), "{text}");
+        assert!(
+            text.contains("## Procedure"),
+            "the body itself is in the prompt"
+        );
+        assert!(
+            text.contains("not installed and enabled: no-such-skill"),
+            "{text}"
+        );
     }
 }
