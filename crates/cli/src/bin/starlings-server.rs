@@ -365,6 +365,7 @@ async fn main() {
         explicit_config
             .clone()
             .unwrap_or_else(kernel::config::config_file_path),
+        starlings_cli::extensions::reload_prepare(),
     );
 
     // The conversation layer (`thread_*`, `turn_*`, server requests) is
@@ -452,7 +453,8 @@ async fn main() {
             .unwrap_or(web_addr);
         let ui_dir = kernel::config::legacy_env::var_os("STARLINGS_WEB_UI_DIR")
             .filter(|dir| !dir.is_empty())
-            .map(std::path::PathBuf::from);
+            .map(std::path::PathBuf::from)
+            .or_else(|| dashboard.ui_dir.clone());
         if ui_dir.is_none() && !starlings_cli::app::web::ui_embedded() {
             eprintln!("starlings-server: this build has no web UI; set STARLINGS_WEB_UI_DIR to a built crates/tauri-app/ui/dist");
         }
@@ -461,6 +463,11 @@ async fn main() {
             token,
             allow_remote: allow_insecure_remote,
             ui_dir,
+            // Accounts added while it runs can sign in at `/login`.
+            login: Some(starlings_cli::dashboard_cmd::login(
+                &config.data_dir,
+                &dashboard,
+            )),
             ..Default::default()
         })
         .with_settings(&dashboard)

@@ -415,6 +415,10 @@ invalidates the cached tool list.
 
 ## Presets
 
+Hosted services with your account (Linear, Notion, Sentry, Atlassian and
+more) are managed as connectors: `starlings connectors connect APP` writes
+an entry with `connector = "APP"` and signs in (docs/CONNECTORS.md).
+
 `starlings mcp presets` lists ready-made entries for well-known public
 servers (`context7`, `fetch`, `filesystem`, `git`, `github`, `linear`,
 `memory`, `notion`, `playwright`, `sentry`, `sequential-thinking`, `time`).

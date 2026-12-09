@@ -13,6 +13,18 @@
 //! HTTP basic sign-in on every request, reverse proxies whose forwarded
 //! user stands in for the token, and OpenID Connect sign-in ([`oidc`](crate::app::web::oidc)) whose
 //! session cookie stands in for it.
+//!
+//! One sign-in model, checked in this order:
+//! 1. the dashboard's token, or the session token of an account signed in
+//!    at `/login` (`starlings dashboard register`); with `require_login`
+//!    the bare dashboard token is refused;
+//! 2. HTTP basic (`basic_auth_user`), a layer every request but the health
+//!    check must pass first, never a credential on its own;
+//! 3. a trusted proxy: its address and its secret together, then the user
+//!    it names, only for the `public_url` host;
+//! 4. an OpenID Connect session cookie, with the CSRF proof.
+//!
+//! The dashboard's plugin pages sit behind the same layers.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -23,6 +35,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+
+use starlings_i18n::t;
 
 use super::App;
 
@@ -67,6 +81,8 @@ pub struct WebOptions {
     pub proxy_users: Vec<String>,
     /// OpenID Connect sign-in (needs `public_url`).
     pub oidc: Option<OidcOptions>,
+    /// Accounts that may sign in at `/login`; `None` serves no sign-in.
+    pub login: Option<Arc<Login>>,
 }
 
 impl WebOptions {
@@ -181,6 +197,87 @@ fn origin_of(url: &str) -> Option<(String, String)> {
     let (scheme, rest) = url.split_once("://")?;
     let host = rest.split('/').next()?.to_string();
     Some((format!("{scheme}://{host}"), host))
+}
+
+/// Sign-in to the dashboard with an account (`starlings dashboard
+/// register`).
+pub struct Login {
+    pub accounts: super::accounts::Accounts,
+    /// Accept only account sessions, not the dashboard's own token.
+    pub require: bool,
+    /// How long a session lasts.
+    pub session_hours: u64,
+}
+
+impl WebOptions {
+    /// Whether `token` may call the API: the dashboard's token (unless
+    /// sign-in is required) or an account session.
+    pub fn authorized(&self, token: &str) -> bool {
+        let login = self.login.as_deref();
+        (!login.is_some_and(|login| login.require) && same_secret(token, &self.token))
+            || login.is_some_and(|login| login.accounts.session_user(token).is_some())
+    }
+}
+
+const LOGIN_PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>SIGN_IN - Starlings</title><style>body{font-family:system-ui,sans-serif;max-width:22rem;margin:5rem auto;padding:0 1rem;color:#1c1c1e}label{display:block;margin:.8rem 0 .2rem}input{width:100%;padding:.5rem;box-sizing:border-box}button{margin-top:1rem;padding:.5rem 1rem}p.e{color:#b00020}</style></head><body><h1>Starlings</h1>MESSAGE<form method=\"post\" action=\"/login\"><label for=\"u\">USER_LABEL</label><input id=\"u\" name=\"user\" autocomplete=\"username\" required><label for=\"p\">PASSWORD_LABEL</label><input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required><button type=\"submit\">SIGN_IN</button></form></body></html>";
+
+const LOGIN_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n";
+
+/// One `application/x-www-form-urlencoded` field.
+fn form_field(body: &[u8], name: &str) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    text.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| percent_decode(value))
+    })
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => out.push(b' '),
+            b'%' if index + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[index + 1..index + 3])
+                    .ok()
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                {
+                    Some(byte) => {
+                        out.push(byte);
+                        index += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn login_page(stream: &mut TcpStream, status: &str, message: &str) -> std::io::Result<()> {
+    let body = LOGIN_PAGE
+        .replace("SIGN_IN", t!("Sign in"))
+        .replace("USER_LABEL", t!("User"))
+        .replace("PASSWORD_LABEL", t!("Password"))
+        .replace(
+            "MESSAGE",
+            &if message.is_empty() {
+                String::new()
+            } else {
+                format!("<p class=\"e\" role=\"alert\">{message}</p>")
+            },
+        );
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{LOGIN_HEADERS}\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.flush().await
 }
 
 /// Whether the binary carries a built UI.
@@ -530,6 +627,64 @@ async fn handle(
             )
             .await
         }
+        ("GET", "/login") if options.login.is_some() => login_page(&mut stream, "200 OK", "").await,
+        ("POST", "/login") if options.login.is_some() => {
+            let login = Arc::clone(options.login.as_ref().expect("checked"));
+            if let Some(origin) = request.header("origin") {
+                let own = origin == format!("http://{host}")
+                    || (public_host && public.as_ref().is_some_and(|(public, _)| public == origin));
+                if !own && origin != "null" {
+                    return error(&mut stream, "403 Forbidden", "cross-origin request").await;
+                }
+            }
+            let user = form_field(&request.body, "user").unwrap_or_default();
+            let password = form_field(&request.body, "password").unwrap_or_default();
+            // The password check is deliberately slow: off the reactor.
+            let signed = tokio::task::spawn_blocking(move || {
+                login
+                    .accounts
+                    .sign_in(user.trim(), &password, login.session_hours)
+            })
+            .await
+            .unwrap_or_else(|_| Err("sign-in failed".into()));
+            match signed {
+                Ok(token) => {
+                    let head = format!(
+                        "HTTP/1.1 303 See Other\r\nLocation: /#token={token}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n{SECURITY_HEADERS}\r\n"
+                    );
+                    stream.write_all(head.as_bytes()).await?;
+                    stream.flush().await
+                }
+                Err(_) => {
+                    login_page(
+                        &mut stream,
+                        "401 Unauthorized",
+                        t!("Wrong user name or password."),
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/api/logout") => {
+            let token = request
+                .header("authorization")
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let ended = options
+                .login
+                .as_deref()
+                .is_some_and(|login| login.accounts.end_session(&token).unwrap_or(false));
+            respond(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "no-store",
+                json!({ "signed_out": ended }).to_string().as_bytes(),
+            )
+            .await
+        }
         ("POST", "/api/call") => {
             let by_token = request
                 .header("x-starlings-token")
@@ -538,7 +693,7 @@ async fn handle(
                         .header("authorization")
                         .and_then(|value| value.strip_prefix("Bearer "))
                 })
-                .is_some_and(|token| same_secret(token.trim(), &options.token));
+                .is_some_and(|token| options.authorized(token.trim()));
             // A trusted proxy that signed the person in names them.
             let by_proxy = from_proxy
                 && public_host

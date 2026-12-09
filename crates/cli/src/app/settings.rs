@@ -49,6 +49,16 @@ pub struct DashboardSettings {
     pub files_writable: bool,
     /// OpenID Connect sign-in for remote access.
     pub oidc: OidcSettings,
+    /// Accept a `Host` that is not loopback (`starlings dashboard`; put
+    /// TLS in front).
+    pub allow_remote: bool,
+    /// Accept only sign-ins (an account at `/login`, a trusted proxy's
+    /// user or OpenID Connect), never the dashboard's own token.
+    pub require_login: bool,
+    /// How long an account sign-in at `/login` lasts, in hours.
+    pub session_hours: u64,
+    /// Serve the UI from this directory instead of the built-in one.
+    pub ui_dir: Option<PathBuf>,
 }
 
 /// `[dashboard.oidc]`: sign in at an OpenID Connect issuer. On when
@@ -114,6 +124,10 @@ impl Default for DashboardSettings {
             file_roots: Vec::new(),
             files_writable: true,
             oidc: OidcSettings::default(),
+            allow_remote: false,
+            require_login: false,
+            session_hours: 720,
+            ui_dir: None,
         }
     }
 }
@@ -130,6 +144,23 @@ struct Extras {
 /// table is missing or does not parse.
 pub fn dashboard(path: &Path) -> DashboardSettings {
     extras(path).dashboard
+}
+
+/// `[dashboard]` of the file at `path`, or why it does not parse; the
+/// defaults when the file or the table is missing.
+pub fn try_dashboard(path: &Path) -> Result<DashboardSettings, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(DashboardSettings::default());
+    };
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|error| format!("the configuration file: {error}"))?;
+    match table.get("dashboard") {
+        Some(value) => value
+            .clone()
+            .try_into()
+            .map_err(|error| format!("[dashboard]: {error}")),
+        None => Ok(DashboardSettings::default()),
+    }
 }
 
 /// The top-level `language` key of the file at `path`.

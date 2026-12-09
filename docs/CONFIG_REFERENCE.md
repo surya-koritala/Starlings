@@ -335,6 +335,15 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `code_execution.max_tool_calls` | integer | unset |
 | `code_execution.timeout_secs` | integer | unset |
 
+## `[compaction]`
+
+| Key | Type | Default |
+|---|---|---|
+| `compaction.micro_compact` | boolean | unset |
+| `compaction.protect_last_n` | integer | unset |
+| `compaction.target_ratio` | number | unset |
+| `compaction.threshold` | number | unset |
+
 ## `[computer_use]`
 
 | Key | Type | Default |
@@ -448,6 +457,13 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `fallback[].model` | string, optional | unset |
 | `fallback[].provider` | string | unset |
 
+## `[files]`
+
+| Key | Type | Default |
+|---|---|---|
+| `files.protected` | list of string, optional | unset |
+| `files.write_approval` | one of off, protected, all, optional | unset |
+
 ## Top level
 
 | Key | Type | Default |
@@ -465,6 +481,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `hooks[].headers` | table of string | unset |
 | `hooks[].name` | string, optional | unset |
 | `hooks[].read_only_paths` | list of string | unset |
+| `hooks[].rewrite` | boolean | unset |
 | `hooks[].timeout_ms` | integer | unset |
 | `hooks[].tool` | string, optional | unset |
 | `hooks[].url` | string, optional | unset |
@@ -473,6 +490,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
+| `hooks_auto_reload` | boolean | `true` |
 | `huggingface_api_mode` | one of text-generation, chat-completions | `"text-generation"` |
 | `huggingface_base_url` | string, optional | unset |
 
@@ -589,6 +607,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `mcp.servers[].args` | list of string | unset |
 | `mcp.servers[].bearer_token_env` | string, optional | unset |
 | `mcp.servers[].command` | string, optional | unset |
+| `mcp.servers[].connector` | string, optional | unset |
 | `mcp.servers[].elicitation` | boolean | unset |
 | `mcp.servers[].enabled` | boolean | unset |
 | `mcp.servers[].env` | list of string | unset |
@@ -864,6 +883,16 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `platform_hints` | table of string | unset |
 | `policy_file` | string, optional | unset |
 
+## `[privacy]`
+
+| Key | Type | Default |
+|---|---|---|
+| `privacy.logs` | boolean | unset |
+| `privacy.outbound` | boolean | unset |
+| `privacy.receipts` | boolean | unset |
+| `privacy.redact_emails` | boolean | unset |
+| `privacy.redact_phone_numbers` | boolean | unset |
+
 ## `[project_instructions]`
 
 | Key | Type | Default |
@@ -1035,6 +1064,8 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 
 | Key | Type | Default |
 |---|---|---|
+| `security.advisories_url` | string, optional | unset |
+| `security.injection_scan` | one of off, warn, block | unset |
 | `security.mode` | one of open, guarded, optional | unset |
 
 ## Top level
@@ -1144,6 +1175,12 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `updates.backup` | boolean | `true` |
 | `updates.check` | boolean | `true` |
 | `updates.interval_hours` | integer | `24` |
+
+## `[vault]`
+
+| Key | Type | Default |
+|---|---|---|
+| `vault.passphrase_env` | string, optional | unset |
 
 ## `[voice]`
 

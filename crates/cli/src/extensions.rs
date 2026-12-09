@@ -46,6 +46,14 @@ pub fn prepare(config: &mut Config) -> Vec<String> {
     problems
 }
 
+/// What a configuration reload adds to the file's contents: the same
+/// plugins, so their servers and hooks survive a reload.
+pub fn reload_prepare() -> kernel::mcp::watch::Prepare {
+    std::sync::Arc::new(|config: &mut Config| {
+        let _ = prepare(config);
+    })
+}
+
 fn channel(kernel: &AgentKernelImpl, plugin: &str) -> Result<Arc<dyn PluginChannel>, String> {
     let manifest = loaded()
         .and_then(|loaded| loaded.plugin(plugin))
@@ -72,6 +80,12 @@ pub fn install(
         return vec!["Safe mode: no plugins, external memory, persona or skill directories".into()];
     }
     let mut notes = Vec::new();
+    // `manage_connections` writes connector accounts to the configuration.
+    kernel
+        .mcp()
+        .set_connection_store(Arc::new(crate::mcp::FileConnectionStore(
+            kernel::config::config_file_path(),
+        )));
     if let Some(name) = config.llm_provider.strip_prefix(plugins::PLUGIN_PREFIX) {
         let registered = channel(kernel, name).and_then(|channel| {
             let manifest = loaded()

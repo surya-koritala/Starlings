@@ -128,7 +128,7 @@
     <main class="content failure" id="main-content">
       <h1>Starlings</h1>
       <p role="alert">{$t('The chat backend is unreachable: {error}', { error: failure })}</p>
-      {#if !desktop}<p>{$t('Open the dashboard with the address starlings-server printed, including its #token=… part.')}</p>{/if}
+      {#if !desktop}<p>{$t('Open the dashboard with the address starlings dashboard or starlings-server printed, including its #token=… part.')} <a href="/login">{$t('Sign in with an account')}</a></p>{/if}
     </main>
   {:else if showSetup}
     <SetupModal on:complete={onSetupComplete} />

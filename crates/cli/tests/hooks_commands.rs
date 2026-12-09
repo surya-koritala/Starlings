@@ -137,3 +137,38 @@ fn doctor_reports_an_invalid_hook() {
     );
     assert!(all.contains("starlings-hook"), "{all}");
 }
+
+#[test]
+fn revoke_removes_a_hook_by_name_or_address() {
+    let scratch = Scratch::new(
+        "[[hooks]]\nname = \"audit\"\nevent = \"turn_end\"\nurl = \"http://127.0.0.1:9/a\"\n\n[[hooks]]\nname = \"keep\"\nevent = \"turn_end\"\nurl = \"http://127.0.0.1:9/k\"\n\n[[hooks]]\nevent = \"session_start\"\nurl = \"http://127.0.0.1:9/s\"\n",
+    );
+    let revoked = scratch.run(&["revoke", "audit"]);
+    assert!(revoked.status.success(), "{revoked:?}");
+    assert!(stdout(&revoked).contains("Revoked 1 hook"));
+    let by_url = scratch.run(&["revoke", "http://127.0.0.1:9/s", "--json"]);
+    let by_url: Value = serde_json::from_str(&stdout(&by_url)).unwrap();
+    assert_eq!(by_url["revoked"], 1);
+    let listed: Value = serde_json::from_str(&stdout(&scratch.run(&["list", "--json"]))).unwrap();
+    assert_eq!(listed["hooks"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["hooks"][0]["name"], "keep");
+    assert_eq!(scratch.run(&["revoke", "audit"]).status.code(), Some(1));
+    assert_eq!(scratch.run(&["revoke"]).status.code(), Some(2));
+
+    let workspace = scratch.0.join("ws");
+    std::fs::create_dir_all(workspace.join(".starlings")).unwrap();
+    std::fs::write(
+        workspace.join(".starlings/hooks.toml"),
+        "[[hooks]]\nname = \"lint\"\nevent = \"turn_end\"\ncommand = [\"./lint.sh\"]\n",
+    )
+    .unwrap();
+    let ws = scratch.run(&[
+        "revoke",
+        "./lint.sh",
+        "--workspace",
+        &workspace.to_string_lossy(),
+    ]);
+    assert!(ws.status.success(), "{ws:?}");
+    let left = std::fs::read_to_string(workspace.join(".starlings/hooks.toml")).unwrap();
+    assert!(!left.contains("lint"), "{left}");
+}

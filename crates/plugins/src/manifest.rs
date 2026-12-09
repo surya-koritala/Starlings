@@ -154,6 +154,10 @@ pub struct PluginHook {
     /// Wall-clock limit in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// A `pre_tool_use` or `post_tool_use` hook that may reply with changed
+    /// arguments or a changed result (docs/HOOKS.md, "Rewriting calls").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrite: bool,
 }
 
 /// `[provider]`: a model provider, selected with `llm_provider =
@@ -577,6 +581,7 @@ impl PluginManifest {
                     headers: Default::default(),
                     blocking: None,
                     fail_closed: false,
+                    rewrite: hook.rewrite,
                     command,
                     timeout_ms: hook
                         .timeout_ms

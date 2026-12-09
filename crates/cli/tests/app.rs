@@ -1017,3 +1017,84 @@ async fn a_proxied_sign_in_needs_the_proxy_secret_and_the_public_host() {
     assert!(head.starts_with("HTTP/1.1 200"), "{}", status(head));
     assert!(body.contains("\"surface\":\"web\""), "{body}");
 }
+
+/// An account signs in at `/login`; its session calls the API like the
+/// dashboard token, ends with `/api/logout`, and with sign-in required the
+/// dashboard token alone is refused.
+#[tokio::test]
+async fn accounts_sign_in_to_the_dashboard_and_sign_out() {
+    let rig = Rig::new(|_| Reply::stream(10, &["hello"], 5)).await;
+    let accounts = starlings_cli::app::accounts::Accounts::open(&rig.data_dir);
+    accounts.register("ada", "correct horse").unwrap();
+    for require in [false, true] {
+        let app = app_for(&rig).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(serve(
+            listener,
+            app,
+            WebOptions {
+                token: "dashboard-token-0123456789".into(),
+                login: Some(std::sync::Arc::new(starlings_cli::app::web::Login {
+                    accounts: starlings_cli::app::accounts::Accounts::open(&rig.data_dir),
+                    require,
+                    session_hours: 1,
+                })),
+                ..WebOptions::default()
+            },
+        ));
+        let (head, body) = http(
+            &address,
+            format!("GET /login HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(body.contains("name=\"password\""), "{body}");
+        let form = |password: &str| {
+            let body = format!("user=ada&password={}", password.replace(' ', "+"));
+            format!(
+                "POST /login HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (head, _) = http(&address, form("wrong password")).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+        let (head, _) = http(&address, form("correct horse")).await;
+        assert!(head.starts_with("HTTP/1.1 303"), "{head}");
+        let session = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Location: /#token="))
+            .unwrap()
+            .trim()
+            .to_string();
+        let bootstrap = json!({"command": "bootstrap", "args": {}});
+        let (head, _) = http(
+            &address,
+            post(&address, &address, Some(&session), &bootstrap),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let (head, _) = http(
+            &address,
+            post(
+                &address,
+                &address,
+                Some("dashboard-token-0123456789"),
+                &bootstrap,
+            ),
+        )
+        .await;
+        assert_eq!(head.starts_with("HTTP/1.1 200"), !require, "{head}");
+        let logout = format!(
+            "POST /api/logout HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {session}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (_, body) = http(&address, logout).await;
+        assert!(body.contains("\"signed_out\":true"), "{body}");
+        let (head, _) = http(
+            &address,
+            post(&address, &address, Some(&session), &bootstrap),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    }
+}

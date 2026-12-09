@@ -90,6 +90,28 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   `-s/--skills` now puts the skills' text in the prompt (`docs/SKILLS.md`).
 - `starlings memory setup|status|off|reset` for the external memory
   provider (`docs/MEMORY.md`).
+- `starlings connectors list|accounts|connect|rename|disconnect`: hosted app
+  connectors (Linear, Notion, Sentry, Atlassian, Asana, GitHub, Stripe and
+  more) as MCP servers signed in with OAuth or a token, several accounts per
+  app; the `list_connections` and `manage_connections` tools do the same from
+  a conversation, every change approved by the user (`docs/CONNECTORS.md`).
+- `starlings dashboard start|stop|status` runs the web dashboard in the
+  background or foreground (`[dashboard]`: address, allow_remote,
+  require_login, session_hours, ui_dir; `--host`/`--port` set the address;
+  the token or an account session come before basic, the trusted proxy and
+  OpenID Connect); `register`, `password`, `users`, `remove`
+  and `sign-out` manage accounts that sign in at `/login`
+  (`docs/DASHBOARD.md`).
+- Hooks: `starlings hooks revoke`; running processes apply `[[hooks]]`
+  changes within seconds (`hooks_auto_reload`); a hook with `rewrite = true`
+  (operator or plugin) may change a call's arguments, which then go through
+  the whole gate again, or its result (`docs/HOOKS.md`).
+- `message_agent` tool: send a message to an agent on another machine over
+  A2A (`message/send`) and get its answer; only peers registered in
+  `peers.toml` (`starlings peer add`) can be reached, and the tool needs
+  network access.
+- `starlings acp --setup-browser` finds or installs Chromium and turns on the
+  browser tools for editor sessions (`docs/ACP.md`).
 - MCP client (`docs/MCP.md`): servers may ask the model for completions
   (sampling, per-server `sampling`, `sampling_provider`,
   `sampling_max_tokens`) and the user for values (elicitation, shown as

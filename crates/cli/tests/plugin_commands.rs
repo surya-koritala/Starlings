@@ -56,7 +56,7 @@ fn plugin_commands_cover_browse_pack_config_export_doctor_and_capabilities() {
 
     // Browse: a summary per index, then one index a page at a time.
     let browsed = json(home, &["plugin", "browse"]);
-    assert_eq!(browsed["total"], 9, "{browsed}");
+    assert_eq!(browsed["total"], 10, "{browsed}");
     let page = json(
         home,
         &["plugin", "browse", index, "--limit", "3", "--page", "2"],
@@ -64,7 +64,7 @@ fn plugin_commands_cover_browse_pack_config_export_doctor_and_capabilities() {
     assert_eq!(page["indexes"][0]["plugins"].as_array().unwrap().len(), 3);
     let limited = json(home, &["plugin", "search", "", "--limit", "2"]);
     assert_eq!(limited["plugins"].as_array().unwrap().len(), 2);
-    assert_eq!(limited["total"], 9);
+    assert_eq!(limited["total"], 10);
 
     // Bundled plugins install by name from the builtin index.
     for name in ["word-count", "disk-cleanup", "security-guidance"] {

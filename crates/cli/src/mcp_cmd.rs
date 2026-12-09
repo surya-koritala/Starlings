@@ -85,8 +85,15 @@ A stdio server runs in the native process sandbox (bubblewrap on Linux, Seatbelt
 an AppContainer on Windows) with a private directory and no network unless --allow-host is
 given. Every tool call from an agent passes the syscall gate. See docs/MCP.md.";
 
+#[path = "connectors_cmd.rs"]
+mod connectors;
 #[path = "mcp_extra.rs"]
 mod extra;
+
+/// `starlings connectors ...`.
+pub async fn run_connectors(argv: &[String]) -> i32 {
+    connectors::run(argv).await
+}
 
 struct Context {
     path: PathBuf,

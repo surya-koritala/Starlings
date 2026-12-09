@@ -19,7 +19,10 @@ pub const USAGE: &str = "usage:
   starlings acp --setup [EDITOR] [--print] [--orchestrate]
                                               Add Starlings to an editor's agents.
                                               EDITOR: zed, jetbrains, vscode or all (default).
-                                              --print shows the entry and writes nothing.";
+                                              --print shows the entry and writes nothing.
+  starlings acp --setup-browser [--yes] [--no-install] [--no-policy] [--executable PATH]
+                                              Find or install Chrome/Chromium and turn on the
+                                              browser tools for editor sessions.";
 
 /// The editors `--setup` knows.
 pub const EDITORS: &[&str] = &["zed", "jetbrains", "vscode"];
@@ -202,6 +205,9 @@ fn check() -> i32 {
 /// Run `starlings acp --check` or `--setup`; `args` follow `acp`. `None`
 /// when neither flag is there and the agent itself should start.
 pub fn run(args: &[String]) -> Option<i32> {
+    if args.iter().any(|argument| argument == "--setup-browser") {
+        return Some(super::browser::run(args));
+    }
     if args.iter().any(|argument| argument == "--setup") {
         return Some(setup(args));
     }

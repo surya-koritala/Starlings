@@ -42,6 +42,8 @@ pub mod config_cmd;
 pub mod config_schema;
 /// Where provider keys entered in setup are kept.
 pub mod credentials;
+/// `starlings dashboard`: the web dashboard and its accounts.
+pub mod dashboard_cmd;
 /// `starlings device serve`: run a hosted agent's commands on this computer.
 pub mod device_cmd;
 /// `starlings doctor`: checks with a fix for each problem.

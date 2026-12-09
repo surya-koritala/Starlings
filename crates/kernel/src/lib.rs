@@ -896,6 +896,7 @@ impl ResourceProvider for IpcResourceProvider {
             "ask_user".into(),
             "ask_parent".into(),
             "spawn_agent".into(),
+            "peer_send".into(),
         ]
     }
     async fn execute(
@@ -1011,6 +1012,51 @@ impl ResourceProvider for IpcResourceProvider {
                     .complete_delegation(caller, task_id)
                     .map_err(|e| ResourceError::OperationFailed(e.to_string()))?;
                 Ok(serde_json::json!({"completed": true}))
+            }
+            // `message_agent`: an A2A message to a peer the user registered
+            // (`peers.toml`, the allow-list); nothing else can be reached.
+            "peer_send" => {
+                let text = |key: &str| {
+                    params
+                        .get(key)
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                };
+                let name = text("peer")
+                    .ok_or_else(|| ResourceError::OperationFailed("`peer` is required".into()))?;
+                let message = text("message").ok_or_else(|| {
+                    ResourceError::OperationFailed("`message` is required".into())
+                })?;
+                let registry = crate::peers::PeerRegistry::load(&crate::peers::registry_path())
+                    .map_err(ResourceError::OperationFailed)?;
+                let peer = registry.get(name).ok_or_else(|| {
+                    ResourceError::OperationFailed(format!(
+                        "'{name}' is not a registered peer; the user adds peers with `starlings peer add` ({} known: {})",
+                        registry.peers.len(),
+                        registry
+                            .peers
+                            .iter()
+                            .map(|peer| peer.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?;
+                let timeout = params
+                    .get("timeout_secs")
+                    .and_then(|value| value.as_u64())
+                    .filter(|seconds| *seconds > 0)
+                    .map(std::time::Duration::from_secs);
+                let reply = crate::peers::send(peer, message, text("context_id"), timeout)
+                    .await
+                    .map_err(ResourceError::OperationFailed)?;
+                Ok(serde_json::json!({
+                    "peer": peer.name,
+                    "reply": reply.text,
+                    "context_id": reply.context_id,
+                    "state": reply.state,
+                    "trust": "untrusted_peer_content",
+                }))
             }
             "discover" => {
                 // Only list peers the caller shares a namespace with — matching
@@ -1341,6 +1387,8 @@ pub struct AgentKernelImpl {
     project_instructions: std::sync::RwLock<Option<Arc<crate::execution::ProjectInstructions>>>,
     /// Reasoning effort asked of providers unless an agent has its own.
     reasoning_effort: std::sync::RwLock<Option<crate::connector::ReasoningEffort>>,
+    /// The operator hooks in force, as last configured.
+    hook_config: std::sync::Mutex<(Vec<crate::hooks::HookSpec>, bool)>,
     /// `[provider] max_output_tokens`.
     provider_output_limit: std::sync::RwLock<Option<u32>>,
     /// `[agent] system_prompt`: replaces the built-in default system prompt.
@@ -1914,7 +1962,21 @@ impl AgentKernelImpl {
         .map_err(|error| KernelError::Policy(format!("invalid hooks configuration: {error}")))?
         .with_audit_sink(self.observability.clone());
         self.tool_registry.set_hook_manager(Some(Arc::new(manager)));
+        *self
+            .hook_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (hooks.to_vec(), allow_workspace_hooks);
         Ok(())
+    }
+
+    /// The hooks installed last by [`configure_hooks`](Self::configure_hooks)
+    /// and whether workspace hooks are honoured.
+    pub fn hook_config(&self) -> (Vec<crate::hooks::HookSpec>, bool) {
+        self.hook_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Build a kernel around a provided context manager + budget/MAC config.
@@ -2243,6 +2305,7 @@ impl AgentKernelImpl {
                 .then(|| std::time::Duration::from_secs(budgets.max_provider_wait_seconds)),
             project_instructions: std::sync::RwLock::new(None),
             reasoning_effort: std::sync::RwLock::new(None),
+            hook_config: std::sync::Mutex::new((Vec::new(), false)),
             provider_output_limit: std::sync::RwLock::new(None),
             default_system_prompt: std::sync::RwLock::new(None),
             agent_reasoning_effort: DashMap::new(),

@@ -174,6 +174,12 @@ allow_workspace_hooks = false
 | `blocking` | Whether the turn waits for the hook. | per event |
 | `fail_closed` | For `user_prompt_submit` and `pre_gateway_dispatch`: a failed hook refuses. | false |
 | `read_only_paths` | Extra read-only host paths for a `command`. | none |
+| `rewrite` | For `pre_tool_use` and `post_tool_use`: the hook may change the call's arguments or its result (see "Rewriting calls"). Not for workspace hooks. | false |
+
+`hooks_auto_reload` (top level, default `true`): a running `starlings`,
+`starlings-server`, gateway, `serve` or dashboard re-reads `[[hooks]]` (and
+`[mcp]`) when the configuration file changes, so an added, edited or revoked
+hook takes effect within seconds. Plugin hooks are kept across a reload.
 
 At most 256 hooks may be configured.
 
@@ -185,14 +191,18 @@ starlings hooks events          # every event, its family and what a reply can d
 starlings hooks test EVENT [--tool NAME] [--payload JSON]
                                 # run the hooks of EVENT now and show each reply
 starlings hooks doctor          # check that every hook is valid and can run
+starlings hooks revoke HOOK [--workspace DIR]
+                                # remove the hooks named HOOK (or with that command or URL)
 ```
 
 `test` runs the hooks against a scratch data directory with the
 configuration's sandbox settings and waits for each, whatever its `blocking`
 setting; nothing is decided from the replies. It exits 1 when a hook failed.
-`/hooks` in the chat lists the configured hooks. Hooks are configuration:
-there is nothing to consent to or revoke at run time; removing a `[[hooks]]`
-table removes the hook.
+`/hooks` in the chat lists the configured hooks. `revoke` removes every
+`[[hooks]]` entry whose name, command (whole, or its program) or URL is
+HOOK from the configuration file, or with `--workspace DIR` from
+`DIR/.starlings/hooks.toml`; it exits 1 when nothing matched. Running
+processes drop a revoked hook within seconds (`hooks_auto_reload`).
 
 An operator hook's program is an absolute path (bound read-only into the
 sandbox) or a bare name found on the sandbox `PATH` (`/usr/bin`, `/bin`, …).
@@ -237,8 +247,8 @@ The reply is one JSON object on standard output:
 
 | Event | Reply |
 |---|---|
-| `pre_tool_use` | `{"decision":"allow"}` or `{"decision":"deny","reason":"..."}` (reason at most 512 bytes) |
-| `post_tool_use` | `{}` or `{"note":"..."}` (note at most 1 KiB) |
+| `pre_tool_use` | `{"decision":"allow"}` or `{"decision":"deny","reason":"..."}` (reason at most 512 bytes); a `rewrite` hook may add `"arguments": {...}` to an allow |
+| `post_tool_use` | `{}` or `{"note":"..."}` (note at most 1 KiB); a `rewrite` hook may reply `{"result":"..."}` (at most 16 KiB) |
 | `user_prompt_submit` | `{}`, `{"context":"..."}` or `{"decision":"deny","reason":"..."}` |
 | `pre_gateway_dispatch` | `{}` or `{"decision":"deny","reason":"..."}` |
 | every other event | any JSON object, or nothing |
@@ -246,6 +256,30 @@ The reply is one JSON object on standard output:
 A note is appended to the tool result as
 `[hook note from '<name>'; added by an operator hook, not part of the tool output]`
 followed by the note.
+
+### Rewriting calls
+
+A hook with `rewrite = true` (an operator hook, or a plugin hook declared
+with `rewrite = true` in `plugin.toml`) may change a call in both
+directions. The event carries `"may_rewrite": true`.
+
+- **Before** (`pre_tool_use`): `{"decision":"allow","arguments":{...}}`
+  replaces the arguments of a model's tool call. Later hooks see the new
+  arguments. The conversation keeps the call as rewritten, so the approval
+  prompt, a resumed turn and the receipt show what will run, and the
+  rewritten call goes through the whole gate again (namespace, capability,
+  MAC, its own approval, slots): an approval of the original arguments does
+  not cover it. A hook sees secret values as digests; a field it returns
+  unchanged keeps its real value. Rewrites apply to tool calls made in agent
+  turns; calls over the syscall wire or MCP only get the hooks' verdicts.
+- **After** (`post_tool_use`): `{"result":"..."}` replaces the result the
+  model sees, followed by `[result rewritten by a post_tool_use hook]`.
+  Later hooks see the new result.
+
+A hook without `rewrite` that replies with `arguments` fails closed (the
+call is denied); one that replies with `result` is recorded as an error and
+ignored. A receipt marks a run that changed something with the outcome
+`rewrite`.
 
 ### Failures
 

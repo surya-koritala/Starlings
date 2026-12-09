@@ -140,7 +140,9 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `kv_list` | Access your agent-owned persistent data using kv_list | read | none | none | yes | no |
 | `kv_put` | Access your agent-owned persistent data using kv_put | write | CAP_FILE_WRITE | none | no | no |
 | `kv_stat` | Access your agent-owned persistent data using kv_stat | read | none | none | yes | no |
+| `list_connections` | List the hosted app connectors (Linear, Notion, GitHub, Sentry, ...) and the user's connected accounts of each, with whether each is signed in | read | none | none | yes | no |
 | `list_directory` | List files and directories at the given path | read | none | none | yes | yes |
+| `manage_connections` | Connect, reconnect, rename or disconnect an account of a hosted app connector (see list_connections) | net | CAP_NET_ACCESS | user | no | no |
 | `memory_confirm` | Mark a memory entry as confirmed by the user, making it trusted | write | CAP_FILE_WRITE | user | no | no |
 | `memory_list` | List memory entries, newest first, optionally by kind and scope | read | none | none | yes | no |
 | `memory_query` | Search memory | read | none | none | yes | yes |
@@ -148,6 +150,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `memory_stat` | Access your agent-owned persistent data using stat | read | none | none | yes | no |
 | `memory_store` | Save an unverified note to memory | write | CAP_FILE_WRITE | none | no | yes |
 | `memory_update` | Correct an unverified memory entry's text or confidence | write | CAP_FILE_WRITE | none | no | no |
+| `message_agent` | Send a message to an agent on another machine (a peer the user registered with `starlings peer add`, spoken to over A2A) and wait for its answer | ipc | CAP_NET_ACCESS | none | no | no |
 | `process_input` | Type `input` into a background command started with pty or stdin (a prompt, a REPL); a newline is added unless newline is false; close ends its input | exec | CAP_EXEC | none | no | no |
 | `process_kill` | Stop one of your background commands, with everything it started | exec | CAP_EXEC | none | no | no |
 | `process_list` | List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output | read | none | none | yes | no |

@@ -55,6 +55,8 @@ USAGE:
   starlings acp [--orchestrate]      Agent Client Protocol agent on stdin/stdout (docs/ACP.md)
   starlings acp --check | --setup [zed|jetbrains|vscode|all] [--print]
                                      Is it ready for an editor; add it to an editor's agents
+  starlings acp --setup-browser [--yes]
+                                     Find or install Chromium; turn on the browser tools
   starlings --dry-run -c \"...\"       Plan only: read-only tools run, no changing tool executes
   starlings policy <ARGS...>         Validate or dry-run a policy document (offline)
   starlings models [--json] [--refresh]
@@ -84,6 +86,12 @@ USAGE:
                                      files and MCP servers, untrusted until you enable them
   starlings gateway [setup|pair|status]  Talk to the agent from Telegram, Discord, Slack or
                                      email (starlings gateway --help, docs/GATEWAY.md)
+  starlings connectors [list|accounts|connect|rename|disconnect]
+                                     Hosted app connectors (Linear, Notion, GitHub, ...)
+                                     and their accounts (docs/CONNECTORS.md)
+  starlings dashboard [start|stop|status|register|password|users|sign-out]
+                                     The web dashboard and its accounts
+                                     (starlings dashboard --help, docs/DASHBOARD.md)
   starlings serve [--bind ADDR]      HTTP API: OpenAI-compatible /v1/chat/completions,
                                      /v1/responses, /v1/models; sessions and jobs
                                      (starlings serve --help, docs/API_SERVER.md)
@@ -329,6 +337,11 @@ async fn run(mut argv: Vec<String>) {
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
         Some("browser") => std::process::exit(starlings_cli::browser_cmd::run(&argv[2..]).await),
         Some("board") => std::process::exit(starlings_cli::board_cmd::run(&argv[2..]).await),
+        Some("connectors") => std::process::exit(mcp_cmd::run_connectors(&argv).await),
+        Some("dashboard") => {
+            logging::init_logging_to_stderr();
+            std::process::exit(starlings_cli::dashboard_cmd::run(&argv[2..]).await)
+        }
         Some("serve") => {
             logging::init_logging_to_stderr();
             std::process::exit(starlings_cli::serve_cmd::run(&argv[2..]).await)
@@ -570,7 +583,11 @@ async fn run(mut argv: Vec<String>) {
         }
     }
     // `[mcp]` changes in the configuration file apply while this runs.
-    let _mcp_watch = kernel::mcp::watch::spawn(&kernel, config_path.clone());
+    let _mcp_watch = kernel::mcp::watch::spawn(
+        &kernel,
+        config_path.clone(),
+        starlings_cli::extensions::reload_prepare(),
+    );
     // Browser control is compiled in only with the `browser` feature; without
     // it the kernel answers "browser unavailable" and offers no browser tools.
     #[cfg(feature = "browser")]

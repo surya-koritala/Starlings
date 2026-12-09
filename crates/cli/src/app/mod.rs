@@ -30,6 +30,8 @@ use tokio::sync::Mutex;
 
 use crate::commands::{configured_model, new_conversation, recent_history, Chat, Effect};
 
+/// Dashboard accounts and their sessions.
+pub mod accounts;
 /// The pages beside the chat.
 mod docs;
 mod pages;

@@ -402,7 +402,8 @@ impl PermissionManager {
         // read a stdio server's resources and prompts. The syscall gate
         // still applies each tool's capability, MAC and approval
         // declaration whatever the profile.
-        let read_only: Vec<&str> = std::iter::once("call_read_only")
+        let read_only: Vec<&str> = ["call_read_only", crate::mcp::CONNECTIONS_READ]
+            .into_iter()
             .chain(crate::mcp::LOCAL_PROTOCOL_OPERATIONS.iter().copied())
             .collect();
         for (profile, operations) in [
@@ -526,6 +527,8 @@ impl PermissionManager {
             // Creating a job is held to the same profile rule as confirming
             // memory: both act for the user later.
             (ResourceType::Memory, "job_schedule") => "confirm",
+            // A message to a registered peer is a message to an agent.
+            (ResourceType::Ipc, "peer_send") => "send",
             _ => operation,
         };
         for rule in &profile.rules {

@@ -120,6 +120,12 @@ pub(crate) async fn boot(
         );
     }
     let hub = ConversationHub::install(&kernel, HubConfig::from_config(config)?);
+    // `[mcp]` and `[[hooks]]` changes in the file apply while this runs.
+    drop(kernel::mcp::watch::spawn(
+        &kernel,
+        kernel::config::config_file_path(),
+        crate::extensions::reload_prepare(),
+    ));
     Ok((kernel, hub, runtime))
 }
 
