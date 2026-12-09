@@ -375,7 +375,8 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
     let Some(mut config) = config else {
         return checks;
     };
-    let key_source = credentials::key_source(&config);
+    let key_source = credentials::key_source(&config)
+        .or_else(|| crate::auth::sign_in_source(&config, &config.llm_provider));
     credentials::hydrate(&mut config);
     let secret = config
         .get_api_key(&config.llm_provider)
@@ -392,14 +393,15 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
             check("provider", Status::Fail, "no provider is configured")
                 .fix("run `starlings setup`"),
         ),
-        None if provider != "on-device" => checks.push(
-            check(
-                "provider",
-                Status::Fail,
-                format!("unknown provider '{provider}'"),
-            )
-            .fix("run `starlings model` to choose one"),
-        ),
+        None if provider != "on-device" && !config.providers.contains_key(&provider) => checks
+            .push(
+                check(
+                    "provider",
+                    Status::Fail,
+                    format!("unknown provider '{provider}'"),
+                )
+                .fix("run `starlings model` to choose one"),
+            ),
         _ if config.default_model.is_empty() => checks.push(
             check(
                 "provider",

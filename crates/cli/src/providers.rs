@@ -28,12 +28,14 @@ pub fn register_providers(kernel: &AgentKernelImpl, config: &Config) {
         return;
     };
     let id = adapter.id().clone();
+    crate::catalog::install(config);
+    adapters::rate_limits::persist_to(crate::usage_cmd::rate_limit_path(config));
     kernel
         .connector
         .set_tool_settings(&id, config.provider.tool_settings());
     kernel
         .connector
-        .set_capability_overrides(&id, config.provider.capabilities.clone());
+        .set_capability_overrides(&id, crate::catalog::capability_overrides(config));
     if kernel.register_provider(adapter).is_ok() {
         report_tool_tier(kernel, &id);
         register_fallbacks(kernel, config, &id);
@@ -92,6 +94,35 @@ pub fn register_role_provider(
     if provider.is_none() && model.is_none() && base_url.is_none() {
         return Ok(config.llm_provider.clone());
     }
+    let role = config_for_model(config, provider, model, base_url);
+    let adapter = provider_from_config(&role).ok_or_else(|| {
+        format!(
+            "provider '{}' for {id} could not be set up: check its API key or endpoint (docs/PROVIDERS.md)",
+            role.llm_provider
+        )
+    })?;
+    let id: kernel::ProviderId = id.to_string();
+    kernel
+        .connector
+        .set_tool_settings(&id, role.provider.tool_settings());
+    kernel
+        .register_provider(Arc::new(RenamedAdapter {
+            id: id.clone(),
+            inner: adapter,
+        }))
+        .map_err(|error| error.to_string())?;
+    Ok(id)
+}
+
+/// `config` serving `model` of `provider` at `base_url`, each defaulting
+/// to the configured one. Another provider keeps only the tool-offering
+/// settings: the configured provider's describe its own endpoint and keys.
+pub fn config_for_model(
+    config: &Config,
+    provider: Option<&str>,
+    model: Option<&str>,
+    base_url: Option<&str>,
+) -> Config {
     let mut role = config.clone();
     role.fallback.clear();
     if let Some(provider) = provider.filter(|provider| *provider != config.llm_provider) {
@@ -114,23 +145,7 @@ pub fn register_role_provider(
     if let Some(base_url) = base_url {
         role.provider.base_url = Some(base_url.to_string());
     }
-    let adapter = provider_from_config(&role).ok_or_else(|| {
-        format!(
-            "provider '{}' for {id} could not be set up: check its API key or endpoint (docs/PROVIDERS.md)",
-            role.llm_provider
-        )
-    })?;
-    let id: kernel::ProviderId = id.to_string();
-    kernel
-        .connector
-        .set_tool_settings(&id, role.provider.tool_settings());
-    kernel
-        .register_provider(Arc::new(RenamedAdapter {
-            id: id.clone(),
-            inner: adapter,
-        }))
-        .map_err(|error| error.to_string())?;
-    Ok(id)
+    role
 }
 
 /// Register the smaller model named by `[models] auxiliary` as provider
@@ -187,6 +202,16 @@ pub fn split_model_spec(spec: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// [`split_model_spec`] that also knows the `[providers.NAME]` of `config`.
+pub fn split_model_spec_in<'a>(config: &Config, spec: &'a str) -> (Option<&'a str>, &'a str) {
+    match spec.split_once(':') {
+        Some((provider, model)) if config.providers.contains_key(provider) => {
+            (Some(provider), model)
+        }
+        _ => split_model_spec(spec),
+    }
+}
+
 /// Register the model `[models]` names for `task` under the id `task`
 /// (`compaction`, `subagent`, ...). `None` when none is named or it cannot
 /// be built (then the agent's own model serves, with a warning).
@@ -196,7 +221,7 @@ pub fn register_task_model(
     task: &str,
 ) -> Option<kernel::ProviderId> {
     let spec = config.models.task(task)?;
-    let (provider, model) = split_model_spec(spec);
+    let (provider, model) = split_model_spec_in(config, spec);
     match register_role_provider(kernel, config, task, provider, Some(model), None) {
         Ok(id) => Some(id),
         Err(error) => {
@@ -381,11 +406,20 @@ fn configure_compatible(
     config: &Config,
     base_url_variable: &str,
 ) -> OpenAiCompatibleAdapter {
-    let adapter = adapter.with_overrides(config.provider.capabilities.clone());
+    let extra = extra_body(config, adapter.extra_body().clone());
+    let adapter = adapter
+        .with_overrides(config.provider.capabilities.clone())
+        .with_headers(headers(config))
+        .with_extra_body(extra);
     match base_url(config, base_url_variable) {
         Some(url) => adapter.with_base_url(url),
         None => adapter,
     }
+}
+
+/// `id` as an environment variable prefix: `ai-gateway` is `AI_GATEWAY`.
+fn env_name(id: &str) -> String {
+    id.to_ascii_uppercase().replace('-', "_")
 }
 
 /// The configured model, or the provider's default when none is set.
@@ -458,9 +492,27 @@ const fn local(
     }
 }
 
-/// Providers in the order `starlings setup` offers them. A key found in the
+/// Providers in the order `starlings setup` offers them: the built-in ones,
+/// then every further hosted preset of the adapters. A key found in the
 /// environment is looked for in this order too.
-pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
+pub static KNOWN_PROVIDERS: std::sync::LazyLock<Vec<KnownProvider>> =
+    std::sync::LazyLock::new(|| {
+        let mut all = BASE_PROVIDERS.to_vec();
+        for preset in adapters::openai_compatible::all_hosted_presets() {
+            if !all.iter().any(|known| known.id == preset.id) {
+                all.push(hosted(
+                    preset.id,
+                    preset.name,
+                    preset.key_env,
+                    preset.default_model,
+                    false,
+                ));
+            }
+        }
+        all
+    });
+
+const BASE_PROVIDERS: &[KnownProvider] = &[
     hosted(
         "anthropic",
         "Anthropic (Claude)",
@@ -599,6 +651,31 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         listed: false,
         ..local("glyd", "Glyd", &["GLYD_API_KEY"], None)
     },
+    hosted(
+        "azure-foundry",
+        "Microsoft Foundry",
+        &["AZURE_FOUNDRY_API_KEY"],
+        "",
+        false,
+    ),
+    // A ChatGPT account through `starlings login openai-codex`, which is
+    // off unless `[auth] subscription_sign_in = true` (docs/AUTH.md).
+    hosted(
+        "openai-codex",
+        "ChatGPT account (sign-in)",
+        &[],
+        "gpt-6-sol",
+        false,
+    ),
+    KnownProvider {
+        listed: false,
+        ..local(
+            crate::acp_backend::PROVIDER_ID,
+            "An external ACP agent",
+            &[],
+            None,
+        )
+    },
 ];
 
 /// The catalog entry for `id`.
@@ -657,6 +734,59 @@ pub fn complete_for_run(config: &mut Config) -> Option<String> {
 /// it. `None` for an unknown provider or one whose required key or endpoint
 /// is missing.
 pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
+    let Some(named) = config.providers.get(&config.llm_provider) else {
+        return pooled_adapter(config);
+    };
+    let name = config.llm_provider.clone();
+    let inner = pooled_adapter(&resolve_named(config, &name, named))?;
+    Some(Arc::new(RenamedAdapter { id: name, inner }))
+}
+
+/// `config` with its `[providers.NAME]` entry `named` applied: the built-in
+/// provider it configures, its address, key, model and request extras.
+fn resolve_named(
+    config: &Config,
+    name: &str,
+    named: &kernel::config::provider_ext::NamedProvider,
+) -> Config {
+    let mut resolved = config.clone();
+    let kind = if named.kind.is_empty() {
+        "openai-compatible"
+    } else {
+        named.kind.as_str()
+    };
+    resolved.llm_provider = kind.to_string();
+    if let Some(key) = config.get_api_key(name).map(str::to_string) {
+        resolved.set_api_key(kind, key);
+    }
+    if named.api_key_env.is_some() {
+        resolved.provider.api_key_env = named.api_key_env.clone();
+    }
+    if named.base_url.is_some() {
+        resolved.provider.base_url = named.base_url.clone();
+    }
+    if resolved.default_model.is_empty() {
+        resolved.default_model = named.model.clone().unwrap_or_default();
+    }
+    if named.api.is_some() {
+        resolved.provider.api = named.api.clone();
+    }
+    resolved.provider.headers.extend(named.headers.clone());
+    resolved
+        .provider
+        .extra_body
+        .extend(named.extra_body.clone());
+    let caps = &mut resolved.provider.capabilities;
+    let own = &named.capabilities;
+    caps.context_window = caps.context_window.or(own.context_window);
+    caps.max_output_tokens = caps.max_output_tokens.or(own.max_output_tokens);
+    caps.vision = caps.vision.or(own.vision);
+    caps.tool_calls = caps.tool_calls.or(own.tool_calls);
+    resolved
+}
+
+/// The adapter of `config`, as a credential pool when it has more keys.
+fn pooled_adapter(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
     let first = adapter_from_config(config)?;
     let extra = pool_keys(config);
     if extra.is_empty() {
@@ -669,29 +799,95 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
         keyed.provider.api_key_env = None;
         members.extend(adapter_from_config(&keyed));
     }
-    Some(Arc::new(adapters::credential_pool::CredentialPool::new(
-        members,
-    )))
+    let strategy = match config.provider.pool_strategy.as_deref().map(str::parse) {
+        Some(Ok(strategy)) => strategy,
+        Some(Err(error)) => {
+            tracing::warn!(%error, "the key pool picks keys in order");
+            Default::default()
+        }
+        None => Default::default(),
+    };
+    Some(Arc::new(
+        adapters::credential_pool::CredentialPool::new(members).with_strategy(strategy),
+    ))
+}
+
+/// The key `config`'s provider uses, from the configuration, the
+/// environment or a sign-in already put into `config`.
+pub fn configured_key(config: &Config) -> Option<String> {
+    match known_provider(&config.llm_provider) {
+        Some(known) => api_key(config, known.id, known.key_env),
+        None => api_key(config, &config.llm_provider, &[]),
+    }
 }
 
 /// The further keys of a credential pool (`[provider] api_key_envs`), in
 /// order, without empty values or the key already in use.
 pub fn pool_keys(config: &Config) -> Vec<String> {
-    let first = known_provider(&config.llm_provider)
-        .map(|known| api_key(config, known.id, known.key_env))
-        .unwrap_or_else(|| config.get_api_key(&config.llm_provider).map(str::to_string));
+    let first = configured_key(config);
     let mut keys: Vec<String> = Vec::new();
-    for name in &config.provider.api_key_envs {
-        if let Some(key) = std::env::var(name)
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-        {
-            if Some(&key) != first.as_ref() && !keys.contains(&key) {
-                keys.push(key);
-            }
+    let stored = crate::auth::stored_pool(&config.llm_provider)
+        .into_iter()
+        .map(|pooled| pooled.key);
+    let from_env = config
+        .provider
+        .api_key_envs
+        .iter()
+        .filter_map(|name| std::env::var(name).ok());
+    for key in from_env.chain(stored) {
+        if !key.trim().is_empty() && Some(&key) != first.as_ref() && !keys.contains(&key) {
+            keys.push(key);
         }
     }
     keys
+}
+
+/// `[provider] headers` as a list.
+fn headers(config: &Config) -> Vec<(String, String)> {
+    config
+        .provider
+        .headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// `[provider] extra_body` over `base`, with `service_tier` when set.
+fn extra_body(
+    config: &Config,
+    mut base: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    for (name, value) in &config.provider.extra_body {
+        base.insert(name.clone(), value.clone());
+    }
+    if let Some(tier) = config.provider.service_tier.as_deref() {
+        base.insert("service_tier".into(), tier.into());
+    }
+    base
+}
+
+/// Whether `config` asks for the Responses API.
+fn wants_responses(config: &Config) -> bool {
+    config.provider.api.as_deref() == Some("responses")
+        || adapters::hosted_presets::RESPONSES_PRESETS.contains(&config.llm_provider.as_str())
+}
+
+/// `id` served through the Responses API at `base_url`.
+fn responses_adapter(
+    config: &Config,
+    id: &str,
+    name: &str,
+    base_url: String,
+    key: String,
+) -> Arc<dyn LlmProviderAdapter> {
+    Arc::new(
+        adapters::openai_responses::OpenAiResponsesAdapter::new(base_url, key, model(config))
+            .with_id(id)
+            .with_name(name)
+            .with_headers(headers(config))
+            .with_extra_body(extra_body(config, Default::default()))
+            .with_overrides(config.provider.capabilities.clone()),
+    )
 }
 
 /// The adapter for `config` with its one configured key.
@@ -725,6 +921,78 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
             }
             return None;
         }
+        "openai" if wants_responses(config) || config.provider.service_tier.is_some() => {
+            let key = api_key(config, "openai", &["OPENAI_API_KEY"])?;
+            let url = base_url(config, "OPENAI_BASE_URL")
+                .unwrap_or_else(|| "https://api.openai.com/v1".into());
+            if wants_responses(config) {
+                return Some(responses_adapter(config, "openai", "OpenAI", url, key));
+            }
+            Arc::new(
+                configure_compatible(
+                    OpenAiCompatibleAdapter::new(url, model(config))
+                        .with_id("openai")
+                        .with_name("OpenAI")
+                        .with_provider_type(kernel::connector::ProviderType::Cloud),
+                    config,
+                    "OPENAI_BASE_URL",
+                )
+                .with_api_key(key),
+            )
+        }
+        // Microsoft Foundry: the OpenAI-compatible endpoint of a resource,
+        // the key in the `api-key` header.
+        "azure-foundry" => {
+            let Some(url) = base_url(config, "AZURE_FOUNDRY_BASE_URL") else {
+                tracing::warn!(
+                    "llm_provider=azure-foundry needs `base_url` under [provider] \
+                     (or AZURE_FOUNDRY_BASE_URL)"
+                );
+                return None;
+            };
+            let key = api_key(config, "azure-foundry", &["AZURE_FOUNDRY_API_KEY"])?;
+            Arc::new(
+                configure_compatible(
+                    OpenAiCompatibleAdapter::new(url, model(config))
+                        .with_id("azure-foundry")
+                        .with_name("Microsoft Foundry")
+                        .with_provider_type(kernel::connector::ProviderType::Cloud)
+                        .with_key_header("api-key"),
+                    config,
+                    "AZURE_FOUNDRY_BASE_URL",
+                )
+                .with_api_key(key),
+            )
+        }
+        // A ChatGPT account (`starlings login openai-codex`, off by default):
+        // the Responses API of its own backend, streamed only.
+        "openai-codex" => {
+            let key = api_key(config, "openai-codex", &[])?;
+            let url = base_url(config, "OPENAI_CODEX_BASE_URL")
+                .unwrap_or_else(|| "https://chatgpt.com/backend-api/codex".into());
+            Arc::new(
+                adapters::openai_responses::OpenAiResponsesAdapter::new(url, key, model(config))
+                    .with_id("openai-codex")
+                    .with_name("ChatGPT account")
+                    .with_headers(headers(config))
+                    .with_extra_body(extra_body(config, Default::default()))
+                    .with_overrides(config.provider.capabilities.clone())
+                    .with_stream_only(),
+            )
+        }
+        crate::acp_backend::PROVIDER_ID => {
+            if config.provider.acp_command.is_empty() {
+                tracing::warn!("llm_provider = \"acp-agent\" needs [provider] acp_command");
+                return None;
+            }
+            Arc::new(
+                crate::acp_backend::AcpAgentAdapter::new(
+                    config.provider.acp_command.clone(),
+                    config.default_model.clone(),
+                )
+                .allowing_permissions(config.provider.acp_permission.as_deref() == Some("allow")),
+            )
+        }
         "openai" => {
             let key = api_key(config, "openai", &["OPENAI_API_KEY"])?;
             let mut adapter = OpenAiAdapter::new(key).with_model(model(config));
@@ -735,9 +1003,15 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
         }
         "anthropic" => {
             let key = api_key(config, "anthropic", &["ANTHROPIC_API_KEY"])?;
+            let signed_in = key.starts_with("sk-ant-oat");
             let mut adapter = AnthropicAdapter::new(key)
                 .with_model(model(config))
-                .with_thinking(config.provider.thinking);
+                .with_thinking(config.provider.thinking)
+                .with_speed(config.provider.service_tier.clone())
+                .with_headers(headers(config));
+            if signed_in {
+                adapter = adapter.with_bearer_token();
+            }
             if let Some(url) = config.provider.base_url.clone() {
                 adapter = adapter.with_base_url(url);
             }
@@ -855,10 +1129,22 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
             };
             let key = api_key(config, "openai-compatible", &["OPENAI_COMPATIBLE_API_KEY"])
                 .unwrap_or_default();
+            if wants_responses(config) {
+                return Some(responses_adapter(
+                    config,
+                    "openai-compatible",
+                    "OpenAI-compatible",
+                    url,
+                    key,
+                ));
+            }
             Arc::new(
-                OpenAiCompatibleAdapter::new(url, model(config))
-                    .with_api_key(key)
-                    .with_overrides(config.provider.capabilities.clone()),
+                configure_compatible(
+                    OpenAiCompatibleAdapter::new(url, model(config)),
+                    config,
+                    "OPENAI_COMPATIBLE_BASE_URL",
+                )
+                .with_api_key(key),
             )
         }
         // Presets: thin configurations of the generic adapter.
@@ -884,7 +1170,16 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
                     config,
                     "OPENROUTER_BASE_URL",
                 )
-                .with_extra_body(config.provider.openrouter.request_fields()),
+                .with_extra_body(extra_body(
+                    config,
+                    config.provider.openrouter.request_fields(),
+                ))
+                .with_headers(
+                    headers(config)
+                        .into_iter()
+                        .chain(config.provider.openrouter.request_headers())
+                        .collect(),
+                ),
             )
         }
         "lmstudio" => {
@@ -911,11 +1206,35 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
                 Some(key) => BedrockAuth::ApiKey(key),
                 None => BedrockAuth::SigV4(adapters::sigv4::AwsCredentials::from_env()?),
             };
+            let guardrail = config.provider.guardrail_id.clone().map(|id| {
+                let version = config
+                    .provider
+                    .guardrail_version
+                    .clone()
+                    .unwrap_or_else(|| "DRAFT".into());
+                (id, version)
+            });
+            let model = model(config);
+            if !adapters::bedrock_converse::is_claude_model(&model) {
+                let mut adapter =
+                    adapters::bedrock_converse::BedrockConverseAdapter::new(region, auth, model);
+                if let Some(url) = config.provider.base_url.clone() {
+                    adapter = adapter.with_base_url(url);
+                }
+                if let Some((id, version)) = guardrail {
+                    adapter = adapter.with_guardrail(id, version);
+                }
+                return Some(Arc::new(adapter));
+            }
             let mut adapter = AnthropicAdapter::bedrock(region, auth)
-                .with_model(model(config))
-                .with_thinking(config.provider.thinking);
+                .with_model(model)
+                .with_thinking(config.provider.thinking)
+                .with_headers(headers(config));
             if let Some(url) = config.provider.base_url.clone() {
                 adapter = adapter.with_base_url(url);
+            }
+            if let Some((id, version)) = guardrail {
+                adapter = adapter.with_guardrail(id, version);
             }
             Arc::new(adapter)
         }
@@ -942,6 +1261,14 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
                 Some(token) => VertexToken::fixed(token),
                 None => VertexToken::gcloud(),
             };
+            if model(config).starts_with("gemini") {
+                let mut adapter =
+                    GeminiAdapter::vertex(project, region, token).with_model(model(config));
+                if let Some(url) = config.provider.base_url.clone() {
+                    adapter = adapter.with_base_url(url);
+                }
+                return Some(Arc::new(adapter));
+            }
             let mut adapter = AnthropicAdapter::vertex(project, region, token)
                 .with_model(model(config))
                 .with_thinking(config.provider.thinking);
@@ -953,10 +1280,15 @@ fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
         id if hosted_preset(id).is_some() => {
             let preset = hosted_preset(id)?;
             let key = api_key(config, id, preset.key_env)?;
+            if wants_responses(config) {
+                let url = base_url(config, &format!("{}_BASE_URL", env_name(id)))
+                    .unwrap_or_else(|| preset.base_url.to_string());
+                return Some(responses_adapter(config, id, preset.name, url, key));
+            }
             Arc::new(configure_compatible(
                 OpenAiCompatibleAdapter::hosted(preset, key, model(config)),
                 config,
-                &format!("{}_BASE_URL", id.to_ascii_uppercase()),
+                &format!("{}_BASE_URL", env_name(id)),
             ))
         }
         "llamacpp" => {
@@ -1055,6 +1387,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&config.data_dir);
     }
 
+    #[tokio::test]
+    async fn named_providers_headers_extra_body_and_service_tier_reach_the_request() {
+        use wiremock::matchers::{body_partial_json, header, method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("x-team", "blue"))
+            .and(header("authorization", "Bearer stored-key"))
+            .and(body_partial_json(serde_json::json!({
+                "model": "own-model",
+                "service_tier": "priority",
+                "metadata": {"tag": "t"},
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = config("corp");
+        config.default_model = String::new();
+        config.provider.service_tier = Some("priority".into());
+        config.providers.insert(
+            "corp".into(),
+            kernel::config::provider_ext::NamedProvider {
+                base_url: Some(format!("{}/v1", server.uri())),
+                model: Some("own-model".into()),
+                headers: [("x-team".to_string(), "blue".to_string())].into(),
+                extra_body: [("metadata".to_string(), serde_json::json!({"tag": "t"}))].into(),
+                ..Default::default()
+            },
+        );
+        config.set_api_key("corp", "stored-key".into());
+        let adapter = provider_from_config(&config).expect("named provider");
+        assert_eq!(adapter.id(), "corp");
+        let session = adapter.create_session().await.unwrap();
+        let reply = session
+            .send(vec![kernel::connector::StandardMessage::user("hi")])
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "ok");
+        assert_eq!(split_model_spec_in(&config, "corp:m"), (Some("corp"), "m"));
+        assert_eq!(split_model_spec_in(&config, "qwen3:8b"), (None, "qwen3:8b"));
+        let role = config_for_model(&config, Some("groq"), Some("llama"), None);
+        assert_eq!(
+            (role.llm_provider.as_str(), role.default_model.as_str()),
+            ("groq", "llama")
+        );
+        assert!(role.provider.service_tier.is_none());
+    }
+
+    #[tokio::test]
+    async fn azure_foundry_sends_its_key_in_the_api_key_header() {
+        use wiremock::matchers::{header, method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/openai/v1/chat/completions"))
+            .and(header("api-key", "foundry-key"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut foundry = config("azure-foundry");
+        foundry.set_api_key("azure-foundry", "foundry-key".into());
+        foundry.provider.base_url = Some(format!("{}/openai/v1", server.uri()));
+        let adapter = provider_from_config(&foundry).expect("foundry");
+        assert_eq!(adapter.id(), "azure-foundry");
+        let reply = adapter
+            .create_session()
+            .await
+            .unwrap()
+            .send(vec![kernel::connector::StandardMessage::user("hi")])
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "ok");
+    }
+
+    #[test]
+    fn responses_api_codex_and_acp_agent_build_from_configuration() {
+        let mut openai = config("openai");
+        openai.set_api_key("openai", "key".into());
+        openai.provider.api = Some("responses".into());
+        let adapter = provider_from_config(&openai).expect("responses");
+        assert_eq!(adapter.id(), "openai");
+        assert!(adapter.capabilities().api_family.contains("responses"));
+
+        let mut codex = config("openai-codex");
+        assert!(provider_from_config(&codex).is_none(), "needs a sign-in");
+        codex.set_api_key("openai-codex", "token".into());
+        assert_eq!(provider_from_config(&codex).unwrap().id(), "openai-codex");
+
+        let mut acp = config(crate::acp_backend::PROVIDER_ID);
+        assert!(provider_from_config(&acp).is_none(), "needs a command");
+        acp.provider.acp_command = vec!["agent".into(), "--acp".into()];
+        assert_eq!(
+            provider_from_config(&acp).unwrap().id(),
+            crate::acp_backend::PROVIDER_ID
+        );
+    }
+
     fn config(provider: &str) -> Config {
         Config {
             llm_provider: provider.into(),
@@ -1105,7 +1545,7 @@ mod tests {
 
     #[test]
     fn hosted_presets_bedrock_and_vertex_build_from_configuration() {
-        for preset in adapters::openai_compatible::HOSTED_PRESETS {
+        for preset in adapters::openai_compatible::all_hosted_presets() {
             let mut hosted = config(preset.id);
             hosted.set_api_key(preset.id, "key".into());
             let adapter = provider_from_config(&hosted).expect(preset.id);
@@ -1120,7 +1560,12 @@ mod tests {
         bedrock.provider.region = Some("eu-west-1".into());
         let adapter = provider_from_config(&bedrock).expect("Bedrock API key");
         assert_eq!(adapter.id(), "bedrock");
-        assert!(!adapter.capabilities().native_streaming);
+        assert!(adapter.capabilities().native_streaming);
+        // A model other than Claude goes through Converse.
+        bedrock.default_model = "amazon.nova-pro-v1:0".into();
+        bedrock.provider.guardrail_id = Some("guard".into());
+        let converse = provider_from_config(&bedrock).expect("Converse");
+        assert_eq!(converse.capabilities().api_family, "bedrock-converse-v1");
 
         let mut vertex = config("vertex");
         vertex.set_api_key("vertex", "token".into());

@@ -185,7 +185,8 @@ fn test_credentials() -> AwsCredentials {
 
 /// Claude on Bedrock: the model in the URL (its colon encoded), the
 /// Bedrock API version in the body instead of a model, and a SigV4
-/// signature or a Bedrock API key. Streaming asks for the whole reply.
+/// signature or a Bedrock API key. The streamed route has its own test
+/// beside the adapter.
 #[tokio::test]
 async fn bedrock_invokes_the_model_with_a_signed_or_keyed_request() {
     let server = MockServer::start().await;
@@ -203,10 +204,10 @@ async fn bedrock_invokes_the_model_with_a_signed_or_keyed_request() {
             .with_base_url(server.uri())
             .with_model(model.into());
         assert_eq!(adapter.id(), "bedrock");
-        assert!(!adapter.capabilities().native_streaming);
+        assert!(adapter.capabilities().native_streaming);
         let connector = fast_connector();
         connector.register_provider(Arc::new(adapter)).unwrap();
-        for mode in [SendMode::NonStreaming, SendMode::Streaming] {
+        for mode in [SendMode::NonStreaming] {
             let outcome = connector
                 .send_with_failover(
                     &"bedrock".to_string(),

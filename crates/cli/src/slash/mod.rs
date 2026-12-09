@@ -807,9 +807,8 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/plugins" => {
             fronts::extension(chat, ext::Feature::Plugins, name, argument, "Tools come from MCP servers (/mcp) and skills (/skills).").await
         }
-        "/moa" => {
-            fronts::extension(chat, ext::Feature::MixtureOfAgents, name, argument, "/model switches the model; --orchestrate plans with sub-agents.").await
-        }
+        // Mixtures of agents are built in: `commands.rs` runs them.
+        "/moa" => return None,
         "/kanban" => fronts::extension(chat, ext::Feature::Board, name, argument, "").await,
         "/browser" => fronts::browser(chat, &words, argument).await,
         "/handoff" | "/restart" | "/sethome" | "/topic" | "/footer" | "/mute" | "/start" => {

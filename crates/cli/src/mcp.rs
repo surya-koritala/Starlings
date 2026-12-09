@@ -163,6 +163,11 @@ impl ConfigFile {
         &self.path
     }
 
+    /// The parsed document, for edits of other tables.
+    pub fn document_mut(&mut self) -> &mut toml_edit::DocumentMut {
+        &mut self.document
+    }
+
     /// `[mcp]` as it stands now, validated.
     pub fn mcp(&self) -> Result<McpConfig, String> {
         let parsed: McpOnly = toml::from_str(&self.document.to_string())

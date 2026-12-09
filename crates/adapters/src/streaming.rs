@@ -68,6 +68,7 @@ pub(crate) async fn send_openai_stream_controlled(
             .send()
             .await
             .map_err(|error| crate::transport_error(provider, error))?;
+        crate::rate_limits::record(provider, response.status(), response.headers());
         if !response.status().is_success() {
             return Err(crate::provider_http_error(provider, response).await);
         }
@@ -513,6 +514,7 @@ pub(crate) async fn send_native_sse_controlled<D: NativeSseProtocol>(
             .send()
             .await
             .map_err(|error| crate::transport_error(provider, error))?;
+        crate::rate_limits::record(provider, response.status(), response.headers());
         if !response.status().is_success() {
             return Err(crate::provider_http_error(provider, response).await);
         }

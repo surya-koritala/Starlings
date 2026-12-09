@@ -167,21 +167,51 @@ pub struct ProviderCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
-    /// Least reasoning.
+    /// As little reasoning as the model allows. A model without this level
+    /// gets `low`.
+    Minimal,
+    /// Little reasoning.
     Low,
     /// Moderate reasoning.
     Medium,
-    /// Most reasoning.
+    /// Much reasoning.
     High,
+    /// More than `high`. A model without this level gets `high`.
+    Xhigh,
+    /// The most the model allows. A model without this level gets the
+    /// highest it has.
+    Max,
 }
 
 impl ReasoningEffort {
-    /// The wire and configuration spelling: `low`, `medium` or `high`.
+    /// The configuration spelling.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Every level, least first.
+    pub const ALL: [Self; 6] = [
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    /// The level sent to an API that takes only `low`, `medium` and `high`.
+    pub fn basic(self) -> &'static str {
+        match self {
+            Self::Minimal | Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High | Self::Xhigh | Self::Max => "high",
         }
     }
 }
@@ -196,11 +226,14 @@ impl std::str::FromStr for ReasoningEffort {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "min" => Ok(Self::Minimal),
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
+            "xhigh" | "x-high" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
             other => Err(format!(
-                "invalid reasoning effort '{other}' (expected low, medium or high)"
+                "invalid reasoning effort '{other}' (expected minimal, low, medium, high, xhigh or max)"
             )),
         }
     }
@@ -4026,7 +4059,8 @@ mod tests {
             "medium".parse::<ReasoningEffort>(),
             Ok(ReasoningEffort::Medium)
         );
-        assert!("max".parse::<ReasoningEffort>().is_err());
+        assert_eq!("max".parse::<ReasoningEffort>(), Ok(ReasoningEffort::Max));
+        assert!("extreme".parse::<ReasoningEffort>().is_err());
     }
 
     #[tokio::test]

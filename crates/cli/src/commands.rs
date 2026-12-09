@@ -55,6 +55,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/cost",
         "tokens and cost of this conversation (also /usage)",
     ),
+    (
+        "/moa [PRESET] PROMPT",
+        "several models answer, then one writes the answer (/moa list)",
+    ),
     ("/status", "model, context, workspace and settings"),
     (
         "/approvals [manual|smart|off]",
@@ -92,6 +96,7 @@ pub fn needs_idle(name: &str) -> bool {
             | "/history"
             | "/switch"
             | "/continue"
+            | "/moa"
     ) || crate::slash::needs_idle(name)
 }
 
@@ -436,6 +441,18 @@ impl Chat {
                 },
                 _ => "Use: /approvals [manual|smart|off]".into(),
             }),
+            "/moa" => match crate::moa::parse(&self.config, argument) {
+                crate::moa::Request::List => Outcome::lines(crate::moa::list_lines(&self.config)),
+                crate::moa::Request::Run { preset, prompt } => {
+                    let gathered =
+                        crate::moa::run_in_conversation(&self.config, preset.as_deref(), &prompt)
+                            .await;
+                    Outcome {
+                        lines: gathered.lines,
+                        effect: gathered.turn.map_or(Effect::None, Effect::Turn),
+                    }
+                }
+            },
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
                     [] => !self.dry_run,
