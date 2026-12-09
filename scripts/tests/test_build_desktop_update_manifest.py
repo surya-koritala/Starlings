@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_desktop_update_manifest import ManifestError, build_manifest
-from collect_desktop_assets import FORMATS, asset_name
+from collect_desktop_assets import FORMATS, UNSIGNED_FORMATS, asset_name
 
 
 SIGNATURE = base64.b64encode(
@@ -23,7 +23,7 @@ class DesktopUpdateManifestTests(unittest.TestCase):
             asset_name("v1.2.3", platform, suffix)
             for platform, suffixes in FORMATS.items()
             for suffix in suffixes
-            if suffix != ".dmg"
+            if suffix not in UNSIGNED_FORMATS
         ]:
             asset = self.dist / name
             asset.write_bytes(f"fixture:{name}".encode())

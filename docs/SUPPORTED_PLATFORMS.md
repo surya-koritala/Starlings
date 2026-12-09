@@ -63,12 +63,12 @@ release carries them yet.
 | Desktop | `aarch64-unknown-linux-gnu` | Ubuntu 22.04; glibc 2.35+ | aarch64 (arm64) | .deb, .AppImage | Not published; CI candidate; release GPG key and clean-host qualification pending | GTK 3 (`libgtk-3-0`), WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`); Secret Service for credentials; FUSE 2 for normal AppImage launch |
 | Desktop | `x86_64-apple-darwin` | macOS 13.0+ | x86_64 (Intel) | .dmg, .app.tar.gz | Not published; CI candidate; Developer ID, notarization, and clean-host qualification pending | system WKWebView and Keychain |
 | Desktop | `aarch64-apple-darwin` | macOS 13.0+ | aarch64 (Apple Silicon) | .dmg, .app.tar.gz | Not published; CI candidate; Developer ID, notarization, and clean-host qualification pending | system WKWebView and Keychain; native arm64, no Rosetta |
-| Desktop | `x86_64-pc-windows-msvc` | Windows 11 build 22000+ | x86_64 | .msi, -setup.exe | Not published; CI candidate; Authenticode and clean-host qualification pending | WebView2 Evergreen runtime; Windows Credential Manager |
+| Desktop | `x86_64-pc-windows-msvc` | Windows 11 build 22000+ | x86_64 | .msi, -setup.exe, .msix | Not published; CI candidate; Authenticode and clean-host qualification pending | WebView2 Evergreen runtime; Windows Credential Manager |
 
 Desktop names bind OS and architecture: `starlings-vX.Y.Z-desktop-PLATFORM` plus
-`.deb`/`.AppImage` (Linux), `.dmg`/`.app.tar.gz` (macOS) or `.msi`/`-setup.exe`
+`.deb`/`.AppImage` (Linux), `.dmg`/`.app.tar.gz` (macOS) or `.msi`/`-setup.exe`/`.msix`
 (Windows), each with a `starlings-vX.Y.Z-desktop-PLATFORM.cdx.json` SBOM. Every
-format except DMG also has the Tauri updater `.sig`, which is distinct from
+format except DMG and MSIX also has the Tauri updater `.sig`, which is distinct from
 native platform signing. `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES.txt` are in
 the app's resource directory.
 

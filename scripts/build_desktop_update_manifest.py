@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from collect_desktop_assets import FORMATS, asset_name
+from collect_desktop_assets import FORMATS, UNSIGNED_FORMATS, asset_name
 
 
 SEMVER = re.compile(
@@ -128,7 +128,7 @@ def build_manifest(
         asset_name(tag, platform, suffix)
         for platform, suffixes in FORMATS.items()
         for suffix in suffixes
-        if suffix != ".dmg"
+        if suffix not in UNSIGNED_FORMATS
     }
     for path in dist.iterdir():
         if path.name.endswith((".AppImage", ".deb", ".app.tar.gz", ".msi", "-setup.exe")):
