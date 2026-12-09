@@ -33,6 +33,7 @@ mod rest;
 mod store;
 
 use http::{ApiError, Request, Response, Sse};
+pub(crate) use store::private_dir;
 use store::Store;
 
 /// The address `starlings serve` listens on when none is configured.

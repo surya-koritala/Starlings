@@ -15,6 +15,8 @@
 //! `crates/cli/tests/acp.rs` and by acpx, a published ACP client
 //! (`scripts/acp_client_check.py`).
 
+/// `starlings acp --setup-browser`.
+pub mod browser;
 pub mod schema;
 /// `starlings acp --check` and `--setup`.
 pub mod setup;

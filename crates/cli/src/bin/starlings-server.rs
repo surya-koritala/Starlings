@@ -345,6 +345,7 @@ async fn main() {
         explicit_config
             .clone()
             .unwrap_or_else(kernel::config::config_file_path),
+        starlings_cli::extensions::reload_prepare(),
     );
 
     // The conversation layer (`thread_*`, `turn_*`, server requests) is
@@ -394,6 +395,7 @@ async fn main() {
         let config_path = explicit_config
             .clone()
             .unwrap_or_else(kernel::config::config_file_path);
+        let config_path_for_web = config_path.clone();
         let app = match starlings_cli::app::App::start(
             Arc::clone(&kernel),
             hub.clone(),
@@ -434,6 +436,11 @@ async fn main() {
                 token,
                 allow_remote: allow_insecure_remote,
                 ui_dir,
+                login: Some(starlings_cli::dashboard_cmd::login(
+                    &config.data_dir,
+                    &starlings_cli::dashboard_cmd::DashboardSettings::load(&config_path_for_web)
+                        .unwrap_or_default(),
+                )),
             },
         ));
     }

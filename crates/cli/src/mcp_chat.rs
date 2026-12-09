@@ -39,7 +39,8 @@ pub fn reloaded(report: Option<kernel::mcp::McpReloadReport>) -> String {
 
 /// Apply `[mcp]` of the file at `path` to the running kernel.
 pub async fn reload(kernel: &AgentKernelImpl, path: &Path) -> String {
-    match kernel::mcp::watch::reload_from(kernel, path).await {
+    let prepare = crate::extensions::reload_prepare();
+    match kernel::mcp::watch::reload_from(kernel, path, &prepare).await {
         Ok(report) => reloaded(report),
         Err(error) => format!("MCP servers were not reloaded: {}", printable(&error)),
     }

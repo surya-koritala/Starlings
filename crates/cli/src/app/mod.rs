@@ -31,6 +31,8 @@ use tokio::sync::Mutex;
 use crate::commands::{configured_model, new_conversation, recent_history, Chat, Effect};
 
 /// The HTTP server of the web dashboard.
+/// Dashboard accounts and their sessions.
+pub mod accounts;
 pub mod web;
 
 /// Which client the backend serves.

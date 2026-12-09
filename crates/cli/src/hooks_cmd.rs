@@ -1,8 +1,8 @@
 //! `starlings hooks`: list the configured hooks and every event, run the
 //! hooks of one event with a sample payload, and check that they can run.
 //!
-//! Hooks are operator configuration (`[[hooks]]`, docs/HOOKS.md); these
-//! commands read it and never change it.
+//! Hooks are operator configuration (`[[hooks]]`, docs/HOOKS.md); only
+//! `revoke` changes it, by removing entries.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +21,11 @@ Commands:
   test EVENT [--tool NAME] [--payload JSON]
                                run the hooks of EVENT now and show each reply
   doctor                       check that every hook can run
+  revoke HOOK [--workspace DIR]
+                               remove the hooks named HOOK (or with that command
+                               or URL) from the configuration, or from DIR's
+                               .starlings/hooks.toml; running processes drop them
+                               within seconds (hooks_auto_reload)
 
 Hooks are configured in `[[hooks]]` tables (docs/HOOKS.md).";
 
@@ -212,6 +217,49 @@ fn sandbox_problem(_config: &Config) -> Option<String> {
     Some("command hooks run only in the Linux process sandbox".into())
 }
 
+/// Whether the `[[hooks]]` entry `table` is the hook `which`: its name,
+/// its command (joined by spaces or its program alone) or its URL.
+fn is_hook(table: &toml_edit::Table, which: &str) -> bool {
+    let text = |key: &str| table.get(key).and_then(|item| item.as_str());
+    let command: Vec<&str> = table
+        .get("command")
+        .and_then(|item| item.as_array())
+        .map(|array| array.iter().filter_map(|value| value.as_str()).collect())
+        .unwrap_or_default();
+    text("name") == Some(which)
+        || text("url") == Some(which)
+        || (!command.is_empty() && (command.join(" ") == which || command[..1] == [which]))
+}
+
+/// Remove the hooks `which` names from the TOML file at `path`; how many.
+pub fn revoke(path: &std::path::Path, which: &str) -> Result<usize, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let Some(hooks) = document
+        .get_mut("hooks")
+        .and_then(|item| item.as_array_of_tables_mut())
+    else {
+        return Ok(0);
+    };
+    let before = hooks.len();
+    hooks.retain(|table| !is_hook(table, which));
+    let removed = before - hooks.len();
+    if removed > 0 {
+        if hooks.is_empty() {
+            document.remove("hooks");
+        }
+        kernel::config::write_owner_only_atomic(path, document.to_string().as_bytes())
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(removed)
+}
+
 fn take_option(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, String> {
     let Some(at) = args.iter().position(|arg| arg == flag) else {
         return Ok(None);
@@ -262,6 +310,44 @@ pub async fn run(argv: &[String]) -> i32 {
         return 0;
     }
     let path = config_path.unwrap_or_else(kernel::config::config_file_path);
+    if command == "revoke" {
+        let mut rest = args[1..].to_vec();
+        let file = match take_option(&mut rest, "--workspace") {
+            Ok(Some(dir)) => PathBuf::from(dir).join(kernel::hooks::WORKSPACE_HOOKS_FILE),
+            Ok(None) => path.clone(),
+            Err(error) => {
+                eprintln!("starlings hooks: {error}");
+                return 2;
+            }
+        };
+        let [which] = rest.as_slice() else {
+            eprintln!(
+                "starlings hooks: `revoke` takes one HOOK (a name, command or URL)\n\n{USAGE}"
+            );
+            return 2;
+        };
+        return match revoke(&file, which) {
+            Ok(0) => {
+                eprintln!("starlings hooks: no hook `{which}` in {}", file.display());
+                1
+            }
+            Ok(count) => {
+                if as_json {
+                    println!("{}", json!({ "revoked": count, "file": file }));
+                } else {
+                    println!(
+                        "Revoked {count} hook(s) from {}. Running processes stop them within seconds.",
+                        file.display()
+                    );
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("starlings hooks: {error}");
+                1
+            }
+        };
+    }
     let config = match Config::try_load_from(&path) {
         Ok(config) => config,
         Err(error) => {

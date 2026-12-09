@@ -67,6 +67,7 @@ async fn main() {
             token,
             allow_remote: false,
             ui_dir: std::env::var_os("STARLINGS_WEB_UI_DIR").map(Into::into),
+            login: None,
         },
     )
     .await;

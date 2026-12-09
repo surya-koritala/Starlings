@@ -303,6 +303,30 @@ impl ConfigFile {
     }
 }
 
+/// Connector accounts written to the configuration file at `path`.
+pub struct FileConnectionStore(pub PathBuf);
+
+impl kernel::mcp::connectors::ConnectionStore for FileConnectionStore {
+    fn servers(&self) -> Result<Vec<McpServerConfig>, String> {
+        Ok(ConfigFile::open(&self.0)?.mcp()?.servers)
+    }
+
+    fn save(&self, server: &McpServerConfig) -> Result<(), String> {
+        let mut file = ConfigFile::open(&self.0)?;
+        file.upsert(server)?;
+        file.save()
+    }
+
+    fn remove(&self, name: &str) -> Result<bool, String> {
+        let mut file = ConfigFile::open(&self.0)?;
+        let removed = file.remove(name)?;
+        if removed {
+            file.save()?;
+        }
+        Ok(removed)
+    }
+}
+
 /// A valid server name made from any name: lower case, other characters
 /// replaced by `-`, at most 32 characters.
 pub fn server_name(raw: &str) -> Option<String> {
