@@ -23,12 +23,21 @@ pub fn description() -> serde_json::Value {
     serde_json::json!({"backend": "host", "network": "host"})
 }
 
-fn command(working_dir: &Path, program: &str, arguments: &[String]) -> tokio::process::Command {
+fn command(
+    working_dir: &Path,
+    program: &str,
+    arguments: &[String],
+    keep_input: bool,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
     command
         .args(arguments)
         .current_dir(working_dir)
-        .stdin(std::process::Stdio::null())
+        .stdin(if keep_input {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -37,13 +46,16 @@ fn command(working_dir: &Path, program: &str, arguments: &[String]) -> tokio::pr
     command
 }
 
-/// Start `program` in the background; the caller adopts the child.
+/// Start `program` in the background; the caller adopts the child. With
+/// `keep_input` (a `pty` command) its standard input stays open for
+/// `process_input`.
 pub fn spawn(
     working_dir: &Path,
     program: &str,
     arguments: &[String],
+    keep_input: bool,
 ) -> Result<tokio::process::Child, String> {
-    command(working_dir, program, arguments)
+    command(working_dir, program, arguments, keep_input)
         .spawn()
         .map_err(|error| format!("failed to start '{program}': {error}"))
 }
@@ -84,7 +96,7 @@ pub async fn execute(
     program: &str,
     arguments: &[String],
 ) -> Result<serde_json::Value, String> {
-    let mut child = spawn(working_dir, program, arguments)?;
+    let mut child = spawn(working_dir, program, arguments, false)?;
     // Dropped when the call returns or is cancelled: whatever the command
     // left running in its group is stopped.
     let _group = GroupGuard(child.id());
