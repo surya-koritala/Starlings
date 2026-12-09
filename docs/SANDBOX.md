@@ -157,12 +157,16 @@ interface, so they all have the same behaviour:
 - **Terminals.** `pty: true` runs a command under a pseudo-terminal;
   `process_input` types into a background one (a REPL, a prompt).
 - **sudo.** With `[sandbox.sudo] password_env`, a `sudo` command run without
-  `pty` gets the password on its standard input (`sudo -S`), written by
-  Starlings and then closed; it never appears on a command line, in a file or
-  in an environment variable on the backend, so other commands cannot read
-  it. Backends that stage input in a file (Modal, Daytona, Vercel, plugins)
-  do not get it. A result whose output shows `sudo` could not get a password
-  carries a `note` saying what to do.
+  `pty` is done in two steps: `sudo -S -v` validates the password, which is
+  written to that command's standard input alone and then closed, and the
+  command itself runs as `sudo -n ...` with empty standard input. The password
+  never appears on a command line, in a file, in an environment variable or
+  on the input of the agent's command. `sudo` options that choose their own
+  authentication (`-S`, `-A`, `-k`, `-K`, `-n`, `-p`) are refused. When the
+  account had no credentials cached before, `sudo -k` runs afterwards unless
+  `keep_cache = true`. Backends that stage input in a file (Modal, Daytona,
+  Vercel, plugins) do not get the password. A result whose output shows `sudo`
+  could not get a password carries a `note` saying what to do.
 - **Gate.** Every command still passes the syscall gate; a remote command is
   never "contained", so where approvals apply it is approved like any other.
 
@@ -179,6 +183,7 @@ notify_on_exit = true            # tell the agent when a background command ends
 
 [sandbox.sudo]
 # password_env = "STARLINGS_SUDO_PASSWORD"
+keep_cache = false               # true: leave sudo's cached credentials in place
 ```
 
 A backend is another machine, so what comes back from it is checked on this

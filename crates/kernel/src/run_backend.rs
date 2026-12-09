@@ -175,11 +175,56 @@ impl RemoteOptions {
 #[serde(default, deny_unknown_fields)]
 pub struct SudoSettings {
     /// Environment variable of this process that holds the password. When
-    /// set and present, a `sudo` command the agent runs gets it on standard
-    /// input (`sudo -S`), written by Starlings and then closed: it is never
-    /// put on a command line, in a file or in the environment of the backend.
+    /// set and present, Starlings validates it first with `sudo -S -v` (the
+    /// password on that command's standard input only, then closed) and
+    /// runs the agent's `sudo` with `-n`: the password is never on a
+    /// command line, in a file, in the environment or on the standard input
+    /// of the agent's command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password_env: Option<String>,
+    /// Keep the credentials sudo cached for the validation. Off: when the
+    /// account had none cached before, `sudo -k` runs after the command.
+    pub keep_cache: bool,
+}
+
+/// Whether `sudo` `arguments` choose their own way to authenticate (`-S`,
+/// `-A`, `-k`, `-K`, `-n`, `-p`, also inside a cluster such as `-nS`, or
+/// the long forms). Only options before the command are looked at.
+pub fn sudo_auth_options(arguments: &[String]) -> bool {
+    const TAKES_VALUE: &str = "ugCDhrtUTpc";
+    let mut words = arguments.iter();
+    while let Some(word) = words.next() {
+        if word == "--" || !word.starts_with('-') || word == "-" {
+            return false;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or_default();
+            if matches!(
+                name,
+                "stdin"
+                    | "askpass"
+                    | "non-interactive"
+                    | "reset-timestamp"
+                    | "remove-timestamp"
+                    | "prompt"
+            ) {
+                return true;
+            }
+            continue;
+        }
+        let cluster = &word[1..];
+        if cluster.chars().any(|flag| "SAkKnp".contains(flag)) {
+            return true;
+        }
+        if cluster
+            .chars()
+            .last()
+            .is_some_and(|flag| TAKES_VALUE.contains(flag))
+        {
+            words.next();
+        }
+    }
+    false
 }
 
 /// The run-backend tables of `[sandbox]`.
@@ -425,6 +470,7 @@ pub struct BackendSession {
     backend: Arc<dyn RunBackend>,
     options: RemoteOptions,
     sudo_password: Option<String>,
+    sudo_keep_cache: bool,
     /// Remote directory for job files and the sync marker. Holds only `[a-z0-9/-]`, so it needs no quoting.
     state_dir: String,
     prepared: tokio::sync::OnceCell<()>,
@@ -458,6 +504,7 @@ impl BackendSession {
             backend,
             options: backends.remote.clone(),
             sudo_password,
+            sudo_keep_cache: backends.sudo.keep_cache,
             state_dir: format!("/tmp/starlings-{key}"),
             prepared: tokio::sync::OnceCell::new(),
             sync: Default::default(),
@@ -579,30 +626,33 @@ impl BackendSession {
         script
     }
 
-    /// The command as shell words, and the password for its standard input
-    /// when it is `sudo` and one is configured: `sudo -S -p ''` reads that one
-    /// line, then the pipe ends. Only a command run to its end without a
-    /// terminal, on a backend that takes standard input directly (input is
-    /// otherwise staged in a file), gets it.
-    fn words(&self, program: &str, arguments: &[String], plain: bool) -> (String, Option<Vec<u8>>) {
-        let password = self.sudo_password.as_ref().filter(|_| {
-            plain
-                && self.backend.native_stdin()
-                && program == "sudo"
-                && !arguments
-                    .iter()
-                    .any(|arg| matches!(arg.as_str(), "-A" | "-S" | "--askpass" | "--stdin"))
-        });
-        match password {
-            Some(password) => {
-                let mut with_flags = vec!["-S".to_string(), "-p".into(), String::new()];
-                with_flags.extend_from_slice(arguments);
-                (
-                    quoted_words(program, &with_flags),
-                    Some(format!("{password}\n").into_bytes()),
-                )
-            }
-            None => (quoted_words(program, arguments), None),
+    /// Whether a `sudo` command gets the configured password: run to its
+    /// end without a terminal, on a backend that takes standard input
+    /// directly (input is otherwise staged in a file).
+    fn sudo_with_password(&self, program: &str, plain: bool) -> Option<&String> {
+        self.sudo_password
+            .as_ref()
+            .filter(|_| plain && program == "sudo" && self.backend.native_stdin())
+    }
+
+    /// Validate the configured password with `sudo -S -v`, the password on
+    /// that command's standard input and nothing else. Returns whether the
+    /// account had credentials cached before, or the refusal.
+    async fn validate_sudo(&self, password: &str) -> Result<bool, String> {
+        let output = self
+            .run(
+                format!(
+                    "{}if sudo -n -v 2>/dev/null; then echo cached; else sudo -S -v -p '' && echo validated; fi",
+                    self.preamble(None)
+                ),
+                Some(format!("{password}\n").into_bytes()),
+                4096,
+            )
+            .await?;
+        match String::from_utf8_lossy(&output.stdout).trim() {
+            "cached" => Ok(true),
+            "validated" => Ok(false),
+            _ => Err("sudo did not accept the configured password.".into()),
         }
     }
 
@@ -625,18 +675,45 @@ impl BackendSession {
     ) -> Result<serde_json::Value, String> {
         self.prepare().await?;
         let pushed = self.push(local_workspace).await?;
-        let (words, stdin) = self.words(program, arguments, !pty);
+        let password = self.sudo_with_password(program, !pty);
+        if password.is_some() && sudo_auth_options(arguments) {
+            return Err("sudo's own authentication options (-S, -A, -k, -K, -n, -p and their long forms) are refused when [sandbox.sudo] gives the password".into());
+        }
+        // Step one validates; step two runs the command with -n, its
+        // standard input empty, so the password never reaches it.
+        let mut words = quoted_words(program, arguments);
+        let mut forget = false;
+        if let Some(password) = password {
+            match self.validate_sudo(password).await {
+                Ok(cached) => {
+                    let mut with_n = vec!["-n".to_string()];
+                    with_n.extend_from_slice(arguments);
+                    words = quoted_words(program, &with_n);
+                    forget = !cached && !self.sudo_keep_cache;
+                }
+                Err(refused) => {
+                    return Ok(serde_json::json!({
+                        "stdout": "",
+                        "stderr": refused,
+                        "exit_code": 1,
+                        "backend": self.backend.name(),
+                    }))
+                }
+            }
+        }
+        let sent = password.is_some();
         let script = format!(
             "{}{}",
             self.preamble(cwd),
             if pty {
                 Self::in_terminal(&words)
+            } else if forget {
+                format!("{words} < /dev/null\ns=$?; sudo -k; exit $s")
             } else {
-                format!("exec {words}")
+                format!("exec {words} < /dev/null")
             }
         );
-        let sent = stdin.is_some();
-        let output = self.run(script, stdin, MAX_OUTPUT_BYTES).await?;
+        let output = self.run(script, None, MAX_OUTPUT_BYTES).await?;
         let pulled = self.pull(local_workspace).await;
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let mut result = serde_json::json!({
@@ -699,7 +776,7 @@ impl BackendSession {
         self.push(local_workspace).await?;
         let id = format!("p{}", self.next_job.fetch_add(1, Ordering::Relaxed) + 1);
         let job = format!("{}/jobs/{id}", self.state_dir);
-        let (words, _) = self.words(program, arguments, false);
+        let words = quoted_words(program, arguments);
         let inner = if interactive {
             format!(
                 "tail -f {job}/in | {{ {}; echo $? > {job}/exit; pkill -f 'tail -f {job}/in'; }}",
@@ -1217,36 +1294,72 @@ mod tests {
         session.close().await;
     }
 
+    /// A stand-in `sudo` with a credential cache (a file named by
+    /// `$SUDO_CACHE`): `-n -v` checks it, `-S -v -p ''` reads the password
+    /// and fills it, `-n CMD` runs CMD only with it, `-k` empties it.
+    const FAKE_SUDO: &str = r#"#!/bin/sh
+case "$1 $2" in
+  "-n -v") [ -f "$SUDO_CACHE" ]; exit $? ;;
+  "-S -v") IFS= read -r pw; [ "$pw" = "$(cat "$SUDO_WANT_FILE")" ] && : > "$SUDO_CACHE"; exit $? ;;
+  "-k "*) rm -f "$SUDO_CACHE"; exit 0 ;;
+  "-n "*) shift; [ -f "$SUDO_CACHE" ] || { echo 'sudo: a password is required' >&2; exit 1; }; exec "$@" ;;
+esac
+echo 'sudo: a password is required' >&2; exit 1
+"#;
+
     #[tokio::test]
-    async fn sudo_gets_its_password_on_stdin_and_no_other_command_can_read_it() {
+    async fn sudo_validates_first_and_the_command_never_reads_the_password() {
         let remote = tempfile::tempdir().unwrap();
         let local = tempfile::tempdir().unwrap();
-        // A stand-in `sudo` that prints the password line it reads with -S.
         let bin = remote.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(
-            bin.join("sudo"),
-            "#!/bin/sh\n[ \"$1\" = -S ] || { echo 'sudo: a password is required' >&2; exit 1; }\nIFS= read -r pw; shift 3; printf 'pw=%s run=%s' \"$pw\" \"$*\"\n",
-        )
-        .unwrap();
+        std::fs::write(bin.join("sudo"), FAKE_SUDO).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("sudo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = remote.path().join("sudo-cache");
+        std::fs::write(remote.path().join("want"), "s3cr'et").unwrap();
         let variable = format!("STARLINGS_TEST_SUDO_{}", uuid::Uuid::new_v4().simple());
         std::env::set_var(&variable, "s3cr'et");
         let mut settings = BackendSettings::default();
         settings.remote.sync = false;
-        settings.remote.env.insert(
-            "PATH".into(),
-            format!("{}:/usr/bin:/bin", bin.to_string_lossy()),
-        );
+        for (name, value) in [
+            ("PATH", format!("{}:/usr/bin:/bin", bin.to_string_lossy())),
+            ("SUDO_CACHE", cache.to_string_lossy().into_owned()),
+            (
+                "SUDO_WANT_FILE",
+                remote.path().join("want").to_string_lossy().into_owned(),
+            ),
+        ] {
+            settings.remote.env.insert(name.into(), value);
+        }
         settings.sudo.password_env = Some(variable.clone());
         let backend = LocalShell::new(remote.path(), true);
         let session = session(backend.clone(), settings.clone(), None);
-        let result = session
-            .execute(local.path(), None, "sudo", &["true".into()], false)
-            .await
-            .unwrap();
-        assert_eq!(result["stdout"], "pw=s3cr'et run=true");
+        let cat = |session: Arc<BackendSession>| {
+            let local = local.path().to_path_buf();
+            async move {
+                session
+                    .execute(&local, None, "sudo", &["cat".into()], false)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Not cached: validated, the command runs with empty input, and the
+        // cache it made is dropped afterwards.
+        let result = cat(session.clone()).await;
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["stdout"], "", "{result}");
+        assert!(!cache.exists(), "sudo -k ran");
+
+        // Already cached: sudo reads nothing, and the command still sees no
+        // password on its input; the cache is left as it was.
+        std::fs::write(&cache, "").unwrap();
+        let result = cat(session.clone()).await;
+        assert_eq!(result["stdout"], "", "{result}");
+        assert!(cache.exists());
+        std::fs::remove_file(&cache).unwrap();
+
         // Any other command: nothing in its environment, the session's
         // state directory or the scripts holds the password.
         let snoop = session
@@ -1268,14 +1381,44 @@ mod tests {
         let seen = format!("{}{}", snoop["stdout"], snoop["stderr"]);
         assert!(!seen.contains("s3cr"), "{seen}");
         assert!(!seen.contains("SUDO_ASKPASS"), "{seen}");
+        assert!(backend
+            .scripts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|script| !script.contains("s3cr")));
+        // Authentication options of the agent's own are refused.
+        for args in [
+            vec!["-S", "cat"],
+            vec!["-nS", "cat"],
+            vec!["-u", "root", "-k", "id"],
+            vec!["--stdin", "id"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            assert!(
+                session
+                    .execute(local.path(), None, "sudo", &args, false)
+                    .await
+                    .is_err(),
+                "{args:?}"
+            );
+        }
+        assert!(!sudo_auth_options(&[
+            "-u".into(),
+            "root".into(),
+            "ls".into(),
+            "-n".into()
+        ]));
+        // A wrong password is reported and nothing runs.
+        std::fs::write(remote.path().join("want"), "other").unwrap();
+        let wrong = self::session(LocalShell::new(remote.path(), true), settings.clone(), None);
+        let result = cat(wrong).await;
         assert!(
-            backend
-                .scripts
-                .lock()
+            result["stderr"]
+                .as_str()
                 .unwrap()
-                .iter()
-                .all(|script| !script.contains("s3cr")),
-            "the password travels on standard input only"
+                .contains("did not accept"),
+            "{result}"
         );
         // A backend without a channel for input never gets it staged.
         let staged = self::session(
@@ -1283,10 +1426,7 @@ mod tests {
             settings.clone(),
             None,
         );
-        let result = staged
-            .execute(local.path(), None, "sudo", &["true".into()], false)
-            .await
-            .unwrap();
+        let result = cat(staged).await;
         assert!(
             result["note"].as_str().unwrap().contains("password"),
             "{result}"
@@ -1295,10 +1435,7 @@ mod tests {
 
         settings.sudo.password_env = None;
         let session = self::session(LocalShell::new(remote.path(), true), settings, None);
-        let result = session
-            .execute(local.path(), None, "sudo", &["true".into()], false)
-            .await
-            .unwrap();
+        let result = cat(session).await;
         assert!(result["note"]
             .as_str()
             .unwrap()
