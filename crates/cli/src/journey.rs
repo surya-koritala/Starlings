@@ -144,12 +144,10 @@ pub fn timeline(events: &[Event], limit: usize) -> String {
 /// The graph's edges: an entry to the conversation it came from, a skill
 /// to the entries it was written from, and two entries that share a
 /// conversation are linked through it.
-fn edges(
-    events: &[Event],
-) -> (
-    BTreeMap<String, String>,
-    Vec<(String, String, &'static str)>,
-) {
+/// `(from, to, label)`.
+type Edge = (String, String, &'static str);
+
+fn edges(events: &[Event]) -> (BTreeMap<String, String>, Vec<Edge>) {
     let ids: BTreeSet<&str> = events.iter().map(|event| event.id.as_str()).collect();
     let mut sessions: BTreeMap<String, String> = BTreeMap::new();
     let mut edges = Vec::new();

@@ -365,14 +365,14 @@ impl SkillStore {
                     .find(|(skill, _)| *skill == name)
                     .map(|(_, text)| *text)
             })
-            .ok_or_else(|| refused(&format!("no skill named `{name}` ships with this release")))?;
+            .ok_or_else(|| refused(format!("no skill named `{name}` ships with this release")))?;
         if let Some(existing) = self
             .list(tenant)?
             .into_iter()
             .find(|record| record.name == name && record.scope == SkillScope::Global)
         {
             if existing.source != SkillSource::Bundled {
-                return Err(refused(&format!(
+                return Err(refused(format!(
                     "a skill named `{name}` is already installed from elsewhere; remove it first"
                 )));
             }

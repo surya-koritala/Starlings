@@ -245,7 +245,7 @@ fn the_published_index_matches_the_examples_it_lists() {
         );
     }
     for skill in &index.skills {
-        let bundle = kernel::skills::SkillBundle::from_dir(&root.join(&skill.source)).unwrap();
+        let bundle = kernel::skills::SkillBundle::from_dir(root.join(&skill.source)).unwrap();
         assert_eq!(bundle.manifest.name, skill.name);
     }
 }

@@ -472,18 +472,19 @@ async fn run_command(
                 .into_iter()
                 .map(|plugin| plugin.name)
                 .collect();
-            let mut hits: Vec<(u32, &PluginEntry, &str)> =
-                indexes
-                    .iter()
-                    .flat_map(|loaded| {
-                        loaded.index.plugins.iter().map(move |entry| {
-                            (entry.score(&query), entry, loaded.location.as_str())
-                        })
-                    })
-                    .filter(|(score, entry, _)| {
-                        *score > 0 && kind.is_none_or(|kind| entry.kinds.contains(&kind))
-                    })
-                    .collect();
+            let mut hits: Vec<(u32, &PluginEntry, &str)> = indexes
+                .iter()
+                .flat_map(|loaded| {
+                    loaded
+                        .index
+                        .plugins
+                        .iter()
+                        .map(move |entry| (entry.score(query), entry, loaded.location.as_str()))
+                })
+                .filter(|(score, entry, _)| {
+                    *score > 0 && kind.is_none_or(|kind| entry.kinds.contains(&kind))
+                })
+                .collect();
             hits.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.name.cmp(&right.1.name)));
             let mut lines: Vec<String> = hits
                 .iter()
