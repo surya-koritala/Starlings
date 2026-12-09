@@ -11,7 +11,7 @@
 //! `[dashboard]` opens it further for a deployment that wants that: a public
 //! address behind a proxy or tunnel, other origins that may call the API,
 //! HTTP basic sign-in on every request, reverse proxies whose forwarded
-//! user stands in for the token, and OpenID Connect sign-in ([`oidc`]) whose
+//! user stands in for the token, and OpenID Connect sign-in ([`oidc`](crate::app::web::oidc)) whose
 //! session cookie stands in for it.
 
 use std::net::IpAddr;
