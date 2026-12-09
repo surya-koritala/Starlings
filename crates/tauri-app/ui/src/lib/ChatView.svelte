@@ -1,0 +1,499 @@
+<script>
+  // The chat window of the desktop app and the web dashboard: conversations,
+  // a streaming conversation with live tool cards and one-click decisions,
+  // steering and stop, the terminal's slash commands with a palette, image
+  // attachments, cost and context in the header, and the side panels.
+  import { onMount, tick } from 'svelte';
+  import { call } from './backend.js';
+  import TurnView from './TurnView.svelte';
+  import CommandPalette from './CommandPalette.svelte';
+  import SidePanels from './SidePanels.svelte';
+  import { TURN_MODES, answerFor, applyItem, createTurn } from './turnState.js';
+  import {
+    applyBatch,
+    checkImages,
+    contextText,
+    dollars,
+    filterCommands,
+    frameBatcher,
+    historyTurns,
+    isCommand,
+    paletteInsert,
+  } from './chatLogic.js';
+
+  export let boot;
+
+  // Commands that only read, so they may run while a turn does.
+  const DURING_TURN = new Set(['/help', '/?', '/id', '/status', '/cost', '/usage', '/memory', '/skills', '/mcp', '/receipt']);
+
+  let thread = null;
+  let sessions = [];
+  let turns = [];
+  let header = null;
+  let input = '';
+  let mode = 'direct';
+  let active = null;
+  let interruptPending = false;
+  let answering = false;
+  let status = '';
+  let images = [];
+  let paletteOpen = false;
+  let suggestion = 0;
+  let panelsOpen = true;
+  let panelTab = 'memory';
+  let messagesEl;
+  let composer;
+  let fileInput;
+
+  $: current = active ? turns.find(turn => turn.turnId === active.turnId) : null;
+  $: steering = Boolean(current && current.mode === 'direct' && !current.pending);
+  $: suggestions = /^\/\S*$/.test(input) ? filterCommands(boot.commands, input).slice(0, 8) : [];
+  $: if (suggestion >= suggestions.length) suggestion = 0;
+
+  onMount(async () => {
+    await loadSessions();
+    if (sessions.length) await openSession(sessions[0].thread);
+    const keys = event => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        paletteOpen = true;
+      }
+    };
+    window.addEventListener('keydown', keys);
+    return () => window.removeEventListener('keydown', keys);
+  });
+
+  async function loadSessions() {
+    try {
+      sessions = await call('sessions', { current: thread });
+    } catch (error) {
+      status = `Conversations unavailable: ${error}`;
+    }
+  }
+
+  async function refreshHeader() {
+    if (!thread) return;
+    try { header = await call('header', { thread }); } catch {}
+  }
+
+  async function openSession(id) {
+    if (active || id === thread) return;
+    try {
+      const opened = await call('open_session', { thread: id });
+      thread = opened.thread;
+      turns = historyTurns(opened.history);
+      status = '';
+      await refreshHeader();
+      await loadSessions();
+      scrollDown();
+    } catch (error) {
+      status = String(error);
+    }
+  }
+
+  async function newSession() {
+    if (active) return;
+    try {
+      const created = await call('new_session');
+      thread = created.thread;
+      turns = [];
+      header = null;
+      await refreshHeader();
+      await loadSessions();
+      composer?.focus();
+    } catch (error) {
+      status = `Could not start a conversation: ${error}`;
+    }
+  }
+
+  async function scrollDown() {
+    await tick();
+    if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  const batcher = frameBatcher(batch => {
+    turns = applyBatch(turns, batch, applyItem);
+    scrollDown();
+  });
+
+  function updateTurn(turnId, change) {
+    turns = turns.map(turn => (turn.turnId === turnId ? change(turn) : turn));
+    scrollDown();
+  }
+
+  async function ensureThread() {
+    if (!thread) await newSession();
+    return thread;
+  }
+
+  async function send() {
+    const text = input.trim();
+    if (isCommand(text) && !images.length) return runCommand(text);
+    if (!text) return;
+    if (active) {
+      if (steering) await steer(text);
+      return;
+    }
+    await startTurn(text);
+  }
+
+  async function startTurn(text) {
+    if (!(await ensureThread())) return;
+    const turnId = crypto.randomUUID();
+    const target = { turnId, threadId: thread };
+    const attached = images;
+    input = '';
+    images = [];
+    status = '';
+    turns = [...turns, { ...createTurn(turnId, mode, text), images: attached.map(image => ({ url: image.url })) }];
+    active = target;
+    scrollDown();
+    try {
+      const outcome = await call(
+        'start_turn',
+        {
+          thread: target.threadId,
+          turn_id: turnId,
+          input: text,
+          mode,
+          images: attached.map(image => ({ media_type: image.media_type, data: image.data })),
+        },
+        item => batcher.push([turnId, item]),
+      );
+      batcher.flush();
+      updateTurn(turnId, turn => (turn.running ? applyItem(turn, { item: 'turn_completed', ...outcome }) : turn));
+      header = outcome.header ?? header;
+    } catch (error) {
+      batcher.flush();
+      updateTurn(turnId, turn => ({
+        ...turn,
+        running: false,
+        pending: null,
+        stopReason: turn.stopReason ?? 'failed',
+        entries: [...turn.entries, { kind: 'error', text: String(error) }],
+      }));
+    } finally {
+      active = null;
+      interruptPending = false;
+      answering = false;
+      loadSessions();
+    }
+  }
+
+  async function runCommand(line) {
+    const name = line.split(/\s/)[0];
+    if (active && !DURING_TURN.has(name)) {
+      status = `${name} waits until the turn ends.`;
+      return;
+    }
+    if (!(await ensureThread())) return;
+    input = '';
+    try {
+      const result = await call('command', { thread, line, mode });
+      const shown = {
+        ...createTurn(`command-${crypto.randomUUID()}`, 'direct', line),
+        running: false,
+        stopReason: 'command',
+        entries: result.lines.length ? [{ kind: 'lines', text: result.lines.join('\n') }] : [],
+      };
+      const effect = result.effect;
+      if (effect?.kind === 'switched') {
+        thread = result.thread;
+        turns = [...historyTurns(effect.history), shown];
+        await loadSessions();
+      } else {
+        turns = [...turns, shown];
+      }
+      if (effect?.kind === 'pick') status = 'Pick a conversation from the list.';
+      await refreshHeader();
+      scrollDown();
+      if (effect?.kind === 'turn') await startTurn(effect.input || 'Continue.');
+    } catch (error) {
+      status = `${name} failed: ${error}`;
+    }
+  }
+
+  async function steer(text) {
+    const target = active;
+    input = '';
+    try {
+      const queued = await call('steer', { thread: target.threadId, turn_id: target.turnId, text });
+      status = queued ? 'Message queued for the running turn' : 'The turn no longer takes messages';
+    } catch (error) {
+      status = `Steering failed: ${error}`;
+    }
+  }
+
+  async function interrupt() {
+    if (!active || interruptPending) return;
+    const target = active;
+    interruptPending = true;
+    status = 'Stopping…';
+    try {
+      const accepted = await call('interrupt', { thread: target.threadId, turn_id: target.turnId });
+      status = accepted ? 'Stop accepted; the turn is ending…' : 'The turn already ended.';
+    } catch (error) {
+      status = `Stop failed: ${error}`;
+      interruptPending = false;
+    }
+  }
+
+  async function answer({ request, choice, text }) {
+    if (answering) return;
+    answering = true;
+    try {
+      const resolution = await call('answer', {
+        thread: request.thread_id,
+        request_id: request.request_id,
+        answer: answerFor(request, choice, text),
+      });
+      status = `Request ${resolution}`;
+    } catch (error) {
+      status = `Answer failed: ${error}`;
+    } finally {
+      answering = false;
+    }
+  }
+
+  function choosePalette(command) {
+    paletteOpen = false;
+    const { text, runNow } = paletteInsert(command);
+    if (runNow) {
+      runCommand(text);
+    } else {
+      input = text;
+      tick().then(() => composer?.focus());
+    }
+  }
+
+  function keydown(event) {
+    if (suggestions.length && !(suggestions.length === 1 && suggestions[0].usage.split(/\s/)[0] === input)) {
+      if (event.key === 'ArrowDown') { event.preventDefault(); suggestion = (suggestion + 1) % suggestions.length; return; }
+      if (event.key === 'ArrowUp') { event.preventDefault(); suggestion = (suggestion - 1 + suggestions.length) % suggestions.length; return; }
+      if (event.key === 'Tab') { event.preventDefault(); input = paletteInsert(suggestions[suggestion]).text; return; }
+    }
+    if (event.key === 'Escape' && active) { event.preventDefault(); interrupt(); return; }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      send();
+    }
+  }
+
+  function readImage(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({
+        media_type: file.type,
+        data: String(reader.result).split(',', 2)[1],
+        url: URL.createObjectURL(file),
+        name: file.name || 'pasted image',
+      });
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function attach(files) {
+    const { accepted, refused } = checkImages(Array.from(files), boot, images.length);
+    status = refused.join('; ');
+    images = [...images, ...(await Promise.all(accepted.map(readImage)))];
+  }
+
+  function paste(event) {
+    const files = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.startsWith('image/'));
+    if (files.length) {
+      event.preventDefault();
+      attach(files);
+    }
+  }
+
+  function removeImage(index) {
+    URL.revokeObjectURL(images[index].url);
+    images = images.filter((_, at) => at !== index);
+  }
+</script>
+
+<h1 class="visually-hidden">Chat</h1>
+<div class="chat-window" class:with-panels={panelsOpen}>
+  <aside class="sessions" aria-labelledby="sessions-heading">
+    <div class="sessions-head">
+      <h2 id="sessions-heading">Conversations</h2>
+      <button class="primary" on:click={newSession} disabled={Boolean(active)}>New</button>
+    </div>
+    <ul>
+      {#each sessions as session (session.thread)}
+        <li>
+          <button
+            class="session"
+            class:current={session.thread === thread}
+            aria-current={session.thread === thread ? 'true' : undefined}
+            disabled={Boolean(active)}
+            on:click={() => openSession(session.thread)}
+          >
+            <span class="title"><span class="visually-hidden">Open conversation: </span>{session.title}</span>
+            <span class="when">{session.when}</span>
+          </button>
+        </li>
+      {:else}
+        <li class="muted">No conversations yet.</li>
+      {/each}
+    </ul>
+  </aside>
+
+  <section class="conversation" aria-label="Conversation">
+    <header class="chat-header">
+      <div class="facts" aria-label="Model, context and cost">
+        <span class="model" title={header?.provider ?? boot.provider}>{header?.model || boot.model || 'no model'}</span>
+        <span>context {contextText(header)}</span>
+        <span>{header?.tokens ?? 0} tokens{header?.cost_usd != null ? ` · ${dollars(header.cost_usd, header.cost_estimated)}` : ''}</span>
+        {#if header?.dry_run}<span class="badge">dry run</span>{/if}
+      </div>
+      <div class="tools">
+        <button class="secondary" on:click={() => (paletteOpen = true)} aria-keyshortcuts="Control+K Meta+K">Commands</button>
+        <button class="secondary" aria-pressed={panelsOpen} on:click={() => (panelsOpen = !panelsOpen)}>Panels</button>
+      </div>
+    </header>
+
+    <!-- A scrollable log must be reachable from the keyboard. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="messages" bind:this={messagesEl} tabindex="0" aria-label="Messages" role="log" aria-live="polite" aria-relevant="additions text">
+      {#if turns.length === 0}
+        <div class="empty">
+          <p>Ask anything. Type <kbd>/</kbd> for commands or press <kbd>Ctrl</kbd>+<kbd>K</kbd>.</p>
+        </div>
+      {/if}
+      {#each turns as turn (turn.turnId)}
+        <TurnView {turn} {answering} on:answer={event => answer(event.detail)} />
+      {/each}
+      {#if current && !current.pending && !current.streaming}
+        <p class="working" role="status"><span class="dot-pulse" aria-hidden="true"></span> {status || 'Working…'}</p>
+      {:else if status}
+        <p class="status-line" role="status">{status}</p>
+      {/if}
+    </div>
+
+    {#if images.length}
+      <ul class="attachments" aria-label="Attached images">
+        {#each images as image, index}
+          <li>
+            <img src={image.url} alt={image.name} />
+            <button aria-label={`Remove ${image.name}`} on:click={() => removeImage(index)}><span aria-hidden="true">×</span></button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    {#if suggestions.length && !active}
+      <ul class="suggestions" role="listbox" aria-label="Matching commands">
+        {#each suggestions as command, index (command.usage)}
+          <li role="option" aria-selected={index === suggestion} class:selected={index === suggestion} on:click={() => choosePalette(command)} on:keydown={() => {}}>
+            <code>{command.usage}</code> <span>{command.description}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <div class="composer">
+      <label class="visually-hidden" for="chat-mode">Turn mode</label>
+      <select id="chat-mode" bind:value={mode} disabled={Boolean(active)}>
+        {#each TURN_MODES as option}
+          <option value={option.value}>{option.label}</option>
+        {/each}
+      </select>
+      <input
+        class="visually-hidden"
+        type="file"
+        accept={boot.image_types.join(',')}
+        multiple
+        bind:this={fileInput}
+        on:change={event => { attach(event.currentTarget.files); event.currentTarget.value = ''; }}
+        tabindex="-1"
+        aria-hidden="true"
+      />
+      <button class="secondary attach" on:click={() => fileInput.click()} disabled={Boolean(active)} aria-label="Attach images"><span aria-hidden="true">📎</span></button>
+      <label class="visually-hidden" for="chat-input">Message</label>
+      <textarea
+        id="chat-input"
+        bind:this={composer}
+        bind:value={input}
+        on:keydown={keydown}
+        on:paste={paste}
+        rows="1"
+        placeholder={active ? (steering ? 'Steer the running turn… (Enter to send, Esc to stop)' : 'Answer the request above') : 'Message, or / for commands'}
+        disabled={Boolean(active) && !steering}
+      ></textarea>
+      {#if active}
+        {#if steering}
+          <button class="send" aria-label="Steer the running turn" on:click={send} disabled={!input.trim()}><span aria-hidden="true">↪</span></button>
+        {/if}
+        <button class="stop" on:click={interrupt} disabled={interruptPending}>{interruptPending ? 'Stopping…' : 'Stop'}</button>
+      {:else}
+        <button class="send" aria-label="Send message" on:click={send} disabled={!input.trim()}><span aria-hidden="true">↑</span></button>
+      {/if}
+    </div>
+  </section>
+
+  {#if panelsOpen}
+    <aside class="side" aria-label="Memory, skills and MCP">
+      <SidePanels {thread} bind:tab={panelTab} />
+    </aside>
+  {/if}
+</div>
+
+{#if paletteOpen}
+  <CommandPalette commands={boot.commands} on:choose={event => choosePalette(event.detail)} on:close={() => { paletteOpen = false; composer?.focus(); }} />
+{/if}
+
+<style>
+  .chat-window { display: grid; grid-template-columns: 230px minmax(0, 1fr); height: 100%; min-height: 0; }
+  .chat-window.with-panels { grid-template-columns: 230px minmax(0, 1fr) 300px; }
+  .sessions, .side { border-right: 1px solid #1e1e33; background: #12121f; display: flex; flex-direction: column; min-height: 0; }
+  .side { border-right: 0; border-left: 1px solid #1e1e33; }
+  .sessions-head { display: flex; justify-content: space-between; align-items: center; padding: 0.75rem; }
+  .sessions-head h2 { margin: 0; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: #a7a7b8; }
+  .sessions ul { list-style: none; margin: 0; padding: 0 0.5rem 0.5rem; overflow-y: auto; }
+  .session { width: 100%; text-align: left; display: flex; flex-direction: column; gap: 0.1rem; padding: 0.45rem 0.6rem; min-height: 44px; border-radius: 8px; border: none; background: transparent; color: #c7c7d2; cursor: pointer; }
+  .session:hover:not(:disabled) { background: #1a1a2e; }
+  .session.current { background: #1e2a44; color: #9dccff; }
+  .session .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.82rem; }
+  .session .when { font-size: 0.7rem; color: #a7a7b8; }
+  .conversation { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .chat-header { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.6rem 1rem; border-bottom: 1px solid #1e1e33; flex-wrap: wrap; }
+  .facts { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; font-size: 0.78rem; color: #b9b9c8; }
+  .model { color: #9dccff; font-weight: 600; }
+  .badge { font-size: 0.7rem; padding: 0.1rem 0.45rem; border-radius: 999px; background: #352a12; color: #fde68a; }
+  .tools { display: flex; gap: 0.4rem; }
+  .messages { flex: 1; overflow-y: auto; padding: 1.25rem; display: flex; flex-direction: column; gap: 1rem; contain: content; }
+  .empty { margin: auto; color: #b9b9c8; text-align: center; }
+  kbd { background: #1e1e33; border: 1px solid #3a3a5a; border-radius: 4px; padding: 0 0.3rem; font-size: 0.75rem; }
+  .working, .status-line { margin: 0; color: #b9b9c8; font-size: 0.8rem; display: flex; gap: 0.5rem; align-items: center; }
+  .dot-pulse { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #4a90d9; animation: pulse 1s infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
+  .attachments { display: flex; gap: 0.5rem; list-style: none; margin: 0; padding: 0.5rem 1rem 0; }
+  .attachments li { position: relative; }
+  .attachments img { width: 64px; height: 64px; object-fit: cover; border-radius: 6px; border: 1px solid #3a3a5a; }
+  .attachments button { position: absolute; top: -6px; right: -6px; width: 24px; height: 24px; border-radius: 50%; border: 1px solid #66667a; background: #1a1a2e; color: #eee; cursor: pointer; }
+  .suggestions { list-style: none; margin: 0 1rem; padding: 0.3rem; background: #15152a; border: 1px solid #3a3a5a; border-radius: 8px; }
+  .suggestions li { padding: 0.3rem 0.5rem; border-radius: 6px; cursor: pointer; font-size: 0.8rem; }
+  .suggestions li.selected { background: #1e2a44; }
+  .suggestions code { color: #9dccff; }
+  .suggestions span { color: #c7c7d2; }
+  .composer { display: flex; gap: 0.5rem; padding: 0.75rem 1rem; border-top: 1px solid #1e1e33; background: #12121f; align-items: flex-end; }
+  .composer select { min-height: 44px; border-radius: 10px; border: 1px solid #66667a; background: #1a1a2e; color: #eee; padding: 0 0.5rem; }
+  textarea { flex: 1; min-height: 44px; max-height: 30vh; resize: vertical; padding: 0.65rem 1rem; border-radius: 10px; border: 1px solid #66667a; background: #1a1a2e; color: #eee; font-size: 0.9rem; line-height: 1.4; }
+  textarea:disabled { opacity: 0.5; }
+  .composer button { min-width: 44px; min-height: 44px; border-radius: 10px; cursor: pointer; }
+  .send { background: #1f5fa8; color: white; border: none; font-size: 1.1rem; }
+  .stop { background: #7f1d1d; color: white; border: 1px solid #dc2626; padding: 0 0.9rem; }
+  .secondary, .primary { min-height: 36px; padding: 0.3rem 0.7rem; border-radius: 8px; border: 1px solid #66667a; background: #1e2a44; color: #eee; cursor: pointer; }
+  .primary { background: #1f5fa8; border-color: #1f5fa8; color: #fff; }
+  button:disabled { opacity: 0.35; cursor: not-allowed; }
+  .muted { color: #a7a7b8; font-size: 0.8rem; padding: 0.5rem; }
+  @media (max-width: 1100px) {
+    .chat-window.with-panels { grid-template-columns: 200px minmax(0, 1fr); }
+    .chat-window.with-panels .side { grid-column: 1 / -1; border-left: 0; border-top: 1px solid #1e1e33; max-height: 45vh; }
+  }
+  @media (max-width: 700px) {
+    .chat-window, .chat-window.with-panels { grid-template-columns: minmax(0, 1fr); }
+    .sessions { max-height: 30vh; border-right: 0; border-bottom: 1px solid #1e1e33; }
+    .composer { flex-wrap: wrap; }
+  }
+</style>

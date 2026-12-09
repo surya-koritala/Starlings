@@ -151,6 +151,37 @@ printf '{"op":"node_info"}\n' >&3
 head -1 <&3
 ```
 
+## Web dashboard
+
+`starlings-server` can serve the desktop app's chat window in a browser:
+
+```bash
+STARLINGS_SERVER_WEB=1 starlings-server
+# starlings-server: web dashboard at http://127.0.0.1:7780/#token=…
+```
+
+Open the printed address. It holds a random token in the part after `#`,
+which browsers never send in a request; the page keeps it for the tab and
+removes it from the address bar. Every call carries it as a bearer token, and
+requests must name a loopback host, so another site in the same browser
+cannot reach the dashboard. `STARLINGS_SERVER_WEB=ADDR` picks the address
+(a non-loopback one is refused unless `STARLINGS_SERVER_ALLOW_INSECURE_REMOTE=1`)
+and `STARLINGS_SERVER_WEB_TOKEN` fixes the token (16 characters or more).
+
+The dashboard has what the desktop's chat window has: streamed answers with
+tool cards, one-click approvals (once, for the session, or deny), steering
+and Stop, the terminal's slash commands with a command palette (Ctrl+K),
+`/model`, conversations to resume, memory, skills and MCP panels, image
+attachments, cost and context in the header, a usage view, and the setup
+steps of `starlings setup` on first run. Turns run on this server's kernel
+and conversation hub like any other client's, with the same gate and
+approvals.
+
+The binary carries the UI when `crates/tauri-app/ui/dist` existed at build
+time (`npm ci && npm run build` there). Release archives are built without it
+for now: point `STARLINGS_WEB_UI_DIR` at a built `dist`, or the server serves
+a page that says so.
+
 ## Healthcheck
 
 The compose healthcheck does the same round-trip inside the container using

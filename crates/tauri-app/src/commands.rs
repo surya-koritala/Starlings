@@ -154,6 +154,24 @@ fn provider_is_configured(
     keychain_configured || in_legacy_config || in_environment
 }
 
+/// The chat backend shared with the web dashboard.
+pub struct ChatBackend(pub std::sync::Arc<starlings_cli::app::App>);
+
+/// One command of the chat window (`starlings_cli::app::App::call`); a
+/// turn's items arrive on `on_event` while it runs.
+#[tauri::command]
+pub async fn app_call(
+    backend: State<'_, ChatBackend>,
+    command: String,
+    args: serde_json::Value,
+    on_event: Channel<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let send = move |event: serde_json::Value| {
+        let _ = on_event.send(event);
+    };
+    backend.0.call(&command, args, &send).await
+}
+
 #[tauri::command]
 pub async fn create_agent(
     state: State<'_, AppState>,
