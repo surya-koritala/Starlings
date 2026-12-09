@@ -206,6 +206,7 @@ pub struct BrowserSettings {
     pub session_timeout_secs: u64,
     /// Cloud backends: further fields of the session-creation request
     /// (for example `{ proxies = true }`).
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub session_options: serde_json::Value,
     /// `camofox`: address of the server (default `http://127.0.0.1:9377`).
     /// `lightpanda`: address of an engine that is already running, instead

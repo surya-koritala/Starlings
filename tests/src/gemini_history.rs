@@ -220,15 +220,20 @@ async fn signed_parallel_tool_turn_and_final_text_replay_after_kernel_restart() 
         .find(|content| content["parts"][0].get("functionResponse").is_some())
         .unwrap();
     assert_eq!(results["parts"].as_array().unwrap().len(), 2);
-    for part in results["parts"].as_array().unwrap() {
+    // The second identical read of an unchanged file is answered with a
+    // note pointing at the first (`[tools.files] read_dedup`).
+    let parts = results["parts"].as_array().unwrap();
+    for part in parts {
         assert_eq!(part["functionResponse"]["name"], "read_file");
+        let response = part["functionResponse"]["response"].to_string();
         assert!(
-            part["functionResponse"]["response"]
-                .to_string()
-                .contains("owned fixture contents"),
+            response.contains("owned fixture contents") || response.contains("\"unchanged\":true"),
             "unexpected governed read result: {part}"
         );
     }
+    assert!(parts[0]["functionResponse"]["response"]
+        .to_string()
+        .contains("owned fixture contents"));
     server.reset().await;
     Mock::given(method("POST"))
         .respond_with(response(json!([{"text": "continued"}])))

@@ -724,7 +724,9 @@ async fn web_search_queries_the_configured_endpoint() {
     let kernel = AgentKernelImpl::new().unwrap();
     let agent = trusted_agent(&kernel).await;
 
-    // No vendor is built in: unconfigured search explains how to set it up.
+    // With the keyless default turned off, unconfigured search explains how
+    // to set it up (and the test never reaches a public search service).
+    kernel.resource_broker.web_config().set_keyless(false);
     let unconfigured = failed(
         &kernel,
         agent,
@@ -732,7 +734,7 @@ async fn web_search_queries_the_configured_endpoint() {
         json!({"query": "rust agents"}),
     )
     .await;
-    assert!(unconfigured.contains("web_search_url"), "{unconfigured}");
+    assert!(unconfigured.contains("web_search"), "{unconfigured}");
 
     kernel
         .resource_broker
@@ -877,6 +879,13 @@ fn kernel_boot_rejects_an_invalid_web_search_table() {
         api_key_env: None,
         max_results: None,
         timeout_secs: None,
+        ..Default::default()
+    });
+    // Brave without `api_key_env` reads its usual variable, BRAVE_API_KEY.
+    assert!(AgentKernelImpl::from_config(&config).is_ok());
+    config.web_search = Some(kernel::web::WebSearchSettings {
+        provider: Some(kernel::web::SearchProvider::Brave),
+        api_key_env: Some("not a variable name".into()),
         ..Default::default()
     });
     let error = AgentKernelImpl::from_config(&config)
