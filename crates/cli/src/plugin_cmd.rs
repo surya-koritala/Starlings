@@ -201,7 +201,7 @@ fn explicit(arguments: Option<&Arguments>, prior: &Grant) -> Grant {
     let mut env: Vec<String> = prior
         .env
         .iter()
-        .filter(|name| plugins::grant::secret_env(name))
+        .filter(|name| !plugins::grant::harmless_env(name))
         .cloned()
         .collect();
     let mut readonly_paths = prior.readonly_paths.clone();
@@ -266,16 +266,44 @@ fn grant_at_install(
             }
             lines.clear();
         }
-        let left = granted.missing(&requested);
-        if !left.is_empty() {
-            lines.push(format!(
-                "Not granted (--grant-env NAME, --grant-path PATH, or [plugins.{name}] in the configuration file):"
-            ));
-            lines.extend(indented(left));
-        }
+        lines.extend(not_granted_lines(name, &granted, &requested));
     }
     store.set_grant(name, granted)?;
     Ok(lines)
+}
+
+/// What `granted` leaves out of `requested`, with the exact command that
+/// grants the variables and paths by name.
+fn not_granted_lines(name: &str, granted: &Grant, requested: &Grant) -> Vec<String> {
+    let left = granted.missing(requested);
+    if left.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!("Not granted to {name}:")];
+    lines.extend(indented(left));
+    let mut flags: Vec<String> = requested
+        .env
+        .iter()
+        .filter(|variable| !granted.env.contains(variable))
+        .map(|variable| format!("--grant-env {}", printable(variable)))
+        .collect();
+    flags.extend(
+        requested
+            .readonly_paths
+            .iter()
+            .filter(|path| !granted.readonly_paths.contains(path))
+            .map(|path| format!("--grant-path {}", printable(&path.display().to_string()))),
+    );
+    if !flags.is_empty() {
+        lines.push(format!(
+            "Grant them with: starlings plugin update {name} {}",
+            flags.join(" ")
+        ));
+        lines.push(format!(
+            "or under [plugins.{name}] (env, readonly_paths) in the configuration file."
+        ));
+    }
+    lines
 }
 
 /// The grant after an update from `prior`, for the new `requested`. What
@@ -315,11 +343,7 @@ fn update_grant(
             }
         }
     };
-    let left = granted.missing(requested);
-    if !left.is_empty() {
-        lines.push(format!("{name}: not granted (see [plugins.{name}]):"));
-        lines.extend(indented(left));
-    }
+    lines.extend(not_granted_lines(name, &granted, requested));
     (granted, lines)
 }
 
@@ -1024,12 +1048,12 @@ mod tests {
     #[test]
     fn an_update_never_widens_the_grant_without_a_fresh_one() {
         let prior = Grant {
-            env: vec!["UNITS".into()],
+            env: vec!["LANG".into()],
             allowed_hosts: vec!["api.example".into()],
             ..Grant::default()
         };
         let requested = Grant {
-            env: vec!["UNITS".into(), "LANG".into(), "API_TOKEN".into()],
+            env: vec!["LANG".into(), "TZ".into(), "DATABASE_URL".into()],
             allowed_hosts: vec!["api.example".into(), "new.example".into()],
             ..Grant::default()
         };
@@ -1046,7 +1070,8 @@ mod tests {
         assert_eq!(granted, prior);
         assert!(lines.iter().any(|line| line.contains("now also asks for")));
         assert!(lines.iter().any(|line| line.contains("new.example")));
-        // Guarded with consent: the new request, but never a secret variable.
+        // Guarded with consent: the new request, but a variable off the
+        // harmless list only by name.
         let (granted, _) = update_grant(
             "p",
             &prior,
@@ -1055,25 +1080,32 @@ mod tests {
             &none,
             |_| true,
         );
-        assert_eq!(granted.env, ["UNITS", "LANG"]);
+        assert_eq!(granted.env, ["LANG", "TZ"]);
         assert_eq!(granted.allowed_hosts, ["api.example", "new.example"]);
-        // Open: shown and recorded without a prompt; the secret still needs a name.
+        // Open: shown and recorded without a prompt, with the exact flag
+        // for what still needs a name.
         let (granted, lines) =
             update_grant("p", &prior, &requested, SecurityMode::Open, &none, |_| {
                 panic!("open mode does not prompt")
             });
-        assert_eq!(granted.env, ["UNITS", "LANG"]);
+        assert_eq!(granted.env, ["LANG", "TZ"]);
         assert!(lines.iter().any(|line| line.contains("recorded")));
-        assert!(lines.iter().any(|line| line.contains("API_TOKEN")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("starlings plugin update p --grant-env DATABASE_URL")),
+            "{lines:?}"
+        );
         let named = explicit(
-            Some(&parse(&["--grant-env".into(), "API_TOKEN".into()]).unwrap()),
+            Some(&parse(&["--grant-env".into(), "DATABASE_URL".into()]).unwrap()),
             &prior,
         );
-        let (granted, _) =
+        let (granted, lines) =
             update_grant("p", &prior, &requested, SecurityMode::Open, &named, |_| {
                 false
             });
-        assert_eq!(granted.env, ["UNITS", "LANG", "API_TOKEN"]);
+        assert_eq!(granted.env, ["LANG", "TZ", "DATABASE_URL"]);
+        assert!(!lines.iter().any(|line| line.contains("Grant them with")));
         // Nothing new: no prompt and no lines.
         let (granted, lines) =
             update_grant("p", &prior, &prior, SecurityMode::Guarded, &none, |_| {

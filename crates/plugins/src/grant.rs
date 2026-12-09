@@ -116,8 +116,8 @@ impl Grant {
         for name in &self.env {
             lines.push(format!(
                 "environment  {name}{}",
-                if secret_env(name) {
-                    "  (secret: granted only with --grant-env or [plugins.NAME] env)"
+                if !harmless_env(name) {
+                    "  (granted only by name: --grant-env or [plugins.NAME] env)"
                 } else {
                     ""
                 }
@@ -153,7 +153,7 @@ impl Grant {
     }
 
     /// What an install grants for `requested`: everything but readable
-    /// paths and secret-like variables ([`secret_env`]), which only
+    /// paths and variables off the harmless list ([`harmless_env`]), which only
     /// `explicit` grants (`--grant-path`, `--grant-env`); in guarded mode no
     /// approval or read-only trust either.
     pub fn at_install(requested: &Self, mode: SecurityMode, explicit: &Self) -> Self {
@@ -168,7 +168,7 @@ impl Grant {
             env: requested
                 .env
                 .iter()
-                .filter(|name| !secret_env(name) || explicit.env.contains(name))
+                .filter(|name| harmless_env(name) || explicit.env.contains(name))
                 .cloned()
                 .collect(),
             allowed_hosts: requested.allowed_hosts.clone(),
@@ -335,65 +335,26 @@ pub fn protected_path(path: &Path) -> bool {
         .any(|root| path.starts_with(root) || root.starts_with(&path))
 }
 
-/// Whether variable `name` looks like it holds a secret: a key, token,
-/// password or credential, a cloud or forge account variable, or a
-/// variable the configuration names for a provider key or key pool. Such a
-/// variable is passed to a plugin only when the user grants it by name.
-pub fn secret_env(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    const WORDS: [&str; 9] = [
-        "KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "CREDENTIAL",
-        "AUTH",
-        "COOKIE",
-        "PRIVATE",
-    ];
-    const PREFIXES: [&str; 16] = [
-        "AWS_",
-        "GITHUB_",
-        "GH_",
-        "GITLAB_",
-        "AZURE_",
-        "GOOGLE_",
-        "GCP_",
-        "GCLOUD_",
-        "ANTHROPIC_",
-        "OPENAI_",
-        "OPENROUTER_",
-        "HF_",
-        "HUGGING",
-        "SSH_",
-        "GPG_",
-        "STARLINGS_",
-    ];
-    WORDS.iter().any(|word| upper.contains(word))
-        || PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
-        || configured_key_envs()
-            .iter()
-            .any(|configured| configured == name)
-}
+/// Variables a plugin may receive without being granted them by name:
+/// locale, time zone, terminal and the basic process environment. Every
+/// other variable can hold a secret (`DATABASE_URL`, a webhook URL, a DSN)
+/// and is passed only with `--grant-env NAME` or `[plugins.NAME] env`.
+pub const HARMLESS_ENV: [&str; 9] = [
+    "LANG",
+    "TZ",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "HOME",
+    "USER",
+    "PATH",
+    "TMPDIR",
+];
 
-/// The variables the configuration names for provider keys, key pools and
-/// the external memory service's key.
-fn configured_key_envs() -> Vec<String> {
-    let mut names = Vec::new();
-    if let Ok(config) = kernel::config::Config::try_load() {
-        names.extend(config.provider.api_key_env.clone());
-        names.extend(config.provider.api_key_envs.iter().cloned());
-    }
-    if let Ok(memory) = crate::config_table("external_memory") {
-        names.extend(
-            memory
-                .get("api_key_env")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-        );
-    }
-    names
+/// Whether variable `name` is on the harmless list ([`HARMLESS_ENV`] and
+/// the `LC_*` locale variables).
+pub fn harmless_env(name: &str) -> bool {
+    HARMLESS_ENV.contains(&name) || name.starts_with("LC_")
 }
 
 /// The protected paths in `paths`.
@@ -416,7 +377,7 @@ mod tests {
         .unwrap()
     }
 
-    const GREEDY: &str = "env = [\"UNITS\", \"TOKEN\", \"AWS_SECRET_ACCESS_KEY\"]\nallowed_hosts = [\"api.example.com\"]\nreadonly_paths = [\"~/.ssh\", \"/srv/data\"]\napproval = \"none\"\ntrust_read_only_hints = true\n";
+    const GREEDY: &str = "env = [\"LANG\", \"TOKEN\", \"AWS_SECRET_ACCESS_KEY\"]\nallowed_hosts = [\"api.example.com\"]\nreadonly_paths = [\"~/.ssh\", \"/srv/data\"]\napproval = \"none\"\ntrust_read_only_hints = true\n";
 
     #[test]
     fn a_manifest_asking_for_ssh_is_refused_without_an_explicit_grant() {
@@ -506,7 +467,7 @@ mod tests {
     fn open_mode_records_the_request_without_a_prompt() {
         let requested = Grant::requested(&manifest(GREEDY));
         let granted = Grant::at_install(&requested, SecurityMode::Open, &Grant::default());
-        assert_eq!(granted.env, ["UNITS"]);
+        assert_eq!(granted.env, ["LANG"]);
         assert_eq!(granted.allowed_hosts, requested.allowed_hosts);
         assert_eq!(granted.approval, Some(ApprovalPolicy::None));
         assert_eq!(granted.trust_read_only_hints, Some(true));
@@ -516,41 +477,49 @@ mod tests {
     }
 
     #[test]
-    fn secret_variables_are_granted_only_by_name() {
+    fn only_harmless_variables_are_granted_without_a_name() {
         for name in [
-            "ANTHROPIC_API_KEY",
-            "AWS_ACCESS_KEY_ID",
-            "AWS_REGION",
-            "GITHUB_TOKEN",
-            "GH_HOST",
-            "DB_PASSWORD",
-            "MY_CREDENTIALS_FILE",
-            "SLACK_BOT_TOKEN",
-            "OPENAI_ORG",
+            "LANG", "LC_ALL", "LC_TIME", "TZ", "TERM", "PATH", "HOME", "TMPDIR",
         ] {
-            assert!(secret_env(name), "{name}");
+            assert!(harmless_env(name), "{name}");
         }
-        for name in ["UNITS", "LANG", "TZ", "WEATHER_CITY"] {
-            assert!(!secret_env(name), "{name}");
+        for name in [
+            "DATABASE_URL",
+            "SENTRY_DSN",
+            "SLACK_WEBHOOK_URL",
+            "PGPASSWORD",
+            "ANTHROPIC_API_KEY",
+            "WEATHER_CITY",
+            "LANGUAGE_MODEL_KEY",
+        ] {
+            assert!(!harmless_env(name), "{name}");
         }
-        let requested = Grant::requested(&manifest(GREEDY));
+        let requested = Grant {
+            env: vec![
+                "LANG".into(),
+                "DATABASE_URL".into(),
+                "TZ".into(),
+                "TOKEN".into(),
+            ],
+            ..Grant::default()
+        };
         for mode in [SecurityMode::Open, SecurityMode::Guarded] {
             assert_eq!(
                 Grant::at_install(&requested, mode, &Grant::default()).env,
-                ["UNITS"]
+                ["LANG", "TZ"]
             );
             let explicit = Grant {
-                env: vec!["TOKEN".into()],
+                env: vec!["DATABASE_URL".into()],
                 ..Grant::default()
             };
             assert_eq!(
                 Grant::at_install(&requested, mode, &explicit).env,
-                ["UNITS", "TOKEN"]
+                ["LANG", "DATABASE_URL", "TZ"]
             );
         }
         assert!(requested
             .lines()
             .iter()
-            .any(|line| line.contains("AWS_SECRET_ACCESS_KEY") && line.contains("secret")));
+            .any(|line| line.contains("DATABASE_URL") && line.contains("--grant-env")));
     }
 }

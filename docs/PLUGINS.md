@@ -117,12 +117,13 @@ ports, readable paths, the approval policy and trust in read-only hints) is a
   Starlings' data and configuration directories, `~/.ssh`, `~/.aws`,
   `~/.gnupg`, other credential stores and keychains, or a directory that
   holds one of them (such as the home directory).
-- Variables that look like secrets are granted only by name, in both modes:
-  `--grant-env NAME` or `env` under `[plugins.<name>]`. That covers names
-  with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE` or
-  `PRIVATE`, cloud and forge prefixes (`AWS_`, `GITHUB_`, `GH_`, `AZURE_`,
-  `GOOGLE_`, ...), provider prefixes (`ANTHROPIC_`, `OPENAI_`, ...) and the
-  variables the configuration names for provider keys and key pools.
+- Variables are granted only by name, in both modes: `--grant-env NAME` at
+  install or update, or `env` under `[plugins.<name>]`. Without a name a
+  plugin receives only `LANG`, `LC_*`, `TZ`, `TERM`, `COLORTERM`,
+  `NO_COLOR`, `HOME`, `USER`, `PATH` and `TMPDIR`. Any other variable can
+  hold a secret (`DATABASE_URL`, a DSN, a webhook URL), so the install lists
+  the requested ones it did not grant together with the exact
+  `starlings plugin update NAME --grant-env ...` command that grants them.
 - The program runs with the part of its request that was granted, at install
   or in the configuration, never more. An update keeps the grant and never
   widens it silently: what the new version asks for beyond it is shown; open
