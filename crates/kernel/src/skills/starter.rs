@@ -8,7 +8,7 @@
 use super::*;
 
 /// `(name, SKILL.md)` of every starter skill.
-pub const STARTER_SKILLS: [(&str, &str); 30] = [
+pub const STARTER_SKILLS: [(&str, &str); 44] = [
     (
         "write-tests",
         include_str!("../../starter-skills/write-tests/SKILL.md"),
@@ -129,6 +129,62 @@ pub const STARTER_SKILLS: [(&str, &str); 30] = [
         "write-a-skill",
         include_str!("../../starter-skills/write-a-skill/SKILL.md"),
     ),
+    (
+        "compare-sources",
+        include_str!("../../starter-skills/compare-sources/SKILL.md"),
+    ),
+    (
+        "day-plan",
+        include_str!("../../starter-skills/day-plan/SKILL.md"),
+    ),
+    (
+        "email-export-triage",
+        include_str!("../../starter-skills/email-export-triage/SKILL.md"),
+    ),
+    (
+        "follow-up-sequence",
+        include_str!("../../starter-skills/follow-up-sequence/SKILL.md"),
+    ),
+    (
+        "goal-to-delegated-subtasks",
+        include_str!("../../starter-skills/goal-to-delegated-subtasks/SKILL.md"),
+    ),
+    (
+        "knowledge-note",
+        include_str!("../../starter-skills/knowledge-note/SKILL.md"),
+    ),
+    (
+        "macos-notes-tidy",
+        include_str!("../../starter-skills/macos-notes-tidy/SKILL.md"),
+    ),
+    (
+        "macos-shortcuts-run",
+        include_str!("../../starter-skills/macos-shortcuts-run/SKILL.md"),
+    ),
+    (
+        "poem-to-brief",
+        include_str!("../../starter-skills/poem-to-brief/SKILL.md"),
+    ),
+    (
+        "prioritize-task-list",
+        include_str!("../../starter-skills/prioritize-task-list/SKILL.md"),
+    ),
+    (
+        "short-story-draft",
+        include_str!("../../starter-skills/short-story-draft/SKILL.md"),
+    ),
+    (
+        "social-post-thread",
+        include_str!("../../starter-skills/social-post-thread/SKILL.md"),
+    ),
+    (
+        "title-and-tagline-ideas",
+        include_str!("../../starter-skills/title-and-tagline-ideas/SKILL.md"),
+    ),
+    (
+        "week-ahead-plan",
+        include_str!("../../starter-skills/week-ahead-plan/SKILL.md"),
+    ),
 ];
 
 impl SkillStore {
@@ -199,7 +255,7 @@ mod tests {
 
     #[test]
     fn every_starter_skill_parses_and_is_named_after_its_directory() {
-        assert!((25..=40).contains(&STARTER_SKILLS.len()));
+        assert!((40..=60).contains(&STARTER_SKILLS.len()));
         for (name, skill_md) in STARTER_SKILLS {
             let bundle = SkillBundle::from_parts(skill_md, None, Vec::new())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
