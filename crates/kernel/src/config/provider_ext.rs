@@ -48,7 +48,8 @@ pub struct NamedProvider {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OAuthProviderSettings {
-    /// `pkce` (authorization code with PKCE) or `device` (device flow).
+    /// `pkce` (authorization code with PKCE), `device` (device flow),
+    /// `user_code` (a device-style flow bound with PKCE) or `key_exchange`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
     /// The OAuth client id registered for this installation.
@@ -75,6 +76,10 @@ pub struct OAuthProviderSettings {
     /// register one. 0 or unset picks a free port.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_port: Option<u16>,
+    /// Bind the device flow with PKCE (a challenge with the device request,
+    /// the verifier with each poll), for servers that require it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_pkce: Option<bool>,
     /// Path of the redirect address; `/callback` when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_path: Option<String>,

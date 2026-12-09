@@ -43,6 +43,8 @@ pub struct Entry {
     pub scopes: Vec<String>,
     pub redirect_port: u16,
     pub redirect_path: String,
+    /// The device flow is bound with PKCE.
+    pub device_pkce: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,6 +73,7 @@ fn built_in(
         scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
         redirect_port: 0,
         redirect_path: "/callback".into(),
+        device_pkce: false,
     }
 }
 
@@ -134,28 +137,32 @@ fn built_ins() -> Vec<Entry> {
             "",
             &["openid", "profile", "email", "offline_access"],
         ),
+        // Endpoints from https://auth.x.ai/.well-known/openid-configuration.
         built_in(
             "xai",
             "xAI account",
             "xai",
             true,
-            Flow::Pkce,
-            "",
-            "https://auth.x.ai/oauth/token",
-            "",
+            Flow::Device,
+            "https://auth.x.ai/oauth2/authorize",
+            "https://auth.x.ai/oauth2/token",
+            "https://auth.x.ai/oauth2/device/code",
             &["openid", "profile", "email", "offline_access", "api:access"],
         ),
-        built_in(
-            "qwen-oauth",
-            "Qwen account",
-            "qwen-oauth",
-            true,
-            Flow::Device,
-            "",
-            "https://chat.qwen.ai/api/v1/oauth2/token",
-            "https://chat.qwen.ai/api/v1/oauth2/device/code",
-            &["openid", "profile", "email", "model.completion"],
-        ),
+        Entry {
+            device_pkce: true,
+            ..built_in(
+                "qwen-oauth",
+                "Qwen account",
+                "qwen-oauth",
+                true,
+                Flow::Device,
+                "",
+                "https://chat.qwen.ai/api/v1/oauth2/token",
+                "https://chat.qwen.ai/api/v1/oauth2/device/code",
+                &["openid", "profile", "email", "model.completion"],
+            )
+        },
         built_in(
             "nous",
             "Nous Portal account",
@@ -164,7 +171,7 @@ fn built_ins() -> Vec<Entry> {
             Flow::Device,
             "",
             "https://portal.nousresearch.com/api/oauth/token",
-            "",
+            "https://portal.nousresearch.com/api/oauth/device/code",
             &["inference:invoke"],
         ),
         built_in(
@@ -172,11 +179,11 @@ fn built_ins() -> Vec<Entry> {
             "MiniMax account",
             "minimax",
             true,
-            Flow::Pkce,
+            Flow::UserCode,
             "",
-            "",
-            "",
-            &[],
+            "https://api.minimax.io/oauth/token",
+            "https://api.minimax.io/oauth/code",
+            &["group_id", "profile", "model.completion"],
         ),
     ]
 }
@@ -207,6 +214,9 @@ fn apply(entry: &mut Entry, settings: &OAuthProviderSettings) -> Result<(), Stri
     }
     if let Some(port) = settings.redirect_port {
         entry.redirect_port = port;
+    }
+    if let Some(pkce) = settings.device_pkce {
+        entry.device_pkce = pkce;
     }
     if let Some(subscription) = settings.subscription {
         // A built-in subscription entry stays one whatever the file says.
@@ -281,7 +291,9 @@ pub fn endpoint(entry: &Entry, flow: Flow) -> Result<Endpoint, String> {
         return Err(missing("token_url"));
     }
     match flow {
-        Flow::Device if entry.device_url.is_empty() => return Err(missing("device_url")),
+        Flow::Device | Flow::UserCode if entry.device_url.is_empty() => {
+            return Err(missing("device_url"))
+        }
         Flow::Pkce | Flow::KeyExchange if entry.authorize_url.is_empty() => {
             return Err(missing("authorize_url"))
         }
@@ -306,6 +318,7 @@ pub fn endpoint(entry: &Entry, flow: Flow) -> Result<Endpoint, String> {
         scopes: entry.scopes.clone(),
         redirect_port: entry.redirect_port,
         redirect_path: entry.redirect_path.clone(),
+        device_pkce: entry.device_pkce,
     })
 }
 
@@ -552,7 +565,7 @@ pub async fn sign_in(
     let endpoint = endpoint(entry, flow)?;
     let timeout = Duration::from_secs(config.auth.timeout_secs);
     let tokens = match flow {
-        Flow::Device => oauth::device_flow(&endpoint, prompt, timeout).await?,
+        Flow::Device | Flow::UserCode => oauth::device_flow(&endpoint, prompt, timeout).await?,
         Flow::Pkce | Flow::KeyExchange => {
             oauth::authorization_code(&endpoint, prompt, timeout).await?
         }
@@ -568,6 +581,108 @@ pub async fn sign_in(
         entry.title,
         expiry(&tokens)
     ))
+}
+
+/// Shows the address or code in the chat instead of the terminal.
+struct ChatPrompt {
+    open_browser: bool,
+    shown: Option<tokio::sync::oneshot::Sender<Vec<String>>>,
+}
+
+impl oauth::Prompt for ChatPrompt {
+    fn open(&mut self, url: &str) {
+        let opened = self.open_browser && open_in_browser(url);
+        if let Some(shown) = self.shown.take() {
+            let _ = shown.send(vec![
+                if opened {
+                    "Your browser was opened to sign in. If it was not, open:".into()
+                } else {
+                    "Open this address to sign in:".into()
+                },
+                format!("  {url}"),
+            ]);
+        }
+    }
+
+    fn device(&mut self, url: &str, code: &str) {
+        if self.open_browser {
+            open_in_browser(url);
+        }
+        if let Some(shown) = self.shown.take() {
+            let _ = shown.send(vec![
+                format!("Open {url}"),
+                format!("and enter the code: {code}"),
+            ]);
+        }
+    }
+}
+
+/// The outcome of the last sign-in started from the chat, once it ended.
+fn last_chat_sign_in() -> &'static std::sync::Mutex<Option<String>> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+/// What the last sign-in started from the chat ended with, if it did.
+pub fn chat_sign_in_result() -> Option<String> {
+    last_chat_sign_in()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Start sign-in `name` for the chat (`/login NAME`): the flow runs on in
+/// the background and the lines to show (the address, or the device code)
+/// are returned as soon as they are known. The outcome is kept for
+/// [`chat_sign_in_result`].
+pub async fn start_chat_sign_in(config: &Config, name: &str, device: bool) -> Vec<String> {
+    let entry = match entry(config, name) {
+        Ok(entry) => entry,
+        Err(error) => return vec![error],
+    };
+    if let Some(refusal) = refusal(config, &entry) {
+        return vec![refusal];
+    }
+    let flow = if device && entry.flow != Flow::UserCode {
+        Flow::Device
+    } else {
+        entry.flow
+    };
+    if let Err(error) = endpoint(&entry, flow) {
+        return vec![error];
+    }
+    let (shown, address) = tokio::sync::oneshot::channel();
+    let config = config.clone();
+    let title = entry.title.clone();
+    let task = tokio::spawn(async move {
+        let mut prompt = ChatPrompt {
+            open_browser: config.auth.open_browser,
+            shown: Some(shown),
+        };
+        let outcome = match sign_in(&config, &entry, flow, &mut prompt).await {
+            Ok(message) => message,
+            Err(error) => format!("Sign-in to {} failed: {error}", entry.title),
+        };
+        *last_chat_sign_in()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome.clone());
+        outcome
+    });
+    *last_chat_sign_in()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    match address.await {
+        Ok(mut lines) => {
+            lines.push(format!(
+                "Waiting for the sign-in to {title} to finish; /login shows the result."
+            ));
+            lines
+        }
+        // The flow ended before it showed anything: its outcome says why.
+        Err(_) => vec![task
+            .await
+            .unwrap_or_else(|error| format!("Sign-in to {title} failed: {error}"))],
+    }
 }
 
 pub const USAGE: &str = "\
@@ -637,7 +752,7 @@ pub fn status(config: &Config) -> Result<serde_json::Value, String> {
             "provider": entry.provider,
             "flow": match entry.flow {
                 Flow::Pkce | Flow::KeyExchange => "browser",
-                Flow::Device => "device",
+                Flow::Device | Flow::UserCode => "device",
             },
             "subscription": entry.subscription,
             "allowed": refusal(config, &entry).is_none(),
@@ -869,7 +984,11 @@ async fn login(args: &[String]) -> i32 {
         Ok(entry) => entry,
         Err(error) => return fail(error),
     };
-    let flow = if device { Flow::Device } else { entry.flow };
+    let flow = if device && entry.flow != Flow::UserCode {
+        Flow::Device
+    } else {
+        entry.flow
+    };
     let mut prompt = TerminalPrompt {
         open_browser: browser,
     };
@@ -1058,6 +1177,57 @@ mod tests {
         );
         std::env::set_var(credentials::STORE_ENV, "file");
         (home, guard)
+    }
+
+    // The environment lock is held for the whole test, awaits included.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_chat_sign_in_shows_the_device_code_and_finishes_in_the_background() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (_home, _guard) = file_store();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/device"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": "dev-1", "user_code": "ABCD-1234",
+                "verification_uri": "https://sso.example/activate", "interval": 1
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "chat-token", "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.auth.open_browser = false;
+        config.auth.providers.insert(
+            "corp".into(),
+            OAuthProviderSettings {
+                flow: Some("device".into()),
+                client_id: Some("starlings".into()),
+                token_url: Some(format!("{}/token", server.uri())),
+                device_url: Some(format!("{}/device", server.uri())),
+                ..Default::default()
+            },
+        );
+        let shown = start_chat_sign_in(&config, "corp", false).await;
+        assert!(
+            shown.iter().any(|line| line.contains("ABCD-1234")),
+            "{shown:?}"
+        );
+        for _ in 0..50 {
+            if chat_sign_in_result().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(chat_sign_in_result().unwrap().starts_with("Signed in"));
+        assert_eq!(load_tokens("corp").unwrap().access_token, "chat-token");
+        assert!(start_chat_sign_in(&config, "nobody", false).await[0].contains("no sign-in named"));
     }
 
     #[test]

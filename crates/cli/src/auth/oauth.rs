@@ -21,6 +21,9 @@ pub enum Flow {
     /// Authorization code with PKCE whose exchange returns an API key
     /// (`callback_url` and a JSON exchange instead of the standard form).
     KeyExchange,
+    /// A code typed on another device, bound with PKCE, polled with the
+    /// user code (`urn:ietf:params:oauth:grant-type:user_code`; MiniMax).
+    UserCode,
 }
 
 impl std::str::FromStr for Flow {
@@ -30,7 +33,10 @@ impl std::str::FromStr for Flow {
             "pkce" => Ok(Self::Pkce),
             "device" => Ok(Self::Device),
             "key-exchange" | "key_exchange" => Ok(Self::KeyExchange),
-            other => Err(format!("unknown flow '{other}' (expected pkce or device)")),
+            "user-code" | "user_code" => Ok(Self::UserCode),
+            other => Err(format!(
+                "unknown flow '{other}' (expected pkce, device, user_code or key_exchange)"
+            )),
         }
     }
 }
@@ -49,6 +55,9 @@ pub struct Endpoint {
     pub redirect_port: u16,
     /// Path of the redirect address (`/callback`).
     pub redirect_path: String,
+    /// Bind the device flow with PKCE: a challenge with the device request
+    /// and the verifier with each poll (Qwen).
+    pub device_pkce: bool,
 }
 
 /// What a sign-in yields.
@@ -185,6 +194,21 @@ pub fn authorize_url(endpoint: &Endpoint, redirect: &str, state: &str, challenge
     url
 }
 
+/// When a token reply's access token expires: `expires_in` seconds, or
+/// `expired_in` (an absolute time in milliseconds, or seconds from now).
+fn expires_at(json: &serde_json::Value) -> Option<i64> {
+    let now = chrono::Utc::now().timestamp();
+    if let Some(seconds) = json["expires_in"].as_i64() {
+        return Some(now + seconds);
+    }
+    let expired = json["expired_in"].as_i64()?;
+    Some(if expired > now * 500 {
+        expired / 1000
+    } else {
+        now + expired
+    })
+}
+
 fn token_set(json: &serde_json::Value, previous_refresh: Option<&str>) -> Result<TokenSet, String> {
     if let Some(error) = json["error"].as_str() {
         let detail = json["error_description"].as_str().unwrap_or_default();
@@ -203,9 +227,7 @@ fn token_set(json: &serde_json::Value, previous_refresh: Option<&str>) -> Result
             .as_str()
             .or(previous_refresh)
             .map(str::to_string),
-        expires_at: json["expires_in"]
-            .as_i64()
-            .map(|seconds| chrono::Utc::now().timestamp() + seconds),
+        expires_at: expires_at(json),
         id_token: json["id_token"].as_str().map(str::to_string),
         scope: json["scope"].as_str().map(str::to_string),
     })
@@ -431,53 +453,101 @@ pub async fn authorization_code(
 }
 
 /// Run the device flow: ask for a code, show it, and poll until the person
-/// has approved it, refused it or it expired.
+/// has approved it, refused it or it expired. [`Flow::UserCode`] is the same
+/// with PKCE, a state and the user code as the polling identity.
 pub async fn device_flow(
     endpoint: &Endpoint,
     prompt: &mut dyn Prompt,
     timeout: Duration,
 ) -> Result<TokenSet, String> {
     let client = reqwest::Client::new();
+    let user_code_flow = endpoint.flow == Flow::UserCode;
+    let pkce = (endpoint.device_pkce || user_code_flow)
+        .then(pkce_pair)
+        .transpose()?;
+    let state = random_token(16)?;
     let scope = endpoint.scopes.join(" ");
     let mut form = vec![("scope", scope.as_str())];
+    if let Some((_, challenge)) = &pkce {
+        form.extend([
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ]);
+    }
+    if user_code_flow {
+        form.extend([("response_type", "code"), ("state", state.as_str())]);
+    }
     with_client(endpoint, &mut form);
     let started = post_form(&client, &endpoint.device_url, &form).await?;
     if let Some(error) = started["error"].as_str() {
         return Err(format!("the provider refused the device request: {error}"));
     }
-    let device_code = started["device_code"]
+    if user_code_flow && started["state"].as_str() != Some(state.as_str()) {
+        return Err("the device reply does not belong to this request (state mismatch)".into());
+    }
+    let user_code = started["user_code"]
         .as_str()
-        .ok_or("the device reply has no device_code")?
+        .unwrap_or_default()
         .to_string();
-    let user_code = started["user_code"].as_str().unwrap_or_default();
+    let device_code = match started["device_code"].as_str() {
+        Some(code) => code.to_string(),
+        None if user_code_flow && !user_code.is_empty() => user_code.clone(),
+        None => return Err("the device reply has no device_code".into()),
+    };
     let url = started["verification_uri_complete"]
         .as_str()
         .or_else(|| started["verification_uri"].as_str())
         .or_else(|| started["verification_url"].as_str())
         .ok_or("the device reply has no verification address")?;
-    prompt.device(url, user_code);
-    let mut interval = Duration::from_secs(started["interval"].as_u64().unwrap_or(5).max(1));
+    prompt.device(url, &user_code);
+    // The user-code flow gives its interval in milliseconds.
+    let interval = started["interval"].as_u64().unwrap_or(5);
+    let mut interval = if user_code_flow {
+        Duration::from_millis(interval.max(2000))
+    } else {
+        Duration::from_secs(interval.max(1))
+    };
     let poll = async {
         loop {
             tokio::time::sleep(interval).await;
-            let mut form = vec![
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("device_code", device_code.as_str()),
-            ];
+            let mut form = if user_code_flow {
+                vec![
+                    ("grant_type", "urn:ietf:params:oauth:grant-type:user_code"),
+                    ("user_code", device_code.as_str()),
+                ]
+            } else {
+                vec![
+                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                    ("device_code", device_code.as_str()),
+                ]
+            };
+            if let Some((verifier, _)) = &pkce {
+                form.push(("code_verifier", verifier.as_str()));
+            }
             with_client(endpoint, &mut form);
             let reply = post_form(&client, &endpoint.token_url, &form).await?;
-            match reply["error"].as_str() {
-                Some("authorization_pending") => {}
-                Some("slow_down") => interval += Duration::from_secs(5),
-                Some("expired_token") => {
+            match (reply["error"].as_str(), reply["status"].as_str()) {
+                (Some("authorization_pending"), _) | (None, Some("pending")) => {}
+                (Some("slow_down"), _) => interval += Duration::from_secs(5),
+                (Some("expired_token"), _) => {
                     return Err("the device code expired before it was approved".into())
                 }
-                Some("access_denied") => return Err("the sign-in was refused".into()),
+                (Some("access_denied"), _) | (None, Some("error")) => {
+                    return Err("the sign-in was refused".into())
+                }
                 _ => return token_set(&reply, None),
             }
         }
     };
-    let expires = started["expires_in"].as_u64().map(Duration::from_secs);
+    let expires = started["expires_in"]
+        .as_u64()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            let at = expires_at(&serde_json::json!({"expired_in": started["expired_in"]}))?;
+            u64::try_from(at - chrono::Utc::now().timestamp())
+                .ok()
+                .map(Duration::from_secs)
+        });
     let limit = match (timeout.is_zero(), expires) {
         (true, Some(expires)) => expires,
         (true, None) => Duration::ZERO,
@@ -521,7 +591,113 @@ mod tests {
             scopes: vec!["openid".into(), "inference".into()],
             redirect_port: 0,
             redirect_path: "/callback".into(),
+            device_pkce: false,
         }
+    }
+
+    /// Answers the user-code request with the state it was sent, as the
+    /// server does.
+    struct EchoState;
+
+    impl wiremock::Respond for EchoState {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let body = String::from_utf8_lossy(&request.body).into_owned();
+            let state = parse_query(&body)
+                .into_iter()
+                .find(|(name, _)| name == "state")
+                .map(|(_, value)| value)
+                .unwrap_or_default();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_code": "MM-42", "verification_uri": "https://provider.example/verify",
+                "expired_in": 600, "interval": 2000, "state": state
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_user_code_flow_binds_pkce_and_polls_until_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/device"))
+            .and(body_string_contains("code_challenge_method=S256"))
+            .and(body_string_contains("response_type=code"))
+            .respond_with(EchoState)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("user_code=MM-42"))
+            .and(body_string_contains("code_verifier="))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "pending"})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let in_an_hour_ms = (chrono::Utc::now().timestamp() + 3600) * 1000;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains(
+                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Auser_code",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "success", "access_token": "mm-access", "refresh_token": "mm-refresh",
+                "expired_in": in_an_hour_ms
+            })))
+            .mount(&server)
+            .await;
+        let mut prompt = Recorder::default();
+        let tokens = device_flow(
+            &endpoint(&server.uri(), Flow::UserCode),
+            &mut prompt,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prompt.device,
+            [(
+                "https://provider.example/verify".to_string(),
+                "MM-42".to_string()
+            )]
+        );
+        assert_eq!(tokens.access_token, "mm-access");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("mm-refresh"));
+        assert!(!tokens.expires_within(Duration::from_secs(3000)));
+        assert!(tokens.expires_within(Duration::from_secs(4000)));
+    }
+
+    #[tokio::test]
+    async fn a_device_flow_with_pkce_sends_the_challenge_then_the_verifier() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/device"))
+            .and(body_string_contains("code_challenge="))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": "dev-q", "user_code": "Q-1",
+                "verification_uri_complete": "https://provider.example/q?code=Q-1",
+                "interval": 1, "expires_in": 60
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("device_code=dev-q"))
+            .and(body_string_contains("code_verifier="))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "q-access", "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = Endpoint {
+            device_pkce: true,
+            ..endpoint(&server.uri(), Flow::Device)
+        };
+        let tokens = device_flow(&endpoint, &mut Recorder::default(), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "q-access");
     }
 
     #[test]
