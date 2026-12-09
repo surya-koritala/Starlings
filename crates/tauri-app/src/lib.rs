@@ -26,6 +26,11 @@ use tokio::sync::Mutex;
 pub mod commands;
 #[cfg(feature = "desktop-shell")]
 pub mod credentials;
+/// Desktop preferences (`desktop.toml`).
+pub mod prefs;
+/// Tray, notifications, quick entry, status window, update channel, panes.
+#[cfg(feature = "desktop-shell")]
+pub mod shell;
 
 /// Serializable agent row consumed by the Svelte UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

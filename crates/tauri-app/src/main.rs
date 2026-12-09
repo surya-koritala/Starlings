@@ -6,7 +6,7 @@ use kernel::{config::Config, AgentKernelImpl};
 use starlings_cli::providers::register_providers;
 use std::sync::Arc;
 use tauri_app::{
-    commands, credentials::hydrate_provider_credentials, AppState, DesktopClient,
+    commands, credentials::hydrate_provider_credentials, shell, AppState, DesktopClient,
     DesktopUpdateState,
 };
 
@@ -71,6 +71,14 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(shell::shortcut_plugin())
+        .manage(shell::ShellState::load())
+        .setup(|app| {
+            shell::setup(app.handle());
+            Ok(())
+        })
+        .on_window_event(shell::on_window_event)
         .manage(AppState { client })
         .manage(commands::ChatBackend(backend))
         .manage(DesktopUpdateState::default())
@@ -114,6 +122,19 @@ fn main() {
             commands::load_config,
             commands::save_config,
             commands::delete_provider_credential,
+            shell::desktop_prefs_get,
+            shell::desktop_prefs_set,
+            shell::desktop_notify,
+            shell::desktop_subscribe,
+            shell::desktop_status_set,
+            shell::desktop_quick_entry,
+            shell::desktop_show_main,
+            shell::desktop_hide_window,
+            shell::desktop_tray_labels,
+            shell::desktop_check_update_now,
+            shell::terminal_run,
+            shell::terminal_kill,
+            shell::preview_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
