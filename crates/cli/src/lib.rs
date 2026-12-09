@@ -40,10 +40,10 @@ pub mod gateway_cmd;
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
 pub mod installation;
-/// `starlings local`: model files on this machine.
-pub mod local_cmd;
 /// `starlings journey` and `/journey`: what Starlings has learned over time.
 pub mod journey;
+/// `starlings local`: model files on this machine.
+pub mod local_cmd;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
@@ -89,12 +89,12 @@ pub mod session;
 pub mod setup;
 /// `starlingsctl skill ...`: pack, sign, verify, install and manage skills.
 pub mod skill_commands;
+/// The skills hub: search, browse, install by name, update and audit.
+pub mod skill_hub;
 /// The rest of the slash commands, `!command`, and the work controls.
 pub mod slash;
 /// `starlings usage`: rate limits and account credit of the provider.
 pub mod usage_cmd;
-/// The skills hub: search, browse, install by name, update and audit.
-pub mod skill_hub;
 
 /// An authenticated (or deliberately unauthenticated) `starlingsctl` session.
 ///

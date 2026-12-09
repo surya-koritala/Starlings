@@ -807,62 +807,6 @@ pub async fn apply_personality(chat: &Chat, name: Option<&str>) -> Result<(), St
     chat.session.lock().personality = name.map(str::to_string);
     Ok(())
 }
-
-/// `/personality [NAME|none] [--save]`.
-pub async fn personality(chat: &mut Chat, words: &[&str]) -> Outcome {
-    let (words, save) = save_flag(words);
-    match words.as_slice() {
-        [] => {
-            let current = chat.session.lock().personality.clone();
-            let settings = chat.session.settings();
-            let mut shown: Vec<String> = settings
-                .personalities
-                .iter()
-                .map(|(name, text)| (name.as_str(), text.as_str()))
-                .chain(
-                    PERSONALITIES
-                        .iter()
-                        .filter(|(name, _)| !settings.personalities.contains_key(*name))
-                        .copied(),
-                )
-                .map(|(name, text)| {
-                    format!(
-                        "  {name:<10} {}{}",
-                        truncate(text, 80),
-                        if current.as_deref() == Some(name) {
-                            "  (in use)"
-                        } else {
-                            ""
-                        }
-                    )
-                })
-                .collect();
-            shown.push(
-                "Use: /personality NAME|none [--save]; [chat.personalities] adds your own".into(),
-            );
-            lines(shown)
-        }
-        [name] => {
-            let chosen = (!matches!(*name, "none" | "off" | "default")).then_some(*name);
-            match apply_personality(chat, chosen).await {
-                Ok(()) => {
-                    if save {
-                        chat.session.lock().settings.personality =
-                            chosen.unwrap_or_default().to_string();
-                    }
-                    text(format!(
-                        "Personality: {}.{}",
-                        chosen.unwrap_or("none"),
-                        chat.session.keep(save)
-                    ))
-                }
-                Err(error) => text(format!("/personality: {error}; /personality lists them")),
-            }
-        }
-        _ => text("Use: /personality [NAME|none] [--save]"),
-    }
-}
-
 /// `/reload [mcp|skills|config]`: with no word, all three.
 pub async fn reload(chat: &mut Chat, words: &[&str]) -> Outcome {
     let what = match words {
@@ -1082,24 +1026,6 @@ pub fn init(chat: &mut Chat, notes: &str) -> Outcome {
         prompt,
     )
 }
-
-/// `/learn WHAT`: the agent writes a skill.
-pub fn learn(what: &str) -> Outcome {
-    if what.is_empty() {
-        return text("Use: /learn WHAT (a directory, a URL, notes, or `this conversation`)");
-    }
-    turn(
-        vec!["Learning a skill from it.".into()],
-        format!(
-            "Make a reusable skill from the following: {what}\n\n\
-             If it names directories, files or URLs, read them first; if it refers to this conversation, use what was done here. \
-             Work out the procedure someone would repeat: when it applies, the steps in order, the commands, and what can go wrong. \
-             Then save it as a skill with the skill_propose tool (a short lowercase name, a one-line description of when to use it, \
-             the tools it needs, and the steps as the body). Say the skill's name when it is saved, or why it could not be saved."
-        ),
-    )
-}
-
 /// `/refine [FOCUS]`: the memory and skill review, now.
 pub async fn refine(chat: &mut Chat, focus: &str) -> Outcome {
     let conversation = match chat.kernel.agent_conversation_id(chat.thread).await {

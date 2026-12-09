@@ -122,15 +122,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "write AGENTS.md from a look at the repository",
     ),
     ("/insights [DAYS]", "usage by day and model"),
-    (
-        "/journey [list|delete ID|edit ID TEXT]",
-        "what was learnt, in order (also /learning)",
-    ),
     ("/kanban …", "the task board"),
-    (
-        "/learn WHAT",
-        "make a skill from a directory, a URL or this conversation",
-    ),
     (
         "/login [PROVIDER]",
         "which providers have a key, and how to add one",
