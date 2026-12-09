@@ -75,6 +75,28 @@ impl Key {
             ..Self::plain(code)
         }
     }
+
+    /// `ctrl+CHAR`, `alt+CHAR` or `f1`..`f12`, as a setting names a key.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_lowercase();
+        let one = |rest: &str| {
+            let mut chars = rest.chars();
+            match (chars.next(), chars.next()) {
+                (Some(character), None) if character.is_ascii_alphanumeric() => Some(character),
+                _ => None,
+            }
+        };
+        if let Some(rest) = text.strip_prefix("ctrl+") {
+            return one(rest).map(Self::ctrl);
+        }
+        if let Some(rest) = text.strip_prefix("alt+") {
+            return one(rest).map(|character| Self::alt(KeyCode::Char(character)));
+        }
+        let number: u8 = text.strip_prefix('f')?.parse().ok()?;
+        (1..=12)
+            .contains(&number)
+            .then(|| Self::plain(KeyCode::F(number)))
+    }
 }
 
 impl From<KeyEvent> for Key {
@@ -256,6 +278,8 @@ pub struct Display {
     /// Ask for attention (a bell, a notification) when a turn ends or
     /// waits for an answer.
     pub attention: bool,
+    /// The push-to-talk key: it runs `/voice`, which records a message.
+    pub push_to_talk: Option<Key>,
 }
 
 impl Default for Display {
@@ -269,6 +293,7 @@ impl Default for Display {
             battery: None,
             pet: None,
             attention: false,
+            push_to_talk: None,
         }
     }
 }
@@ -1496,6 +1521,13 @@ impl ChatView {
         match (key.code, key.ctrl, key.alt) {
             // The input in $EDITOR, the command palette, an image from the
             // clipboard: commands of the event loop.
+            _ if self.pending.is_none()
+                && self.display.push_to_talk.is_some_and(|talk| {
+                    (talk.code, talk.ctrl, talk.alt) == (key.code, key.ctrl, key.alt)
+                }) =>
+            {
+                return Some(ChatAction::Command("/voice".into()));
+            }
             (KeyCode::Char('g'), true, _) if self.pending.is_none() => {
                 let draft = editor.take();
                 return Some(ChatAction::Command(format!("/prompt {draft}")));
@@ -1747,6 +1779,10 @@ impl ChatView {
             ("Ctrl+G", "write the message in your editor ($EDITOR)"),
             ("Ctrl+P", "the command palette"),
             ("Ctrl+V", "attach the image on the clipboard"),
+            (
+                "Ctrl+T",
+                "push to talk: record a spoken message (chat.push_to_talk)",
+            ),
             ("Esc Esc", "earlier prompts: edit one and send it again"),
             (
                 "!command",
