@@ -765,11 +765,12 @@ fn keyed_search(
     let key = format!("sk-{label}-{}", uuid::Uuid::new_v4().simple());
     std::env::set_var(&name, &key);
     let config = kernel::web::WebSearchSettings {
-        provider,
+        provider: Some(provider),
         endpoint: Some(endpoint),
         api_key_env: Some(name),
         max_results: None,
         timeout_secs: Some(5),
+        ..Default::default()
     }
     .resolve()
     .unwrap();
@@ -871,11 +872,12 @@ fn kernel_boot_rejects_an_invalid_web_search_table() {
         ..Default::default()
     };
     config.web_search = Some(kernel::web::WebSearchSettings {
-        provider: kernel::web::SearchProvider::Brave,
+        provider: Some(kernel::web::SearchProvider::Brave),
         endpoint: None,
         api_key_env: None,
         max_results: None,
         timeout_secs: None,
+        ..Default::default()
     });
     let error = AgentKernelImpl::from_config(&config)
         .err()
@@ -884,11 +886,12 @@ fn kernel_boot_rejects_an_invalid_web_search_table() {
     assert!(error.contains("api_key_env"), "{error}");
 
     config.web_search = Some(kernel::web::WebSearchSettings {
-        provider: kernel::web::SearchProvider::Searxng,
+        provider: Some(kernel::web::SearchProvider::Searxng),
         endpoint: Some("https://s.example/search".into()),
         api_key_env: None,
         max_results: None,
         timeout_secs: None,
+        ..Default::default()
     });
     config.web_search_url = Some("https://other.example/search".into());
     let error = AgentKernelImpl::from_config(&config)
