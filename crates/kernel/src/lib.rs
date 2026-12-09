@@ -2103,6 +2103,11 @@ impl AgentKernelImpl {
         resource_broker
             .register_provider(Box::new(crate::mcp::McpResourceProvider::new(mcp.clone())))
             .expect("built-in MCP provider registration must be unique");
+        // Saved browser logins live in the same credential store as MCP keys.
+        let vault_store = Arc::downgrade(&mcp);
+        browser.set_vault(Arc::new(crate::browser::BrowserVault::new(move || {
+            vault_store.upgrade().map(|mcp| mcp.secret_store())
+        })));
         resource_broker
             .register_provider(Box::new(crate::drivers::DriverResourceProvider))
             .expect("built-in driver provider registration must be unique");

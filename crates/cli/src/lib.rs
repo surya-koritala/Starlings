@@ -12,6 +12,8 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 pub mod acp;
 /// The chat backend shared by the desktop app and the web dashboard.
 pub mod app;
+/// `starlings browser`: attach to a running browser, saved logins.
+pub mod browser_cmd;
 /// The full-screen chat, the interactive client on a terminal.
 pub mod chat;
 /// `starlingsctl cluster ...`: kernel-backed cluster administration.

@@ -80,6 +80,8 @@ USAGE:
   starlings toolsets [show|enable|disable NAME]
                                      Named groups of tools a model is offered; `starlings tools`
                                      lists every tool (docs/TOOLSETS.md)
+  starlings browser connect|vault
+                                     Attach to a running browser; saved logins (docs/COMPUTER_CONTROL.md)
   starlings kanban list|show|create|move|comment|done
                                      The task board agents and you share (docs/KANBAN.md)
 
@@ -236,6 +238,7 @@ async fn run(argv: Vec<String>) {
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
         Some("toolsets") => std::process::exit(starlings_cli::toolsets_cmd::run(&argv[2..])),
         Some("tools") => std::process::exit(starlings_cli::toolsets_cmd::run_tools(&argv[2..])),
+        Some("browser") => std::process::exit(starlings_cli::browser_cmd::run(&argv[2..]).await),
         Some("kanban") => std::process::exit(starlings_cli::kanban_cmd::run(&argv[2..]).await),
         Some("jobs") => std::process::exit(starlings_cli::gateway_cmd::run_jobs(&argv[2..]).await),
         Some("gateway") => {

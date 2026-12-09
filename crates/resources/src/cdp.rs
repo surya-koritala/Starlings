@@ -18,11 +18,15 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::page::{
+    EventJavascriptDialogClosed, EventJavascriptDialogOpening,
+};
 use chromiumoxide::types::MethodId;
 use chromiumoxide::{Command, Method, Page};
 use futures::StreamExt;
 use kernel::browser::{
-    AxNode, BrowserDriver, BrowserLaunch, BrowserPage, ElementFacts, LiveElement, PageLocation,
+    AxNode, BrowserConnect, BrowserDriver, BrowserLaunch, BrowserPage, ElementFacts, LiveElement,
+    LoginFill, PageDialog, PageLocation,
 };
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -38,7 +42,7 @@ const OBJECT_GROUP: &str = "starlings";
 /// One CDP command with untyped parameters and result.
 #[derive(Debug, Clone)]
 struct RawCommand {
-    method: &'static str,
+    method: Cow<'static, str>,
     params: Value,
 }
 
@@ -50,7 +54,7 @@ impl serde::Serialize for RawCommand {
 
 impl Method for RawCommand {
     fn identifier(&self) -> MethodId {
-        Cow::Borrowed(self.method)
+        self.method.clone()
     }
 }
 
@@ -200,6 +204,14 @@ impl ChromiumDriver {
 #[async_trait::async_trait]
 impl BrowserDriver for ChromiumDriver {
     async fn launch(&self, launch: BrowserLaunch) -> Result<Arc<dyn BrowserPage>, String> {
+        match launch.connect {
+            Some(BrowserConnect::Cdp { ws_url }) => return connect(&ws_url).await,
+            Some(BrowserConnect::Rest { .. }) => return Err(
+                "the Chromium driver cannot drive a REST browser server; use a DevTools backend"
+                    .into(),
+            ),
+            None => {}
+        }
         let mut builder = BrowserConfig::builder()
             .new_headless_mode()
             .respect_https_errors()
@@ -250,7 +262,7 @@ impl BrowserDriver for ChromiumDriver {
 
         let opened = async {
             let deny_downloads = RawCommand {
-                method: "Browser.setDownloadBehavior",
+                method: Cow::Borrowed("Browser.setDownloadBehavior"),
                 params: json!({"behavior": "deny"}),
             };
             tokio::time::timeout(COMMAND_TIMEOUT, browser.execute(deny_downloads))
@@ -264,16 +276,34 @@ impl BrowserDriver for ChromiumDriver {
         }
         .await;
         match opened {
-            Ok(page) => Ok(Arc::new(ChromiumPage {
-                browser: Mutex::new(Some(browser)),
-                page,
-                handler,
-            })),
+            Ok(page) => Ok(Arc::new(
+                ChromiumPage::new(browser, page, handler, true).await,
+            )),
             Err(error) => {
                 shutdown(&mut browser).await;
                 handler.abort();
                 Err(error)
             }
+        }
+    }
+}
+
+/// Attach to a browser that already runs. The kernel works in a tab of its
+/// own and closes only that tab: the browser stays up.
+async fn connect(ws_url: &str) -> Result<Arc<dyn BrowserPage>, String> {
+    let (browser, mut handler) = tokio::time::timeout(LAUNCH_TIMEOUT, Browser::connect(ws_url))
+        .await
+        .map_err(|_| "connecting to the browser timed out".to_string())?
+        // The address may carry a session credential: never quote it.
+        .map_err(|_| "the browser's DevTools address refused the connection".to_string())?;
+    let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
+    match tokio::time::timeout(COMMAND_TIMEOUT, browser.new_page("about:blank")).await {
+        Ok(Ok(page)) => Ok(Arc::new(
+            ChromiumPage::new(browser, page, handler, false).await,
+        )),
+        _ => {
+            handler.abort();
+            Err("the browser did not open a tab".into())
         }
     }
 }
@@ -290,19 +320,122 @@ struct ChromiumPage {
     browser: Mutex<Option<Browser>>,
     page: Page,
     handler: JoinHandle<()>,
+    /// Whether the kernel started the browser (and so closes it) rather than
+    /// attaching to one that runs on.
+    owned: bool,
+    dialog: Arc<std::sync::Mutex<Option<PageDialog>>>,
+    dialog_watch: Option<JoinHandle<()>>,
 }
 
 impl Drop for ChromiumPage {
     fn drop(&mut self) {
         self.handler.abort();
+        if let Some(watch) = &self.dialog_watch {
+            watch.abort();
+        }
     }
 }
 
+fn dialog_slot(
+    slot: &std::sync::Mutex<Option<PageDialog>>,
+) -> std::sync::MutexGuard<'_, Option<PageDialog>> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Finds the login form of the main document and focuses one of its fields:
+/// `user` or `password`. Returns whether the field exists.
+const LOGIN_FOCUS_FUNCTION: &str = r#"(field) => {
+  const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const passwords = Array.from(document.querySelectorAll('input[type=password]')).filter(visible);
+  const password = passwords[0];
+  const scope = (password && password.form) || document;
+  const users = Array.from(scope.querySelectorAll('input')).filter(el => visible(el) && (
+    /username|email/.test((el.getAttribute('autocomplete') || '').toLowerCase()) ||
+    ['email', 'text', 'tel'].includes((el.getAttribute('type') || 'text').toLowerCase())));
+  const target = field === 'password' ? password :
+    (password ? users.filter(el => el.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING).pop() : null) || users[0];
+  if (!target) return false;
+  target.scrollIntoView({block: 'center'});
+  target.focus();
+  if (typeof target.select === 'function') target.select();
+  return true;
+}"#;
+
+/// Submits the form of the focused login field.
+const LOGIN_SUBMIT_FUNCTION: &str = r#"() => {
+  const field = document.activeElement;
+  const form = field && field.form;
+  if (!form) return false;
+  if (form.target && form.target !== '_self') form.target = '_self';
+  if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
+  return true;
+}"#;
+
+/// A DevTools method name: `Domain.method`.
+fn valid_method(method: &str) -> bool {
+    let mut parts = method.split('.');
+    let valid = |part: Option<&str>| {
+        part.is_some_and(|part| {
+            !part.is_empty() && part.len() <= 64 && part.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    };
+    valid(parts.next()) && valid(parts.next()) && parts.next().is_none()
+}
+
 impl ChromiumPage {
+    async fn new(browser: Browser, page: Page, handler: JoinHandle<()>, owned: bool) -> Self {
+        let dialog = Arc::new(std::sync::Mutex::new(None));
+        let opening = page.event_listener::<EventJavascriptDialogOpening>().await;
+        let closed = page.event_listener::<EventJavascriptDialogClosed>().await;
+        let dialog_watch = match (opening, closed) {
+            (Ok(mut opening), Ok(mut closed)) => {
+                let slot = Arc::clone(&dialog);
+                Some(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            Some(event) = opening.next() => {
+                                *dialog_slot(&slot) = Some(PageDialog {
+                                    kind: event.r#type.as_ref().to_string(),
+                                    message: event.message.chars().take(2000).collect(),
+                                    default_prompt: event.default_prompt.clone().unwrap_or_default(),
+                                });
+                            }
+                            Some(_) = closed.next() => *dialog_slot(&slot) = None,
+                            else => break,
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
+        Self {
+            browser: Mutex::new(Some(browser)),
+            page,
+            handler,
+            owned,
+            dialog,
+            dialog_watch,
+        }
+    }
+
     async fn command(&self, method: &'static str, params: Value) -> Result<Value, String> {
+        self.command_within(Cow::Borrowed(method), params, COMMAND_TIMEOUT)
+            .await
+    }
+
+    async fn command_within(
+        &self,
+        method: Cow<'static, str>,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let response = tokio::time::timeout(
-            COMMAND_TIMEOUT,
-            self.page.execute(RawCommand { method, params }),
+            timeout,
+            self.page.execute(RawCommand {
+                method: method.clone(),
+                params,
+            }),
         )
         .await
         .map_err(|_| format!("browser command {method} timed out"))?
@@ -662,8 +795,96 @@ impl BrowserPage for ChromiumPage {
 
     async fn close(&self) {
         if let Some(mut browser) = self.browser.lock().await.take() {
-            shutdown(&mut browser).await;
+            if self.owned {
+                shutdown(&mut browser).await;
+            } else {
+                let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.page.clone().close()).await;
+            }
         }
         self.handler.abort();
+    }
+
+    fn dialog(&self) -> Option<PageDialog> {
+        dialog_slot(&self.dialog).clone()
+    }
+
+    async fn handle_dialog(&self, accept: bool, prompt_text: Option<&str>) -> Result<(), String> {
+        let mut params = json!({"accept": accept});
+        if let Some(text) = prompt_text {
+            params["promptText"] = text.into();
+        }
+        self.command("Page.handleJavaScriptDialog", params).await?;
+        *dialog_slot(&self.dialog) = None;
+        self.settle().await;
+        Ok(())
+    }
+
+    async fn cdp(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        if !valid_method(method) {
+            return Err("'method' must be a DevTools method such as DOM.getDocument".into());
+        }
+        let params = if params.is_null() { json!({}) } else { params };
+        self.command_within(Cow::Owned(method.to_string()), params, timeout)
+            .await
+    }
+
+    async fn run_script(&self, script: &str, timeout: Duration) -> Result<Value, String> {
+        let result = self
+            .command_within(
+                Cow::Borrowed("Runtime.evaluate"),
+                json!({
+                    "expression": format!("(async () => {{\n{script}\n}})()"),
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                    "userGesture": true,
+                    "timeout": timeout.as_millis() as u64,
+                }),
+                timeout,
+            )
+            .await?;
+        if let Some(details) = result.get("exceptionDetails") {
+            let reason = details["exception"]["description"]
+                .as_str()
+                .or_else(|| details["text"].as_str())
+                .unwrap_or("script failed");
+            return Err(format!(
+                "script failed: {}",
+                reason.chars().take(500).collect::<String>()
+            ));
+        }
+        Ok(result["result"]["value"].clone())
+    }
+
+    async fn fill_login(
+        &self,
+        username: &str,
+        secret: &str,
+        submit: bool,
+    ) -> Result<LoginFill, String> {
+        let focus = |field: &str| {
+            let expression = format!("({LOGIN_FOCUS_FUNCTION})({})", json!(field));
+            async move { self.evaluate(&expression).await }
+        };
+        let mut filled = LoginFill::default();
+        if !username.is_empty() && focus("user").await? == Value::Bool(true) {
+            self.command("Input.insertText", json!({"text": username}))
+                .await?;
+            filled.username = true;
+        }
+        if focus("password").await? == Value::Bool(true) {
+            // The secret travels only as input; a failure reports the
+            // method, never the parameters.
+            self.command("Input.insertText", json!({"text": secret}))
+                .await?;
+            filled.password = true;
+        }
+        if submit && filled.password {
+            filled.submitted = self
+                .evaluate(&format!("({LOGIN_SUBMIT_FUNCTION})()"))
+                .await?
+                == Value::Bool(true);
+            self.settle().await;
+        }
+        Ok(filled)
     }
 }

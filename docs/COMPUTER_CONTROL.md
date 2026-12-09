@@ -72,8 +72,62 @@ idle_timeout_secs = 300
 no_sandbox = false          # only where Chromium cannot create its own sandbox
 ```
 
+### Backends
+
+`[browser] backend` picks where the page runs. Every backend is driven by the
+same tools; only `local` and `lightpanda` (started with `engine_proxy = true`)
+send all their traffic through the kernel's egress proxy. For the others the
+domain policy applies to the URLs the tools open and land on.
+
+| `backend` | What it is | Needs |
+|---|---|---|
+| `local` (default) | A private headless Chromium with a throwaway profile | `executable` |
+| `attach` | The user's own running browser: its tabs, profile and sign-ins. The kernel works in a tab of its own and closes only that tab | `cdp_url` (`http://127.0.0.1:9222` or a `ws://` address), or `attach_launch = true` with `executable` (started on `attach_port`, on `profile_dir` when set) |
+| `browserbase` | A Browserbase cloud session, released when the session closes | `BROWSERBASE_API_KEY` (or `api_key_env`), `project_id` or `BROWSERBASE_PROJECT_ID` |
+| `browser_use` | A Browser Use cloud browser, stopped when the session closes | `BROWSER_USE_API_KEY` (or `api_key_env`) |
+| `firecrawl` | A Firecrawl cloud browser session, deleted when the session closes | `FIRECRAWL_API_KEY` (or `api_key_env`) |
+| `lightpanda` | The Lightpanda engine (`lightpanda serve`), started per session | `executable`, or `endpoint` of a running engine; `engine_args` |
+
+`api_url`, `session_timeout_secs` and `session_options` (extra fields of the
+session request, for example `{ proxies = true }`) tune the cloud backends.
+
+To attach to your own Chrome, start it with remote debugging and point the
+kernel at it:
+
+```sh
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.config/chrome-agent"
+```
+
+```toml
+[browser]
+enabled = true
+backend = "attach"
+cdp_url = "http://127.0.0.1:9222"
+```
+
+### Scripts, DevTools commands, dialogs and saved logins
+
+- `browser_exec` runs JavaScript in the page and `browser_cdp` sends one raw
+  DevTools command. `script_approval = "none"` (default) runs them without a
+  prompt; `"user"` asks for an exact approval of each script (bound to its
+  digest) and of each DevTools command whose name does not start with `get`,
+  `describe`, `query`, `capture` or `search`. `script_timeout_secs` (default
+  20, at most 25) and `script_max_result_bytes` (default 64 KiB) bound them.
+  `Page.navigate` through `browser_cdp` is checked against the domain policy,
+  and a page that ends up on a denied host is closed.
+- While a JavaScript dialog is open the page is paused: results report it as
+  `dialog`, and every tool but `browser_dialog`, `browser_cdp` and
+  `browser_vault` refuses with the dialog's text until it is answered.
+- `browser_vault` uses logins saved in the kernel's credential store (the same
+  store as MCP keys: the operating system's store, or owner-only files). A
+  login is filled only into a page on its own host or a subdomain of it, and
+  its password never appears in a result, error, log or the conversation.
+  `vault_approval = "user"` asks before each fill (default `"none"`). Save
+  logins with `starlings browser vault add NAME --host HOST --user USER`
+  (the password is read from standard input).
+
 Capabilities: the reading tools need `CAP_NET_ACCESS`; the tools that act on a
-page (`click`, `type`, `select`, `press`) also need `CAP_EXEC`, so a
+page (`click`, `type`, `select`, `press`, `dialog`, `cdp`, `exec`, `vault`) also need `CAP_EXEC`, so a
 `read-only` profile can look but not act.
 
 ## Isolation
@@ -140,6 +194,10 @@ carries page content, has `"trust": "untrusted_web_content"`.
 | `browser_type` | `ref`, `text`, `submit?` | no | as click |
 | `browser_select` | `ref`, `value` | no | as click |
 | `browser_press` | `key`, `ref?` | no | as click |
+| `browser_dialog` | `action` (`accept`/`dismiss`), `prompt_text?` | no | `handled` (the dialog's kind and text), `accepted` |
+| `browser_cdp` | `method`, `params?` | no | `method`, `result` (or `result_text` cut to `script_max_result_bytes`), `url` |
+| `browser_exec` | `script` | no | `result` (the JSON value the script returns), `url` |
+| `browser_vault` | `action` (`list`/`fill`), `name?`, `submit?` | no | `logins` (names, hosts, user names), or `username_filled`, `password_filled`, `submitted` |
 
 Not shipped: tabs (`browser_tabs`, `browser_close_tab`), upload and download
 tools. A page that opens a new tab or window is not followed.
