@@ -22,9 +22,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 mod jobs;
+pub mod terminal;
 pub use jobs::{
-    ProcessTable, BACKGROUND_OUTPUT_BYTES, MAX_BACKGROUND_LIFETIME, MAX_BACKGROUND_PROCESSES,
+    JobStart, ProcessTable, BACKGROUND_OUTPUT_BYTES, MAX_BACKGROUND_LIFETIME,
+    MAX_BACKGROUND_PROCESSES,
 };
+pub use terminal::{TerminalRequest, TerminalSettings};
 
 /// Workspace-relative paths that are bound **read-only** inside the process
 /// sandbox, so a confined command cannot rewrite repository metadata (hooks,
@@ -534,8 +537,8 @@ impl ProcessLimits {
 
 #[cfg(target_os = "linux")]
 pub use launcher::{
-    availability, execute, execute_with_input, forwarder_path, spawn_service, LaunchInput,
-    LaunchSpec, NetworkBinding,
+    availability, execute, execute_with_input, forwarder_path, spawn_job, spawn_service,
+    LaunchInput, LaunchSpec, NetworkBinding,
 };
 
 #[cfg(any(target_os = "macos", test))]
@@ -723,6 +726,10 @@ mod launcher {
         pub stdin: Option<&'a [u8]>,
         /// Bind the workspace read-only instead of read-write (hooks).
         pub workspace_read_only: bool,
+        /// Run the command on a pseudo-terminal: its standard input, output
+        /// and error are the terminal, and `stdout` holds everything it
+        /// printed.
+        pub pty: bool,
     }
 
     fn is_executable(path: &Path) -> bool {
@@ -981,12 +988,14 @@ mod launcher {
     /// Build the confined bubblewrap command for `spec`: namespaces, the
     /// seccomp filter, protected workspace entries, rlimits, and its own
     /// process group. Standard output and error are piped; standard input is
-    /// piped only for a service.
+    /// piped only for a service. With `terminal` (the slave side of a
+    /// pseudo-terminal) all three are that terminal instead.
     fn prepare_launch(
         spec: &LaunchSpec<'_>,
         extra_environment: &[(String, String)],
         stdin_piped: bool,
         workspace_read_only: bool,
+        terminal: Option<&std::os::fd::OwnedFd>,
     ) -> Result<PreparedLaunch, String> {
         if !spec.workspace.is_absolute() {
             return Err("sandbox workspace must be an absolute path".into());
@@ -1032,6 +1041,15 @@ mod launcher {
             // anything it left in that group at once.
             .process_group(0)
             .kill_on_drop(true);
+        if let Some(terminal) = terminal {
+            let side = || {
+                terminal
+                    .try_clone()
+                    .map(Stdio::from)
+                    .map_err(|error| format!("pseudo-terminal unavailable: {error}"))
+            };
+            command.stdin(side()?).stdout(side()?).stderr(side()?);
+        }
         // SAFETY: the hook runs between fork and exec and only calls
         // async-signal-safe functions (fcntl, setrlimit) on captured plain
         // integers; it allocates nothing.
@@ -1075,10 +1093,41 @@ mod launcher {
             mut command,
             _seccomp,
             _protected,
-        } = prepare_launch(&spec, environment, true, false)?;
+        } = prepare_launch(&spec, environment, true, false, None)?;
         command
             .spawn()
             .map_err(|error| format!("failed to start process sandbox: {error}"))
+    }
+
+    /// Start a background command with the confinement of [`execute`]. Its
+    /// standard input is a pipe; with `pty` its standard input, output and
+    /// error are a pseudo-terminal whose master side is returned.
+    pub fn spawn_job(
+        spec: LaunchSpec<'_>,
+        pty: bool,
+    ) -> Result<(tokio::process::Child, Option<File>), String> {
+        let terminal = pty
+            .then(super::terminal::open_pty)
+            .transpose()
+            .map_err(|error| format!("pseudo-terminal unavailable: {error}"))?;
+        let PreparedLaunch {
+            mut command,
+            _seccomp,
+            _protected,
+        } = prepare_launch(
+            &spec,
+            &[],
+            true,
+            false,
+            terminal.as_ref().map(|(_, slave)| slave),
+        )?;
+        let child = command
+            .spawn()
+            .map_err(|error| format!("failed to start process sandbox: {error}"))?;
+        // The command and the slave side hold the terminal open in this
+        // process; only the child may.
+        drop(command);
+        Ok((child, terminal.map(|(master, _)| File::from(master))))
     }
 
     /// Run one command inside a fresh bubblewrap sandbox and return
@@ -1099,17 +1148,33 @@ mod launcher {
         spec: LaunchSpec<'_>,
         input: LaunchInput<'_>,
     ) -> Result<serde_json::Value, String> {
+        let terminal = input
+            .pty
+            .then(super::terminal::open_pty)
+            .transpose()
+            .map_err(|error| format!("pseudo-terminal unavailable: {error}"))?;
         let PreparedLaunch {
             mut command,
             _seccomp,
             _protected,
-        } = prepare_launch(&spec, &[], input.stdin.is_some(), input.workspace_read_only)?;
+        } = prepare_launch(
+            &spec,
+            &[],
+            input.stdin.is_some(),
+            input.workspace_read_only,
+            terminal.as_ref().map(|(_, slave)| slave),
+        )?;
         let mut child = command
             .spawn()
             .map_err(|error| format!("failed to start process sandbox: {error}"))?;
         // The child holds its own copies now.
+        drop(command);
         drop(_seccomp);
         drop(_protected);
+        if let Some((master, slave)) = terminal {
+            drop(slave);
+            return execute_on_terminal(&spec, child, File::from(master), input.stdin).await;
+        }
         let group = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
         let kill_sandbox = || {
             if let Some(group) = group {
@@ -1181,6 +1246,76 @@ mod launcher {
                 "network": if spec.network.is_some() { "proxy" } else { "none" },
             },
         }))
+    }
+
+    /// The rest of [`execute_with_input`] for a command on a
+    /// pseudo-terminal: everything it prints arrives on `master`, and
+    /// reading ends when the last process holding the terminal is gone.
+    async fn execute_on_terminal(
+        spec: &LaunchSpec<'_>,
+        mut child: tokio::process::Child,
+        master: File,
+        stdin: Option<&[u8]>,
+    ) -> Result<serde_json::Value, String> {
+        use tokio::io::AsyncWriteExt;
+        let group = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+        let cap = usize::try_from(spec.limits.max_output_bytes).unwrap_or(usize::MAX);
+        let mut writer = tokio::fs::File::from_std(
+            master
+                .try_clone()
+                .map_err(|error| format!("pseudo-terminal unavailable: {error}"))?,
+        );
+        let mut reader = tokio::fs::File::from_std(master);
+        let run = async {
+            if let Some(bytes) = stdin {
+                let _ = writer.write_all(bytes).await;
+                let _ = writer.flush().await;
+            }
+            let mut output = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            // A closed terminal reads as an error (EIO), which is its end.
+            while let Ok(read) = reader.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                output.extend_from_slice(&chunk[..read]);
+                if output.len() > cap {
+                    return Err(format!("sandbox stdout exceeded the {cap}-byte limit"));
+                }
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| "sandbox execution failed".to_string())?;
+            Ok((output, status))
+        };
+        let outcome = match tokio::time::timeout(spec.limits.timeout, run).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(format!(
+                "sandbox execution timed out after {} seconds",
+                spec.limits.timeout.as_secs_f64()
+            )),
+        };
+        match outcome {
+            Ok((output, status)) => Ok(serde_json::json!({
+                "stdout": String::from_utf8_lossy(&output),
+                "stderr": "",
+                "exit_code": status.code(),
+                "terminal": true,
+                "sandbox": {
+                    "backend": "bubblewrap",
+                    "network": if spec.network.is_some() { "proxy" } else { "none" },
+                },
+            })),
+            Err(error) => {
+                if let Some(group) = group {
+                    // SAFETY: signals only the process group of this launch.
+                    unsafe { libc::killpg(group, libc::SIGKILL) };
+                }
+                let _ = child.kill().await;
+                Err(error)
+            }
+        }
     }
 
     #[cfg(test)]

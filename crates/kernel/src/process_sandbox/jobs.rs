@@ -1,21 +1,24 @@
 //! Background commands of one sandbox: `run_command { background: true }`,
-//! `process_list` and `process_kill`.
+//! `process_list`, `process_wait`, `process_write` and `process_kill`.
 //!
 //! Linux analogue: a shell's job table over process groups. Each job is one
 //! confined launch in its own process group (and, under bubblewrap, its own
 //! PID namespace); stopping it signals the whole group, so nothing the
 //! command started outlives it. The table belongs to the sandbox: destroying
 //! the sandbox stops every job, and a job that runs longer than its lifetime
-//! is stopped too. Only the end of each output stream is kept.
+//! is stopped too. Only the end of each output stream is kept. A job
+//! started with an open standard input (or a pseudo-terminal) takes input
+//! from `process_write`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-/// Most background commands one sandbox runs at once.
+/// Most background commands one sandbox runs at once, unless the table is
+/// given another limit ([`ProcessTable::set_limit`]).
 pub const MAX_BACKGROUND_PROCESSES: usize = 4;
 /// A background command still running after this long is stopped.
 pub const MAX_BACKGROUND_LIFETIME: Duration = Duration::from_secs(30 * 60);
@@ -30,6 +33,10 @@ const MAX_FINISHED_KEPT: usize = 16;
 struct JobState {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// Bytes each stream ever produced, and how many of them a reader of
+    /// new output (`process_wait`) has been given.
+    produced: [u64; 2],
+    delivered: [u64; 2],
     /// `exited`, `killed`, `timed_out` or `failed`; `None` while running.
     ended: Option<&'static str>,
     exit_code: Option<i32>,
@@ -44,6 +51,33 @@ struct Job {
     started_at: chrono::DateTime<chrono::Utc>,
     state: Arc<Mutex<JobState>>,
     stop: CancellationToken,
+    input: JobInput,
+    terminal: bool,
+}
+
+/// The open standard input of a job (a pipe or the pseudo-terminal), `None`
+/// once it is closed.
+type JobInput = Arc<tokio::sync::Mutex<Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>>;
+
+/// A started child for [`ProcessTable::start`]. The child leads its own
+/// process group.
+pub struct JobStart<'a> {
+    /// The child, with piped output unless `terminal` is set.
+    pub child: tokio::process::Child,
+    /// The master side of the job's pseudo-terminal, when it has one.
+    pub terminal: Option<std::fs::File>,
+    /// Keep standard input open for `process_write`.
+    pub keep_stdin: bool,
+    /// Bytes written to standard input first.
+    pub input: Option<Vec<u8>>,
+    /// Program, for listings.
+    pub command: &'a str,
+    /// Arguments, for listings.
+    pub args: &'a [String],
+    /// Working directory, for listings.
+    pub cwd: Option<&'a str>,
+    /// The job is stopped when it runs longer than this.
+    pub lifetime: Duration,
 }
 
 impl Job {
@@ -74,13 +108,53 @@ impl Job {
             "output_truncated": state.stdout.len() > tail || state.stderr.len() > tail,
         })
     }
+
+    /// Like [`describe`](Self::describe), but `stdout` and `stderr` hold only
+    /// the output produced since the last call; `output_dropped` says some
+    /// of it was no longer kept.
+    fn describe_new(&self) -> serde_json::Value {
+        let mut description = self.describe(0);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = &mut *state;
+        let mut dropped = false;
+        for (index, (name, buffer)) in [("stdout", &state.stdout), ("stderr", &state.stderr)]
+            .into_iter()
+            .enumerate()
+        {
+            let pending = state.produced[index].saturating_sub(state.delivered[index]);
+            let kept = usize::try_from(pending)
+                .unwrap_or(usize::MAX)
+                .min(buffer.len());
+            dropped |= pending > kept as u64;
+            state.delivered[index] = state.produced[index];
+            description[name] = String::from_utf8_lossy(&buffer[buffer.len() - kept..])
+                .into_owned()
+                .into();
+        }
+        description["output_dropped"] = dropped.into();
+        if let Some(object) = description.as_object_mut() {
+            object.remove("output_truncated");
+        }
+        description["terminal"] = self.terminal.into();
+        description
+    }
 }
 
 /// The background jobs of one sandbox.
-#[derive(Default)]
 pub struct ProcessTable {
     next: AtomicU64,
+    limit: std::sync::atomic::AtomicUsize,
     jobs: Mutex<Vec<Job>>,
+}
+
+impl Default for ProcessTable {
+    fn default() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            limit: std::sync::atomic::AtomicUsize::new(MAX_BACKGROUND_PROCESSES),
+            jobs: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 fn append_tail(buffer: &mut Vec<u8>, bytes: &[u8]) {
@@ -106,9 +180,20 @@ impl ProcessTable {
         self.jobs.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Set the most jobs that run at once; 0 removes the limit.
+    pub fn set_limit(&self, limit: usize) {
+        let limit = if limit == 0 { usize::MAX } else { limit };
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// The most jobs that run at once.
+    pub fn limit(&self) -> usize {
+        self.limit.load(Ordering::Relaxed)
+    }
+
     /// Whether one more job may start.
     pub fn has_room(&self) -> bool {
-        self.jobs().iter().filter(|job| job.running()).count() < MAX_BACKGROUND_PROCESSES
+        self.jobs().iter().filter(|job| job.running()).count() < self.limit()
     }
 
     /// Take over a started child, which leads its own process group, as a
@@ -117,17 +202,44 @@ impl ProcessTable {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn adopt(
         &self,
-        mut child: tokio::process::Child,
+        child: tokio::process::Child,
         command: &str,
         args: &[String],
         cwd: Option<&str>,
         lifetime: Duration,
     ) -> Result<String, String> {
+        self.start(JobStart {
+            child,
+            terminal: None,
+            keep_stdin: false,
+            input: None,
+            command,
+            args,
+            cwd,
+            lifetime,
+        })
+    }
+
+    /// [`adopt`](Self::adopt) with the job's terminal options: a
+    /// pseudo-terminal, an open standard input, and bytes to write first.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn start(&self, job: JobStart<'_>) -> Result<String, String> {
+        let JobStart {
+            mut child,
+            terminal,
+            keep_stdin,
+            input: first_input,
+            command,
+            args,
+            cwd,
+            lifetime,
+        } = job;
         let mut jobs = self.jobs();
-        if jobs.iter().filter(|job| job.running()).count() >= MAX_BACKGROUND_PROCESSES {
+        let limit = self.limit();
+        if jobs.iter().filter(|job| job.running()).count() >= limit {
             kill_group(&mut child);
             return Err(format!(
-                "at most {MAX_BACKGROUND_PROCESSES} background commands run at once; stop one with process_kill"
+                "at most {limit} background commands run at once; stop one with process_kill"
             ));
         }
         let finished: Vec<usize> = jobs
@@ -148,9 +260,40 @@ impl ProcessTable {
         let state = Arc::new(Mutex::new(JobState::default()));
         let stop = CancellationToken::new();
         type Stream = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+        type Sink = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+        let has_terminal = terminal.is_some();
+        // A pseudo-terminal carries input and both output streams.
+        let (terminal_out, terminal_in) = match terminal {
+            Some(master) => (
+                master
+                    .try_clone()
+                    .ok()
+                    .map(|read| Box::new(tokio::fs::File::from_std(read)) as Stream),
+                Some(Box::new(tokio::fs::File::from_std(master)) as Sink),
+            ),
+            None => (None, None),
+        };
+        let writer = terminal_in.or_else(|| child.stdin.take().map(|pipe| Box::new(pipe) as Sink));
+        let input: JobInput = Arc::new(tokio::sync::Mutex::new(
+            writer.filter(|_| keep_stdin || first_input.is_some()),
+        ));
+        if let Some(bytes) = first_input {
+            let input = Arc::clone(&input);
+            tokio::spawn(async move {
+                let mut input = input.lock().await;
+                if let Some(writer) = input.as_mut() {
+                    let _ = writer.write_all(&bytes).await;
+                    let _ = writer.flush().await;
+                }
+                if !keep_stdin {
+                    *input = None;
+                }
+            });
+        }
         let streams: [(Option<Stream>, bool); 2] = [
             (
-                child.stdout.take().map(|stream| Box::new(stream) as Stream),
+                terminal_out
+                    .or_else(|| child.stdout.take().map(|stream| Box::new(stream) as Stream)),
                 true,
             ),
             (
@@ -170,6 +313,7 @@ impl ProcessTable {
                             break;
                         }
                         let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                        state.produced[usize::from(!stdout)] += read as u64;
                         let buffer = if stdout {
                             &mut state.stdout
                         } else {
@@ -182,6 +326,7 @@ impl ProcessTable {
             .collect();
         let watched = Arc::clone(&state);
         let stopped = stop.clone();
+        let closing = Arc::clone(&input);
         tokio::spawn(async move {
             let (ended, exit_code) = tokio::select! {
                 status = child.wait() => match status {
@@ -195,6 +340,7 @@ impl ProcessTable {
                 kill_group(&mut child);
                 let _ = child.wait().await;
             }
+            *closing.lock().await = None;
             // The output is complete once the group is gone.
             for reader in readers {
                 let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
@@ -212,8 +358,100 @@ impl ProcessTable {
             started_at: chrono::Utc::now(),
             state,
             stop,
+            input,
+            terminal: has_terminal,
         });
         Ok(id)
+    }
+
+    /// One job with only the output it produced since the last call.
+    pub fn poll(&self, id: &str) -> Result<serde_json::Value, String> {
+        self.jobs()
+            .iter()
+            .find(|job| job.id == id)
+            .map(Job::describe_new)
+            .ok_or_else(|| format!("no background process '{id}'"))
+    }
+
+    /// Wait until job `id` has ended or `timeout` has passed, then report it
+    /// like [`poll`](Self::poll); `waited` is `ended` or `timeout`.
+    pub async fn wait(&self, id: &str, timeout: Duration) -> Result<serde_json::Value, String> {
+        let state = self
+            .jobs()
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| Arc::clone(&job.state))
+            .ok_or_else(|| format!("no background process '{id}'"))?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let ended = loop {
+            if state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .ended
+                .is_some()
+            {
+                break true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut description = self.poll(id)?;
+        description["waited"] = if ended { "ended" } else { "timeout" }.into();
+        Ok(description)
+    }
+
+    /// Write `data` to the standard input of job `id`, then close it when
+    /// `close` is set.
+    pub async fn write(
+        &self,
+        id: &str,
+        data: &[u8],
+        close: bool,
+    ) -> Result<serde_json::Value, String> {
+        let (input, running) = self
+            .jobs()
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| (Arc::clone(&job.input), job.running()))
+            .ok_or_else(|| format!("no background process '{id}'"))?;
+        if !running {
+            return Err(format!("background process '{id}' has ended"));
+        }
+        let mut input = input.lock().await;
+        let Some(writer) = input.as_mut() else {
+            return Err(format!(
+                "background process '{id}' has no open standard input; start it with stdin: true"
+            ));
+        };
+        let written = tokio::time::timeout(Duration::from_secs(10), async {
+            writer.write_all(data).await?;
+            writer.flush().await
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                *input = None;
+                return Err(format!(
+                    "background process '{id}' closed its standard input: {error}"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "background process '{id}' is not reading its standard input"
+                ))
+            }
+        }
+        if close {
+            *input = None;
+        }
+        Ok(serde_json::json!({
+            "process_id": id,
+            "written_bytes": data.len(),
+            "stdin": if close { "closed" } else { "open" },
+        }))
     }
 
     /// `{processes: [...]}`, oldest first, each with the end of its output;
@@ -421,6 +659,135 @@ mod tests {
         assert!(states
             .iter()
             .all(|state| state.lock().unwrap().ended == Some("killed")));
+    }
+
+    fn piped(script: &str) -> tokio::process::Child {
+        tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    fn start<'a>(
+        child: tokio::process::Child,
+        keep_stdin: bool,
+        input: Option<&[u8]>,
+    ) -> JobStart<'a> {
+        JobStart {
+            child,
+            terminal: None,
+            keep_stdin,
+            input: input.map(<[u8]>::to_vec),
+            command: "sh",
+            args: &[],
+            cwd: None,
+            lifetime: MAX_BACKGROUND_LIFETIME,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_takes_input_and_reports_new_output_once() {
+        let table = ProcessTable::default();
+        let id = table
+            .start(start(
+                piped("while read line; do echo \"got $line\"; done; echo closed"),
+                true,
+                Some(b"first\n"),
+            ))
+            .unwrap();
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen.push_str(table.poll(&id).unwrap()["stdout"].as_str().unwrap());
+            if seen.contains("got first") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(seen, "got first\n");
+        // Nothing new: the earlier output is not repeated.
+        let waited = table.wait(&id, Duration::from_millis(100)).await.unwrap();
+        assert_eq!(waited["waited"], "timeout");
+        assert_eq!(waited["stdout"], "");
+        assert_eq!(waited["status"], "running");
+
+        let written = table.write(&id, b"second\n", true).await.unwrap();
+        assert_eq!(written["written_bytes"], 7);
+        assert_eq!(written["stdin"], "closed");
+        let done = table.wait(&id, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(done["waited"], "ended");
+        assert_eq!(done["status"], "exited");
+        assert_eq!(done["exit_code"], 0);
+        assert_eq!(done["stdout"], "got second\nclosed\n");
+        assert_eq!(done["output_dropped"], false);
+        // The full listing still has everything.
+        assert_eq!(
+            table.list(Some(&id)).unwrap()["processes"][0]["stdout"],
+            "got first\ngot second\nclosed\n"
+        );
+        assert!(table
+            .write(&id, b"x", false)
+            .await
+            .unwrap_err()
+            .contains("has ended"));
+        assert!(table.wait("p99", Duration::ZERO).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_job_without_open_input_refuses_writes_and_the_limit_can_change() {
+        let table = ProcessTable::default();
+        let id = table.start(start(piped("sleep 30"), false, None)).unwrap();
+        let refused = table.write(&id, b"x", false).await.unwrap_err();
+        assert!(refused.contains("stdin: true"), "{refused}");
+        table.set_limit(1);
+        assert!(!table.has_room());
+        let full = table
+            .start(start(piped("sleep 30"), false, None))
+            .unwrap_err();
+        assert!(full.contains("at most 1"), "{full}");
+        table.set_limit(0);
+        assert!(table.has_room());
+        table.kill(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_on_a_pseudo_terminal_sees_a_terminal() {
+        let (master, slave) = crate::process_sandbox::terminal::open_pty().unwrap();
+        let stdio = || std::process::Stdio::from(slave.try_clone().unwrap());
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "test -t 0 && test -t 1 && echo tty; read line; echo \"got $line\"",
+            ])
+            .stdin(stdio())
+            .stdout(stdio())
+            .stderr(stdio())
+            .process_group(0)
+            .kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        drop(command);
+        drop(slave);
+        let table = ProcessTable::default();
+        let id = table
+            .start(JobStart {
+                terminal: Some(std::fs::File::from(master)),
+                ..start(child, true, None)
+            })
+            .unwrap();
+        table.write(&id, b"hello\n", false).await.unwrap();
+        let done = table.wait(&id, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(done["status"], "exited", "{done}");
+        assert_eq!(done["terminal"], true);
+        let output = done["stdout"].as_str().unwrap();
+        assert!(
+            output.contains("tty") && output.contains("got hello"),
+            "{output}"
+        );
     }
 
     #[test]

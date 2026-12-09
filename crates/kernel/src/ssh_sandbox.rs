@@ -240,6 +240,18 @@ pub async fn execute(
     program: &str,
     arguments: &[String],
 ) -> Result<serde_json::Value, String> {
+    execute_with_input(settings, cwd, program, arguments, None).await
+}
+
+/// [`execute`] with bytes for the remote command's standard input, which is
+/// then closed (the password of `sudo -S`).
+pub async fn execute_with_input(
+    settings: &SshSettings,
+    cwd: Option<&std::path::Path>,
+    program: &str,
+    arguments: &[String],
+    input: Option<&[u8]>,
+) -> Result<serde_json::Value, String> {
     settings.validate()?;
     let directory = match (settings.remote_dir.as_deref(), cwd) {
         (base, Some(cwd)) if !cwd.as_os_str().is_empty() => {
@@ -261,12 +273,21 @@ pub async fn execute(
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| format!("cannot start {}: {error}", ssh.display()))?;
+    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
+        use tokio::io::AsyncWriteExt;
+        let _ = pipe.write_all(bytes).await;
+        let _ = pipe.shutdown().await;
+    }
     let stdout_read = tokio::spawn(read_bounded(child.stdout.take()));
     let stderr_read = tokio::spawn(read_bounded(child.stderr.take()));
     let status = match tokio::time::timeout(settings.timeout(), child.wait()).await {
