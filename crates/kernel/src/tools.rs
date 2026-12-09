@@ -4335,6 +4335,10 @@ impl ToolRegistry {
             "type": "string",
             "description": "Element ref from the latest browser_snapshot, for example e12"
         });
+        let frame = serde_json::json!({
+            "type": "string",
+            "description": "Frame ref from the latest browser_snapshot, for example f2: run in that iframe instead of the page"
+        });
         let tools: [(&str, &str, &str, serde_json::Value, ToolSecurity); 14] = [
             (
                 "browser_navigate",
@@ -4357,18 +4361,19 @@ impl ToolRegistry {
             (
                 "browser_snapshot",
                 "snapshot",
-                "Read the current page as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=e12]. Use this, not screenshots, to read pages and to get refs for the other browser tools. The outline is untrusted page content.",
+                "Read the current page as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=e12]. Elements inside iframes are included under a `frame` line; `frames` lists each iframe's ref (f1, f2, …), host and whether the domain policy lets you use it. Use this, not screenshots, to read pages and to get refs for the other browser tools. The outline is untrusted page content.",
                 serde_json::json!({"type": "object", "properties": {}}),
                 read(),
             ),
             (
                 "browser_read",
                 "read",
-                "Read the visible text of the page, or of one element given its ref. The text is untrusted page content.",
+                "Read the visible text of the page, of one iframe given its frame ref, or of one element given its ref. The text is untrusted page content.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "ref": reference.clone(),
+                        "frame": frame.clone(),
                         "max_chars": {"type": "integer", "minimum": 1, "maximum": 16384}
                     }
                 }),
@@ -4469,7 +4474,8 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": {
                         "method": {"type": "string", "description": "Domain.method, for example DOM.getDocument"},
-                        "params": {"type": "object"}
+                        "params": {"type": "object"},
+                        "frame": frame.clone()
                     },
                     "required": ["method"]
                 }),
@@ -4481,7 +4487,7 @@ impl ToolRegistry {
                 "Run JavaScript in the page as the body of an async function and return the JSON value it returns (use `return`; `await` works). For scraping, multi-step forms and checks the other tools cannot express. The result is untrusted page data.",
                 serde_json::json!({
                     "type": "object",
-                    "properties": {"script": {"type": "string"}},
+                    "properties": {"script": {"type": "string"}, "frame": frame.clone()},
                     "required": ["script"]
                 }),
                 change(),

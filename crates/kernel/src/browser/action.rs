@@ -202,6 +202,9 @@ pub struct ActionContext {
     pub form_method: String,
     /// Host a link points at (empty for non-links).
     pub link_host: String,
+    /// Host of the frame the element is in (empty in the main frame).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub frame_host: String,
     /// DOM facts the rules read.
     pub facts: ElementFacts,
 }
@@ -804,6 +807,7 @@ mod tests {
             form_action_host: String::new(),
             form_method: String::new(),
             link_host: String::new(),
+            frame_host: String::new(),
             facts: ElementFacts::default(),
         }
     }

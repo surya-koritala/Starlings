@@ -100,6 +100,7 @@ fn context_matching(rule: &ActionRule, pick: usize, role: &str) -> ActionContext
         form_action_host: String::new(),
         form_method: facts.form_method.clone(),
         link_host: String::new(),
+        frame_host: String::new(),
         facts,
     }
 }
@@ -189,6 +190,7 @@ proptest! {
             form_action_host: String::new(),
             form_method: method.into(),
             link_host: String::new(),
+            frame_host: String::new(),
             facts: ElementFacts {
                 input_type,
                 autocomplete,
@@ -230,6 +232,7 @@ fn benign_words_match_no_keyword_rule() {
             form_action_host: String::new(),
             form_method: String::new(),
             link_host: String::new(),
+            frame_host: String::new(),
             facts: ElementFacts::default(),
         };
         assert_eq!(classify(&context).class, ActionClass::Input, "{word}");
