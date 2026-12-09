@@ -1208,6 +1208,11 @@ pub fn summarize_receipt(receipt: &RunReceipt) -> String {
 /// happens to follow the key's name. Best effort — the default, digest-only
 /// receipt is the only mode that carries no content.
 pub fn redacted_preview(text: &str) -> String {
+    let masked = masked_preview(text);
+    crate::privacy::for_receipts(&masked).into_owned()
+}
+
+fn masked_preview(text: &str) -> String {
     /// What the previous word makes of the next one.
     #[derive(Clone, Copy, PartialEq)]
     enum Before {

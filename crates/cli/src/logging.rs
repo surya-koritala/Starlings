@@ -127,24 +127,43 @@ struct Stderr;
 
 impl Write for Stderr {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // `[privacy]`: the line as a log may show it, same length reported.
+        let len = buf.len();
+        let text = String::from_utf8_lossy(buf);
+        let redacted = kernel::privacy::for_logs(&text);
+        let buf = if matches!(redacted, std::borrow::Cow::Owned(_)) {
+            redacted.as_bytes()
+        } else {
+            buf
+        };
+        self.write_line(buf).map(|_| len)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_all()
+    }
+}
+
+impl Stderr {
+    fn write_line(&mut self, buf: &[u8]) -> std::io::Result<()> {
         if let Some(file) = LOG_FILE.get() {
             file.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .write(buf);
             if MUTED.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(buf.len());
+                return Ok(());
             }
         }
         match REDIRECT.get() {
             Some(file) => file
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .write(buf),
-            None => std::io::stderr().write(buf),
+                .write_all(buf),
+            None => std::io::stderr().write_all(buf),
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush_all(&mut self) -> std::io::Result<()> {
         match REDIRECT.get() {
             Some(file) => file
                 .lock()

@@ -123,106 +123,20 @@ fn is_secret_word(word: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn is_email(word: &str) -> bool {
-    let core = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    core.split_once('@').is_some_and(|(local, domain)| {
-        !local.is_empty()
-            && domain.contains('.')
-            && !domain.starts_with('.')
-            && domain
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-            && domain.rsplit('.').next().is_some_and(|top| top.len() >= 2)
-    })
-}
-
-/// A phone number written with separators: `555-123-4567`, `(555)
-/// 123-4567`, `555.123.4567`, with an optional `+1`. Plain digit runs,
-/// dates, times and addresses are not matched.
-fn is_phone(word: &str) -> bool {
-    let core = word.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '!' | '?' | '"' | '\''));
-    let core = core.strip_suffix('.').unwrap_or(core);
-    let core = core
-        .strip_prefix("+1-")
-        .or_else(|| core.strip_prefix("+1."))
-        .unwrap_or(core);
-    let digits =
-        |part: &str, count: usize| part.len() == count && part.chars().all(|c| c.is_ascii_digit());
-    for separator in ['-', '.'] {
-        let parts: Vec<&str> = core.split(separator).collect();
-        if let [area, exchange, number] = parts.as_slice() {
-            let area = area
-                .strip_prefix('(')
-                .and_then(|area| area.strip_suffix(')'))
-                .unwrap_or(area);
-            if digits(area, 3) && digits(exchange, 3) && digits(number, 4) {
-                return true;
-            }
-        }
-    }
-    // `(555)123-4567`
-    core.strip_prefix('(')
-        .and_then(|rest| rest.split_once(')'))
-        .is_some_and(|(area, rest)| {
-            digits(area, 3)
-                && rest
-                    .split_once('-')
-                    .is_some_and(|(exchange, number)| digits(exchange, 3) && digits(number, 4))
-        })
-}
-
 /// `text` without secrets, e-mail addresses and formatted phone numbers.
 pub fn redact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if word.is_empty() {
-            return;
-        }
-        let replacement = if is_secret_word(word) {
-            Some("[redacted secret]")
-        } else if is_email(word) {
-            Some("[redacted email]")
-        } else if is_phone(word) {
-            Some("[redacted phone]")
-        } else {
-            None
-        };
-        match replacement {
-            Some(replacement) => out.push_str(replacement),
-            None => out.push_str(word),
-        }
-        word.clear();
-    };
-    for character in text.chars() {
-        if character.is_whitespace() {
-            flush(&mut word, &mut out);
-            out.push(character);
-        } else {
-            word.push(character);
-        }
-    }
-    flush(&mut word, &mut out);
-    // `(555) 123-4567` spans two words.
-    let mut joined = String::with_capacity(out.len());
-    let mut rest = out.as_str();
-    while let Some(start) = rest.find('(') {
-        let candidate: String = rest[start..].chars().take(14).collect();
-        let shaped = candidate.len() == 14
-            && candidate.as_bytes()[4] == b')'
-            && candidate.as_bytes()[5] == b' '
-            && is_phone(&candidate.replacen(") ", ")", 1));
-        joined.push_str(&rest[..start]);
-        if shaped {
-            joined.push_str("[redacted phone]");
-            rest = &rest[start + 14..];
-        } else {
-            joined.push('(');
-            rest = &rest[start + 1..];
-        }
-    }
-    joined.push_str(rest);
-    joined
+    let secrets: String = text
+        .split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let bare = word.trim_end();
+            if is_secret_word(bare) {
+                format!("[redacted secret]{}", &word[bare.len()..])
+            } else {
+                word.to_string()
+            }
+        })
+        .collect();
+    kernel::privacy::redact_pii(&secrets, true, true).into_owned()
 }
 
 /// Ask every reference model of `preset` for its answer to `prompt`, at
