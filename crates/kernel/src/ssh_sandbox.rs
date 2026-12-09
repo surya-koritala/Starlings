@@ -7,18 +7,17 @@
 //! without a person. The host must be on the operator's allow list, the
 //! operator's key and `known_hosts` are used (`BatchMode`, strict host-key
 //! checking, no agent, X11 or port forwarding, no user `ssh_config`), and
-//! one connection is reused for a minute. File tools still act on the local
-//! workspace: nothing is copied either way.
+//! one connection is reused for a minute. It is one of the run backends
+//! ([`crate::run_backend`]): background commands and file sync between the
+//! local workspace and `remote_dir` come from there.
 
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 
-const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
-const DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub use crate::run_backend::shell_quote;
+use crate::run_backend::{RemoteCommand, RemoteOutput, RunBackend};
 
 /// `[sandbox.ssh]`: where agent commands run under `isolation = "ssh"`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,15 +99,6 @@ impl SshSettings {
         }
         Ok(())
     }
-
-    fn timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1))
-    }
-}
-
-/// POSIX shell single-quoting: the remote shell sees exactly `word`.
-pub fn shell_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 /// The command line the remote shell runs: change to the directory, then
@@ -212,103 +202,52 @@ pub fn ssh_arguments(settings: &SshSettings, command: &str) -> Vec<String> {
     args
 }
 
-/// Read a stream to its end, keeping the first [`MAX_OUTPUT_BYTES`] (the
-/// rest is drained so the remote side never blocks on a full pipe).
-async fn read_bounded(stream: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let Some(mut stream) = stream else {
-        return kept;
-    };
-    let mut chunk = [0_u8; 8192];
-    while let Ok(read) = stream.read(&mut chunk).await {
-        if read == 0 {
-            break;
-        }
-        let room = (MAX_OUTPUT_BYTES as usize).saturating_sub(kept.len());
-        kept.extend_from_slice(&chunk[..read.min(room)]);
-    }
-    kept
+/// The SSH host as a run backend. Without `remote_dir`, each sandbox gets
+/// a directory of its own under `~/starlings-workspaces`.
+pub struct SshBackend {
+    settings: SshSettings,
+    workspace: String,
 }
 
-/// Run `program` with `arguments` on the configured host, in `remote_dir`
-/// joined with `cwd`. Returns `stdout`, `stderr` and `exit_code` like the
-/// other backends; exit code 255 with an `ssh:` message is a connection
-/// failure.
-pub async fn execute(
-    settings: &SshSettings,
-    cwd: Option<&std::path::Path>,
-    program: &str,
-    arguments: &[String],
-) -> Result<serde_json::Value, String> {
-    execute_with_input(settings, cwd, program, arguments, None).await
+impl SshBackend {
+    pub fn new(settings: SshSettings, key: &str) -> Self {
+        let workspace = match settings.remote_dir.as_deref() {
+            Some(directory) => remote_path(directory),
+            None => remote_path(&format!("~/starlings-workspaces/{key}")),
+        };
+        Self {
+            settings,
+            workspace,
+        }
+    }
 }
 
-/// [`execute`] with bytes for the remote command's standard input, which is
-/// then closed (the password of `sudo -S`).
-pub async fn execute_with_input(
-    settings: &SshSettings,
-    cwd: Option<&std::path::Path>,
-    program: &str,
-    arguments: &[String],
-    input: Option<&[u8]>,
-) -> Result<serde_json::Value, String> {
-    settings.validate()?;
-    let directory = match (settings.remote_dir.as_deref(), cwd) {
-        (base, Some(cwd)) if !cwd.as_os_str().is_empty() => {
-            let relative = cwd.to_string_lossy();
-            Some(format!(
-                "{}/{relative}",
-                base.unwrap_or("~").trim_end_matches('/')
-            ))
-        }
-        (base, _) => base.map(str::to_string),
-    };
-    let command = remote_command(directory.as_deref(), program, arguments);
-    let ssh = settings
-        .ssh_path
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("ssh"));
-    let mut child = tokio::process::Command::new(&ssh)
-        .args(ssh_arguments(settings, &command))
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| format!("cannot start {}: {error}", ssh.display()))?;
-    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
-        use tokio::io::AsyncWriteExt;
-        let _ = pipe.write_all(bytes).await;
-        let _ = pipe.shutdown().await;
+#[async_trait::async_trait]
+impl RunBackend for SshBackend {
+    fn name(&self) -> &str {
+        "ssh"
     }
-    let stdout_read = tokio::spawn(read_bounded(child.stdout.take()));
-    let stderr_read = tokio::spawn(read_bounded(child.stderr.take()));
-    let status = match tokio::time::timeout(settings.timeout(), child.wait()).await {
-        Ok(status) => status.map_err(|error| format!("ssh failed: {error}"))?,
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(format!(
-                "the remote command did not finish within {} s",
-                settings.timeout().as_secs()
-            ));
+
+    fn workspace(&self) -> String {
+        self.workspace.clone()
+    }
+
+    /// Exit code 255 with an `ssh:` message is a connection failure.
+    async fn run(&self, mut command: RemoteCommand) -> Result<RemoteOutput, String> {
+        self.settings.validate()?;
+        if let Some(seconds) = self.settings.timeout_secs {
+            command.timeout = Duration::from_secs(seconds.max(1));
         }
-    };
-    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    let stdout = stdout_read.await.map_err(|_| "ssh stdout task failed")?;
-    let stderr = stderr_read.await.map_err(|_| "ssh stderr task failed")?;
-    Ok(serde_json::json!({
-        "stdout": text(stdout),
-        "stderr": text(stderr),
-        "exit_code": status.code(),
-        "host": settings.host,
-    }))
+        let ssh = self
+            .settings
+            .ssh_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("ssh"));
+        // The login shell may not be POSIX; the script always runs in `sh`.
+        let remote = format!("exec sh -c {}", shell_quote(&command.script));
+        crate::run_backend::run_local(&ssh, &ssh_arguments(&self.settings, &remote), &command, &[])
+            .await
+    }
 }
 
 #[cfg(test)]

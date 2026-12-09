@@ -6621,6 +6621,7 @@ version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "candle-core",
  "candle-transformers",
  "chrono",
@@ -6645,6 +6646,7 @@ name = "starlings-cli"
 version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "dirs 6.0.0",
  "keyring",
@@ -6660,6 +6662,7 @@ dependencies = [
  "starlings-harness",
  "starlings-harness-server",
  "starlings-kernel",
+ "starlings-plugins",
  "starlings-resources",
  "starlings-sdk",
  "starlings-tui",
@@ -6798,6 +6801,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "starlings-plugins"
+version = "0.4.0-rc.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "dirs 6.0.0",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "starlings-gateway",
+ "starlings-kernel",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "starlings-resources"
 version = "0.4.0-rc.1"
 dependencies = [
@@ -6842,6 +6869,8 @@ name = "starlings-tui"
 version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "chrono",
  "ratatui",
  "serde_json",
  "starlings-kernel",

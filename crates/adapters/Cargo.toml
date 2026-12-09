@@ -21,6 +21,7 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 tokio-util = { workspace = true }
 ring = { workspace = true }
+base64 = { workspace = true }
 
 # On-device inference (pure-Rust, CPU). Optional + feature-gated so the default
 # build and CI footprint are untouched — these pull a large ML stack and long

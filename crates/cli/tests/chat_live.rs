@@ -313,6 +313,7 @@ async fn live(profile: &str) -> Option<Live> {
         dry_run: false,
         workspace: Some(workspace),
         voice: Default::default(),
+        session: Default::default(),
     };
     let (sender, receiver) = mpsc::unbounded_channel();
     let output = Shared(Arc::new(Mutex::new((Vec::new(), Vec::new()))));

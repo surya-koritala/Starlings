@@ -388,8 +388,8 @@ async fn run_cell(
 ) -> Result<CellOutcome, String> {
     let write = |data: String| {
         context.call_tool(
-            "process_write",
-            json!({"process_id": process_id, "data": data}),
+            "process_input",
+            json!({"process_id": process_id, "input": data, "newline": false}),
         )
     };
     write(format!("{cell}\n")).await?;

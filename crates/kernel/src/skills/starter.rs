@@ -8,7 +8,7 @@
 use super::*;
 
 /// `(name, SKILL.md)` of every starter skill.
-pub const STARTER_SKILLS: [(&str, &str); 20] = [
+pub const STARTER_SKILLS: [(&str, &str); 30] = [
     (
         "write-tests",
         include_str!("../../starter-skills/write-tests/SKILL.md"),
@@ -89,6 +89,46 @@ pub const STARTER_SKILLS: [(&str, &str); 20] = [
         "write-script",
         include_str!("../../starter-skills/write-script/SKILL.md"),
     ),
+    (
+        "analyze-tabular-data",
+        include_str!("../../starter-skills/analyze-tabular-data/SKILL.md"),
+    ),
+    (
+        "compare-options",
+        include_str!("../../starter-skills/compare-options/SKILL.md"),
+    ),
+    (
+        "draft-email",
+        include_str!("../../starter-skills/draft-email/SKILL.md"),
+    ),
+    (
+        "fact-check",
+        include_str!("../../starter-skills/fact-check/SKILL.md"),
+    ),
+    (
+        "meeting-notes",
+        include_str!("../../starter-skills/meeting-notes/SKILL.md"),
+    ),
+    (
+        "organize-files",
+        include_str!("../../starter-skills/organize-files/SKILL.md"),
+    ),
+    (
+        "plan-a-task",
+        include_str!("../../starter-skills/plan-a-task/SKILL.md"),
+    ),
+    (
+        "recurring-task",
+        include_str!("../../starter-skills/recurring-task/SKILL.md"),
+    ),
+    (
+        "summarize-document",
+        include_str!("../../starter-skills/summarize-document/SKILL.md"),
+    ),
+    (
+        "write-a-skill",
+        include_str!("../../starter-skills/write-a-skill/SKILL.md"),
+    ),
 ];
 
 impl SkillStore {
@@ -159,7 +199,7 @@ mod tests {
 
     #[test]
     fn every_starter_skill_parses_and_is_named_after_its_directory() {
-        assert!((15..=25).contains(&STARTER_SKILLS.len()));
+        assert!((25..=40).contains(&STARTER_SKILLS.len()));
         for (name, skill_md) in STARTER_SKILLS {
             let bundle = SkillBundle::from_parts(skill_md, None, Vec::new())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));

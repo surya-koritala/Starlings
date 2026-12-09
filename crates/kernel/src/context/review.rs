@@ -369,6 +369,31 @@ impl crate::AgentKernelImpl {
         if self.is_supervised(agent) {
             return;
         }
+        if let (Some(external), Some((user, assistant))) = (
+            self.context_manager.external_memory(),
+            super::external_memory::last_exchange(messages),
+        ) {
+            let (kernel, session) = (kernel.clone(), conversation.to_string());
+            self.review.in_flight.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let synced = tokio::time::timeout(
+                    super::EXTERNAL_PREFETCH_TIMEOUT,
+                    external.sync_turn(&session, &user, &assistant),
+                )
+                .await;
+                match synced {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(provider = external.name(), %error, "external memory sync failed")
+                    }
+                    Err(_) => {
+                        tracing::warn!(provider = external.name(), "external memory sync timed out")
+                    }
+                }
+                kernel.review.in_flight.fetch_sub(1, Ordering::SeqCst);
+                kernel.review.finished.notify_waiters();
+            });
+        }
         let memory = self.context_manager.memory_config();
         let skills = self.context_manager.skill_config();
         let user_turns = messages

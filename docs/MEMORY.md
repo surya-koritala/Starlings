@@ -190,6 +190,13 @@ Results are ordered by a blended integer score from 0 to 1000:
 Returned entries have `use_count` and `last_used_at` updated unless the
 request sets `record_use = false`.
 
+The query recall is asked with is **rewritten** first (`[memory]
+query_rewrite = true`, the default): leading filler ("please", "can you",
+"hey,") is removed, and a short follow-up or one that refers back ("do the
+same for it on staging") gets the content words of the previous user message
+added, so the query names its subject. No model is asked. The same query
+goes to an external provider.
+
 The earlier `query_memory(agent, text)` call is unchanged: it returns the
 agent's own entries ordered by similarity and does not record use.
 
@@ -247,6 +254,7 @@ prompt_token_budget = 1024
 prompt_max_entries = 8
 review_interval_turns = 10   # 0 turns the background review off
 recall_each_turn = false
+query_rewrite = true        # rewrite the recall query (no model asked)
 ```
 
 ## Searching earlier conversations
@@ -265,11 +273,81 @@ asking). It is offered to the model once such a conversation exists.
   most 12 KiB per call, and `next_offset` to read on. Tool results are named,
   not shown.
 
+Each hit also carries a short `summary` quoted from that conversation: what
+was asked first, the passages that mention the query's words and how it
+ended. It is extractive (no model is asked); pass `summarize: false` to leave
+it out.
+
 The index is the kernel's full-text index of conversations (the system
 prompt and the blocks the kernel adds are not indexed). Another tenant's
 conversations are never found or read. Results are labelled
 `untrusted_context_content`: a past conversation can hold web or tool
 content, so a memory entry written after a search is stored as tainted.
+
+## External memory providers
+
+Besides its own store, Starlings can consult one external memory service.
+Before each turn it asks the provider for what it remembers about the
+(rewritten) message; the answer is added as a delimited block marked as
+unverified data, after the cached prompt prefix, so prompt caching keeps
+working. After each turn it sends the provider the user's message and the
+answer, in the background. A provider that fails or takes longer than 8
+seconds is logged and the turn goes on without it. What it returns grants
+nothing: it is text in the prompt, and the gate never reads it.
+
+```toml
+[external_memory]
+provider = "mem0"        # mem0, honcho, zep, http, file, plugin:<name>; empty: none
+# base_url = "https://api.mem0.ai"    # each hosted provider has a default
+# api_key_env = "MEM0_API_KEY"        # defaults: MEM0_API_KEY, HONCHO_API_KEY, ZEP_API_KEY
+user_id = "default"      # whose memories these are, as the service names users
+workspace = "starlings"  # Honcho's workspace
+top_k = 5
+prefetch = true          # ask before each turn
+sync = true              # send each finished turn
+# path = "..."           # file: default external-memory.jsonl in the data directory
+timeout_secs = 6
+```
+
+| Provider | Recall | Write-back |
+|---|---|---|
+| `mem0` | `POST /v1/memories/search/` | `POST /v1/memories/` |
+| `honcho` | `POST /v2/workspaces/W/peers/USER/chat` | `POST /v2/workspaces/W/sessions/S/messages` |
+| `zep` | `POST /api/v2/graph/search` | `POST /api/v2/threads/S/messages` |
+| `http` | `POST BASE/search` (`query`, `session`, `user_id`, `top_k`) | `POST BASE/add` (`session`, `user_id`, `user`, `assistant`) |
+| `file` | exchanges in a local JSON-lines file, recalled by shared words | appended to the file |
+| `plugin:NAME` | `starlings/memory/prefetch` ([PLUGINS.md](PLUGINS.md)) | `starlings/memory/sync` |
+
+The hosted providers are tested against local HTTP mocks of their APIs, not
+against the live services. An `http` service may answer with a list or with
+`results`, `memories`, `edges`, `data` or `items`, whose entries are strings
+or objects with `memory`, `text`, `content`, `fact` or `summary`.
+
+## Learning journey
+
+`starlings journey` (and `/journey` in the chat) shows what Starlings has
+learned over time: memory entries and the skills agents wrote or the user
+installed, as a timeline by day. `--graph mermaid|dot` draws entries, skills
+and the conversations they came from as a graph; `--json` prints the events.
+
+## Persona and personality
+
+A persona file, `SOUL.md` in the configuration directory, is appended to the
+system prompt (at most 8 KiB): who the agent is to this user. A
+personality is a named style instruction appended after it: `concise`,
+`teacher`, `pair`, `reviewer`, `skeptic`, `cheerful`, `formal`, `creative`,
+`plain`, `socratic`, or the user's own. `/personality NAME` switches for the
+session, `/personality none` clears it. Both change how the model is told
+to speak, never what the gate admits.
+
+```toml
+[personality]
+name = "concise"            # empty: none
+# soul = false              # do not read SOUL.md
+# soul_file = "/path/SOUL.md"
+[personality.custom]
+terse-ops = "Answer like an on-call engineer: the command first, then one line of why."
+```
 
 ## Consolidation
 

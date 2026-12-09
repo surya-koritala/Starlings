@@ -1,0 +1,12 @@
+name = "recall-notes"
+version = "1.0.0"
+description = "Memory: keeps this session's exchanges and recalls them by keyword"
+license = "Apache-2.0"
+
+# [external_memory] provider = "plugin:recall-notes" selects it.
+[run]
+command = "python3"
+args = ["{plugin_dir}/main.py"]
+
+[memory]
+description = "Exchanges kept in the plugin process, recalled by shared words"

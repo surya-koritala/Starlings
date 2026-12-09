@@ -141,6 +141,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `memory_stat` | Access your agent-owned persistent data using stat | read | none | none | yes | no |
 | `memory_store` | Save an unverified note to memory | write | CAP_FILE_WRITE | none | no | yes |
 | `memory_update` | Correct an unverified memory entry's text or confidence | write | CAP_FILE_WRITE | none | no | no |
+| `process_input` | Type `input` into a background command started with pty (a prompt, a REPL); a newline is added unless newline is false | exec | CAP_EXEC | none | no | no |
 | `process_kill` | Stop one of your background commands, with everything it started | exec | CAP_EXEC | none | no | no |
 | `process_list` | List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output | read | none | none | yes | no |
 | `process_wait` | Wait for one of your background commands to end (or, with until_output, to print something), up to timeout_secs; returns its status and the output since the last look | read | none | none | yes | no |
@@ -451,9 +452,10 @@ tools the skill declared. See `docs/SKILLS.md`.
 
 ## Earlier conversations
 
-`session_search { query?, conversation?, offset? }` searches the full text of
-the user's earlier conversations (the agent's tenant, never another's) and
-reads one of them by id. It is read-only, offered once such a conversation
+`session_search { query?, conversation?, offset?, summarize? }` searches the
+full text of the user's earlier conversations (the agent's tenant, never
+another's), with a short summary quoted from each hit unless `summarize` is
+false, and reads one of them by id. It is read-only, offered once such a conversation
 exists, and its results are labelled untrusted. See `docs/MEMORY.md`.
 
 ## Loading more tools
@@ -587,14 +589,17 @@ Ids are checked to be Discord snowflakes before they go into a request path;
 sent messages mention no one (`allowed_mentions` is empty); the token never
 appears in a result or an error. Message text comes back marked as untrusted
 web content.
+
 ### Shell lines, terminals and standard input
 
 - `shell: true` runs `command` as a shell command line (`sh -c`, or
   `[terminal] shell`); it takes no `args`.
 - `pty: true` gives the command a pseudo-terminal as standard input, output
-  and error (native process sandbox only).
+  and error (the native process sandbox and the run backends).
 - `stdin: true` (with `background: true`) keeps the command's standard input
-  open; `process_write { process_id, data, newline?, close? }` writes to it.
+  open in the native process sandbox. `process_input { process_id, input,
+  newline?, close? }` writes to a command started with `pty` or `stdin`
+  (a newline is added unless `newline` is false; `close` ends its input).
 - `process_wait { process_id, timeout_secs?, until_output? }` (read-only)
   waits until the command ends, or with `until_output` until it prints
   something, and returns its status with the output since the last look.
@@ -611,25 +616,11 @@ A call that sets `shell`, `pty` or `stdin` needs its own approval, like
 | `shell` | `sh` (`cmd /C` on Windows) | Program that runs a `shell: true` line |
 | `max_background_processes` | `16` | Background commands one agent runs at once (`0`: no limit) |
 | `background_lifetime_secs` | `0` | Seconds before a running background command is stopped (`0`: never) |
-| `sudo_password_env` | unset | Environment variable holding the password for `sudo` |
-| `sudo_password` | `supply` | `never`: run `sudo` with `-n` even when a password is configured |
 
-`sudo` never prompts. Without a password it runs with `-n`. A configured
-password goes only to the system's own sudo (root-owned, setuid, at a system
-path; a workspace `./sudo` is an ordinary program), only for a plain
-`sudo <command> [args...]` call (never a shell line, never with sudo options,
-pty, stdin or background), and only on a backend that runs that binary
-directly on the host. It goes in two steps: `sudo -S -v` reads it from an
-anonymous pipe the kernel writes once and closes, then `sudo -n` runs the
-command with `/dev/null` as its input, so the command cannot read the pipe
-even when sudo's credentials were cached and the password was left unread.
-Sudo options that choose the password source or skip the check (`-S`, `-A`,
-`-k`, `-K`, `-n`, `--stdin`, `--askpass`, also inside clusters such as
-`-Ek`) are refused. The password is redacted from the output and appears in no argument,
-file or environment variable. The process sandbox sets no-new-privileges and
-a remote host's sudo cannot be verified, so neither gets the password; the
-result's `hint` says why. With `[security] mode = "open"` the agent runs with
-your own permissions, so a supplied password gives it root for that command.
+`sudo` never prompts here: in the process sandbox it cannot raise privileges,
+and on a run backend its password comes only from `[sandbox.sudo]`
+(`docs/SANDBOX.md`). A failed `sudo` result carries a `note` saying what to
+set.
 
 ## `execute_code`
 

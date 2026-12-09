@@ -1,34 +1,29 @@
-//! `starlings kanban` and `/kanban`: the user's side of the task board the
-//! `kanban_*` tools work on. Both act as the local operator on the default
-//! tenant's board.
+//! `starlings board`: the user's side of the task board the `kanban_*`
+//! tools work on, as the local operator on the default tenant's board.
 
 use kernel::context::{
-    BoardChange, BoardFilter, BoardTask, NewBoardTask, SqliteContextManager, BOARD_STATUSES,
-    DEFAULT_TENANT,
+    BoardChange, BoardFilter, BoardTask, NewBoardTask, BOARD_STATUSES, DEFAULT_TENANT,
 };
+use kernel::drivers::board::store::TaskBoardStore;
 use kernel::drivers::board::BoardSettings;
 
-/// `starlings kanban` usage.
+/// `starlings board` usage.
 pub const USAGE: &str = "\
-starlings kanban — the task board you and the agents share.
+starlings board — the task board you and the agents share.
 
 USAGE:
-  starlings kanban [list] [--status S] [--assignee NAME] [--all] [--json]
-  starlings kanban show <ID> [--json]
-  starlings kanban create <TITLE> [--body TEXT] [--assignee NAME] [--priority N]
+  starlings board [list] [--status S] [--assignee NAME] [--all] [--json]
+  starlings board show <ID> [--json]
+  starlings board create <TITLE> [--body TEXT] [--assignee NAME] [--priority N]
                           [--parent ID]... [--triage]
-  starlings kanban move <ID> <STATUS>      triage|todo|ready|running|blocked|review|done|archived
-  starlings kanban comment <ID> <TEXT>
-  starlings kanban done <ID> [SUMMARY]
-  starlings kanban assign <ID> [NAME]      no NAME: anyone
-  starlings kanban block <ID> <REASON> | unblock <ID> | link <PARENT> <CHILD>
+  starlings board move <ID> <STATUS>      triage|todo|ready|running|blocked|review|done|archived
+  starlings board comment <ID> <TEXT>
+  starlings board done <ID> [SUMMARY]
+  starlings board assign <ID> [NAME]      no NAME: anyone
+  starlings board block <ID> <REASON> | unblock <ID> | link <PARENT> <CHILD>
 
 A task waits in `todo` until the tasks it depends on are done. Agents use the
-kanban_* tools on the same board (docs/KANBAN.md). In a session: /kanban.";
-
-/// `/kanban` usage.
-pub const SLASH_USAGE: &str =
-    "/kanban [list|show ID|create TITLE|move ID STATUS|comment ID TEXT|done ID]";
+kanban_* tools on the same board (docs/TOOLS.md).";
 
 const ACTOR: &str = "user";
 const T: &str = DEFAULT_TENANT;
@@ -78,8 +73,8 @@ fn line(task: &BoardTask, cutoff: &str) -> String {
     )
 }
 
-fn show(store: &SqliteContextManager, task: &BoardTask, cutoff: &str) -> Result<String, String> {
-    let (parents, children) = store.board_links(T, &task.id)?;
+fn show(store: &dyn TaskBoardStore, task: &BoardTask, cutoff: &str) -> Result<String, String> {
+    let (parents, children) = store.links(T, &task.id)?;
     let mut lines = vec![
         format!("{}  {}", task.id, task.title),
         format!(
@@ -122,7 +117,7 @@ fn show(store: &SqliteContextManager, task: &BoardTask, cutoff: &str) -> Result<
         lines.push(String::new());
         lines.extend(task.body.lines().map(|line| format!("  {line}")));
     }
-    let events = store.board_events(T, &task.id, None)?;
+    let events = store.events(T, &task.id, None)?;
     if !events.is_empty() {
         lines.push(String::new());
     }
@@ -143,7 +138,7 @@ fn show(store: &SqliteContextManager, task: &BoardTask, cutoff: &str) -> Result<
             }
         ));
     }
-    for attachment in store.board_attachments(T, &task.id)? {
+    for attachment in store.attachments(T, &task.id)? {
         lines.push(format!(
             "  file {} ({} bytes) {}",
             attachment.filename, attachment.size, attachment.stored_path
@@ -173,7 +168,7 @@ fn switch(words: &mut Vec<String>, name: &str) -> bool {
 
 /// Run one board command as the user and return what to print.
 pub fn execute(
-    store: &SqliteContextManager,
+    store: &dyn TaskBoardStore,
     settings: &BoardSettings,
     arguments: &[String],
 ) -> Result<String, String> {
@@ -203,14 +198,14 @@ pub fn execute(
                 return Err(format!("unexpected '{}'", words[0]));
             }
             if settings.stale_action == kernel::drivers::board::StaleAction::Requeue {
-                store.board_requeue_stale(T, &cutoff)?;
+                store.requeue_stale(T, &cutoff)?;
             }
-            let tasks = store.board_list(T, &filter)?;
+            let tasks = store.list(T, &filter)?;
             if json {
                 return serde_json::to_string(&tasks).map_err(|error| error.to_string());
             }
             if tasks.is_empty() {
-                return Ok("No tasks. Add one: starlings kanban create \"title\"".into());
+                return Ok("No tasks. Add one: starlings board create \"title\"".into());
             }
             let mut lines = Vec::new();
             for status in BOARD_STATUSES {
@@ -225,13 +220,13 @@ pub fn execute(
         }
         "show" => match words.as_slice() {
             [id] => {
-                let task = store.board_task(T, id)?;
+                let task = store.task(T, id)?;
                 if json {
                     return serde_json::to_string(&task).map_err(|error| error.to_string());
                 }
                 show(store, &task, &cutoff)
             }
-            _ => Err("use: kanban show ID".into()),
+            _ => Err("use: board show ID".into()),
         },
         "create" | "add" => {
             let body = option(&mut words, "--body")?.pop().unwrap_or_default();
@@ -245,9 +240,9 @@ pub fn execute(
             let parents = option(&mut words, "--parent")?;
             let triage = switch(&mut words, "--triage");
             if words.is_empty() {
-                return Err("use: kanban create TITLE [--body TEXT] [--assignee NAME]".into());
+                return Err("use: board create TITLE [--body TEXT] [--assignee NAME]".into());
             }
-            let task = store.board_create(&NewBoardTask {
+            let task = store.create(&NewBoardTask {
                 tenant_id: T.into(),
                 title: words.join(" "),
                 body,
@@ -265,7 +260,7 @@ pub fn execute(
         }
         "move" => match words.as_slice() {
             [id, status] => store
-                .board_change(
+                .change(
                     T,
                     id,
                     &BoardChange::Move {
@@ -275,20 +270,20 @@ pub fn execute(
                 )
                 .map(changed),
             _ => Err(format!(
-                "use: kanban move ID STATUS ({})",
+                "use: board move ID STATUS ({})",
                 BOARD_STATUSES.join("|")
             )),
         },
         "comment" => match words.as_slice() {
             [id, text @ ..] if !text.is_empty() => {
-                store.board_comment(T, id, ACTOR, &text.join(" "))?;
+                store.comment(T, id, ACTOR, &text.join(" "))?;
                 Ok(format!("Commented on {id}."))
             }
-            _ => Err("use: kanban comment ID TEXT".into()),
+            _ => Err("use: board comment ID TEXT".into()),
         },
         "done" | "complete" => match words.as_slice() {
             [id, summary @ ..] => store
-                .board_change(
+                .change(
                     T,
                     id,
                     &BoardChange::Complete {
@@ -302,11 +297,11 @@ pub fn execute(
                     ACTOR,
                 )
                 .map(changed),
-            _ => Err("use: kanban done ID [SUMMARY]".into()),
+            _ => Err("use: board done ID [SUMMARY]".into()),
         },
         "assign" => match words.as_slice() {
             [id, name @ ..] if name.len() <= 1 => {
-                let task = store.board_change(
+                let task = store.change(
                     T,
                     id,
                     &BoardChange::Assign {
@@ -320,11 +315,11 @@ pub fn execute(
                     task.assignee.as_deref().unwrap_or("anyone")
                 ))
             }
-            _ => Err("use: kanban assign ID [NAME]".into()),
+            _ => Err("use: board assign ID [NAME]".into()),
         },
         "block" => match words.as_slice() {
             [id, reason @ ..] if !reason.is_empty() => store
-                .board_change(
+                .change(
                     T,
                     id,
                     &BoardChange::Block {
@@ -334,25 +329,25 @@ pub fn execute(
                     ACTOR,
                 )
                 .map(changed),
-            _ => Err("use: kanban block ID REASON".into()),
+            _ => Err("use: board block ID REASON".into()),
         },
         "unblock" => match words.as_slice() {
             [id] => store
-                .board_change(T, id, &BoardChange::Unblock, ACTOR)
+                .change(T, id, &BoardChange::Unblock, ACTOR)
                 .map(changed),
-            _ => Err("use: kanban unblock ID".into()),
+            _ => Err("use: board unblock ID".into()),
         },
         "link" => match words.as_slice() {
             [parent, child] => store
-                .board_link(T, parent, child, ACTOR)
+                .link(T, parent, child, ACTOR)
                 .map(|task| format!("{} waits for {parent} ({}).", task.id, task.status)),
-            _ => Err("use: kanban link PARENT CHILD".into()),
+            _ => Err("use: board link PARENT CHILD".into()),
         },
         other => Err(format!("unknown command '{other}'")),
     }
 }
 
-/// `starlings kanban …`.
+/// `starlings board …`.
 pub async fn run(args: &[String]) -> i32 {
     if matches!(
         args.first().map(String::as_str),
@@ -379,7 +374,9 @@ pub async fn run(args: &[String]) -> i32 {
     let kernel = match kernel::AgentKernelImpl::from_config(&config) {
         Ok(kernel) => kernel,
         Err(error) if error.to_string().contains("already owned") => {
-            eprintln!("starlings: the database is in use by another Starlings process; use /kanban in that session, or stop it");
+            eprintln!(
+                "starlings: the database is in use by another Starlings process; stop it first"
+            );
             return 1;
         }
         Err(error) => {
@@ -387,30 +384,26 @@ pub async fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match execute(&kernel.context_manager, &config.kanban, args) {
+    match execute(
+        kernel::drivers::board::store::store(&kernel).as_ref(),
+        &config.task_board,
+        args,
+    ) {
         Ok(text) => {
             println!("{text}");
             0
         }
         Err(error) => {
-            eprintln!("starlings kanban: {error}\n\n{USAGE}");
+            eprintln!("starlings board: {error}\n\n{USAGE}");
             2
         }
-    }
-}
-
-/// `/kanban …` in a session.
-pub async fn slash(kernel: &kernel::AgentKernelImpl, argument: &str) -> String {
-    let settings = kernel.resource_broker.drivers().settings();
-    match execute(&kernel.context_manager, &settings.board, &words(argument)) {
-        Ok(text) => text,
-        Err(error) => format!("{error}\nUse: {SLASH_USAGE}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel::context::SqliteContextManager;
 
     #[test]
     fn words_keep_quoted_text_together() {
@@ -439,7 +432,7 @@ mod tests {
         assert!(list.contains("Write the report") && list.contains("writer"));
         assert_eq!(
             run("list --status done").unwrap(),
-            "No tasks. Add one: starlings kanban create \"title\""
+            "No tasks. Add one: starlings board create \"title\""
         );
         assert!(run("list --status nope").is_err());
         run(&format!("comment {id} looks good so far")).unwrap();

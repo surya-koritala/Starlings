@@ -320,6 +320,36 @@ pub fn status(mode: &VoiceMode, voice: &VoiceSettings) -> String {
     )
 }
 
+/// `/voice` and `/wake` of the chat ([`crate::slash`]), on the chat's voice
+/// mode.
+pub struct VoiceExtension {
+    pub mode: std::sync::Arc<VoiceMode>,
+    pub voice: VoiceSettings,
+}
+
+#[async_trait::async_trait]
+impl crate::slash::ext::Extension for VoiceExtension {
+    async fn run(
+        &self,
+        request: crate::slash::ext::Request<'_>,
+    ) -> Option<crate::slash::ext::Reply> {
+        let argument = match (request.command, request.argument.trim()) {
+            ("/voice", "tts") => "on",
+            ("/voice", word) => word,
+            ("/wake", "" | "on") => "wake",
+            ("/wake", "status") => "status",
+            ("/wake", "off") => {
+                return Some(crate::slash::ext::Reply::text(
+                    "The wake word is only listened for while /wake waits.",
+                ))
+            }
+            _ => return None,
+        };
+        let (lines, turn) = slash(&self.mode, &self.voice, argument).await;
+        Some(crate::slash::ext::Reply { lines, turn })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

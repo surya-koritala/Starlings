@@ -172,9 +172,9 @@ pub trait SandboxManager: Send + Sync {
             "background processes are not supported by this sandbox".into(),
         ))
     }
-    /// Write to the standard input of one background command of the sandbox
-    /// (`process_write`).
-    async fn write_process(
+    /// Write to the standard input of a background command started with
+    /// `pty` or `stdin` (`process_input`).
+    async fn write_process_input(
         &self,
         _sandbox_id: SandboxId,
         _parameters: &serde_json::Value,
@@ -185,6 +185,11 @@ pub trait SandboxManager: Send + Sync {
     }
     fn isolation_level(&self, sandbox_id: SandboxId) -> Result<IsolationLevel, SandboxError>;
     fn get_sandbox_for_agent(&self, agent_id: AgentId) -> Option<SandboxId>;
+    /// The time one command may take when the sandbox's backend sets its
+    /// own limit (a run backend); `None` keeps the caller's limit.
+    fn command_time_limit(&self, _sandbox_id: SandboxId) -> Option<std::time::Duration> {
+        None
+    }
     /// Whether the sandbox may reach any network host. A sandbox with an
     /// empty allow list reaches none.
     fn reaches_network(&self, _sandbox_id: SandboxId) -> bool {
@@ -304,6 +309,11 @@ pub struct SandboxManagerImpl {
     /// Background commands of each sandbox (`run_command` with
     /// `background`); destroying the sandbox stops them.
     process_tables: DashMap<SandboxId, Arc<crate::process_sandbox::ProcessTable>>,
+    /// The run-backend session of each sandbox with remote isolation,
+    /// opened by its first command.
+    backend_sessions: DashMap<SandboxId, Arc<crate::run_backend::BackendSession>>,
+    /// Told when a background command of an agent ends by itself.
+    exit_notifier: std::sync::OnceLock<Arc<dyn Fn(AgentId, String) + Send + Sync>>,
     /// Operator settings for the native process sandbox.
     process_settings: std::sync::RwLock<crate::process_sandbox::ProcessSandboxSettings>,
     /// Operator settings of the terminal layer (`[terminal]`).
@@ -466,6 +476,8 @@ impl SandboxManagerImpl {
             sandboxes: DashMap::new(),
             agent_sandboxes: DashMap::new(),
             process_tables: DashMap::new(),
+            backend_sessions: DashMap::new(),
+            exit_notifier: std::sync::OnceLock::new(),
             process_settings: Default::default(),
             terminal_settings: Default::default(),
             workspace_root: std::sync::RwLock::new(None),
@@ -650,6 +662,45 @@ impl SandboxManagerImpl {
             .unwrap_or_default()
     }
 
+    /// Have `notify` told, with the agent and one line, when a background
+    /// command ends by itself. The first registration wins.
+    pub fn set_exit_notifier(&self, notify: Arc<dyn Fn(AgentId, String) + Send + Sync>) {
+        let _ = self.exit_notifier.set(notify);
+    }
+
+    /// The exit notifier bound to one agent, when `[sandbox.remote]
+    /// notify_on_exit` is on.
+    fn agent_exit_notifier(&self, agent_id: AgentId) -> Option<crate::run_backend::ExitNotifier> {
+        if !self.process_settings().backends.remote.notify_on_exit {
+            return None;
+        }
+        let notify = Arc::clone(self.exit_notifier.get()?);
+        Some(Arc::new(move |line| notify(agent_id, line)))
+    }
+
+    /// The run-backend session of a sandbox, opened on first use.
+    fn backend_session(
+        &self,
+        state: &SandboxState,
+    ) -> Result<Arc<crate::run_backend::BackendSession>, SandboxError> {
+        if let Some(session) = self.backend_sessions.get(&state.id) {
+            return Ok(Arc::clone(&session));
+        }
+        let settings = self.process_settings();
+        let key = state.id.simple().to_string();
+        let backend = crate::run_backend::build(&settings, &state.workspace_dir, &key)
+            .map_err(SandboxError::BoundaryViolation)?;
+        let session = crate::run_backend::BackendSession::new(
+            backend,
+            &settings.backends,
+            &key,
+            self.agent_exit_notifier(state.agent_id),
+        );
+        Ok(Arc::clone(
+            &self.backend_sessions.entry(state.id).or_insert(session),
+        ))
+    }
+
     /// Current operator settings of the native process sandbox.
     pub fn process_settings(&self) -> crate::process_sandbox::ProcessSandboxSettings {
         self.process_settings
@@ -684,23 +735,16 @@ impl SandboxManagerImpl {
                 cfg!(any(target_os = "linux", target_os = "macos", windows))
             }
             DefaultIsolation::Auto => crate::process_sandbox::backend_available(&settings),
-            DefaultIsolation::Filesystem | DefaultIsolation::Ssh => false,
+            _ => false,
         };
         if process {
             config.isolation_level = IsolationLevel::Process;
         }
-        if settings.isolation == DefaultIsolation::Ssh {
-            // An invalid or missing `[sandbox.ssh]` leaves commands refused.
-            match settings
-                .ssh
-                .as_ref()
-                .map(crate::ssh_sandbox::SshSettings::validate)
-            {
-                Some(Ok(())) => config.isolation_level = IsolationLevel::Remote,
-                Some(Err(error)) => tracing::warn!(%error, "commands are refused"),
-                None => {
-                    tracing::warn!("isolation = \"ssh\" needs [sandbox.ssh]; commands are refused")
-                }
+        if crate::run_backend::is_run_backend(settings.isolation) {
+            // Invalid or missing backend settings leave commands refused.
+            match crate::run_backend::check(&settings) {
+                Ok(_) => config.isolation_level = IsolationLevel::Remote,
+                Err(error) => tracing::warn!(%error, "commands are refused"),
             }
         }
         if !settings.allowed_network_hosts.is_empty() {
@@ -2750,16 +2794,17 @@ impl SandboxManagerImpl {
         for key in parameters.keys() {
             if !matches!(
                 key.as_str(),
-                "command" | "args" | "escalation" | "cwd" | "background"
+                "command" | "args" | "escalation" | "cwd" | "background" | "pty"
             ) {
                 return Err(SandboxError::BoundaryViolation(format!(
                     "unsupported process parameter: {key}"
                 )));
             }
         }
-        // `cwd` and `background` are checked here too, so a bad value fails
-        // before any backend is chosen.
+        // `cwd`, `background` and `pty` are checked here too, so a bad value
+        // fails before any backend is chosen.
         Self::process_options(&serde_json::Value::Object(parameters.clone()))?;
+        Self::pty_option(&serde_json::Value::Object(parameters.clone()))?;
         let program = parameters
             .get("command")
             .and_then(serde_json::Value::as_str)
@@ -2873,6 +2918,16 @@ impl SandboxManagerImpl {
         Ok((cwd, background))
     }
 
+    /// The `pty` option of a command call: run under a pseudo-terminal.
+    pub(crate) fn pty_option(parameters: &serde_json::Value) -> Result<bool, SandboxError> {
+        match parameters.get("pty") {
+            None | Some(serde_json::Value::Null) => Ok(false),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| SandboxError::BoundaryViolation("pty must be true or false".into())),
+        }
+    }
+
     /// Resolve a validated `cwd` against the sandbox's workspace: it must be
     /// an existing directory whose real path lies inside the workspace.
     /// Returns its real path relative to the workspace.
@@ -2931,6 +2986,10 @@ impl SandboxManagerImpl {
         Arc::clone(&self.process_tables.entry(sandbox_id).or_insert_with(|| {
             let table = crate::process_sandbox::ProcessTable::default();
             table.set_limit(self.terminal_settings().max_background_processes as usize);
+            let agent = self.sandboxes.get(&sandbox_id).map(|state| state.agent_id);
+            if let Some(notify) = agent.and_then(|agent| self.agent_exit_notifier(agent)) {
+                table.set_exit_notifier(notify);
+            }
             Arc::new(table)
         }))
     }
@@ -2947,6 +3006,23 @@ impl SandboxManagerImpl {
             .ok_or_else(|| {
                 SandboxError::BoundaryViolation(format!("no background process '{process}'"))
             })
+    }
+
+    /// Add what to do about `sudo` when a local command's output shows it
+    /// could not get a password or privileges.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
+    fn with_sudo_note(mut result: serde_json::Value) -> serde_json::Value {
+        let note = result
+            .get("stderr")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|stderr| crate::run_backend::sudo_note(stderr, false));
+        if let (Some(note), Some(object)) = (note, result.as_object_mut()) {
+            object.insert("note".into(), note.into());
+        }
+        result
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -3075,7 +3151,7 @@ impl SandboxManagerImpl {
                     child,
                     terminal: master,
                     keep_stdin: terminal.keep_stdin,
-                    input: terminal.input.clone(),
+                    input: None,
                     command: &program,
                     args: &arguments,
                     cwd: cwd.as_deref(),
@@ -3225,7 +3301,7 @@ impl SandboxManagerImpl {
                 network,
             },
             native::LaunchInput {
-                stdin: terminal.input.as_deref(),
+                stdin: None,
                 workspace_read_only: false,
                 pty: terminal.pty,
             },
@@ -3363,39 +3439,44 @@ impl SandboxManagerImpl {
         Ok(())
     }
 
-    /// One command on the `[sandbox.ssh]` host. Background commands and
-    /// escalations are local-sandbox features and are refused.
+    /// One command on the sandbox's run backend. Escalations belong to the
+    /// native process sandbox and are refused.
     async fn execute_remote_process(
         &self,
         state: &SandboxState,
         parameters: &serde_json::Value,
         terminal: &crate::process_sandbox::TerminalRequest,
     ) -> Result<serde_json::Value, SandboxError> {
-        Self::plain_terminal_only(terminal)?;
-        let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
-        let (cwd, background) = Self::process_options(parameters)?;
-        if escalation.is_some() || background {
+        if terminal.keep_stdin {
             return Err(SandboxError::BoundaryViolation(
-                "the SSH backend runs one command at a time without escalations".into(),
+                "stdin needs the native process sandbox; on a run backend start the command with pty to give it input".into(),
             ));
         }
-        let settings = self.process_settings().ssh.ok_or_else(|| {
-            SandboxError::BoundaryViolation("[sandbox.ssh] is not configured".into())
-        })?;
+        let (program, arguments, escalation) = Self::validate_process_parameters(parameters)?;
+        let (cwd, background) = Self::process_options(parameters)?;
+        let pty = terminal.pty;
+        if escalation.is_some() {
+            return Err(SandboxError::BoundaryViolation(
+                "a run backend takes no escalations: its commands are not confined by the process sandbox".into(),
+            ));
+        }
+        let session = self.backend_session(state)?;
+        let workspace = &state.workspace_dir;
+        if background {
+            return session
+                .spawn(workspace, cwd.as_deref(), &program, &arguments, pty)
+                .await
+                .map_err(SandboxError::BoundaryViolation);
+        }
         let _permit = state
             .process_lock
             .acquire()
             .await
             .map_err(|_| SandboxError::BoundaryViolation("process sandbox closed".into()))?;
-        crate::ssh_sandbox::execute_with_input(
-            &settings,
-            cwd.as_deref(),
-            &program,
-            &arguments,
-            terminal.input.as_deref(),
-        )
-        .await
-        .map_err(SandboxError::BoundaryViolation)
+        session
+            .execute(workspace, cwd.as_deref(), &program, &arguments, pty)
+            .await
+            .map_err(SandboxError::BoundaryViolation)
     }
 
     async fn execute_process_inner(
@@ -3506,6 +3587,12 @@ impl SandboxManager for SandboxManagerImpl {
         // Background commands end with their sandbox.
         if let Some((_, table)) = self.process_tables.remove(&sandbox_id) {
             table.stop_all();
+        }
+        // So does its run-backend session (container, cloud sandbox).
+        if let Some((_, session)) = self.backend_sessions.remove(&sandbox_id) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move { session.close().await });
+            }
         }
         // Quiesce every filesystem sandbox and revoke its shared directory
         // capability before publishing destruction. This is required for
@@ -3726,13 +3813,12 @@ impl SandboxManager for SandboxManagerImpl {
             return self
                 .execute_native_process(&state, parameters, &terminal)
                 .await
-                .map(|result| terminal.annotate(result));
+                .map(Self::with_sudo_note);
         }
         if state.isolation_level == IsolationLevel::Remote {
             return self
                 .execute_remote_process(&state, parameters, &terminal)
-                .await
-                .map(|result| terminal.annotate(result));
+                .await;
         }
         Self::plain_terminal_only(&terminal)?;
         if state.verification_view {
@@ -3740,9 +3826,7 @@ impl SandboxManager for SandboxManagerImpl {
                 "verification commands need the native process sandbox (an isolated workspace copy without network); it is not available for this agent".into(),
             ));
         }
-        Self::execute_process_inner(&state, &self.store_name, parameters)
-            .await
-            .map(|result| terminal.annotate(result))
+        Self::execute_process_inner(&state, &self.store_name, parameters).await
     }
 
     async fn list_processes(
@@ -3751,6 +3835,16 @@ impl SandboxManager for SandboxManagerImpl {
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError> {
         let process = Self::process_id_parameter(parameters, false, &["new_output"])?;
+        if let Some(session) = self
+            .backend_sessions
+            .get(&sandbox_id)
+            .map(|s| Arc::clone(&s))
+        {
+            return session
+                .list(process)
+                .await
+                .map_err(SandboxError::BoundaryViolation);
+        }
         let new_output = match parameters.get("new_output") {
             None | Some(serde_json::Value::Null) => false,
             Some(value) => value.as_bool().ok_or_else(|| {
@@ -3809,47 +3903,71 @@ impl SandboxManager for SandboxManagerImpl {
             .map_err(SandboxError::BoundaryViolation)
     }
 
-    async fn write_process(
-        &self,
-        sandbox_id: SandboxId,
-        parameters: &serde_json::Value,
-    ) -> Result<serde_json::Value, SandboxError> {
-        let invalid = |message: &str| SandboxError::BoundaryViolation(message.to_string());
-        let process = Self::process_id_parameter(parameters, true, &["data", "newline", "close"])?
-            .unwrap_or_default();
-        let mut data = match parameters.get("data") {
-            None | Some(serde_json::Value::Null) => String::new(),
-            Some(value) => value
-                .as_str()
-                .ok_or_else(|| invalid("data must be a string"))?
-                .to_string(),
-        };
-        if data.len() > MAX_PROCESS_ARGUMENT_BYTES_TOTAL {
-            return Err(invalid("data exceeds the supported bound"));
-        }
-        let option = |name: &str| match parameters.get(name) {
-            None | Some(serde_json::Value::Null) => Ok(false),
-            Some(value) => value
-                .as_bool()
-                .ok_or_else(|| invalid(&format!("{name} must be true or false"))),
-        };
-        if option("newline")? {
-            data.push('\n');
-        }
-        self.table_with(sandbox_id, process)?
-            .write(process, data.as_bytes(), option("close")?)
-            .await
-            .map_err(SandboxError::BoundaryViolation)
-    }
-
     async fn kill_process(
         &self,
         sandbox_id: SandboxId,
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError> {
         let process = Self::process_id_parameter(parameters, true, &[])?.unwrap_or_default();
+        if let Some(session) = self
+            .backend_sessions
+            .get(&sandbox_id)
+            .map(|s| Arc::clone(&s))
+        {
+            return session
+                .kill(process)
+                .await
+                .map_err(SandboxError::BoundaryViolation);
+        }
         self.table_with(sandbox_id, process)?
             .kill(process)
+            .await
+            .map_err(SandboxError::BoundaryViolation)
+    }
+
+    async fn write_process_input(
+        &self,
+        sandbox_id: SandboxId,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SandboxError> {
+        let invalid = |message: &str| SandboxError::BoundaryViolation(message.to_string());
+        let process = Self::process_id_parameter(parameters, true, &["input", "newline", "close"])?
+            .unwrap_or_default();
+        let mut input = match parameters.get("input") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| invalid("input must be a string"))?
+                .to_string(),
+        };
+        if input.len() > MAX_PROCESS_ARGUMENT_BYTES_TOTAL {
+            return Err(invalid("input exceeds the supported bound"));
+        }
+        let option = |name: &str, default: bool| match parameters.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(default),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| invalid(&format!("{name} must be true or false"))),
+        };
+        let close = option("close", false)?;
+        if option("newline", !close)? {
+            input.push('\n');
+        }
+        if let Some(session) = self
+            .backend_sessions
+            .get(&sandbox_id)
+            .map(|s| Arc::clone(&s))
+        {
+            if close {
+                return Err(invalid("close needs the native process sandbox"));
+            }
+            return session
+                .input(process, &input)
+                .await
+                .map_err(SandboxError::BoundaryViolation);
+        }
+        self.table_with(sandbox_id, process)?
+            .write(process, input.as_bytes(), close)
             .await
             .map_err(SandboxError::BoundaryViolation)
     }
@@ -3863,6 +3981,19 @@ impl SandboxManager for SandboxManagerImpl {
 
     fn get_sandbox_for_agent(&self, agent_id: AgentId) -> Option<SandboxId> {
         self.agent_sandboxes.get(&agent_id).map(|r| *r.value())
+    }
+
+    fn command_time_limit(&self, sandbox_id: SandboxId) -> Option<std::time::Duration> {
+        let remote = self
+            .sandboxes
+            .get(&sandbox_id)
+            .is_some_and(|state| state.isolation_level == IsolationLevel::Remote);
+        remote.then(
+            || match self.process_settings().backends.remote.timeout_secs {
+                0 => std::time::Duration::from_secs(24 * 60 * 60),
+                seconds => std::time::Duration::from_secs(seconds),
+            },
+        )
     }
 
     fn reaches_network(&self, sandbox_id: SandboxId) -> bool {
@@ -3879,10 +4010,9 @@ impl SandboxManager for SandboxManagerImpl {
                 IsolationLevel::Process => {
                     crate::process_sandbox::backend_available(&self.process_settings())
                 }
-                IsolationLevel::Remote => self
-                    .process_settings()
-                    .ssh
-                    .is_some_and(|ssh| ssh.validate().is_ok()),
+                IsolationLevel::Remote => {
+                    crate::run_backend::check(&self.process_settings()).is_ok()
+                }
                 _ => true,
             })
     }

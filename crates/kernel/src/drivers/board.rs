@@ -2,7 +2,9 @@
 //!
 //! The board itself is [`crate::context`]'s task-board store, one per
 //! tenant; these tools are how an agent reads and changes it. The user
-//! works on the same rows with `starlings kanban` and `/kanban`.
+//! works on the same rows with `starlings board`.
+
+pub mod store;
 
 use super::{
     optional_str, required_str, DriverClass, DriverContext, DriverSettings, DriverTool, Family,
@@ -27,7 +29,7 @@ pub enum StaleAction {
     Requeue,
 }
 
-/// `[kanban]` table of `config.toml`.
+/// `[task_board]` table of `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BoardSettings {
@@ -340,11 +342,11 @@ async fn store_attachment(
     if data.len() as u64 > limit {
         return Err(format!("the file is larger than {limit} bytes"));
     }
-    kernel.context_manager.board_task(tenant, task_id)?;
+    store::store(&kernel).task(tenant, task_id)?;
     let directory = context
         .settings
         .data_dir
-        .join("kanban")
+        .join("task_board")
         .join(file_leaf(tenant))
         .join(file_leaf(task_id));
     tokio::fs::create_dir_all(&directory)
@@ -358,7 +360,7 @@ async fn store_attachment(
     tokio::fs::write(&path, data)
         .await
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    let attachment = kernel.context_manager.board_add_attachment(
+    let attachment = store::store(&kernel).add_attachment(
         tenant,
         task_id,
         &filename,
@@ -379,13 +381,14 @@ fn call<'a>(
     Box::pin(async move {
         let settings = &context.settings.board;
         if !settings.enabled {
-            return Err("the task board is off ([kanban] enabled = false)".into());
+            return Err("the task board is off ([task_board] enabled = false)".into());
         }
         let kernel = context.kernel()?;
-        let store = &kernel.context_manager;
+        let board = store::store(&kernel);
         let (tenant, actor) = match context.agent {
             Some(agent) => (
-                store
+                kernel
+                    .context_manager
                     .agent_tenant(agent)
                     .ok()
                     .flatten()
@@ -406,15 +409,15 @@ fn call<'a>(
         let task_id = || required_str(&arguments, "task_id");
         let text = |name: &str| optional_str(&arguments, name).map(str::to_string);
         let change = |change: BoardChange| -> Result<Value, String> {
-            let task = store.board_change(tenant, task_id()?, &change, actor)?;
+            let task = board.change(tenant, task_id()?, &change, actor)?;
             Ok(task_json(&task, &cutoff))
         };
         match tool {
             "kanban_show" => {
                 let id = task_id()?;
-                let task = store.board_task(tenant, id)?;
-                let (parents, children) = store.board_links(tenant, id)?;
-                let events = store.board_events(tenant, id, None)?;
+                let task = board.task(tenant, id)?;
+                let (parents, children) = board.links(tenant, id)?;
+                let events = board.events(tenant, id, None)?;
                 let comments: Vec<Value> = events
                     .iter()
                     .filter(|event| event.kind == "comment")
@@ -433,12 +436,12 @@ fn call<'a>(
                 value["children"] = json!(children);
                 value["comments"] = json!(comments);
                 value["history"] = json!(history);
-                value["attachments"] = json!(store.board_attachments(tenant, id)?);
+                value["attachments"] = json!(board.attachments(tenant, id)?);
                 Ok(value)
             }
             "kanban_list" => {
                 let requeued = if settings.stale_action == StaleAction::Requeue {
-                    store.board_requeue_stale(tenant, &cutoff)?
+                    board.requeue_stale(tenant, &cutoff)?
                 } else {
                     Vec::new()
                 };
@@ -464,7 +467,7 @@ fn call<'a>(
                         ));
                     }
                 }
-                let mut tasks = store.board_list(tenant, &filter)?;
+                let mut tasks = board.list(tenant, &filter)?;
                 let truncated = tasks.len() > limit;
                 tasks.truncate(limit);
                 let mut result = json!({
@@ -487,7 +490,7 @@ fn call<'a>(
                             .collect()
                     })
                     .unwrap_or_default();
-                let task = store.board_create(&NewBoardTask {
+                let task = board.create(&NewBoardTask {
                     tenant_id: tenant.to_string(),
                     title: required_str(&arguments, "title")?.to_string(),
                     body: text("body").unwrap_or_default(),
@@ -526,11 +529,11 @@ fn call<'a>(
             }),
             "kanban_comment" => {
                 let id = task_id()?;
-                store.board_comment(tenant, id, actor, required_str(&arguments, "body")?)?;
+                board.comment(tenant, id, actor, required_str(&arguments, "body")?)?;
                 Ok(json!({"task_id": id, "commented": true}))
             }
             "kanban_link" => {
-                let task = store.board_link(
+                let task = board.link(
                     tenant,
                     required_str(&arguments, "parent_id")?,
                     required_str(&arguments, "child_id")?,
@@ -581,7 +584,7 @@ fn call<'a>(
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
                     return Err("only http and https URLs can be attached".into());
                 }
-                store.board_task(tenant, id)?;
+                board.task(tenant, id)?;
                 let mut request = HttpRequest::get(url);
                 request.max_bytes = usize::try_from(settings.max_attachment_bytes).ok();
                 let response = context.http.send(request).await?;
@@ -610,7 +613,7 @@ fn call<'a>(
                 .await
             }
             "kanban_attachments" => {
-                Ok(json!({"attachments": store.board_attachments(tenant, task_id()?)?}))
+                Ok(json!({"attachments": board.attachments(tenant, task_id()?)?}))
             }
             _ => Err(format!("no driver serves '{tool}'")),
         }

@@ -209,7 +209,7 @@ pub struct DriverSettings {
     pub code: code::CodeSettings,
     /// `[web_extract]` and the extra search tools.
     pub web: webx::WebExtSettings,
-    /// `[kanban]`.
+    /// `[task_board]`.
     pub board: board::BoardSettings,
     /// `[integrations]`.
     pub misc: misc::IntegrationSettings,

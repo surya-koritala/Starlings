@@ -1,0 +1,39 @@
+[package]
+name = "starlings-plugins"
+version = "0.4.0-rc.1"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+description = "Plugins of the Starlings agent runtime: out-of-process programs that add tools, slash commands, hooks, model providers, chat platforms and memory providers, with a store and an index."
+
+[lib]
+name = "plugins"
+path = "src/lib.rs"
+
+# The example plugin, one program that answers every plugin kind. Tests
+# start it; `examples/plugins/` holds the same thing as scripts.
+[[bin]]
+name = "starlings-plugin-example"
+path = "src/bin/starlings-plugin-example.rs"
+
+[dependencies]
+kernel = { package = "starlings-kernel", path = "../kernel", version = "=0.4.0-rc.1" }
+gateway = { package = "starlings-gateway", path = "../gateway", version = "=0.4.0-rc.1" }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+reqwest = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+ring = { workspace = true }
+regex = { workspace = true }
+semver = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+dirs = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+wiremock = { workspace = true }

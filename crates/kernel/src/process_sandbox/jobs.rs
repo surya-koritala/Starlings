@@ -1,5 +1,5 @@
 //! Background commands of one sandbox: `run_command { background: true }`,
-//! `process_list`, `process_wait`, `process_write` and `process_kill`.
+//! `process_list`, `process_wait`, `process_input` and `process_kill`.
 //!
 //! Linux analogue: a shell's job table over process groups. Each job is one
 //! confined launch in its own process group (and, under bubblewrap, its own
@@ -8,7 +8,7 @@
 //! the sandbox stops every job, and a job that runs longer than its lifetime
 //! is stopped too. Only the end of each output stream is kept. A job
 //! started with an open standard input (or a pseudo-terminal) takes input
-//! from `process_write`.
+//! from `process_input`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,7 +66,7 @@ pub struct JobStart<'a> {
     pub child: tokio::process::Child,
     /// The master side of the job's pseudo-terminal, when it has one.
     pub terminal: Option<std::fs::File>,
-    /// Keep standard input open for `process_write`.
+    /// Keep standard input open for `process_input`.
     pub keep_stdin: bool,
     /// Bytes written to standard input first.
     pub input: Option<Vec<u8>>,
@@ -145,6 +145,22 @@ pub struct ProcessTable {
     next: AtomicU64,
     limit: std::sync::atomic::AtomicUsize,
     jobs: Mutex<Vec<Job>>,
+    /// Told when a job ends by itself.
+    exit_notifier: Mutex<Option<crate::run_backend::ExitNotifier>>,
+}
+
+/// Answers to the terminal queries a program may wait on before it draws:
+/// cursor position and device attributes.
+fn terminal_replies(output: &[u8]) -> Vec<u8> {
+    let mut replies = Vec::new();
+    let has = |query: &[u8]| output.windows(query.len()).any(|window| window == query);
+    if has(b"\x1b[6n") {
+        replies.extend_from_slice(b"\x1b[1;1R");
+    }
+    if has(b"\x1b[c") || has(b"\x1b[0c") {
+        replies.extend_from_slice(b"\x1b[?1;2c");
+    }
+    replies
 }
 
 impl Default for ProcessTable {
@@ -153,6 +169,7 @@ impl Default for ProcessTable {
             next: AtomicU64::new(0),
             limit: std::sync::atomic::AtomicUsize::new(MAX_BACKGROUND_PROCESSES),
             jobs: Mutex::new(Vec::new()),
+            exit_notifier: Mutex::new(None),
         }
     }
 }
@@ -184,6 +201,14 @@ impl ProcessTable {
     pub fn set_limit(&self, limit: usize) {
         let limit = if limit == 0 { usize::MAX } else { limit };
         self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Have `notify` told, with one line, when a job ends by itself.
+    pub fn set_exit_notifier(&self, notify: crate::run_backend::ExitNotifier) {
+        *self
+            .exit_notifier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(notify);
     }
 
     /// The most jobs that run at once.
@@ -259,6 +284,12 @@ impl ProcessTable {
         let id = format!("p{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let state = Arc::new(Mutex::new(JobState::default()));
         let stop = CancellationToken::new();
+        let notifier = self
+            .exit_notifier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let announced = (id.clone(), command.to_string());
         type Stream = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
         type Sink = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
         let has_terminal = terminal.is_some();
@@ -306,11 +337,21 @@ impl ProcessTable {
             .filter_map(|(stream, stdout)| stream.map(|stream| (stream, stdout)))
             .map(|(mut stream, stdout)| {
                 let state = Arc::clone(&state);
+                let stdin = has_terminal.then(|| Arc::clone(&input));
                 tokio::spawn(async move {
                     let mut chunk = [0_u8; 8192];
                     while let Ok(read) = stream.read(&mut chunk).await {
                         if read == 0 {
                             break;
+                        }
+                        let replies = terminal_replies(&chunk[..read]);
+                        if !replies.is_empty() {
+                            use tokio::io::AsyncWriteExt;
+                            if let Some(stdin) = &stdin {
+                                if let Some(pipe) = stdin.lock().await.as_mut() {
+                                    let _ = pipe.write_all(&replies).await;
+                                }
+                            }
                         }
                         let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
                         state.produced[usize::from(!stdout)] += read as u64;
@@ -345,10 +386,24 @@ impl ProcessTable {
             for reader in readers {
                 let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
             }
-            let mut state = watched.lock().unwrap_or_else(|error| error.into_inner());
-            state.ended = Some(ended);
-            state.exit_code = exit_code;
-            state.ended_at = Some(chrono::Utc::now());
+            {
+                let mut state = watched.lock().unwrap_or_else(|error| error.into_inner());
+                state.ended = Some(ended);
+                state.exit_code = exit_code;
+                state.ended_at = Some(chrono::Utc::now());
+            }
+            closing.lock().await.take();
+            if let (Some(notify), "exited" | "timed_out") = (notifier, ended) {
+                let (id, command) = announced;
+                notify(format!(
+                    "[background command {id} ({command}) {}; process_list {{\"process_id\": \"{id}\"}} shows its output]",
+                    match exit_code {
+                        Some(code) => format!("ended with exit code {code}"),
+                        None if ended == "timed_out" => "was stopped at its time limit".into(),
+                        None => "ended".into(),
+                    }
+                ));
+            }
         });
         jobs.push(Job {
             id: id.clone(),
@@ -546,6 +601,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("job {id} did not end");
+    }
+
+    #[tokio::test]
+    async fn a_job_with_open_input_is_written_to_and_announced_when_it_ends() {
+        let table = ProcessTable::default();
+        let (sent, mut notes) = tokio::sync::mpsc::unbounded_channel();
+        table.set_exit_notifier(Arc::new(move |line| {
+            let _ = sent.send(line);
+        }));
+        // Asks the terminal for the cursor position, then for a line.
+        let child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '\\033[6n'; IFS= read -r reply; IFS= read -r name; echo \"hello $name\"; exit 7",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let id = table
+            .start(JobStart {
+                child,
+                terminal: None,
+                keep_stdin: true,
+                input: None,
+                command: "ask",
+                args: &[],
+                cwd: None,
+                lifetime: MAX_BACKGROUND_LIFETIME,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Without a terminal nothing answers the cursor query: the first
+        // line ends that read and the next line is the answer.
+        table.write(&id, b"\nworld\n", false).await.unwrap();
+        let done = ended(&table, &id).await;
+        assert_eq!(done["exit_code"], 7);
+        assert!(done["stdout"].as_str().unwrap().ends_with("hello world\n"));
+        let note = tokio::time::timeout(Duration::from_secs(5), notes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            note.contains("ask") && note.contains("exit code 7"),
+            "{note}"
+        );
+        assert!(
+            table.write(&id, b"x", false).await.is_err(),
+            "input closed at the end"
+        );
+
+        let closed = table
+            .adopt(
+                shell("sleep 30"),
+                "sleep",
+                &[],
+                None,
+                MAX_BACKGROUND_LIFETIME,
+            )
+            .unwrap();
+        let error = table.write(&closed, b"x", false).await.unwrap_err();
+        assert!(error.contains("stdin: true"), "{error}");
+        table.kill(&closed).await.unwrap();
+        assert!(notes.try_recv().is_err(), "a killed job is not announced");
+        assert_eq!(terminal_replies(b"abc"), b"");
     }
 
     #[tokio::test]

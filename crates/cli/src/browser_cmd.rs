@@ -120,6 +120,39 @@ fn vault_command(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// `/browser connect|disconnect` of the chat ([`crate::slash`]).
+pub struct BrowserExtension;
+
+#[async_trait::async_trait]
+impl crate::slash::ext::Extension for BrowserExtension {
+    async fn run(
+        &self,
+        request: crate::slash::ext::Request<'_>,
+    ) -> Option<crate::slash::ext::Reply> {
+        let words: Vec<&str> = request.argument.split_whitespace().collect();
+        let text = match words.as_slice() {
+            ["connect", rest @ ..] => {
+                let address = rest.first().map_or_else(
+                    || "http://127.0.0.1:9222".to_string(),
+                    |url| url.to_string(),
+                );
+                match backend::discover_websocket(&address).await {
+                    Ok(_) => format!(
+                        "A browser answers at {address}. To drive it, set in the configuration:\n[browser]\nenabled = true\nbackend = \"attach\"\ncdp_url = \"{address}\""
+                    ),
+                    Err(error) => format!("No browser answers at {address}: {error}"),
+                }
+            }
+            ["disconnect"] => {
+                request.kernel.browser().close_agent(request.thread).await;
+                "The agent's browser session is closed; an attached browser keeps running.".into()
+            }
+            _ => return None,
+        };
+        Some(crate::slash::ext::Reply::text(text))
+    }
+}
+
 /// Run `starlings browser ARGS`.
 pub async fn run(args: &[String]) -> i32 {
     let result = match args.first().map(String::as_str) {

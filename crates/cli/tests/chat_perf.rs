@@ -139,6 +139,7 @@ fn chat(rig: &Rig) -> starlings_cli::commands::Chat {
         dry_run: false,
         workspace: None,
         voice: Default::default(),
+        session: Default::default(),
     }
 }
 

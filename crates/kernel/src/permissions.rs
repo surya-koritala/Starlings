@@ -513,7 +513,7 @@ impl PermissionManager {
             // launch one has none to list or stop.
             (
                 ResourceType::Application,
-                "process_list" | "process_kill" | "process_wait" | "process_write",
+                "process_list" | "process_kill" | "process_wait" | "process_input",
             ) => "launch",
             (ResourceType::Memory, "todo_write") => "kv_put",
             // Reading a skill is a memory read and proposing one is a memory

@@ -80,9 +80,27 @@ pub enum DefaultIsolation {
     /// Filesystem confinement plus the native process sandbox for commands
     /// (Linux bubblewrap, macOS Seatbelt, Windows AppContainer).
     Process,
-    /// Workspace-confined file tools; commands run on the host of
-    /// `[sandbox.ssh]` over SSH.
+    /// Commands run on the host of `[sandbox.ssh]` over SSH. This and the
+    /// variants below are run backends ([`crate::run_backend`]).
     Ssh,
+    /// A kept Docker container (`[sandbox.docker]`).
+    Docker,
+    /// An Apptainer instance (`[sandbox.apptainer]`).
+    Apptainer,
+    /// The same, under Apptainer's former name.
+    Singularity,
+    /// A Modal sandbox (`[sandbox.modal]`).
+    Modal,
+    /// A Daytona sandbox (`[sandbox.daytona]`).
+    Daytona,
+    /// A Vercel sandbox (`[sandbox.vercel]`).
+    Vercel,
+    /// A computer running `starlings device serve` (`[sandbox.device]`).
+    Device,
+    /// A service that speaks the exec gateway protocol (`[sandbox.gateway]`).
+    Gateway,
+    /// An operator-supplied backend driver (`[sandbox.plugin]`).
+    Plugin,
 }
 
 /// Whether this host's native process sandbox can run commands with
@@ -200,6 +218,10 @@ pub struct ProcessSandboxSettings {
     /// `[sandbox.ssh]`: the remote host for `isolation = "ssh"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<crate::ssh_sandbox::SshSettings>,
+    /// The other run backends and what they share (`[sandbox.docker]`,
+    /// `[sandbox.modal]`, ..., `[sandbox.remote]`, `[sandbox.sudo]`).
+    #[serde(flatten)]
+    pub backends: crate::run_backend::BackendSettings,
 }
 
 /// One additional permission a command call asks for.

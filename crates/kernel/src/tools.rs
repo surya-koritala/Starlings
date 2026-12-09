@@ -151,7 +151,7 @@ impl SecurityAction {
             (
                 ResourceType::Application,
                 "launch" | "close" | "send_input" | "read_output" | "process_kill"
-                | "process_write",
+                | "process_input",
             ) => Some(Self::Execute),
             (ResourceType::Application, "process_list" | "process_wait") => Some(Self::Read),
             (ResourceType::Application, "install" | "uninstall") => Some(Self::PackageInstall),
@@ -2803,7 +2803,7 @@ impl ToolRegistry {
 
         self.register(ToolBinding {
             name: "run_command".into(),
-            description: "Run `command` with `args` in the sandbox. With shell, `command` is a shell command line (pipes, redirects). Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_wait, process_write, process_kill); pty gives the command a terminal, stdin keeps a background command's input open for process_write.".into(),
+            description: "Run `command` with `args` in the sandbox. With shell, `command` is a shell command line (pipes, redirects). Returns exit_code, stdout, stderr; with background, a process_id (see process_list, process_wait, process_input, process_kill); pty gives the command a terminal, stdin keeps a background command's input open for process_input.".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2873,23 +2873,23 @@ impl ToolRegistry {
         .expect("built-in process_wait security declaration must be valid");
 
         self.register(ToolBinding {
-            name: "process_write".into(),
-            description: "Write `data` to the standard input of one of your background commands started with stdin (newline adds a line end, close ends the input)".into(),
+            name: "process_input".into(),
+            description: "Type `input` into a background command started with pty or stdin (a prompt, a REPL); a newline is added unless newline is false; close ends its input".into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string"},
-                    "data": {"type": "string"},
+                    "input": {"type": "string"},
                     "newline": {"type": "boolean"},
                     "close": {"type": "boolean"}
                 },
                 "required": ["process_id"]
             }),
             resource_type: ResourceType::Application,
-            operation: "process_write".into(),
+            operation: "process_input".into(),
             security: ToolSecurity::constant(SecurityAction::Execute, "process:self").sandboxed(),
         })
-        .expect("built-in process_write security declaration must be valid");
+        .expect("built-in process_input security declaration must be valid");
 
         self.register_command_tool(
             ToolBinding {
@@ -5230,7 +5230,7 @@ impl ToolRegistry {
             resource_type: ResourceType::Memory,
             operation: "conversation_search".into(),
             security: ToolSecurity::constant(SecurityAction::Read, "conversations:tenant"),
-            parameters_schema: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"conversation":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}),
+            parameters_schema: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"conversation":{"type":"string"},"offset":{"type":"integer","minimum":0},"summarize":{"type":"boolean"}},"additionalProperties":false}),
         })
         .expect("built-in session_search declaration must be valid");
         // Confirming an entry makes it trusted, so it is the one memory

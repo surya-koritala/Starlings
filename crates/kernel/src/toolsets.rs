@@ -1,30 +1,23 @@
 //! Toolsets: named groups of tools an operator selects for what models are
 //! offered (like systemd targets: a name that pulls in a set of units).
 //!
-//! `[agent] toolsets = ["coding", "web"]` in `config.toml`, or `-t/--toolsets`
-//! on the command line, offers exactly the tools of those sets (plus MCP,
+//! A selection of toolsets offers exactly the tools of those sets (plus MCP,
 //! package and custom tools, which are always offered). Nothing selected keeps
 //! the default: the core tools, with every other tool loaded by `tool_search`.
-//! A toolset changes what a model is shown, never what the gate allows.
+//! Operator sets (`[toolsets]` in `config.toml`: a name and a list of tool or
+//! toolset names) sit beside the built-in ones. A toolset changes what a
+//! model is shown, never what the gate allows.
 
 use crate::tools::{
     ToolRegistry, BROWSER_TOOL_NAMES, COMPUTER_USE_TOOL_NAMES, CORE_TOOL_NAMES, DESKTOP_TOOL_NAMES,
     MESSAGING_TOOL_NAMES, TOOL_SEARCH,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// `[toolsets.<name>]`: an operator-defined toolset.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ToolsetDefinition {
-    /// Shown by `starlings toolsets`.
-    pub description: String,
-    /// Tool names in the set.
-    pub tools: Vec<String>,
-    /// Other toolsets whose tools are included.
-    pub include: Vec<String>,
-}
+/// Operator toolsets: each name maps to tool names and names of other
+/// toolsets (`[toolsets]`).
+pub type CustomToolsets = BTreeMap<String, Vec<String>>;
 
 /// One toolset as listed to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -56,7 +49,7 @@ const TERMINAL: &[&str] = &[
     "process_list",
     "process_kill",
     "process_wait",
-    "process_write",
+    "process_input",
 ];
 const GIT: &[&str] = &["git_status", "git_diff", "git_commit", "git_log"];
 const WEB: &[&str] = &["web_search", "web_fetch", "http_get", "browse_url"];
@@ -346,17 +339,21 @@ fn builtin_tools(
 
 fn resolve_one(
     name: &str,
-    custom: &BTreeMap<String, ToolsetDefinition>,
+    custom: &CustomToolsets,
     registry: &ToolRegistry,
     seen: &mut BTreeSet<String>,
 ) -> Result<BTreeSet<String>, String> {
     if !seen.insert(name.to_string()) {
         return Ok(BTreeSet::new());
     }
-    if let Some(definition) = custom.get(name) {
-        let mut tools: BTreeSet<String> = definition.tools.iter().cloned().collect();
-        for include in &definition.include {
-            tools.extend(resolve_one(include, custom, registry, seen)?);
+    if let Some(entries) = custom.get(name) {
+        let mut tools = BTreeSet::new();
+        for entry in entries {
+            if registry.has_tool(entry) {
+                tools.insert(entry.clone());
+            } else {
+                tools.extend(resolve_one(entry, custom, registry, seen)?);
+            }
         }
         return Ok(tools);
     }
@@ -377,7 +374,7 @@ fn resolve_one(
 /// set wins over a built-in of the same name.
 pub fn resolve(
     names: &[String],
-    custom: &BTreeMap<String, ToolsetDefinition>,
+    custom: &CustomToolsets,
     registry: &ToolRegistry,
 ) -> Result<BTreeSet<String>, String> {
     let mut tools = BTreeSet::new();
@@ -403,15 +400,15 @@ pub fn parse_list(value: &str) -> Vec<String> {
 }
 
 /// Every toolset with the registered tools it offers.
-pub fn list(custom: &BTreeMap<String, ToolsetDefinition>, registry: &ToolRegistry) -> Vec<Toolset> {
+pub fn list(custom: &CustomToolsets, registry: &ToolRegistry) -> Vec<Toolset> {
     let mut sets: Vec<Toolset> = BUILTIN
         .iter()
         .filter(|(name, ..)| !custom.contains_key(*name))
         .map(|(name, description, ..)| ((*name).to_string(), (*description).to_string(), false))
         .chain(
             custom
-                .iter()
-                .map(|(name, definition)| (name.clone(), definition.description.clone(), true)),
+                .keys()
+                .map(|name| (name.clone(), "Defined in [toolsets]".to_string(), true)),
         )
         .filter_map(|(name, description, is_custom)| {
             let tools = resolve(std::slice::from_ref(&name), custom, registry).ok()?;
@@ -431,7 +428,7 @@ pub fn list(custom: &BTreeMap<String, ToolsetDefinition>, registry: &ToolRegistr
 /// selection restores the default offering.
 pub fn apply(
     names: &[String],
-    custom: &BTreeMap<String, ToolsetDefinition>,
+    custom: &CustomToolsets,
     registry: &ToolRegistry,
 ) -> Result<(), String> {
     if names.iter().all(|name| name.trim().is_empty()) {
@@ -475,15 +472,12 @@ mod tests {
         let mut custom = BTreeMap::new();
         custom.insert(
             "mine".to_string(),
-            ToolsetDefinition {
-                description: "reading and the web".into(),
-                tools: vec!["read_file".into(), "no_such_tool".into()],
-                include: vec!["web".into(), "mine".into()],
-            },
+            vec!["read_file".into(), "web".into(), "mine".into()],
         );
         let mine = resolve(&names(&["mine"]), &custom, &registry).unwrap();
         assert!(mine.contains("read_file") && mine.contains("web_search"));
-        assert!(!mine.contains("no_such_tool"));
+        custom.insert("broken".to_string(), vec!["no_such_tool".into()]);
+        assert!(resolve(&names(&["broken"]), &custom, &registry).is_err());
         let error = resolve(&names(&["nope"]), &custom, &registry).unwrap_err();
         assert!(error.contains("unknown toolset 'nope'") && error.contains("mine"));
         assert!(list(&custom, &registry)

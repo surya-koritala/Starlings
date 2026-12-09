@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::ProviderId;
 
 pub mod legacy_env;
+pub mod provider_ext;
 
 /// Read a caller-owned principal PKCS#8 key: a bounded, current-owner-only
 /// regular file opened without following links. The bytes stay with the
@@ -1126,7 +1127,7 @@ pub struct ProviderSettings {
     /// On by default; it never sends breakpoints to a provider without them.
     #[serde(default = "default_true")]
     pub prompt_caching: bool,
-    /// Reasoning effort (`low`, `medium` or `high`) asked of the model where
+    /// Reasoning effort (`minimal`, `low`, `medium`, `high`, `xhigh` or `max`) asked of the model where
     /// it can take one. Unset keeps the provider's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<crate::connector::ReasoningEffort>,
@@ -1135,6 +1136,42 @@ pub struct ProviderSettings {
     /// limited cools down and the next one serves the same request.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub api_key_envs: Vec<String>,
+    /// How the key pool picks a key: `fill_first` (the default: the first
+    /// key until it is limited), `round_robin`, `random` or `least_used`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_strategy: Option<String>,
+    /// Which API of the provider is used where it has two: `chat` (chat
+    /// completions) or `responses` (`openai`, `xai` and compatible servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// Service tier asked of the provider: `priority`, `flex`, `default` or
+    /// `auto` (OpenAI and compatible servers), or `fast` (Anthropic models
+    /// that have a fast mode). Unset sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// Extra headers sent with every request to the provider.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Extra fields added to every request body (OpenAI-compatible
+    /// providers). They never replace `messages`, `tools` or `model`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra_body: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Bedrock guardrail applied to every request (`bedrock`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_id: Option<String>,
+    /// Version of `guardrail_id`; `DRAFT` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_version: Option<String>,
+    /// Command (program and arguments) of an external agent that speaks
+    /// the Agent Client Protocol on its standard streams
+    /// (`llm_provider = "acp-agent"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_command: Vec<String>,
+    /// How that agent's own permission requests are answered: `deny` (the
+    /// default: its tool calls run outside this runtime's checks) or
+    /// `allow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_permission: Option<String>,
     /// Cloud region (`bedrock`: an AWS region; `vertex`: a Google Cloud
     /// region or `global`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1189,6 +1226,17 @@ pub struct OpenRouterRouting {
     /// Models OpenRouter tries, in order, when the configured model fails.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// Ask OpenRouter to answer an identical request from its response
+    /// cache (`X-OpenRouter-Cache`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_cache: Option<bool>,
+    /// Seconds a cached response is kept (1 to 86400).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_cache_ttl: Option<u32>,
+    /// Lowest coding score (0 to 1) of the model its code router picks
+    /// (`openrouter/pareto-code`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_coding_score: Option<serde_json::Number>,
 }
 
 impl OpenRouterRouting {
@@ -1227,7 +1275,25 @@ impl OpenRouterRouting {
         if !self.models.is_empty() {
             fields.insert("models".into(), serde_json::json!(self.models));
         }
+        if let Some(score) = &self.min_coding_score {
+            fields.insert(
+                "plugins".into(),
+                serde_json::json!([{"id": "pareto-router", "min_coding_score": score}]),
+            );
+        }
         fields
+    }
+
+    /// The headers to add to each request.
+    pub fn request_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::new();
+        if self.response_cache == Some(true) {
+            headers.push(("X-OpenRouter-Cache".into(), "true".into()));
+            if let Some(ttl) = self.response_cache_ttl {
+                headers.push(("X-OpenRouter-Cache-TTL".into(), ttl.to_string()));
+            }
+        }
+        headers
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -1240,6 +1306,20 @@ impl OpenRouterRouting {
             if !["allow", "deny"].contains(&policy.as_str()) {
                 return Err("openrouter.data_collection must be allow or deny".into());
             }
+        }
+        if self
+            .response_cache_ttl
+            .is_some_and(|ttl| !(1..=86_400).contains(&ttl))
+        {
+            return Err("openrouter.response_cache_ttl must be 1 to 86400 seconds".into());
+        }
+        if self
+            .min_coding_score
+            .as_ref()
+            .and_then(serde_json::Number::as_f64)
+            .is_some_and(|score| !(0.0..=1.0).contains(&score))
+        {
+            return Err("openrouter.min_coding_score must be 0 to 1".into());
         }
         Ok(())
     }
@@ -1285,6 +1365,15 @@ impl Default for ProviderSettings {
             prompt_caching: true,
             reasoning_effort: None,
             api_key_envs: Vec::new(),
+            pool_strategy: None,
+            api: None,
+            service_tier: None,
+            headers: std::collections::BTreeMap::new(),
+            extra_body: std::collections::BTreeMap::new(),
+            guardrail_id: None,
+            guardrail_version: None,
+            acp_command: Vec::new(),
+            acp_permission: None,
             region: None,
             project: None,
             openrouter: OpenRouterRouting::default(),
@@ -1474,6 +1563,17 @@ pub struct Config {
         skip_serializing_if = "crate::process_sandbox::TerminalSettings::is_default"
     )]
     pub terminal: crate::process_sandbox::TerminalSettings,
+    /// `[secrets]`: keys read from 1Password (`op://`) or Bitwarden
+    /// (`bw://`) at start. See `docs/APPROVALS.md`.
+    #[serde(default, skip_serializing_if = "SecretsSettings::is_default")]
+    pub secrets: SecretsSettings,
+    /// `[approvals]`: who answers calls that need approval (`manual`,
+    /// `smart`, `off`) and permanent allow rules. See `docs/APPROVALS.md`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::approvals::ApprovalSettings::is_default"
+    )]
+    pub approvals: crate::approvals::ApprovalSettings,
     /// Operator hooks (`[[hooks]]`): programs run in the process sandbox
     /// before and after tool calls, at turn end and at session start. See
     /// `docs/HOOKS.md`.
@@ -1497,6 +1597,21 @@ pub struct Config {
     /// a dropped connection. See `docs/PROVIDERS.md`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<FallbackSettings>,
+    /// `[providers.NAME]`: providers of your own, selected by name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub providers: std::collections::BTreeMap<String, provider_ext::NamedProvider>,
+    /// `[auth]`: provider sign-in. See `docs/AUTH.md`.
+    #[serde(default)]
+    pub auth: provider_ext::AuthSettings,
+    /// `[moa]`: mixtures of agents (`/moa`). See `docs/MOA.md`.
+    #[serde(default)]
+    pub moa: provider_ext::MoaSettings,
+    /// `[model_catalog]`: context windows and list prices of models.
+    #[serde(default)]
+    pub model_catalog: provider_ext::ModelCatalogSettings,
+    /// `[local_models]`: model files `starlings local` manages.
+    #[serde(default)]
+    pub local_models: provider_ext::LocalModelSettings,
     /// `[project_instructions]`: `AGENTS.md` / `CLAUDE.md` guidance in the
     /// system prompt.
     #[serde(default)]
@@ -1504,11 +1619,6 @@ pub struct Config {
     /// `[agent]`: what an agent starts with when nothing sets its own.
     #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
     pub agent: AgentSettings,
-    /// `[toolsets.<name>]`: operator-defined toolsets (`tools`, `include`,
-    /// `description`), selected like the built-in ones with `[agent]
-    /// toolsets` or `-t`. See `docs/TOOLS.md`.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub toolsets: std::collections::BTreeMap<String, crate::toolsets::ToolsetDefinition>,
     /// `[voice]`: text to speech, speech to text and voice mode.
     #[serde(
         default,
@@ -1533,12 +1643,12 @@ pub struct Config {
         skip_serializing_if = "crate::drivers::webx::WebExtSettings::is_default"
     )]
     pub web_extract: crate::drivers::webx::WebExtSettings,
-    /// `[kanban]`: the task board.
+    /// `[task_board]`: the task board of the `kanban_*` tools.
     #[serde(
         default,
         skip_serializing_if = "crate::drivers::board::BoardSettings::is_default"
     )]
-    pub kanban: crate::drivers::board::BoardSettings,
+    pub task_board: crate::drivers::board::BoardSettings,
     /// `[tools]`: the repeat detector of the agent loop and the file guards
     /// (read de-duplication, stale-write guard, fuzzy matching, checks
     /// after a write). See `docs/TOOLS.md`.
@@ -1553,6 +1663,11 @@ pub struct Config {
         skip_serializing_if = "crate::drivers::misc::IntegrationSettings::is_default"
     )]
     pub integrations: crate::drivers::misc::IntegrationSettings,
+    /// `[chat]`: settings of the interactive clients (skin, editor, display,
+    /// quick commands). The kernel only carries the table; the clients read
+    /// it (`docs/CHAT.md`).
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub chat: toml::Table,
 }
 
 impl Config {
@@ -1563,7 +1678,7 @@ impl Config {
             media: self.media.clone(),
             code: self.code_execution.clone(),
             web: self.web_extract.clone(),
-            board: self.kanban.clone(),
+            board: self.task_board.clone(),
             misc: self.integrations.clone(),
             data_dir: self.data_dir.clone(),
         }
@@ -1583,15 +1698,32 @@ pub struct AgentSettings {
     /// ([`crate::tools::MESSAGING_TOOL_NAMES`]) by default instead of
     /// leaving them to `tool_search`.
     pub messaging_tools: bool,
-    /// Toolsets whose tools models are offered (`["coding", "web"]`; see
-    /// [`crate::toolsets`]). Empty keeps the default: the core tools, with
-    /// the rest loaded by `tool_search`. `-t/--toolsets` overrides it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub toolsets: Vec<String>,
 }
 
 impl AgentSettings {
     fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// `[secrets]`: secrets kept in a password manager. A reference is
+/// `op://VAULT/ITEM/FIELD` (read with the 1Password `op` command) or
+/// `bw://ITEM[/FIELD]` (the Bitwarden `bw` command; the field defaults to
+/// `password`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecretsSettings {
+    /// The configured provider's API key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_key: Option<String>,
+    /// Environment variables set at start from references (tokens named by
+    /// `token_env`, `api_key_env`, ...).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl SecretsSettings {
+    pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
 }
@@ -1616,6 +1748,10 @@ pub struct ModelsSettings {
     /// Model sub-agents run on when their spawn names none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent: Option<String>,
+    /// Model that screens calls in `[approvals] mode = "smart"`; else the
+    /// auxiliary model, else the agent's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
     /// Model of a flock's lead (`starlings flock run`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flock_lead: Option<String>,
@@ -1628,6 +1764,7 @@ pub struct ModelsSettings {
 /// the configured provider, or `PROVIDER:MODEL`.
 pub const MODEL_TASKS: &[&str] = &[
     "auxiliary",
+    "approval",
     "compaction",
     "subagent",
     "flock_lead",
@@ -1644,6 +1781,7 @@ impl ModelsSettings {
     pub fn task(&self, task: &str) -> Option<&str> {
         match task {
             "auxiliary" => self.auxiliary.as_deref(),
+            "approval" => self.approval.as_deref(),
             "compaction" => self.compaction.as_deref(),
             "subagent" => self.subagent.as_deref(),
             "flock_lead" => self.flock_lead.as_deref(),
@@ -1658,6 +1796,7 @@ impl ModelsSettings {
     pub fn set_task(&mut self, task: &str, model: Option<String>) -> bool {
         let slot = match task {
             "auxiliary" => &mut self.auxiliary,
+            "approval" => &mut self.approval,
             "compaction" => &mut self.compaction,
             "subagent" => &mut self.subagent,
             "flock_lead" => &mut self.flock_lead,
@@ -1681,6 +1820,13 @@ pub struct ProjectInstructionSettings {
     pub enabled: bool,
     /// Most bytes of file text placed in the prompt, across all files.
     pub max_bytes: usize,
+    /// Scan the files for prompt injection: `warn` (default; report and
+    /// use them), `block` (report and leave them out) or `off`.
+    pub injection_scan: crate::injection_scan::ScanAction,
+    /// Also list the instruction files found in directories below the
+    /// working directory, so the agent reads one before working there
+    /// (on by default).
+    pub subdirectory_hints: bool,
 }
 
 impl Default for ProjectInstructionSettings {
@@ -1688,6 +1834,8 @@ impl Default for ProjectInstructionSettings {
         Self {
             enabled: true,
             max_bytes: DEFAULT_PROJECT_INSTRUCTIONS_MAX_BYTES,
+            injection_scan: crate::injection_scan::ScanAction::Warn,
+            subdirectory_hints: true,
         }
     }
 }
@@ -2032,21 +2180,28 @@ impl Default for Config {
             cluster_raft: ClusterRaftConfig::default(),
             sandbox: crate::process_sandbox::ProcessSandboxSettings::default(),
             terminal: Default::default(),
+            approvals: crate::approvals::ApprovalSettings::default(),
+            secrets: SecretsSettings::default(),
             hooks: Vec::new(),
             allow_workspace_hooks: false,
             orchestrator: OrchestratorSettings::default(),
             models: ModelsSettings::default(),
             fallback: Vec::new(),
+            providers: std::collections::BTreeMap::new(),
+            auth: provider_ext::AuthSettings::default(),
+            moa: provider_ext::MoaSettings::default(),
+            model_catalog: provider_ext::ModelCatalogSettings::default(),
+            local_models: provider_ext::LocalModelSettings::default(),
             project_instructions: ProjectInstructionSettings::default(),
             agent: AgentSettings::default(),
-            toolsets: Default::default(),
             voice: Default::default(),
             media: Default::default(),
             code_execution: Default::default(),
             web_extract: Default::default(),
-            kanban: Default::default(),
+            task_board: Default::default(),
             tools: Default::default(),
             integrations: Default::default(),
+            chat: toml::Table::new(),
         }
     }
 }
