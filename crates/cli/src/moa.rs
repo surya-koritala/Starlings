@@ -741,6 +741,7 @@ pub async fn run(args: &[String]) -> i32 {
                 return fail(format!("give a prompt\n\n{USAGE}"));
             }
             crate::providers::complete_for_run(&mut config);
+            adapters::rate_limits::persist_to(crate::usage_cmd::rate_limit_path(&config));
             let (preset_name, preset) = match preset(&config, name.as_deref()) {
                 Ok(found) => found,
                 Err(error) => return fail(error),

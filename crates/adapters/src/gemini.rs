@@ -196,6 +196,7 @@ impl LlmSession for GeminiSession {
 
         match result {
             Ok(resp) if resp.status().is_success() => {
+                crate::rate_limits::record(&self.provider_id, resp.status(), resp.headers());
                 let bytes = protocol::response_bytes(resp).await?;
                 let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
                     ConnectorError::ProtocolError("invalid Gemini response JSON".into())

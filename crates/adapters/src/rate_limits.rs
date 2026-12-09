@@ -170,6 +170,9 @@ fn persist(all: &BTreeMap<String, RateLimitSnapshot>) {
     }
     *written = std::time::Instant::now();
     if let Ok(text) = serde_json::to_vec(all) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let _ = std::fs::write(path, text);
     }
 }
