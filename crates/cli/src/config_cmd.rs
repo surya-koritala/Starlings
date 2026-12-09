@@ -25,6 +25,9 @@ Usage:
   starlings config migrate [--dry-run]
                                      Rewrite settings that have a newer spelling
   starlings config reference         Every key, its type and default (docs/CONFIG_REFERENCE.md)
+  starlings config pull              Fetch [config_backend] url into remote-config.toml (the
+                                     local file still wins; refreshed at start every
+                                     refresh_hours)
 
 A KEY is a dotted path; quote a part that contains a dot: api_keys.\"my.provider\".
 A VALUE is TOML (true, 12, \"text\", [\"a\", \"b\"]); anything else is taken as text.";

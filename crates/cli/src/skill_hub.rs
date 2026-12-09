@@ -36,12 +36,20 @@ pub const HUB_USAGE: &str = "skills hub (see docs/SKILLS.md):\n\
   starlings skill tap list|add SOURCE|remove SOURCE\n\
   starlings skill bundle list|show NAME|install NAME\n\
   starlings skill curate [--dry-run]\n\
+  starlings skill curator [status] | pause | resume | pin NAME | unpin NAME | archive NAME\n\
+  starlings skill list-modified                installed skills that differ from their source\n\
+  starlings skill snapshot [--to FILE] | import FILE    every installed skill, to keep or move\n\
+  starlings skill config [KEY [VALUE...]]      show or set [skills] keys (no VALUE unsets)\n\
+  starlings skill opt-out|opt-in NAME|--all     keep a shipped skill off (or the whole starter set)\n\
+  starlings skill repair-official              shipped skills missing or changed back to shipped text\n\
+  starlings skill inspect NAME                 everything about one skill, with an audit\n\
+  starlings skill pending | approve NAME | reject NAME   drafts agents wrote\n\
   SOURCE is `builtin`, an index URL, a git repository or a directory.\n\
   Hub commands take [--data-dir DIR] [--skill-tenant TENANT_ID] like the others.";
 
 /// The hub's keys of `[skills]` in the configuration file (the kernel
 /// reads the others).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HubSettings {
     /// Where skills are looked for, in order.
@@ -1039,7 +1047,71 @@ async fn run_command(command: &str, arguments: &Arguments) -> Result<Value, Stri
         }
     };
     let only = arguments.source.as_deref();
+    let words: Vec<&str> = arguments.positional.iter().map(String::as_str).collect();
     match command {
+        "list-modified" => open(arguments)?.hub.list_modified(),
+        "snapshot" => {
+            let snapshot = open(arguments)?.hub.snapshot()?;
+            match &arguments.to {
+                Some(file) => {
+                    std::fs::write(file, serde_json::to_string_pretty(&snapshot).map_err(text)?)
+                        .map_err(|error| format!("{file}: {error}"))?;
+                    Ok(
+                        json!({"snapshot": file, "skills": snapshot["skills"].as_array().map_or(0, Vec::len)}),
+                    )
+                }
+                None => Ok(snapshot),
+            }
+        }
+        "import" => {
+            let file = one("a snapshot file")?;
+            let snapshot: Value = serde_json::from_str(
+                &std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?,
+            )
+            .map_err(|error| format!("{file}: {error}"))?;
+            open(arguments)?
+                .hub
+                .import_snapshot(&snapshot, arguments.force)
+        }
+        "opt-in" | "opt-out" => {
+            let opt_in = command == "opt-in";
+            if arguments.all {
+                set_skills_key("starter", Some(toml_edit::value(opt_in)))?;
+                return Ok(
+                    json!({"starter": opt_in, "note": "the starter library is installed at start-up only when this is true"}),
+                );
+            }
+            open(arguments)?
+                .hub
+                .set_opted(one("a shipped skill name, or --all")?, opt_in)
+        }
+        "repair-official" => open(arguments)?.hub.repair_official(),
+        "inspect" => open(arguments)?.hub.inspect(one("a skill name")?),
+        "pending" => open(arguments)?.hub.pending(),
+        "approve" | "reject" => open(arguments)?
+            .hub
+            .decide(one("a skill name")?, command == "approve"),
+        "curator" => open(arguments)?.hub.curator(&words),
+        "config" => match words.split_first() {
+            None => {
+                let table = plugins::config_table("skills")?;
+                let kernel_config = kernel::skills::SkillConfig::default();
+                Ok(json!({
+                    "set": table,
+                    "defaults": {"kernel": kernel_config, "hub": HubSettings::default()},
+                }))
+            }
+            Some((key, [])) if arguments.all => Err(format!("unknown option for {key}")),
+            Some((key, [])) => {
+                set_skills_key(key, None)?;
+                Ok(json!({"unset": key}))
+            }
+            Some((key, values)) => {
+                let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+                set_skills_key(key, Some(typed_value(&values)))?;
+                Ok(json!({"set": key, "value": values}))
+            }
+        },
         "search" => {
             let local = open(arguments)?;
             Ok(local
@@ -1192,6 +1264,18 @@ pub async fn run_cli(arguments: &[String]) -> Option<i32> {
             | "tap"
             | "sources"
             | "bundle"
+            | "list-modified"
+            | "snapshot"
+            | "import"
+            | "config"
+            | "opt-in"
+            | "opt-out"
+            | "repair-official"
+            | "inspect"
+            | "pending"
+            | "approve"
+            | "reject"
+            | "curator"
     );
     let parsed = match parse(rest) {
         Ok(parsed) => parsed,
@@ -1239,7 +1323,17 @@ pub async fn chat_command(
     let (action, words) = rest.split_first()?;
     if !matches!(
         *action,
-        "search" | "browse" | "install" | "audit" | "bundle" | "update" | "diff"
+        "search"
+            | "browse"
+            | "install"
+            | "audit"
+            | "bundle"
+            | "update"
+            | "diff"
+            | "inspect"
+            | "pending"
+            | "approve"
+            | "reject"
     ) {
         return None;
     }
@@ -1354,7 +1448,37 @@ async fn chat_text(hub: &Hub, action: &str, words: &[&str]) -> String {
                 .collect::<Vec<_>>()
                 .join("\n"))
         }
-        _ => Err("Use: /skills search QUERY | browse [CATEGORY] | install NAME | audit [NAME] | update [NAME] | diff NAME | bundle [install NAME]".to_string()),
+        ("inspect", [name]) => hub.inspect(name).map(|value| {
+            format!(
+                "{} {} ({}, {}, {})\n{}\nTools: {}\nAudit: {}\n\n{}",
+                value["name"].as_str().unwrap_or_default(),
+                value["version"].as_str().unwrap_or_default(),
+                value["trust"].as_str().unwrap_or_default(),
+                if value["enabled"] == true { "enabled" } else { "disabled" },
+                value["scope"].as_str().unwrap_or_default(),
+                value["description"].as_str().unwrap_or_default(),
+                value["tools"].as_array().map(|tools| tools.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                value["audit"]["verdict"].as_str().unwrap_or_default(),
+                value["body"].as_str().unwrap_or_default()
+            )
+        }),
+        ("pending", []) => hub.pending().map(|value| {
+            let lines: Vec<String> = value["pending"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|skill| format!("{:<28} {}", skill["name"].as_str().unwrap_or_default(), skill["description"].as_str().unwrap_or_default()))
+                .collect();
+            if lines.is_empty() {
+                "No drafts are waiting.".to_string()
+            } else {
+                format!("{}\n/skills approve NAME enables one; /skills reject NAME removes it.", lines.join("\n"))
+            }
+        }),
+        (decision @ ("approve" | "reject"), [name]) => hub
+            .decide(name, decision == "approve")
+            .map(|_| format!("{name}: {}.", if decision == "approve" { "enabled (still unverified)" } else { "removed" })),
+        _ => Err("Use: /skills search QUERY | browse [CATEGORY] | install NAME | audit [NAME] | update [NAME] | diff NAME | bundle [install NAME] | inspect NAME | pending | approve NAME | reject NAME".to_string()),
     };
     result.unwrap_or_else(|error| error)
 }
@@ -1443,12 +1567,12 @@ fn shipped_text(name: &str) -> Option<&'static str> {
 /// removes it), keeping its comments, and check the result still loads.
 pub fn set_skills_key(key: &str, value: Option<toml_edit::Item>) -> Result<(), String> {
     let path = kernel::config::config_file_path();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+    let current = match std::fs::read_to_string(&path) {
+        Ok(current) => current,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
-    let mut document: toml_edit::DocumentMut = text
+    let mut document: toml_edit::DocumentMut = current
         .parse()
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let table = document

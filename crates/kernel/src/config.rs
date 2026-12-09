@@ -2654,7 +2654,7 @@ impl Config {
 
     /// Strictly load config from `path`; see [`Config::try_load`].
     pub fn try_load_from(path: &Path) -> Result<Self, ConfigLoadError> {
-        let content = match read_configuration_text(path) {
+        let content = match effective_configuration_text(path) {
             Ok(content) => content,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
@@ -2797,6 +2797,52 @@ impl Config {
 }
 
 /// Read operator configuration without following Windows reparse objects.
+/// File name of the cached remote configuration, beside the configuration
+/// file (`[config_backend]`, fetched by `starlings config pull`).
+pub const REMOTE_CONFIG_FILE: &str = "remote-config.toml";
+
+/// The text of the configuration file at `path`, merged over the cached
+/// remote configuration when the file has `[config_backend] url` and the
+/// cache exists. Every key the local file sets wins (tables merge key by
+/// key); the remote file only fills in what the local one leaves unset.
+pub fn effective_configuration_text(path: &Path) -> std::io::Result<String> {
+    let local = read_configuration_text(path)?;
+    let Ok(local_table) = local.parse::<toml::Table>() else {
+        return Ok(local);
+    };
+    let enabled = local_table
+        .get("config_backend")
+        .and_then(|backend| backend.get("url"))
+        .and_then(toml::Value::as_str)
+        .is_some_and(|url| !url.trim().is_empty());
+    if !enabled {
+        return Ok(local);
+    }
+    let remote_path = path.with_file_name(REMOTE_CONFIG_FILE);
+    let Some(mut remote) = read_configuration_text(&remote_path)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+    else {
+        return Ok(local);
+    };
+    // The remote side may not point at another backend.
+    remote.remove("config_backend");
+    merge_tables(&mut remote, local_table);
+    Ok(toml::to_string(&remote).unwrap_or(local))
+}
+
+/// Merge `over` into `base`: tables key by key, anything else replaced.
+pub fn merge_tables(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(over)) => merge_tables(base, over),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
 fn read_configuration_text(path: &Path) -> std::io::Result<String> {
     #[cfg(windows)]
     {
@@ -3095,6 +3141,38 @@ fn default_data_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cached_remote_configuration_fills_in_what_the_local_file_leaves_unset() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            directory.path().join(REMOTE_CONFIG_FILE),
+            "default_model = \"remote-model\"\nllm_provider = \"openai\"\n[skills]\nstale_after_days = 3\narchive_after_days = 9\n[config_backend]\nurl = \"https://elsewhere.example\"\n",
+        )
+        .unwrap();
+        // Without [config_backend] the cache is ignored.
+        std::fs::write(&path, "llm_provider = \"anthropic\"\n").unwrap();
+        let alone = Config::try_load_from(&path).unwrap();
+        assert_ne!(alone.default_model, "remote-model");
+        std::fs::write(
+            &path,
+            "llm_provider = \"anthropic\"\n[skills]\nstale_after_days = 5\n[config_backend]\nurl = \"https://config.example/starlings.toml\"\n",
+        )
+        .unwrap();
+        let merged = Config::try_load_from(&path).unwrap();
+        assert_eq!(merged.default_model, "remote-model");
+        assert_eq!(merged.llm_provider, "anthropic", "the local file wins");
+        let text = effective_configuration_text(&path).unwrap();
+        let table: toml::Table = text.parse().unwrap();
+        assert_eq!(table["skills"]["stale_after_days"].as_integer(), Some(5));
+        assert_eq!(table["skills"]["archive_after_days"].as_integer(), Some(9));
+        assert_eq!(
+            table["config_backend"]["url"].as_str(),
+            Some("https://config.example/starlings.toml"),
+            "the remote side cannot redirect the backend"
+        );
+    }
+
     use super::*;
 
     #[test]

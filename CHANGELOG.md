@@ -10,6 +10,27 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Plugin catalog from public sources: `mcp-registry` (the official MCP
+  server registry; every runnable server installs as a tools plugin through
+  the usual scan and grant), `github-topic:TOPIC`, and the bundled
+  `disk-cleanup` and `security-guidance` plugins (`builtin`). New plugin
+  commands `browse`, `check-updates`, `doctor`, `capabilities`, `config`,
+  `pack`, `export`, `import` and `idle-tasks`; `[plugins] auto_update` now
+  runs at start and on the gateway's timer. New plugin kinds: dashboard
+  pages, context engines (a kernel hook for compaction summaries and prompt
+  assembly, `[context] engine`) and delegation backends (`[delegation]
+  backend`); plugins can declare idle tasks. `[config_backend]` and
+  `starlings config pull` keep shared settings on a server (`docs/PLUGINS.md`).
+- Skills: 44 starter and 141 optional skills in 22 categories; ClawHub and
+  skills.sh hub sources and a published index of every shipped skill;
+  `skill list-modified|snapshot|import|config|opt-in|opt-out|repair-official|inspect|pending|approve|reject`
+  and `skill curator pause|resume|pin|unpin|archive`, `/curator
+  consolidate` (the model merges overlapping self-written skills); the
+  `skill_manage` tool (create, edit, patch and delete the agent's own
+  skills); template variables and gated inline commands in trusted skills;
+  `-s/--skills` now puts the skills' text in the prompt (`docs/SKILLS.md`).
+- `starlings memory setup|status|off|reset` for the external memory
+  provider (`docs/MEMORY.md`).
 - MCP client (`docs/MCP.md`): servers may ask the model for completions
   (sampling, per-server `sampling`, `sampling_provider`,
   `sampling_max_tokens`) and the user for values (elicitation, shown as

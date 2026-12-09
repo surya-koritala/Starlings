@@ -219,6 +219,9 @@ pub async fn dispatch(argv: &mut Vec<String>) -> Option<i32> {
     let command = argv.get(1)?.clone();
     let rest: Vec<String> = argv[2..].to_vec();
     Some(match command.as_str() {
+        "config" if rest.first().map(String::as_str) == Some("pull") => {
+            crate::remote_config::pull_command().await
+        }
         "config" => crate::config_cmd::run(&rest),
         "sessions" => crate::sessions_cmd::run(&rest).await,
         "usage" => crate::usage_cmd::run_usage(&rest).await,

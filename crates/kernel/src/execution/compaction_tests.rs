@@ -620,3 +620,41 @@ async fn a_context_engine_writes_the_summary_and_assembles_each_call() {
         .any(|message| message.content == "assembled by the engine"));
     kernel.context_manager.set_context_engine(None);
 }
+
+#[tokio::test]
+async fn a_trusted_skills_inline_commands_run_as_gated_run_command_calls() {
+    let (kernel, agent) = kernel_with_agent().await;
+    let store = crate::skills::SkillStore::from_store(kernel.context_manager.clone());
+    let bundle = crate::skills::SkillBundle::from_parts(
+        "---\nname: repo-status\ndescription: Report the repository state.\n---\n\n1. The date check: !`date`\n",
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    let tenant = crate::context::DEFAULT_TENANT;
+    store
+        .install_unsigned(tenant, "system", &bundle, crate::skills::SkillScope::Global)
+        .unwrap();
+    store
+        .set_user_trust(tenant, "system", None, "repo-status", true)
+        .unwrap();
+    let model = ScriptedModel::new(None).with_answers(vec![
+        tool_call("c1", "skill", serde_json::json!({"name": "repo-status"})),
+        text("done"),
+    ]);
+    let last_call = Arc::clone(&model.last_call);
+    install(&kernel, agent, model, 50_000, 0).await;
+    kernel.send_message(agent, "check the repo").await.unwrap();
+    let messages = last_call.lock().unwrap().clone();
+    let result = messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    // The placeholder was replaced by what the gated run_command call
+    // returned (its output, or the gate's refusal where commands cannot
+    // run), and the command list is not shown to the model.
+    assert!(result.contains("`date ` printed:"), "{result}");
+    assert!(!result.contains("[[inline command 0]]"), "{result}");
+    assert!(!result.contains("inline_commands"), "{result}");
+}

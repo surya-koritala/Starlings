@@ -178,6 +178,11 @@ pub async fn run_gateway(args: &[String]) -> i32 {
 }
 
 async fn serve() -> i32 {
+    if let Some(note) =
+        crate::remote_config::refresh_if_due(&kernel::config::config_file_path()).await
+    {
+        eprintln!("starlings gateway: {note}");
+    }
     let config = match run_config() {
         Ok(config) => config,
         Err(error) => return fail(error),

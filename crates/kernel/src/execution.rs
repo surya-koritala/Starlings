@@ -4343,10 +4343,71 @@ impl AgentExecutor {
                         .await;
                 }
                 outcome.hook_runs = scope.take_runs();
+                if outcome.executed && tool_call.name == "skill" {
+                    outcome.result = Box::pin(self.run_inline_commands(
+                        tool_call,
+                        std::mem::take(&mut outcome.result),
+                        step_index,
+                    ))
+                    .await;
+                }
                 ToolExecution::Done(Box::new(outcome))
             }
             Err(policy) => ToolExecution::NeedsApproval(policy),
         }
+    }
+
+    /// The inline commands a trusted skill asked for when it was read
+    /// (`[skills] inline_shell`), each run as an ordinary `run_command` call
+    /// of this agent: through the gate, its hooks and its approvals. A call
+    /// the gate refuses leaves its refusal in the text. The output replaces
+    /// the command's placeholder in the skill's body.
+    async fn run_inline_commands(
+        &self,
+        tool_call: &crate::connector::ToolCall,
+        result: String,
+        step_index: usize,
+    ) -> String {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&result) else {
+            return result;
+        };
+        let commands: Vec<(String, Vec<String>)> = value
+            .get(crate::skills::INLINE_COMMANDS_FIELD)
+            .cloned()
+            .and_then(|commands| serde_json::from_value(commands).ok())
+            .unwrap_or_default();
+        if commands.is_empty() {
+            return result;
+        }
+        let mut body = value["body"].as_str().unwrap_or_default().to_string();
+        for (index, (command, args)) in commands.into_iter().enumerate() {
+            let call = crate::connector::ToolCall {
+                id: format!("{}-inline-{index}", tool_call.id),
+                name: "run_command".into(),
+                arguments: serde_json::json!({"command": command, "args": args}),
+                malformed: None,
+            };
+            let output = match Box::pin(self.execute_tool_or_ask(&call, step_index)).await {
+                ToolExecution::Done(outcome) => outcome.result,
+                ToolExecution::NeedsApproval(_) => format!(
+                    "(not run: `{command}` needs an approval; run it with run_command to ask for one)"
+                ),
+            };
+            let output: String = output.chars().take(4000).collect();
+            body = body.replace(
+                &crate::skills::inline_placeholder(index),
+                &format!(
+                    "`{command} {}` printed:\n```\n{}\n```",
+                    args.join(" "),
+                    output.trim()
+                ),
+            );
+        }
+        value["body"] = serde_json::Value::String(body);
+        if let Some(object) = value.as_object_mut() {
+            object.remove(crate::skills::INLINE_COMMANDS_FIELD);
+        }
+        value.to_string()
     }
 
     /// Run the `post_tool_use` hooks of an executed call and append their

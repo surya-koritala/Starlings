@@ -682,6 +682,63 @@ pub struct SkillFileInfo {
     pub sha256: String,
 }
 
+/// Field of a `skill` tool result that lists the inline commands the
+/// executor runs (through the gate) before the model sees the result.
+pub const INLINE_COMMANDS_FIELD: &str = "inline_commands";
+/// Most inline commands one skill may run when it is read.
+pub const MAX_INLINE_COMMANDS: usize = 8;
+
+/// The placeholder inline command `index` leaves in a skill's text.
+pub fn inline_placeholder(index: usize) -> String {
+    format!("[[inline command {index}]]")
+}
+
+/// `text` with the template variables replaced.
+pub fn expand_template_vars(
+    text: &str,
+    skill: &str,
+    workspace: Option<&Path>,
+    skill_dir: Option<&Path>,
+) -> String {
+    let path = |path: Option<&Path>| {
+        path.map(|path| path.display().to_string())
+            .unwrap_or_default()
+    };
+    text.replace("{{date}}", &Utc::now().format("%Y-%m-%d").to_string())
+        .replace("{{os}}", std::env::consts::OS)
+        .replace("{{arch}}", std::env::consts::ARCH)
+        .replace("{{workspace}}", &path(workspace))
+        .replace("{{skill_name}}", skill)
+        .replace("{{skill_dir}}", &path(skill_dir))
+}
+
+/// `text` with each `` !`command args` `` replaced by a placeholder, and
+/// the commands as `(program, arguments)`. Arguments are split on spaces;
+/// there is no shell. At most [`MAX_INLINE_COMMANDS`] are taken.
+pub fn take_inline_commands(text: &str) -> (String, Vec<(String, Vec<String>)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut commands = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("!`") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let command = &after[..end];
+        let words: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+        out.push_str(&rest[..start]);
+        if words.is_empty() || command.contains('\n') || commands.len() == MAX_INLINE_COMMANDS {
+            out.push_str(&rest[start..start + 2 + end + 1]);
+        } else {
+            out.push_str(&inline_placeholder(commands.len()));
+            commands.push((words[0].clone(), words[1..].to_vec()));
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    (out, commands)
+}
+
 /// An installed or proposed skill.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRecord {
@@ -924,6 +981,16 @@ pub struct SkillConfig {
     /// Days without use after which a self-written skill is marked stale.
     #[serde(default = "default_stale_after_days")]
     pub stale_after_days: u32,
+    /// Replace `{{date}}`, `{{os}}`, `{{arch}}`, `{{workspace}}`,
+    /// `{{skill_name}}` and `{{skill_dir}}` in a skill's text when it is
+    /// read. On by default.
+    #[serde(default = "default_true")]
+    pub template_vars: bool,
+    /// Run the inline commands (`` !`command args` ``) of a trusted skill
+    /// when it is read, each as a `run_command` call through the gate and
+    /// its approvals, and put their output in the text. On by default.
+    #[serde(default = "default_true")]
+    pub inline_shell: bool,
     /// Run the disuse curation at start-up (`curator pause` turns it off;
     /// `curator run` still runs it).
     #[serde(default = "default_true")]
@@ -972,6 +1039,8 @@ impl Default for SkillConfig {
             review_tool_calls: default_review_tool_calls(),
             stale_after_days: default_stale_after_days(),
             offer_manage: true,
+            template_vars: true,
+            inline_shell: true,
             curator: true,
             archive_after_days: default_archive_after_days(),
             starter: true,
@@ -2250,14 +2319,27 @@ impl SkillStore {
                 }
             ));
         }
+        let config = self.config();
+        let mut text = bundle.body.clone();
+        if config.template_vars {
+            text = expand_template_vars(
+                &text,
+                &record.name,
+                workspace,
+                materialized.as_deref().map(Path::new),
+            );
+        }
+        let (text, inline_commands) = if config.inline_shell && trusted {
+            take_inline_commands(&text)
+        } else {
+            (text, Vec::new())
+        };
         let body = if trusted {
-            bundle.body.clone()
+            text
         } else {
             format!(
                 "{CONTENT_OPEN}\n{}\n{CONTENT_CLOSE}",
-                bundle
-                    .body
-                    .replace(CONTENT_OPEN, "[marker removed]")
+                text.replace(CONTENT_OPEN, "[marker removed]")
                     .replace(CONTENT_CLOSE, "[marker removed]")
             )
         };
@@ -2280,6 +2362,9 @@ impl SkillStore {
         });
         if !trusted {
             result["trust"] = serde_json::Value::String(UNVERIFIED_SKILL_TRUST.into());
+        }
+        if !inline_commands.is_empty() {
+            result[INLINE_COMMANDS_FIELD] = serde_json::json!(inline_commands);
         }
         Ok(result)
     }

@@ -1189,3 +1189,47 @@ fn the_curator_skips_pinned_skills_and_archives_on_request() {
     assert!(!archived.enabled);
     assert_eq!(archived.lifecycle, SkillLifecycle::Archived);
 }
+
+#[test]
+fn template_variables_expand_and_inline_commands_wait_for_the_executor() {
+    let (text, commands) = take_inline_commands(
+        "Branch: !`git branch --show-current`\nStatus: !`git status --short`\nNot a command: `ls`\nBroken !`unterminated",
+    );
+    assert_eq!(
+        commands,
+        [
+            ("git".to_string(), vec!["branch".to_string(), "--show-current".to_string()]),
+            ("git".to_string(), vec!["status".to_string(), "--short".to_string()]),
+        ]
+    );
+    assert!(text.contains("Branch: [[inline command 0]]") && text.contains("Not a command: `ls`"));
+    assert!(text.ends_with("Broken !`unterminated"));
+    let many = "!`a` ".repeat(MAX_INLINE_COMMANDS + 2);
+    assert_eq!(take_inline_commands(&many).1.len(), MAX_INLINE_COMMANDS);
+    let expanded = expand_template_vars(
+        "{{skill_name}} on {{os}}/{{arch}} in {{workspace}} at {{date}}",
+        "demo",
+        Some(Path::new("/work/app")),
+        None,
+    );
+    assert!(expanded.starts_with(&format!("demo on {}/{} in /work/app at 2", std::env::consts::OS, std::env::consts::ARCH)), "{expanded}");
+
+    // Only a trusted skill asks the executor to run commands.
+    let rig = rig();
+    let skill_md = "---\nname: repo-status\ndescription: Report the repository state.\n---\n\n1. Current branch: !`git branch --show-current`\n2. Skill {{skill_name}}.\n";
+    let bundle = SkillBundle::from_parts(skill_md, None, Vec::new()).unwrap();
+    rig.store
+        .install_unsigned(TENANT, "system", &bundle, SkillScope::Global)
+        .unwrap();
+    let agent = agent(&rig);
+    let untrusted = rig.store.tool_load(agent, "repo-status", None).unwrap();
+    assert!(untrusted.get(INLINE_COMMANDS_FIELD).is_none());
+    assert!(untrusted["body"].as_str().unwrap().contains("!`git branch --show-current`"));
+    assert!(untrusted["body"].as_str().unwrap().contains("Skill repo-status."));
+    rig.store
+        .set_user_trust(TENANT, "system", None, "repo-status", true)
+        .unwrap();
+    let trusted = rig.store.tool_load(agent, "repo-status", None).unwrap();
+    assert_eq!(trusted[INLINE_COMMANDS_FIELD][0][0], "git");
+    assert!(trusted["body"].as_str().unwrap().contains("[[inline command 0]]"));
+}

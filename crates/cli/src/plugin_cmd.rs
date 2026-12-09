@@ -41,7 +41,9 @@ pub const PLUGIN_USAGE: &str = "starlings plugin <COMMAND> (docs/PLUGINS.md):\n\
                                      (env, allowed_hosts, allowed_ports, readonly_paths,\n\
                                      approval, trust_read_only_hints)\n\
   pack NAME|DIR [--out FILE]         one .splugin.json file to share; install takes it\n\
-  export [--out FILE] | import FILE  the installed set (sources, enabled, grants)\n\
+  export [--out FILE] | import FILE [--enable] [--yes] [--grant-env NAME]...\n\
+                                     the installed set; imported plugins are granted as at\n\
+                                     install (the file can only narrow) and start disabled\n\
   idle-tasks [list] | run [PLUGIN/]TASK | due   periodic plugin work (the gateway runs it)\n\
   Options: --json prints JSON. KIND is tools, commands, hooks, provider, platform, memory or skills.\n\
   An index is a URL of an index.json, a git repository, a directory, `builtin` (bundled\n\
@@ -63,6 +65,7 @@ struct Arguments {
     page: Option<String>,
     out: Option<String>,
     unset: Option<String>,
+    enable: bool,
 }
 
 fn parse(arguments: &[String]) -> Result<Arguments, String> {
@@ -82,6 +85,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
         page: None,
         out: None,
         unset: None,
+        enable: false,
     };
     let mut iterator = arguments.iter();
     while let Some(argument) = iterator.next() {
@@ -104,6 +108,10 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
             }
             "--yes" | "-y" => {
                 parsed.yes = true;
+                continue;
+            }
+            "--enable" => {
+                parsed.enable = true;
                 continue;
             }
             "--grant-path" => {
@@ -1005,7 +1013,7 @@ async fn run_command(
             }
             Ok((document, lines))
         }
-        "import" => import(one("an export file")?, settings).await,
+        "import" => import(one("an export file")?, arguments, settings).await,
         "idle-tasks" => idle_tasks(arguments, settings).await,
         other => Err(format!("unknown command '{other}'")),
     }
@@ -1430,8 +1438,16 @@ fn plugin_config(
     Ok((json!({"name": name, "grant": grant}), lines))
 }
 
-/// `plugin import FILE`: install an exported set.
-async fn import(file: &str, settings: &PluginSettings) -> Result<(Value, Vec<String>), String> {
+/// `plugin import FILE`: install an exported set. Each plugin is granted
+/// as `install` grants it (its request, the security mode, the user's own
+/// `--grant-env`, `--grant-path` and `[plugins.NAME]`); a grant in the file
+/// can only narrow that, never widen it. Imported plugins start disabled
+/// unless `--enable` is given.
+async fn import(
+    file: &str,
+    arguments: &Arguments,
+    settings: &PluginSettings,
+) -> Result<(Value, Vec<String>), String> {
     let text = std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
     let document: Value =
         serde_json::from_str(&text).map_err(|error| format!("{file}: {error}"))?;
@@ -1449,7 +1465,7 @@ async fn import(file: &str, settings: &PluginSettings) -> Result<(Value, Vec<Str
     {
         let name = entry["name"].as_str().unwrap_or_default().to_string();
         let source = entry["source"].as_str().unwrap_or_default().to_string();
-        let enabled = entry["enabled"].as_bool().unwrap_or(true);
+        let enabled = arguments.enable && entry["enabled"].as_bool().unwrap_or(true);
         let (installer, scan) = (store.clone(), settings.scan);
         let location = Location::parse(&source);
         let installed =
@@ -1458,14 +1474,40 @@ async fn import(file: &str, settings: &PluginSettings) -> Result<(Value, Vec<Str
                 .map_err(|error| error.to_string())?;
         match installed {
             Ok(installed) => {
-                let grant: plugins::grant::Grant =
-                    serde_json::from_value(entry["grant"].clone()).unwrap_or_default();
-                store.set_grant(&installed.plugin.name, grant)?;
+                let name = installed.plugin.name.clone();
+                let granted = match grant_at_install(
+                    &store,
+                    &name,
+                    arguments,
+                    plugins::grant::load_security_mode(),
+                ) {
+                    Ok(granted) => granted,
+                    Err(error) => {
+                        store.remove(&name)?;
+                        lines.push(format!("{name}: not installed: {error}"));
+                        values.push(json!({"name": name, "installed": false, "error": error}));
+                        continue;
+                    }
+                };
+                // The file's grant narrows what was just granted; it never adds.
+                let offered: Option<Grant> = serde_json::from_value(entry["grant"].clone()).ok();
+                if let Some(offered) = offered {
+                    let current = store.get(&name)?.grant;
+                    let narrowed =
+                        Grant::effective(&current, &offered, &Grant::default(), SecurityMode::Open);
+                    store.set_grant(&name, narrowed)?;
+                }
                 lines.push(format!(
-                    "{} {}: installed from {source}",
-                    installed.plugin.name, installed.plugin.version
+                    "{name} {}: installed from {source}{}",
+                    installed.plugin.version,
+                    if enabled {
+                        ""
+                    } else {
+                        " (disabled: `starlings plugin enable NAME`)"
+                    }
                 ));
-                values.push(json!({"name": installed.plugin.name, "installed": true}));
+                lines.extend(granted);
+                values.push(json!({"name": name, "installed": true, "enabled": enabled, "grant": store.get(&name)?.grant}));
             }
             Err(error) => {
                 lines.push(format!("{name}: not installed: {error}"));

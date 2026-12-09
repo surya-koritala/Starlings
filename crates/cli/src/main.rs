@@ -78,6 +78,7 @@ USAGE:
                                      Plugins: tools, commands, hooks, providers, platforms,
                                      memory providers (starlings plugin --help, docs/PLUGINS.md)
   starlings journey [--graph mermaid|dot]  What Starlings has learned over time
+  starlings memory setup|status|off|reset   The external memory provider ([external_memory])
   starlings import <claude-code|codex|openclaw|cursor> [--dry-run]
                                      Bring over another agent's skills, memory, instruction
                                      files and MCP servers, untrusted until you enable them
@@ -297,6 +298,9 @@ async fn run(mut argv: Vec<String>) {
             std::process::exit(starlings_cli::plugin_cmd::run(&argv[2..]).await)
         }
         Some("journey") => std::process::exit(starlings_cli::journey::run(&argv[2..])),
+        Some("memory") => {
+            std::process::exit(starlings_cli::memory_provider_cmd::run(&argv[2..]).await)
+        }
         Some("import") => std::process::exit(starlings_cli::import_cmd::run(&argv[2..]).await),
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
@@ -393,6 +397,14 @@ async fn run(mut argv: Vec<String>) {
             kernel::config::CONFIG_PATH_ENV,
             path.display()
         ));
+    }
+    // `[config_backend]`: refresh the cached remote configuration first.
+    if !options.ignore_user_config {
+        if let Some(note) =
+            starlings_cli::remote_config::refresh_if_due(&kernel::config::config_file_path()).await
+        {
+            eprintln!("starlings: {}", inert(&note));
+        }
     }
     let load = || {
         let mut config = if options.ignore_user_config {

@@ -224,7 +224,8 @@ fn the_published_index_matches_the_examples_it_lists() {
     )
     .unwrap();
     assert!(index.repository.is_some());
-    assert_eq!(index.plugins.len(), 7);
+    assert_eq!(index.plugins.len(), 9);
+    assert!(index.skills.len() >= 180, "{}", index.skills.len());
     for entry in &index.plugins {
         let manifest = PluginManifest::load(&root.join(&entry.source)).unwrap();
         assert_eq!(

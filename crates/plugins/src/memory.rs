@@ -72,6 +72,40 @@ impl MemorySettings {
     pub fn plugin(&self) -> Option<&str> {
         self.provider.strip_prefix(crate::PLUGIN_PREFIX)
     }
+
+    /// The `file` provider's file (`path`, or `external-memory.jsonl` in
+    /// `data_dir`).
+    pub fn file_path(&self, data_dir: &std::path::Path) -> PathBuf {
+        self.path
+            .clone()
+            .unwrap_or_else(|| data_dir.join("external-memory.jsonl"))
+    }
+
+    /// The variable that holds the provider's key, when it has one.
+    pub fn key_variable(&self) -> Option<String> {
+        self.api_key_env.clone().or_else(|| {
+            match self.provider.as_str() {
+                "mem0" => Some("MEM0_API_KEY"),
+                "honcho" => Some("HONCHO_API_KEY"),
+                "zep" => Some("ZEP_API_KEY"),
+                _ => None,
+            }
+            .map(str::to_string)
+        })
+    }
+}
+
+/// Forget everything a plugin memory provider holds
+/// (`starlings/memory/reset`).
+pub async fn reset_plugin(channel: &dyn PluginChannel) -> Result<(), String> {
+    channel
+        .request(
+            "starlings/memory/reset",
+            json!({}),
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .map(|_| ())
 }
 
 /// The memories in a service's answer: a list at the top or under

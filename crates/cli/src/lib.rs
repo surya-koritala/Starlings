@@ -63,6 +63,8 @@ pub mod mcp;
 pub mod mcp_chat;
 /// `/memory`: list, show, forget and pin memory entries.
 pub mod memory_cmd;
+/// `starlings memory setup|status|off|reset`: the external memory provider.
+pub mod memory_provider_cmd;
 /// Mixtures of agents: `/moa` and `starlings moa`.
 pub mod moa;
 /// `/model` in the interactive session.
@@ -75,6 +77,8 @@ pub mod orchestrate;
 pub mod peripheral;
 /// `SOUL.md` and named personalities (`/personality`).
 pub mod persona;
+/// `[config_backend]`: configuration fetched from a server (`starlings config pull`).
+pub mod remote_config;
 /// `starlings plugin ...`: install, list, enable, update, search and remove plugins.
 pub mod plugin_cmd;
 /// Policy authoring reports for `starlings policy` and `starlingsctl policy-*`.

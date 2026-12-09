@@ -108,7 +108,7 @@ impl Default for PluginSettings {
 /// tables it does not know.
 pub fn config_table(name: &str) -> Result<toml::Table, String> {
     let path = kernel::config::config_file_path();
-    let text = match std::fs::read_to_string(&path) {
+    let text = match kernel::config::effective_configuration_text(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(toml::Table::new()),
         Err(error) => return Err(format!("{}: {error}", path.display())),

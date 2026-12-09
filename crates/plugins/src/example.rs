@@ -173,6 +173,10 @@ pub fn handle(state: &mut State, method: &str, params: &Value) -> Result<Value, 
             state.notes.push(format!("idle task {name} ran"));
             Ok(json!({"text": format!("{name}: done ({} notes kept)", state.notes.len())}))
         }
+        "starlings/memory/reset" => {
+            state.memory.clear();
+            Ok(json!({}))
+        }
         "starlings/memory/sync" => {
             state
                 .memory
