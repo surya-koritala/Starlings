@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "name": "starlings",
+  "description": "Plugins and skills published with Starlings",
+  "repository": "https://github.com/surya-koritala/Starlings",
+  "plugins": [
+    {
+      "name": "echo-model",
+      "version": "1.0.0",
+      "description": "Provider: a model that repeats the last message, for trying Starlings offline",
+      "kinds": [
+        "tools",
+        "provider"
+      ],
+      "source": "examples/plugins/echo-model",
+      "license": "Apache-2.0",
+      "tags": [
+        "example"
+      ]
+    },
+    {
+      "name": "loopback-chat",
+      "version": "1.0.0",
+      "description": "Platform: a chat that answers itself, the skeleton of a gateway platform",
+      "kinds": [
+        "tools",
+        "platform"
+      ],
+      "source": "examples/plugins/loopback-chat",
+      "license": "Apache-2.0",
+      "tags": [
+        "example"
+      ]
+    },
+    {
+      "name": "no-force-push",
+      "version": "1.0.0",
+      "description": "Hooks: refuse force pushes and note every file write",
+      "kinds": [
+        "hooks"
+      ],
+      "source": "examples/plugins/no-force-push",
+      "license": "Apache-2.0",
+      "tags": [
+        "example"
+      ]
+    },
+    {
+      "name": "recall-notes",
+      "version": "1.0.0",
+      "description": "Memory: keeps this session's exchanges and recalls them by keyword",
+      "kinds": [
+        "tools",
+        "memory"
+      ],
+      "source": "examples/plugins/recall-notes",
+      "license": "Apache-2.0",
+      "tags": [
+        "example"
+      ]
+    },
+    {
+      "name": "standup",
+      "version": "1.0.0",
+      "description": "Commands: /standup and /retro, prompt templates with no program",
+      "kinds": [
+        "commands"
+      ],
+      "source": "examples/plugins/standup",
+      "license": "Apache-2.0",
+      "tags": [
+        "example"
+      ]
+    },
+    {
+      "name": "word-count",
+      "version": "1.0.0",
+      "description": "Tools: count words, lines and characters of a text",
+      "kinds": [
+        "tools"
+      ],
+      "source": "examples/plugins/word-count",
+      "license": "Apache-2.0",
+      "tags": [
+        "example"
+      ]
+    },
+    {
+      "name": "writing-kit",
+      "version": "1.0.0",
+      "description": "Skills: writing procedures shipped in the plugin's skills/ directory",
+      "kinds": [
+        "skills"
+      ],
+      "source": "examples/plugins/writing-kit",
+      "license": "Apache-2.0",
+      "tags": [
+        "example"
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "name": "changelog-entry",
+      "version": "1.0.0",
+      "description": "Add an entry to CHANGELOG.md under [Unreleased] in the project's existing style. Use after a change is finished and tested.",
+      "category": "software-development",
+      "source": "examples/skills/changelog-entry",
+      "tags": [
+        "example"
+      ]
+    }
+  ],
+  "bundles": []
+}
