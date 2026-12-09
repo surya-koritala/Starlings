@@ -53,7 +53,9 @@ the backend is bubblewrap (`bwrap`):
 
 ```toml
 [sandbox]
-isolation = "auto"               # "auto" (default), "process", "filesystem" or "ssh"
+isolation = "auto"               # "auto" (default), "process", "filesystem", or a run backend:
+                                 # "ssh", "docker", "apptainer" ("singularity"), "modal",
+                                 # "daytona", "vercel", "device", "gateway", "plugin"
 allowed_network_hosts = []       # empty: commands have no network
 denied_network_hosts = []        # deny wins over every allow list
 allowed_ports = []               # empty: 80 and 443
@@ -125,14 +127,178 @@ network. What it does not: on the remote host the command has every right of
 the remote user (its files, its network, its credentials), with no
 namespace, seccomp, Seatbelt or egress filter; isolate that account or host
 yourself (a dedicated user, a throwaway VM or container). File tools keep
-working on the local workspace and nothing is copied either way: the remote
-command sees the remote directory, not the agent's workspace. Background
-commands and per-call escalations are not available on this backend.
+working on the local workspace, which is synced with `remote_dir` around each
+command (see [Run backends](#run-backends)); background commands, `pty` and
+`process_input` work as on every run backend. Per-call escalations are not
+available: they belong to the local process sandbox.
 
 Measured on the build box against an Alpine sshd in a container on the same
 machine (`scripts/ssh-backend-check.sh`): from the gate's decision to the
 command's output, 201 ms for the first command (connection set-up) and 7 to
 8 ms for the next ones over the shared connection.
+
+## Run backends
+
+Every isolation value other than `auto`, `process` and `filesystem` names a
+run backend: a place commands run other than the local process sandbox. Pick
+one in the configuration, or for one run with `starlings --backend NAME`
+(`--backend process` goes back to the local sandbox). All backends share one
+interface, so they all have the same behaviour:
+
+- **File sync.** Before each command, local workspace files that changed are
+  sent to the backend's workspace; after it, files the command created,
+  changed or deleted are brought back. File tools (`read_file`, `write_file`,
+  `apply_patch`, ...) and commands therefore see the same files. The first
+  sync never overwrites a local file. Backends that bind-mount the workspace
+  (Docker, Apptainer) need no sync.
+- **Background commands.** `run_command` with `background` returns a
+  `process_id`; `process_list` shows status and output, `process_kill` stops
+  it with everything it started, and the agent is told when it ends by itself.
+- **Terminals.** `pty: true` runs a command under a pseudo-terminal;
+  `process_input` types into a background one (a REPL, a prompt).
+- **sudo.** With `[sandbox.sudo] password_env`, `sudo` on the backend gets the
+  password from an askpass helper; it never appears on a command line. A
+  result whose output shows `sudo` could not get a password carries a `note`
+  saying what to set.
+- **Gate.** Every command still passes the syscall gate; a remote command is
+  never "contained", so where approvals apply it is approved like any other.
+
+```toml
+[sandbox.remote]                 # shared by every run backend
+sync = true
+sync_exclude = [".git", "node_modules", "target", ".venv", "__pycache__"]
+sync_max_bytes = 268435456       # per direction per command; the rest waits
+sync_modes = false               # take the backend's executable bit for fetched files
+env_passthrough = []             # variables of this process passed to commands
+env = {}                         # variables set for commands
+timeout_secs = 600               # per command; 0 = a day
+notify_on_exit = true            # tell the agent when a background command ends
+
+[sandbox.sudo]
+# password_env = "STARLINGS_SUDO_PASSWORD"
+```
+
+A backend is another machine, so what comes back from it is checked on this
+side whatever the security mode: a fetched path must be relative, without
+`..`, control characters, `.git`, Starlings' own state or an excluded name in
+any component; links in the local workspace are never followed; and fetched
+files keep their local mode unless `sync_modes` is on.
+
+### Docker
+
+```toml
+[sandbox]
+isolation = "docker"
+
+[sandbox.docker]
+image = "debian:stable-slim"
+persistent = false               # true: keep the container and reuse it next time
+network = "bridge"               # "none", "host", or a network name
+# memory_mb = 4096
+# cpus = 2
+# pids_limit = 512
+env_passthrough = []
+env = {}
+volumes = []                     # extra "host:container[:ro]" binds
+run_args = []                    # extra `docker run` arguments
+# docker_path = "/usr/local/bin/docker"
+```
+
+One container is started per agent sandbox with the workspace bind-mounted at
+the same path, and removed when the sandbox ends (kept with `persistent`). It
+uses the `docker` command, so it works wherever Docker does: Linux, Docker
+Desktop on macOS and Windows, Podman with its Docker command, or a remote
+engine through `DOCKER_HOST`.
+
+### Apptainer (Singularity)
+
+```toml
+[sandbox]
+isolation = "apptainer"          # or "singularity"
+
+[sandbox.apptainer]
+image = "docker://debian:stable-slim"   # or a .sif file
+contain = true                   # --containall: own home, /tmp, PID and IPC
+binds = []                       # extra "src:dest[:ro]"
+start_args = []                  # e.g. ["--nv"] for GPUs
+```
+
+One instance per agent sandbox, with the workspace bound; `apptainer` is
+used, else `singularity`.
+
+### Modal, Daytona, Vercel
+
+```toml
+[sandbox.modal]                  # isolation = "modal"; needs Python with `modal`
+image = "debian:stable-slim"
+app = "starlings"
+# cpus = 2
+# memory_mb = 4096
+timeout_minutes = 60
+# sandbox_id = "sb-..."          # use an existing sandbox; it is never terminated
+python = "python3"
+token_id_env = "MODAL_TOKEN_ID"  # else your `modal token new` login
+token_secret_env = "MODAL_TOKEN_SECRET"
+workspace = "/workspace"
+
+[sandbox.daytona]                # isolation = "daytona"
+api_url = "https://app.daytona.io/api"
+api_key_env = "DAYTONA_API_KEY"
+# image = "debian:stable-slim"   # or snapshot = "..."
+# cpus = 2
+# memory_gb = 4
+# auto_stop_minutes = 30
+persistent = false               # true: stop instead of delete at the end
+workspace = "/home/daytona/workspace"
+
+[sandbox.vercel]                 # isolation = "vercel"
+api_url = "https://api.vercel.com"
+token_env = "VERCEL_TOKEN"
+# team_id = "team_..."
+# project_id = "prj_..."
+runtime = "node22"               # or "python3.13"
+timeout_minutes = 45
+workspace = "/vercel/sandbox"
+```
+
+A sandbox is created at the first command and ended with the agent's sandbox
+(an existing `sandbox_id` is used and left running). Keys are read from the
+named environment variables and sent only to `api_url`, which must be https.
+
+### Another computer (`device`), an exec gateway, a driver program
+
+`starlings device serve` on a computer lets an agent hosted elsewhere run its
+commands there, as the user who started it, in `--dir`:
+
+```sh
+STARLINGS_DEVICE_TOKEN=... starlings device serve --listen 127.0.0.1:7878 --dir ~/project
+```
+
+```toml
+[sandbox]
+isolation = "device"
+
+[sandbox.device]                 # [sandbox.gateway] has the same keys
+url = "https://device.example.net"   # http only for this machine or with allow_http
+token_env = "STARLINGS_DEVICE_TOKEN"
+allow_http = false
+```
+
+`isolation = "gateway"` talks the same small HTTP protocol (documented in
+`crates/kernel/src/run_backend/gateway.rs`) to any service that implements it.
+`isolation = "plugin"` runs an operator-supplied driver program that speaks a
+line-delimited JSON protocol on standard input and output (`open`, `run`,
+`close`; see `crates/kernel/src/run_backend/plugin.rs`):
+
+```toml
+[sandbox.plugin]
+name = "mine"
+command = ["/usr/local/bin/my-backend-driver"]
+env = {}
+env_passthrough = []
+options = {}                     # passed to the driver's `open`
+workspace = "/work"
+```
 
 ## Commands that need no person
 

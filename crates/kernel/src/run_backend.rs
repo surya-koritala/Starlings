@@ -741,7 +741,11 @@ impl BackendSession {
             let Some(session) = session.upgrade() else {
                 return;
             };
-            if session.refresh(&[id.clone()], 512).await.is_err() {
+            if session
+                .refresh(std::slice::from_ref(&id), 512)
+                .await
+                .is_err()
+            {
                 continue;
             }
             let jobs = session.jobs();
