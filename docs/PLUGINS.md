@@ -244,7 +244,12 @@ Catalog sources read public listings as indexes:
 
 A listing is fetched once and kept for `[plugins] catalog_cache_hours`
 (default 24) in the user cache directory (`STARLINGS_CATALOG_CACHE`
-overrides it). Measured on 2026-12-09: the MCP registry listed 87,263
+overrides it). Nobody waits for it: a session, the gateway and the dashboard
+start a refresh in the background when the copy is old (a detached
+`starlings plugin catalog-refresh LOCATION`, which also refreshes it on
+request). Until the first fetch ends, a search answers from the other
+indexes at once with the line `registry still loading (N%)`; after that an
+old copy answers while a new one is fetched. Measured on 2026-12-09: the MCP registry listed 87,263
 servers (their latest versions), of which 81,235 are runnable this way and
 listed by `starlings plugin browse mcp-registry` (the first fetch took about
 40 seconds, a search from the cache under a second); a ClawHub search

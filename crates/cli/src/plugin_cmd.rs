@@ -45,6 +45,8 @@ pub const PLUGIN_USAGE: &str = "starlings plugin <COMMAND> (docs/PLUGINS.md):\n\
                                      the installed set; imported plugins are granted as at\n\
                                      install (the file can only narrow) and start disabled\n\
   idle-tasks [list] | run [PLUGIN/]TASK | due   periodic plugin work (the gateway runs it)\n\
+  catalog-refresh LOCATION           fetch a catalog listing now (it is otherwise kept fresh\n\
+                                     in the background)\n\
   Options: --json prints JSON. KIND is tools, commands, hooks, provider, platform, memory or skills.\n\
   An index is a URL of an index.json, a git repository, a directory, `builtin` (bundled\n\
   plugins), `mcp-registry[:URL]` (the MCP server registry) or `github-topic:TOPIC`.";
@@ -1015,6 +1017,23 @@ async fn run_command(
         }
         "import" => import(one("an export file")?, arguments, settings).await,
         "idle-tasks" => idle_tasks(arguments, settings).await,
+        // Started in the background by searches, sessions, the gateway and
+        // the dashboard; also usable by hand to refresh a listing now.
+        "catalog-refresh" => {
+            let location = one("a catalog location (mcp-registry, github-topic:TOPIC)")?;
+            let catalog = plugins::catalog::Catalog::parse(location)
+                .ok_or_else(|| format!("'{location}' is not a catalog"))?;
+            let started = std::time::Instant::now();
+            let index = plugins::catalog::refresh(&catalog, location).await?;
+            Ok((
+                json!({"catalog": location, "plugins": index.plugins.len(), "seconds": started.elapsed().as_secs()}),
+                vec![format!(
+                    "{location}: {} plugins in {} s",
+                    index.plugins.len(),
+                    started.elapsed().as_secs()
+                )],
+            ))
+        }
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -1652,6 +1671,45 @@ pub async fn run(arguments: &[String]) -> i32 {
         Err(error) => {
             eprintln!("starlings plugin: {}", printable(&error));
             1
+        }
+    }
+}
+
+/// Start `starlings plugin catalog-refresh LOCATION` as a detached
+/// process: a slow listing (the MCP registry) is fetched without anyone
+/// waiting for it. Registered with `plugins::catalog::set_background_refresh`.
+pub fn spawn_catalog_refresh(location: &str) {
+    let Ok(current) = std::env::current_exe() else {
+        return;
+    };
+    // `starlings-server` and other binaries hand the work to `starlings`
+    // installed beside them.
+    let beside = current.with_file_name(format!("starlings{}", std::env::consts::EXE_SUFFIX));
+    let program = if beside.is_file() { beside } else { current };
+    let mut command = std::process::Command::new(program);
+    command
+        .args(["plugin", "catalog-refresh", location])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    if let Err(error) = command.spawn() {
+        tracing::warn!(location, %error, "the catalog refresh did not start");
+    }
+}
+
+/// Start background refreshes of the configured catalogs that are due.
+pub fn warm_catalogs() {
+    if let Ok(settings) = PluginSettings::load() {
+        if settings.enabled {
+            plugins::catalog::warm(
+                &settings.indexes,
+                std::time::Duration::from_secs(settings.catalog_cache_hours.saturating_mul(3600)),
+            );
         }
     }
 }

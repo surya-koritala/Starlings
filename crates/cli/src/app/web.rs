@@ -55,6 +55,15 @@ pub fn new_token() -> String {
 
 /// Serve until the listener fails.
 pub async fn serve(listener: TcpListener, app: Arc<App>, options: WebOptions) {
+    // Keep slow plugin catalogs fresh in the background while the
+    // dashboard runs.
+    tokio::spawn(async {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            crate::plugin_cmd::warm_catalogs();
+        }
+    });
     let options = Arc::new(options);
     loop {
         let Ok((stream, _)) = listener.accept().await else {

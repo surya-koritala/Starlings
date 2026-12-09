@@ -88,6 +88,7 @@ impl TlsMaterial {
 async fn main() {
     // TLS: select the rustls crypto provider before anything builds a config.
     kernel::crypto::install_default_crypto_provider();
+    plugins::catalog::set_background_refresh(starlings_cli::plugin_cmd::spawn_catalog_refresh);
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() == 2 && matches!(argv[1].as_str(), "--version" | "-V") {
         println!("starlings-server {}", env!("CARGO_PKG_VERSION"));

@@ -263,6 +263,8 @@ fn main() {
 async fn run(mut argv: Vec<String>) {
     // TLS: select the rustls crypto provider before anything builds a config.
     kernel::crypto::install_default_crypto_provider();
+    // Slow plugin catalogs are fetched by a detached `plugin catalog-refresh`.
+    plugins::catalog::set_background_refresh(starlings_cli::plugin_cmd::spawn_catalog_refresh);
     let mut profile = starlings_cli::run_flags::Profile::default();
     // The commands of `starlings_cli::subcommands` (config, sessions, usage, ...).
     if let Some(code) = starlings_cli::subcommands::dispatch(&mut argv).await {

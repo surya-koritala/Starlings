@@ -247,7 +247,7 @@ pub fn registry_entry(server: &Value) -> Option<PluginEntry> {
     })
 }
 
-async fn mcp_registry(base: &str) -> Result<Index, String> {
+async fn mcp_registry(base: &str, on_page: &mut dyn FnMut(usize)) -> Result<Index, String> {
     let client = client()?;
     let mut index = Index {
         schema: 1,
@@ -282,6 +282,7 @@ async fn mcp_registry(base: &str) -> Result<Index, String> {
                 }
             }
         }
+        on_page(index.plugins.len());
         cursor = page
             .pointer("/metadata/nextCursor")
             .and_then(Value::as_str)
@@ -304,7 +305,7 @@ fn urlencode(text: &str) -> String {
         .collect()
 }
 
-async fn github_topic(topic: &str) -> Result<Index, String> {
+async fn github_topic(topic: &str, on_page: &mut dyn FnMut(usize)) -> Result<Index, String> {
     let client = client()?;
     let mut index = Index {
         schema: 1,
@@ -342,6 +343,7 @@ async fn github_topic(topic: &str) -> Result<Index, String> {
                 run: None,
             });
         }
+        on_page(index.plugins.len());
         if items.len() < 100 {
             break;
         }
@@ -484,43 +486,187 @@ fn cache_path(directory: &Path, location: &str) -> PathBuf {
     directory.join(format!("{name}.json"))
 }
 
-/// The listing of `catalog`, from the cache when it is younger than `ttl`.
-pub async fn load(catalog: &Catalog, location: &str, ttl: Duration) -> Result<Index, String> {
-    let directory = cache_dir();
-    let path = cache_path(&directory, location);
-    let fresh = std::fs::metadata(&path)
+/// How the CLI starts a refresh in the background: it runs `starlings
+/// plugin catalog-refresh LOCATION` as a detached process. Without one (a
+/// library, a test) a stale listing is fetched in place.
+static BACKGROUND_REFRESH: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Fetch listings in the background with `spawn` from now on.
+pub fn set_background_refresh(spawn: fn(&str)) {
+    let _ = BACKGROUND_REFRESH.set(spawn);
+}
+
+/// Pages a full listing takes when none was fetched before.
+fn expected_pages(catalog: &Catalog) -> usize {
+    match catalog {
+        Catalog::McpRegistry(_) => 900,
+        _ => 10,
+    }
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    path.with_extension(suffix)
+}
+
+fn read_cache(path: &Path) -> Option<Index> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Index>(&text).ok())
+}
+
+fn fresh(path: &Path, ttl: Duration) -> bool {
+    std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < ttl);
-    if fresh {
-        if let Some(index) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Index>(&text).ok())
-        {
+        .is_some_and(|age| age < ttl)
+}
+
+/// A refresh in progress: pages fetched and pages expected.
+fn running(path: &Path) -> Option<(usize, usize)> {
+    let progress: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sibling(path, "progress.json")).ok()?)
+            .ok()?;
+    let updated = progress["updated"].as_u64()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    (now.saturating_sub(updated) < 120).then(|| {
+        (
+            progress["pages"].as_u64().unwrap_or(0) as usize,
+            progress["expected"].as_u64().unwrap_or(1).max(1) as usize,
+        )
+    })
+}
+
+/// Fetch `catalog`'s full listing into the cache, recording progress as it
+/// goes (`starlings plugin catalog-refresh`).
+pub async fn refresh(catalog: &Catalog, location: &str) -> Result<Index, String> {
+    let directory = cache_dir();
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let path = cache_path(&directory, location);
+    let expected = std::fs::read_to_string(sibling(&path, "meta.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|meta| meta["pages"].as_u64())
+        .map_or_else(|| expected_pages(catalog), |pages| pages as usize);
+    let progress_path = sibling(&path, "progress.json");
+    let write_progress = |pages: usize| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let _ = std::fs::write(
+            &progress_path,
+            serde_json::json!({"pages": pages, "expected": expected, "updated": now, "pid": std::process::id()}).to_string(),
+        );
+    };
+    write_progress(0);
+    let mut pages = 0usize;
+    let mut on_page = |_entries: usize| {
+        pages += 1;
+        write_progress(pages);
+    };
+    let fetched = match catalog {
+        Catalog::McpRegistry(base) => mcp_registry(base, &mut on_page).await,
+        Catalog::GithubTopic(topic) => github_topic(topic, &mut on_page).await,
+        Catalog::ClawHub(_) | Catalog::SkillsSh(_) => Ok(Index::default()),
+    };
+    let _ = std::fs::remove_file(&progress_path);
+    let index = fetched?;
+    let text = serde_json::to_string(&index).map_err(|error| error.to_string())?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+    std::fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
+    let _ = std::fs::write(
+        sibling(&path, "meta.json"),
+        serde_json::json!({"pages": pages.max(1)}).to_string(),
+    );
+    Ok(index)
+}
+
+/// Start background refreshes of the listing catalogs among `locations`
+/// that are older than their cache period and not already being fetched.
+/// Called when a session, the gateway or the dashboard starts and on their
+/// timers.
+pub fn warm(locations: &[String], ttl: Duration) {
+    if let Some(spawn) = BACKGROUND_REFRESH.get() {
+        warm_with(locations, ttl, *spawn);
+    }
+}
+
+fn warm_with(locations: &[String], ttl: Duration, spawn: fn(&str)) {
+    for location in locations {
+        if Catalog::parse(location).is_none_or(|catalog| catalog.search_only()) {
+            continue;
+        }
+        let path = cache_path(&cache_dir(), location);
+        if !fresh(&path, ttl) && running(&path).is_none() {
+            spawn(location);
+            // Mark it started so a second caller in the next moments does
+            // not start another.
+            let _ = std::fs::create_dir_all(cache_dir());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let _ = std::fs::write(
+                sibling(&path, "progress.json"),
+                serde_json::json!({"pages": 0, "expected": 1, "updated": now}).to_string(),
+            );
+        }
+    }
+}
+
+/// The listing of `catalog`: the cache when it is younger than `ttl`.
+/// Otherwise, with a background refresher set, the refresh is started (if
+/// it is not running) and the older cache is returned at once; with no
+/// cache yet the answer is an error saying how far the first fetch is
+/// ("registry still loading (N%)"), so other indexes answer without
+/// waiting. With no refresher the listing is fetched in place.
+pub async fn load(catalog: &Catalog, location: &str, ttl: Duration) -> Result<Index, String> {
+    load_with(catalog, location, ttl, BACKGROUND_REFRESH.get().copied()).await
+}
+
+async fn load_with(
+    catalog: &Catalog,
+    location: &str,
+    ttl: Duration,
+    background: Option<fn(&str)>,
+) -> Result<Index, String> {
+    let directory = cache_dir();
+    let path = cache_path(&directory, location);
+    if fresh(&path, ttl) {
+        if let Some(index) = read_cache(&path) {
             return Ok(index);
         }
     }
-    let index = match catalog {
-        Catalog::McpRegistry(base) => mcp_registry(base).await?,
-        Catalog::GithubTopic(topic) => github_topic(topic).await?,
-        Catalog::ClawHub(_) | Catalog::SkillsSh(_) => return Ok(Index::default()),
-    };
-    if std::fs::create_dir_all(&directory).is_ok() {
-        if let Ok(text) = serde_json::to_string(&index) {
-            let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&temporary, text).is_ok() {
-                let _ = std::fs::rename(&temporary, &path);
-            }
+    if let Some(spawn) = background {
+        warm_with(&[location.to_string()], ttl, spawn);
+        if let Some(index) = read_cache(&path) {
+            return Ok(index);
         }
+        let (pages, expected) = running(&path).unwrap_or((0, expected_pages(catalog)));
+        let percent = (pages * 100 / expected.max(1)).min(99);
+        return Err(format!(
+            "registry still loading ({percent}%); its entries appear when the fetch in the background ends"
+        ));
     }
-    Ok(index)
+    refresh(catalog, location).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// One cache directory for every test of this module (the variable is
+    /// process-wide); each test uses its own locations in it.
+    fn test_cache() -> &'static Path {
+        static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().unwrap());
+        std::env::set_var("STARLINGS_CATALOG_CACHE", directory.path());
+        directory.path()
+    }
 
     #[test]
     fn locations_name_catalogs() {
@@ -628,8 +774,7 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let cache = tempfile::tempdir().unwrap();
-        std::env::set_var("STARLINGS_CATALOG_CACHE", cache.path());
+        test_cache();
         let location = format!("mcp-registry:{}", server.uri());
         let catalog = Catalog::parse(&location).unwrap();
         let index = load(&catalog, &location, Duration::from_secs(3600))
@@ -658,5 +803,59 @@ mod tests {
             found.skills[0].source,
             "https://github.com/o/skills.git#?pdf"
         );
+    }
+
+    #[tokio::test]
+    async fn with_a_background_refresher_a_search_never_waits_for_the_listing() {
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn spawn(_: &str) {
+            STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let cache = test_cache();
+        let location = "mcp-registry:http://127.0.0.1:9";
+        let catalog = Catalog::parse(location).unwrap();
+        let ttl = Duration::from_secs(3600);
+        // No cache: the refresh starts once and the answer says how far it is.
+        let first = load_with(&catalog, location, ttl, Some(spawn))
+            .await
+            .unwrap_err();
+        assert!(first.starts_with("registry still loading (0%)"), "{first}");
+        let again = load_with(&catalog, location, ttl, Some(spawn))
+            .await
+            .unwrap_err();
+        assert!(again.contains("still loading"));
+        assert_eq!(
+            STARTED.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one refresh at a time"
+        );
+        // Progress is reported from the running fetch.
+        let path = cache_path(cache, location);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            sibling(&path, "progress.json"),
+            json!({"pages": 450, "expected": 900, "updated": now}).to_string(),
+        )
+        .unwrap();
+        let half = load_with(&catalog, location, ttl, Some(spawn))
+            .await
+            .unwrap_err();
+        assert!(half.starts_with("registry still loading (50%)"), "{half}");
+        // A stale cache answers at once while the refresh runs.
+        let stale = Index {
+            plugins: vec![PluginEntry {
+                name: "old".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&stale).unwrap()).unwrap();
+        let answered = load_with(&catalog, location, Duration::ZERO, Some(spawn))
+            .await
+            .unwrap();
+        assert_eq!(answered.plugins[0].name, "old");
     }
 }

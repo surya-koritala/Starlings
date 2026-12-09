@@ -34,6 +34,8 @@ pub fn prepare(config: &mut Config) -> Vec<String> {
     }
     // `[plugins] auto_update`: fetched in the background, loaded next start.
     let _ = crate::plugin_cmd::spawn_auto_update();
+    // Slow catalog listings are fetched in the background, never waited on.
+    crate::plugin_cmd::warm_catalogs();
     let mut loaded = Loaded::from_config_file();
     loaded.apply(config);
     let problems = loaded.problems.clone();
@@ -254,6 +256,7 @@ pub async fn plugin_timer(kernel: Arc<AgentKernelImpl>, period: std::time::Durat
     loop {
         ticker.tick().await;
         let _ = crate::plugin_cmd::spawn_auto_update();
+        crate::plugin_cmd::warm_catalogs();
         let (Some(loaded), Ok(settings)) = (loaded(), plugins::PluginSettings::load()) else {
             continue;
         };

@@ -1258,3 +1258,112 @@ fn template_variables_expand_and_inline_commands_wait_for_the_executor() {
         .unwrap()
         .contains("[[inline command 0]]"));
 }
+
+/// The parts of a first request whose size a skill index changes, written
+/// as JSON to `STARLINGS_PROMPT_PARTS` for an outside token count. Run with
+/// `cargo test -p starlings-kernel --lib prompt_parts -- --ignored`.
+#[test]
+#[ignore]
+fn prompt_parts() {
+    let rig = rig();
+    rig.store.install_starter(TENANT).unwrap();
+    let records = rig.store.list(TENANT).unwrap();
+    const EARLIER_STARTERS: [&str; 30] = [
+        "write-tests",
+        "fix-failing-test",
+        "debug-issue",
+        "refactor-safely",
+        "code-review",
+        "changelog-entry",
+        "release-notes",
+        "write-docs",
+        "commit-hygiene",
+        "git-branch-workflow",
+        "shell-safety",
+        "dependency-update",
+        "performance-investigation",
+        "research-with-citations",
+        "explore-codebase",
+        "implement-feature",
+        "ci-failure",
+        "security-review",
+        "pull-request-description",
+        "write-script",
+        "analyze-tabular-data",
+        "compare-options",
+        "draft-email",
+        "fact-check",
+        "meeting-notes",
+        "organize-files",
+        "plan-a-task",
+        "recurring-task",
+        "summarize-document",
+        "write-a-skill",
+    ];
+    let earlier: Vec<SkillRecord> = records
+        .iter()
+        .filter(|record| EARLIER_STARTERS.contains(&record.name.as_str()))
+        .cloned()
+        .collect();
+    let full = SkillConfig {
+        index: SkillIndex::Full,
+        ..SkillConfig::default()
+    };
+    let compact = SkillConfig::default();
+    let registry = crate::tools::ToolRegistry::with_default_toolset();
+    let tools: Vec<serde_json::Value> = registry
+        .definitions()
+        .iter()
+        .filter(|tool| crate::tools::CORE_TOOL_NAMES.contains(&tool.name.as_str()))
+        .map(|tool| serde_json::json!({"name": tool.name, "description": tool.description, "input_schema": tool.parameters}))
+        .collect();
+    let parts = serde_json::json!({
+        "system_prompt": crate::execution::DEFAULT_SYSTEM_PROMPT,
+        "tools": tools,
+        "index_30_full": render_skill_block(&earlier, &full),
+        "index_44_full": render_skill_block(&records, &full),
+        "index_44_compact": render_skill_block(&records, &compact),
+    });
+    if let Some(path) = std::env::var_os("STARLINGS_PROMPT_PARTS") {
+        std::fs::write(path, serde_json::to_string_pretty(&parts).unwrap()).unwrap();
+    }
+    assert_eq!(earlier.len(), 30);
+}
+
+#[test]
+fn a_compact_index_lists_names_with_short_triggers() {
+    assert_eq!(
+        compact_trigger("Draft a clear email."),
+        "Draft a clear email."
+    );
+    assert_eq!(
+        compact_trigger("Draft a clear email or message for a stated goal, audience and tone, and never send unapproved."),
+        "Draft a clear email or message for a stated goal…"
+    );
+    let rig = rig();
+    rig.store.install_starter(TENANT).unwrap();
+    let records = rig.store.list(TENANT).unwrap();
+    let full = render_skill_block(
+        &records,
+        &SkillConfig {
+            index: SkillIndex::Full,
+            ..SkillConfig::default()
+        },
+    )
+    .unwrap();
+    let compact = render_skill_block(&records, &SkillConfig::default()).unwrap();
+    assert!(
+        compact.len() * 10 < full.len() * 7,
+        "compact {} vs full {}",
+        compact.len(),
+        full.len()
+    );
+    assert_eq!(
+        compact
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count(),
+        records.len(),
+        "every skill is still listed"
+    );
+}
