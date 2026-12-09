@@ -31,7 +31,12 @@ export function keysIn(source) {
 }
 
 // Keys built at run time: theme.*, font.*, size.*, doctor statuses.
-export const DYNAMIC = ['ok', 'info', 'warn', 'fail',
+// Titles of the built-in guides (crates/cli/src/app/docs.rs).
+const GUIDE_TITLES = ['Quick start', 'Install', 'Providers and models', 'Sign-in and keys', 'Approvals', 'Tools', 'Skills',
+  'Memory', 'MCP servers', 'Plugins', 'Hooks', 'Messaging gateway and jobs', 'Sandbox', 'Desktop app',
+  'Server and web dashboard', 'Configuration reference', 'Security model'];
+
+export const DYNAMIC = [...GUIDE_TITLES, 'ok', 'info', 'warn', 'fail',
   ...['dark', 'light', 'midnight', 'contrast', 'system'].map(name => `theme.${name}`),
   ...['system', 'serif', 'mono', 'rounded', 'readable'].map(name => `font.${name}`),
   ...['small', 'medium', 'large', 'larger'].map(name => `size.${name}`),

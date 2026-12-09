@@ -2,7 +2,7 @@
   // First run: the steps of `starlings setup` (provider, key, model, one
   // test call, then the configuration file), run by the backend.
   import { createEventDispatcher, onMount, tick } from 'svelte';
-  import { call } from './backend.js';
+  import { call, isDesktop } from './backend.js';
   import { t } from './i18n.js';
 
   const dispatch = createEventDispatcher();
@@ -19,6 +19,36 @@
   let saved = null;
   let modal;
   let firstControl;
+  let signIns = [];
+  let signingIn = null;
+  let signInStep = null;
+  let signedIn = '';
+
+  async function loadSignIns() {
+    try { signIns = (await call('sign_ins', { provider })).filter(entry => !entry.refused); } catch { signIns = []; }
+  }
+
+  // Sign in with the provider's own page (or a code on another device);
+  // the backend keeps the credential, as `starlings login` does.
+  async function signIn(entry, device = false) {
+    signingIn = entry.name;
+    signInStep = null;
+    failure = '';
+    try {
+      const result = await call('sign_in', { name: entry.name, device }, event => {
+        if (!event?.sign_in) return;
+        signInStep = event;
+        if (!event.opened && !isDesktop() && event.sign_in === 'open') window.open(event.url, '_blank', 'noopener');
+      });
+      signedIn = result.message;
+      await loadCatalog(false);
+    } catch (error) {
+      failure = String(error);
+    } finally {
+      signingIn = null;
+      signInStep = null;
+    }
+  }
 
   $: chosen = providers.find(item => item.id === provider);
 
@@ -44,12 +74,15 @@
     }
   }
 
-  async function loadCatalog() {
+  async function loadCatalog(choose = true) {
     try {
       const catalog = await call('setup_catalog');
       providers = catalog.providers;
-      provider = providers.some(item => item.id === catalog.provider) ? catalog.provider : providers[0]?.id ?? provider;
-      model = catalog.model || '';
+      if (choose) {
+        provider = providers.some(item => item.id === catalog.provider) ? catalog.provider : providers[0]?.id ?? provider;
+        model = catalog.model || '';
+      }
+      await loadSignIns();
     } catch (error) {
       failure = $t('Setup is unavailable: {error}', { error });
     }
@@ -58,6 +91,8 @@
   function changedProvider() {
     model = '';
     baseUrl = chosen?.local_url ?? '';
+    signedIn = '';
+    loadSignIns();
   }
 
   async function save() {
@@ -141,6 +176,21 @@
         <p class="credential-note">{$t("The key goes to the operating system's credential store (or Starlings' owner-only key file), never into the configuration file, and is never shown again.")}</p>
       {/if}
 
+      {#if signIns.length}
+        <div class="sign-in" role="group" aria-label={$t('Sign in instead of pasting a key')}>
+          {#each signIns as entry (entry.name)}
+            <button type="button" class="secondary" disabled={Boolean(signingIn)} on:click={() => signIn(entry)}>{signingIn === entry.name ? $t('Waiting for the sign-in…') : $t('Sign in with {name}', { name: entry.title })}</button>
+            {#if entry.device}<button type="button" class="link" disabled={Boolean(signingIn)} on:click={() => signIn(entry, true)}>{$t('Use a code on another device')}</button>{/if}
+          {/each}
+          {#if signInStep}
+            <p role="status">
+              {#if signInStep.sign_in === 'device'}{$t('Open {url} and enter the code {code}.', { url: signInStep.url, code: signInStep.code })}{:else}{$t('Finish signing in on the page that opened.')} <a href={signInStep.url} target="_blank" rel="noopener noreferrer">{$t('Open it again')}</a>{/if}
+            </p>
+          {/if}
+          {#if signedIn}<p role="status" class="signed-in">{signedIn}</p>{/if}
+        </div>
+      {/if}
+
       <label>
         {$t('Model')}
         <input bind:value={model} placeholder={chosen?.default_model || $t('the first model the server lists')} />
@@ -188,6 +238,12 @@
   .check { display: flex; gap: 0.5rem; align-items: center; }
   .check input { width: auto; min-height: 0; margin: 0; }
   .result pre { margin: 0; white-space: pre-wrap; font-family: inherit; }
+  .sign-in { display: flex; flex-direction: column; gap: 0.4rem; margin-bottom: 1rem; }
+  .sign-in .secondary { min-height: 40px; border-radius: 8px; border: 1px solid #66667a; background: #1a1a2e; color: #eee; cursor: pointer; }
+  .sign-in .link { background: none; border: 0; color: #8bc5ff; text-decoration: underline; cursor: pointer; align-self: flex-start; padding: 0.2rem 0; }
+  .sign-in p { margin: 0; font-size: 0.85rem; }
+  .sign-in a { color: #8bc5ff; }
+  .signed-in { color: #86efac !important; }
   .credential-note { font-size: 0.8rem; color: #c7c7d2; margin-bottom: 1rem; }
   .success-icon { font-size: 3rem; color: #4ade80; text-align: center; margin-bottom: 1rem; background: #1a3a2e; width: 80px; height: 80px; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 1.5rem; }
 </style>

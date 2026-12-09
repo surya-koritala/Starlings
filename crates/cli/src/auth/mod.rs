@@ -492,7 +492,7 @@ struct TerminalPrompt {
     open_browser: bool,
 }
 
-fn open_in_browser(url: &str) -> bool {
+pub(crate) fn open_in_browser(url: &str) -> bool {
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = std::process::Command::new("open");

@@ -137,6 +137,15 @@ impl App {
                 }))
                 .collect::<Vec<_>>())),
             "api_server" => self.api_server(),
+            "backups" => self.backups(),
+            "backup_now" => self.backup_now(),
+            "pets" => Ok(json!({
+                "pets": crate::slash::PETS
+                    .iter()
+                    .map(|(name, resting, working)| json!({"name": name, "resting": resting, "working": working}))
+                    .collect::<Vec<_>>(),
+                "current": crate::slash::settings::ChatSettings::from_config(&self.config()).0.pet,
+            })),
             "hooks" => {
                 let config = self.config();
                 Ok(json!({
@@ -1251,6 +1260,66 @@ impl App {
             "permission_profile": api.permission_profile,
             "command": "starlings serve",
         }))
+    }
+
+    fn backup_root(&self) -> PathBuf {
+        let config = self.config();
+        config
+            .backup
+            .root
+            .clone()
+            .unwrap_or_else(|| config.data_dir.join("backups"))
+    }
+
+    /// The backups in the backup directory, newest first.
+    fn backups(&self) -> Result<Value, String> {
+        let root = self.backup_root();
+        let mut backups: Vec<(String, Value)> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                let size = if metadata.is_dir() {
+                    std::fs::read_dir(entry.path())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|file| file.metadata().ok())
+                        .map(|file| file.len())
+                        .sum()
+                } else {
+                    metadata.len()
+                };
+                let when = modified(&metadata).unwrap_or_default();
+                Some((
+                    when.clone(),
+                    json!({
+                        "name": entry.file_name().to_string_lossy(),
+                        "size": size,
+                        "modified": when,
+                    }),
+                ))
+            })
+            .collect();
+        backups.sort_by(|left, right| right.0.cmp(&left.0));
+        Ok(json!({
+            "root": root.display().to_string(),
+            "schedule": self.config().backup.enabled,
+            "backups": backups.into_iter().map(|(_, backup)| backup).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// A consistent copy of the database, now.
+    fn backup_now(&self) -> Result<Value, String> {
+        let root = self.backup_root();
+        std::fs::create_dir_all(&root).map_err(|error| format!("{}: {error}", root.display()))?;
+        let name = format!("manual-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        self.kernel
+            .context_manager
+            .create_backup(&root, &name)
+            .map_err(|error| format!("the database was not backed up: {error}"))?;
+        Ok(json!({ "name": name, "path": root.join(&name).display().to_string() }))
     }
 
     /// A skills-hub command (`search`, `browse`, `install`, …) as `/skills` runs it.

@@ -16,6 +16,7 @@ pub mod work;
 
 mod control;
 mod display;
+pub use display::PETS;
 mod fronts;
 mod info;
 

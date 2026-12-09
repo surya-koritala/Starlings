@@ -31,9 +31,12 @@ use tokio::sync::Mutex;
 use crate::commands::{configured_model, new_conversation, recent_history, Chat, Effect};
 
 /// The pages beside the chat.
+mod docs;
 mod pages;
 /// The configuration file as the settings pages edit it.
 pub mod settings;
+mod sign_in;
+mod tunnel;
 /// The HTTP server of the web dashboard.
 pub mod web;
 
@@ -255,6 +258,19 @@ impl App {
                     gateway::jobs::apply(&self.kernel, command, None).await?
                 ))
             }
+            "docs" => Ok(docs::list()),
+            "doc" => docs::read(&args),
+            "docs_search" => docs::search(&args),
+            "ssh_tunnel_start" | "ssh_tunnel_stop" | "ssh_tunnel"
+                if self.surface != Surface::Desktop =>
+            {
+                Err("an SSH tunnel is opened by the desktop app".into())
+            }
+            "ssh_tunnel_start" => tunnel::start(&args).await,
+            "ssh_tunnel_stop" => Ok(json!(tunnel::stop())),
+            "ssh_tunnel" => Ok(tunnel::status()),
+            "sign_ins" => self.sign_ins(&args),
+            "sign_in" => self.sign_in(&args, events).await,
             "setup_catalog" => Ok(self.setup_catalog()),
             "setup_save" => self.setup_save(args).await,
             other => match self.page(other, &args).await {

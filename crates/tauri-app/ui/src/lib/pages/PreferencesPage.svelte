@@ -2,11 +2,26 @@
   // How the app looks and speaks: theme, font, text size, background,
   // language, voice, the backend it talks to, and (on the desktop) the
   // tray, notifications, keys and updates.
-  import { call, isDesktop, remoteBackend, setRemoteBackend } from '../backend.js';
+  import { call, isDesktop, localCall, remoteBackend, setRemoteBackend } from '../backend.js';
   import { LANGUAGES, locale, setLocale, t } from '../i18n.js';
   import { FONTS, SIZES, THEMES, appearance } from '../theme.js';
   import { canListen, canSpeak, speak, voicePrefs } from '../voice.js';
+  import { canVibrate, hapticsOn } from '../haptics.js';
   import DesktopPrefs from '../desktop/DesktopPrefs.svelte';
+  import { onMount } from 'svelte';
+  import { pet } from '../shared.js';
+
+  let pets = [];
+  onMount(async () => { try { pets = (await call('pets')).pets; } catch {} });
+
+  async function choosePet(event) {
+    const name = event.target.value;
+    try {
+      await call('config_set', { key: 'chat.pet', value: name });
+      pet.set(pets.find(item => item.name === name) ?? null);
+      notice = name ? $t('{name} keeps you company, here and in the terminal chat.', { name }) : $t('No pet.');
+    } catch (failure) { error = String(failure); }
+  }
 
   let error = '';
   let notice = '';
@@ -30,7 +45,27 @@
     } catch (failure) { error = String(failure.message ?? failure); }
   }
 
-  function disconnect() { setRemoteBackend(null); location.reload(); }
+  async function disconnect() {
+    if (remoteBackend()?.ssh) { try { await localCall('ssh_tunnel_stop'); } catch {} }
+    setRemoteBackend(null);
+    location.reload();
+  }
+
+  let ssh = { host: remoteBackend()?.ssh?.host ?? '', remote_port: remoteBackend()?.ssh?.remote_port ?? 7780, token: '' };
+  let tunnelling = false;
+
+  // Forward a local port to the dashboard of a starlings-server on another
+  // machine with `ssh -L`, then use it as the backend.
+  async function connectSsh() {
+    tunnelling = true;
+    error = '';
+    try {
+      const target = { host: ssh.host.trim(), remote_port: Number(ssh.remote_port) || 7780 };
+      const opened = await localCall('ssh_tunnel_start', target);
+      setRemoteBackend({ url: opened.url, token: ssh.token.trim(), ssh: target });
+      location.reload();
+    } catch (failure) { error = String(failure.message ?? failure); } finally { tunnelling = false; }
+  }
 </script>
 
 <section class="pg" aria-labelledby="prefs-heading">
@@ -53,6 +88,11 @@
       {#each Object.keys(SIZES) as size}<option value={size}>{$t(`size.${size}`)}</option>{/each}
     </select>
     <label class="pg-check"><input type="checkbox" bind:checked={$appearance.particles} /> {$t('Moving stars in the background')}</label>
+    <label for="pref-pet">{$t('Pet')}</label>
+    <select id="pref-pet" class="pg-input" value={$pet?.name ?? ''} on:change={choosePet}>
+      <option value="">{$t('None')}</option>
+      {#each pets as item}<option value={item.name}>{item.name} {item.resting}</option>{/each}
+    </select>
   </div>
 
   <h2 id="language-heading">{$t('Language')}</h2>
@@ -80,6 +120,7 @@
     {:else}
       <p class="pg-muted wide">{$t('This browser cannot read aloud.')}</p>
     {/if}
+    {#if canVibrate()}<label class="pg-check"><input type="checkbox" bind:checked={$hapticsOn} /> {$t('Vibrate when an approval is needed or an answer is finished')}</label>{/if}
     <p class="pg-muted wide">{canListen() ? $t('The microphone button in the chat turns speech into a message.') : $t('This browser cannot listen; voice input needs a browser with speech recognition.')}</p>
   </div>
 
@@ -97,6 +138,19 @@
     </div>
     {#if remoteBackend()}<p class="pg-notice wide">{$t('Connected to {url}.', { url: remoteBackend().url })}</p>{/if}
   </form>
+  {#if isDesktop()}
+    <form class="pg-form" aria-labelledby="ssh-heading" on:submit|preventDefault={connectSsh}>
+      <h3 id="ssh-heading" class="wide">{$t('Through SSH')}</h3>
+      <p class="pg-muted wide">{$t('For a server that only listens on its own loopback address: the app runs ssh -L with your SSH keys and agent, no password prompt.')}</p>
+      <label for="ssh-host">{$t('SSH destination')}</label>
+      <input id="ssh-host" class="pg-input" placeholder="user@host" bind:value={ssh.host} />
+      <label for="ssh-port">{$t('Dashboard port on that machine')}</label>
+      <input id="ssh-port" class="pg-input" type="number" min="1" max="65535" bind:value={ssh.remote_port} />
+      <label for="ssh-token">{$t('Token')}</label>
+      <input id="ssh-token" class="pg-input" type="password" autocomplete="off" bind:value={ssh.token} />
+      <div class="pg-toolbar"><button class="pg-btn primary" disabled={tunnelling || !ssh.host.trim()}>{tunnelling ? $t('Opening the tunnel…') : $t('Connect through SSH')}</button></div>
+    </form>
+  {/if}
   {/if}
 
   <DesktopPrefs />

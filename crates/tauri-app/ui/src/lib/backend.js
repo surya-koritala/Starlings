@@ -24,7 +24,7 @@ export function setRemoteBackend(remote) {
   if (remote?.url) {
     const url = new URL(remote.url);
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('the address must start with http:// or https://');
-    localStorage.setItem(REMOTE_KEY, JSON.stringify({ url: url.origin, token: remote.token ?? '' }));
+    localStorage.setItem(REMOTE_KEY, JSON.stringify({ url: url.origin, token: remote.token ?? '', ssh: remote.ssh ?? null }));
   } else {
     localStorage.removeItem(REMOTE_KEY);
   }
@@ -81,6 +81,22 @@ async function webCall(command, args, onEvent, remote = null) {
   if (!last) throw new Error('the server closed the call without an answer');
   if ('error' in last) throw new Error(last.error);
   return last.result;
+}
+
+// A command of the desktop app's own backend, even while another server is
+// in use (the SSH tunnel to that server is opened here).
+export function localCall(command, args = {}) {
+  const channel = new Channel();
+  return invoke('app_call', { command, args, onEvent: channel });
+}
+
+// Before the first call: reopen the SSH tunnel of a remote backend reached
+// through one (its local port may change).
+export async function reopenTunnel() {
+  const remote = remoteBackend();
+  if (!remote?.ssh || !isDesktop()) return;
+  const opened = await localCall('ssh_tunnel_start', remote.ssh);
+  setRemoteBackend({ ...remote, url: opened.url });
 }
 
 // Run one backend command; `onEvent` receives a turn's items as they come.

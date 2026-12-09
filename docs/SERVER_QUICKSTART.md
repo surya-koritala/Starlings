@@ -188,9 +188,16 @@ its default; or the whole file as text; a change is kept only when the file
 still loads), Keys, Channels (messaging platforms, pairing), Plugins
 (packages), Skills, MCP, Profiles, Files (the working, data and
 configuration directories and `[dashboard] file_roots`), Logs, Terminal and
-preview, System (version, paths, `starlings doctor` checks, updates,
-documentation) and Preferences (theme, font, text size, language, voice,
-and which server to use). A page has its own address (`#/files`).
+preview, Backups (the `[backup]` schedule, the backups kept, one now),
+Computer use (`[computer_use]` and `[desktop]`), System (version, paths,
+security and approval modes, the HTTP API, hooks, `starlings doctor`
+checks, updates), Docs (the guides built into this version, searchable,
+offline) and Preferences (theme, font, text size, a pet, language, voice,
+vibration on phones, and which server to use). A page has its own address
+(`#/files`). The setup dialog offers the provider's own sign-in (the
+sign-ins of `starlings login`, docs/AUTH.md) where one exists, besides
+pasting a key; images can be attached by dragging them onto the
+conversation.
 
 Release archives carry the UI: the release build compiles it first and fails
 without it. A build from source carries it when `crates/tauri-app/ui/dist`

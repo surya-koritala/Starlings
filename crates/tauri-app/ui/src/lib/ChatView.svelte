@@ -21,8 +21,9 @@
     paletteInsert,
   } from './chatLogic.js';
   import { locale, t } from './i18n.js';
-  import { currentThread, openRequest } from './shared.js';
+  import { currentThread, openRequest, turnRunning } from './shared.js';
   import { canListen, listen, speak, voicePrefs } from './voice.js';
+  import { buzz } from './haptics.js';
 
   export let boot;
 
@@ -51,6 +52,10 @@
   let requested = false;
 
   $: currentThread.set(thread);
+  $: turnRunning.set(Boolean(active));
+  // A request waiting for the person (an approval, a question) buzzes once.
+  let buzzedFor = null;
+  $: if (current?.pending && buzzedFor !== current.pending) { buzzedFor = current.pending; buzz('approval'); }
   $: if ($openRequest) {
     const request = $openRequest;
     openRequest.set(null);
@@ -192,6 +197,7 @@
       updateTurn(turnId, turn => (turn.running ? applyItem(turn, { item: 'turn_completed', ...outcome }) : turn));
       header = outcome.header ?? header;
       readAloud(outcome);
+      buzz('finished');
     } catch (error) {
       batcher.flush();
       updateTurn(turnId, turn => ({
@@ -328,6 +334,22 @@
     images = [...images, ...(await Promise.all(accepted.map(readImage)))];
   }
 
+  // Images dragged onto the conversation are attached like pasted ones.
+  let dropping = false;
+  function dragOver(event) {
+    if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    dropping = true;
+  }
+
+  function drop(event) {
+    if (!event.dataTransfer?.files?.length) return;
+    event.preventDefault();
+    dropping = false;
+    if (!active) attach(event.dataTransfer.files);
+  }
+
   function paste(event) {
     const files = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.startsWith('image/'));
     if (files.length) {
@@ -369,7 +391,14 @@
     </ul>
   </aside>
 
-  <section class="conversation" aria-label={$t('Conversation')}>
+  <section
+    class="conversation"
+    class:dropping
+    aria-label={$t('Conversation')}
+    on:dragover={dragOver}
+    on:dragleave={() => (dropping = false)}
+    on:drop={drop}
+  >
     <header class="chat-header">
       <div class="facts" aria-label={$t('Model, context and cost')}>
         <span class="model" title={header?.provider ?? boot.provider}>{header?.model || boot.model || $t('no model')}</span>
@@ -508,6 +537,7 @@
   .suggestions li.selected { background: #1e2a44; }
   .suggestions code { color: #9dccff; }
   .suggestions span { color: #c7c7d2; }
+  .conversation.dropping { outline: 2px dashed #8bc5ff; outline-offset: -6px; }
   .listening { border-color: #f87171 !important; color: #f87171 !important; }
   .composer { display: flex; gap: 0.5rem; padding: 0.75rem 1rem; border-top: 1px solid #1e1e33; background: #12121f; align-items: flex-end; }
   .composer select { min-height: 44px; border-radius: 10px; border: 1px solid #66667a; background: #1a1a2e; color: #eee; padding: 0 0.5rem; }

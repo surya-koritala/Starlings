@@ -135,6 +135,18 @@ dashboard address and token; the server must list the app's origin
 `[dashboard] allowed_origins`. "Use the local
 backend" switches back.
 
+"Through SSH" reaches a server that listens only on its own loopback
+address: the app runs `ssh -N -L` (with your SSH keys and agent; it never
+asks for a password) from a free local port to the dashboard port there,
+uses the forwarded address as the backend, and opens the tunnel again at
+the next start. `STARLINGS_SSH` names another `ssh` program.
+
+## Pet
+
+Preferences → Pet puts the terminal chat's pet (`chat.pet`, `/pet`) in a
+corner of the window; it looks busy while a turn runs. A click hides it
+until the next start.
+
 ## Not available
 
 Haptic feedback: the desktop platforms expose none to the app.

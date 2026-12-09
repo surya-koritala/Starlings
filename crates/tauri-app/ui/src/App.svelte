@@ -13,6 +13,7 @@
   import Settings from './lib/Settings.svelte';
   import AgentStatus from './lib/AgentStatus.svelte';
   import Starfield from './lib/Starfield.svelte';
+  import PetOverlay from './lib/PetOverlay.svelte';
   import AnalyticsPage from './lib/pages/AnalyticsPage.svelte';
   import ChannelsPage from './lib/pages/ChannelsPage.svelte';
   import ExtensionsPage from './lib/pages/ExtensionsPage.svelte';
@@ -28,11 +29,14 @@
   import SkillsPage from './lib/pages/SkillsPage.svelte';
   import SystemPage from './lib/pages/SystemPage.svelte';
   import WorkbenchPage from './lib/pages/WorkbenchPage.svelte';
+  import DocsPage from './lib/pages/DocsPage.svelte';
+  import BackupPage from './lib/pages/BackupPage.svelte';
+  import ComputerUsePage from './lib/pages/ComputerUsePage.svelte';
   import { initLocale, t } from './lib/i18n.js';
   import { pageFromHash } from './lib/nav.js';
   import { openRequest } from './lib/shared.js';
   import { appearance } from './lib/theme.js';
-  import { remoteBackend } from './lib/backend.js';
+  import { remoteBackend, reopenTunnel } from './lib/backend.js';
   import { setTrayLabels } from './lib/desktop/shell.js';
   import {
     applyOperatorView,
@@ -54,7 +58,7 @@
   const PAGE_VIEWS = {
     analytics: AnalyticsPage, channels: ChannelsPage, config: SettingsPage, extensions: ExtensionsPage, files: FilesPage,
     keys: KeysPage, logs: LogsPage, mcp: McpPage, models: ModelsPage, preferences: PreferencesPage, profiles: ProfilesPage,
-    sessions: SessionsPage, skills: SkillsPage, system: SystemPage, usage: UsageView, jobs: JobsView, workbench: WorkbenchPage,
+    sessions: SessionsPage, skills: SkillsPage, system: SystemPage, usage: UsageView, jobs: JobsView, workbench: WorkbenchPage, docs: DocsPage, backups: BackupPage, computer_use: ComputerUsePage,
   };
   $: if (typeof history !== 'undefined' && boot && view !== 'agent' && !/token=/.test(location.hash)) {
     history.replaceState(null, '', `${location.pathname}${location.search}${view === 'chat' ? '' : `#/${view}`}`);
@@ -69,6 +73,7 @@
 
   async function init() {
     try {
+      await reopenTunnel();
       boot = await call('bootstrap');
     } catch (error) {
       failure = String(error);
@@ -129,6 +134,7 @@
     <SetupModal on:complete={onSetupComplete} />
   {:else if boot}
     <a class="skip-link" href="#main-content">{$t('Skip to main content')}</a>
+    <PetOverlay />
     <div class="app-layout">
       <Sidebar
         {agents} {activeAgentId} {view} {desktop}

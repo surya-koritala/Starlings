@@ -315,6 +315,19 @@ test('an attached image goes with the turn and other files are refused', async (
   expect(turn.images).toEqual([{ media_type: 'image/png', data: PNG.toString('base64') }]);
 });
 
+test('an image dragged onto the conversation is attached', async ({ page }) => {
+  await openChat(page);
+  const transfer = await page.evaluateHandle(bytes => {
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array(bytes)], 'dropped.png', { type: 'image/png' }));
+    return data;
+  }, [...PNG]);
+  const conversation = page.getByRole('region', { name: 'Conversation', exact: true });
+  await conversation.dispatchEvent('dragover', { dataTransfer: transfer });
+  await conversation.dispatchEvent('drop', { dataTransfer: transfer });
+  await expect(page.getByRole('img', { name: 'dropped.png' })).toBeVisible();
+});
+
 test('first run opens the setup flow and then the chat', async ({ page }) => {
   await installBackend(page, { setupComplete: false });
   await page.goto('/');
