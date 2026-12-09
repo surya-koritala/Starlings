@@ -425,6 +425,7 @@ fn canonical_resource_label(resource_type: &crate::resources::ResourceType) -> &
         ResourceType::Memory => "memory",
         ResourceType::Mcp => "mcp",
         ResourceType::ComputerUse => "computer_use",
+        ResourceType::Driver => "driver",
     }
 }
 
@@ -447,6 +448,7 @@ fn representative_resource(binding: &crate::tools::ToolBinding) -> String {
         ResourceType::Memory => "__starlings_policy_probe_key__".to_string(),
         ResourceType::Mcp => "mcp:__starlings_policy_probe__".to_string(),
         ResourceType::ComputerUse => crate::computer_use::DISPLAY_TARGET.to_string(),
+        ResourceType::Driver => "driver:__starlings_policy_probe__".to_string(),
     }
 }
 

@@ -422,6 +422,26 @@ impl PermissionManager {
                 });
         }
 
+        // Drivers: `read-only` may call the read tools; `standard` and
+        // `elevated` every class. The gate still applies each tool's
+        // capability, MAC and approval declaration.
+        for (profile, operations) in [
+            ("read-only", &["read"][..]),
+            ("standard", &crate::drivers::DRIVER_OPERATIONS[..]),
+            ("elevated", &crate::drivers::DRIVER_OPERATIONS[..]),
+        ] {
+            self.profiles
+                .get_mut(profile)
+                .expect("predefined profile")
+                .rules
+                .push(PermissionRule {
+                    resource_type: ResourceType::Driver,
+                    operations: operations.iter().map(|op| (*op).to_string()).collect(),
+                    targets: None,
+                    decision: AccessDecision::Allowed,
+                });
+        }
+
         // Full-access: everything allowed, no approval needed
         self.profiles.insert(
             "full-access".to_string(),

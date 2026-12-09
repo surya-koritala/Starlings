@@ -1498,6 +1498,62 @@ pub struct Config {
     /// `[agent]`: what an agent starts with when nothing sets its own.
     #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
     pub agent: AgentSettings,
+    /// `[toolsets.<name>]`: operator-defined toolsets (`tools`, `include`,
+    /// `description`), selected like the built-in ones with `[agent]
+    /// toolsets` or `-t`. See `docs/TOOLS.md`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub toolsets: std::collections::BTreeMap<String, crate::toolsets::ToolsetDefinition>,
+    /// `[voice]`: text to speech, speech to text and voice mode.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::sound::VoiceSettings::is_default"
+    )]
+    pub voice: crate::drivers::sound::VoiceSettings,
+    /// `[media]`: image and video generation and analysis.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::media::MediaSettings::is_default"
+    )]
+    pub media: crate::drivers::media::MediaSettings,
+    /// `[code_execution]`: the `execute_code` tool.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::code::CodeSettings::is_default"
+    )]
+    pub code_execution: crate::drivers::code::CodeSettings,
+    /// `[web_extract]`: page extraction backends and the extra search tools.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::webx::WebExtSettings::is_default"
+    )]
+    pub web_extract: crate::drivers::webx::WebExtSettings,
+    /// `[kanban]`: the task board.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::board::BoardSettings::is_default"
+    )]
+    pub kanban: crate::drivers::board::BoardSettings,
+    /// `[integrations]`: connections and chat-platform tools.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drivers::misc::IntegrationSettings::is_default"
+    )]
+    pub integrations: crate::drivers::misc::IntegrationSettings,
+}
+
+impl Config {
+    /// The driver families' settings ([`crate::drivers::DriverSettings`]).
+    pub fn driver_settings(&self) -> crate::drivers::DriverSettings {
+        crate::drivers::DriverSettings {
+            voice: self.voice.clone(),
+            media: self.media.clone(),
+            code: self.code_execution.clone(),
+            web: self.web_extract.clone(),
+            board: self.kanban.clone(),
+            misc: self.integrations.clone(),
+            data_dir: self.data_dir.clone(),
+        }
+    }
 }
 
 /// `[agent]`: the defaults of an agent's prompt and tool list.
@@ -1513,6 +1569,11 @@ pub struct AgentSettings {
     /// ([`crate::tools::MESSAGING_TOOL_NAMES`]) by default instead of
     /// leaving them to `tool_search`.
     pub messaging_tools: bool,
+    /// Toolsets whose tools models are offered (`["coding", "web"]`; see
+    /// [`crate::toolsets`]). Empty keeps the default: the core tools, with
+    /// the rest loaded by `tool_search`. `-t/--toolsets` overrides it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub toolsets: Vec<String>,
 }
 
 impl AgentSettings {
@@ -1963,6 +2024,13 @@ impl Default for Config {
             fallback: Vec::new(),
             project_instructions: ProjectInstructionSettings::default(),
             agent: AgentSettings::default(),
+            toolsets: Default::default(),
+            voice: Default::default(),
+            media: Default::default(),
+            code_execution: Default::default(),
+            web_extract: Default::default(),
+            kanban: Default::default(),
+            integrations: Default::default(),
         }
     }
 }

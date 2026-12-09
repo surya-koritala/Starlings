@@ -45,6 +45,9 @@ pub enum ResourceType {
     /// Screen capture, pointer and keyboard on an isolated display the
     /// kernel's `computer_use` subsystem opens for one agent.
     ComputerUse,
+    /// Tools served by a driver family built into the kernel
+    /// ([`crate::drivers`]): speech, media, code execution and the like.
+    Driver,
 }
 
 impl ResourceType {
@@ -135,6 +138,13 @@ pub(crate) fn provider_target_spec(
         }
         (ResourceType::Mcp, operation) if crate::mcp::MCP_OPERATIONS.contains(&operation) => {
             Some(ProviderTargetSpec::Bound(crate::mcp::MCP_TARGET_PREFIX))
+        }
+        (ResourceType::Driver, operation)
+            if crate::drivers::DRIVER_OPERATIONS.contains(&operation) =>
+        {
+            Some(ProviderTargetSpec::Bound(
+                crate::drivers::DRIVER_TARGET_PREFIX,
+            ))
         }
         (ResourceType::Application, "launch") => Some(ProviderTargetSpec::Argument("command")),
         (ResourceType::Application, "process_list" | "process_kill") => {
@@ -564,6 +574,7 @@ pub struct ResourceBrokerImpl {
     path_policy: std::sync::OnceLock<Arc<dyn crate::vfs::fileops::PathPolicy>>,
     /// Operator configuration for `web_search` / `web_fetch`.
     web: Arc<crate::web::WebToolsConfig>,
+    drivers: Arc<crate::drivers::DriverHost>,
     /// File checkpoint store. When installed, the prior state of every
     /// workspace path a changing operation touches is recorded before it runs.
     checkpoints: std::sync::OnceLock<Arc<crate::file_checkpoints::CheckpointStore>>,
@@ -878,6 +889,7 @@ impl ResourceBrokerImpl {
             (ResourceType::Browser, 16),
             (ResourceType::Desktop, 4),
             (ResourceType::Mcp, 16),
+            (ResourceType::Driver, 32),
             (ResourceType::Peripheral, 8),
             // A pointer and keyboard stream is serial.
             (ResourceType::ComputerUse, 1),
@@ -897,6 +909,7 @@ impl ResourceBrokerImpl {
             require_gate_admission,
             path_policy: std::sync::OnceLock::new(),
             web: Arc::new(crate::web::WebToolsConfig::default()),
+            drivers: Arc::new(crate::drivers::DriverHost::default()),
             checkpoints: std::sync::OnceLock::new(),
             confined_browser: std::sync::atomic::AtomicBool::new(false),
         }
@@ -923,6 +936,11 @@ impl ResourceBrokerImpl {
     /// Only the first installation takes effect.
     pub(crate) fn set_path_policy(&self, policy: Arc<dyn crate::vfs::fileops::PathPolicy>) {
         let _ = self.path_policy.set(policy);
+    }
+
+    /// The driver host that serves [`ResourceType::Driver`] calls.
+    pub fn drivers(&self) -> &Arc<crate::drivers::DriverHost> {
+        &self.drivers
     }
 
     /// Operator configuration for the web tools served by this broker.
@@ -956,6 +974,9 @@ impl ResourceBrokerImpl {
             // Never reached: MCP requests are confined by the MCP subsystem
             // (see `enforce_sandbox`), not by a sandbox action.
             ResourceType::Mcp => Ok(SandboxAction::ProcessExec(target)),
+            // Never reached: driver requests are confined by the driver
+            // transport and nested tool calls (see `enforce_sandbox`).
+            ResourceType::Driver => Ok(SandboxAction::AgentData),
         }
     }
 
@@ -1007,6 +1028,12 @@ impl ResourceBrokerImpl {
             // private state directory and the server's egress allow-list (stdio), or
             // the server's egress allow-list (HTTP), behind the gate's
             // capability, MAC and approval stages.
+            let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
+            Ok(Some((actual, isolation)))
+        } else if request.resource_type == ResourceType::Driver {
+            // A driver reaches the network only through the sandbox-checked
+            // transport, and the agent's files and commands only through
+            // nested tool calls that pass the gate and this broker again.
             let isolation = manager.isolation_level(actual).map_err(sandbox_denied)?;
             Ok(Some((actual, isolation)))
         } else if request.resource_type == ResourceType::Desktop {
@@ -1089,6 +1116,10 @@ impl crate::tools::SandboxView for ResourceBrokerImpl {
                     })
             }
             (ResourceType::Network, _) => manager.reaches_network(sandbox),
+            (ResourceType::Driver, "net") => {
+                manager.reaches_network(sandbox) && self.drivers.available(&binding.name)
+            }
+            (ResourceType::Driver, _) => self.drivers.available(&binding.name),
             _ => true,
         }
     }
@@ -1425,6 +1456,26 @@ impl ResourceBrokerImpl {
                 .await
                 .unwrap_or_else(|_| Err("web request timed out".into()))
                 .map_err(ResourceError::OperationFailed)
+        } else if request.resource_type == ResourceType::Driver {
+            let _permit = permit.take();
+            let timeout = crate::drivers::DriverHost::tool_of(&request.parameters)
+                .map(|tool| self.drivers.timeout(tool))?
+                + std::time::Duration::from_secs(5);
+            tokio::time::timeout(
+                timeout,
+                self.drivers.execute(
+                    &request.operation,
+                    &request.parameters,
+                    self.sandbox_manager.clone(),
+                    sandbox.clone(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ResourceError::OperationFailed(
+                    "driver call timed out".into(),
+                ))
+            })
         } else if let Some(sandbox_id) = capability_network {
             let manager = Arc::clone(
                 self.sandbox_manager

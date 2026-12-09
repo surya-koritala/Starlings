@@ -729,7 +729,7 @@ pub trait WebTransport: Send + Sync {
     }
 }
 
-fn validated_url(url: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn validated_url(url: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "invalid network target".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()

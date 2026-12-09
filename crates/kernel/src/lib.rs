@@ -31,6 +31,7 @@ pub mod data_inventory;
 pub mod database;
 pub mod desktop;
 pub mod docker_sandbox;
+pub mod drivers;
 pub mod editing;
 pub mod execution;
 pub mod file_checkpoints;
@@ -83,6 +84,7 @@ pub mod telemetry;
 pub mod timers;
 pub mod tool_registry_share;
 pub mod tools;
+pub mod toolsets;
 pub mod tracepoints;
 pub mod vfs;
 pub mod vision;
@@ -1806,6 +1808,16 @@ impl AgentKernelImpl {
         kernel
             .tool_registry
             .set_offer_messaging_tools(config.agent.messaging_tools);
+        kernel
+            .resource_broker
+            .drivers()
+            .configure(config.driver_settings());
+        crate::toolsets::apply(
+            &config.agent.toolsets,
+            &config.toolsets,
+            &kernel.tool_registry,
+        )
+        .map_err(|error| KernelError::Policy(format!("invalid toolsets: {error}")))?;
         Ok(kernel)
     }
 
@@ -2085,6 +2097,9 @@ impl AgentKernelImpl {
         resource_broker
             .register_provider(Box::new(crate::mcp::McpResourceProvider::new(mcp.clone())))
             .expect("built-in MCP provider registration must be unique");
+        resource_broker
+            .register_provider(Box::new(crate::drivers::DriverResourceProvider))
+            .expect("built-in driver provider registration must be unique");
         // Composite filesystem tools (grep/glob/apply_patch) ask the gate's
         // MAC engine about every file they touch below the authorized root.
         resource_broker.set_path_policy(syscall_gate.clone());
@@ -7750,6 +7765,7 @@ impl AgentKernelImpl {
             Err(error) => tracing::warn!(%error, "could not mark earlier session rules revoked"),
         }
         self.enable_background_review();
+        self.resource_broker.drivers().attach(self);
         let runtime = crate::runtime::KernelRuntime::new(self.clone());
         let _handles = runtime.start();
         // Handles are intentionally dropped — `running` flag drives the loop

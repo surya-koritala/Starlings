@@ -85,6 +85,10 @@ impl SecurityAction {
             ResourceType::Browser => self == Self::BrowserAutomation,
             ResourceType::Desktop => self == Self::DesktopAutomation,
             ResourceType::ComputerUse => self == Self::ComputerUse,
+            ResourceType::Driver => matches!(
+                self,
+                Self::Read | Self::Write | Self::Network | Self::Execute
+            ),
             // Read is only `process_list` (see `for_provider_operation`).
             ResourceType::Application => matches!(
                 self,
@@ -185,6 +189,9 @@ impl SecurityAction {
                 | "ask_parent"
                 | "spawn_agent",
             ) => Some(Self::Ipc),
+            (ResourceType::Driver, operation) => {
+                crate::drivers::DriverClass::for_operation(operation).map(|class| class.action())
+            }
             (ResourceType::Mcp, "call" | "protocol_call") => Some(Self::Execute),
             (ResourceType::Mcp, "call_read_only") => Some(Self::Read),
             (ResourceType::Mcp, "remote_call" | "remote_read_only" | "remote_protocol_call") => {
@@ -441,6 +448,7 @@ impl ToolBinding {
             (ResourceType::Browser, operation) => crate::browser::is_read_only_operation(operation),
             (ResourceType::Desktop, operation) => crate::desktop::is_read_only_operation(operation),
             (ResourceType::Mcp, operation) => crate::mcp::is_read_only_operation(operation),
+            (ResourceType::Driver, operation) => operation == "read",
             _ => self.security.is_read_only(),
         }
     }
@@ -703,6 +711,8 @@ pub struct ToolRegistry {
     inspection_commands: dashmap::DashSet<String>,
     /// When set, models are offered every built-in tool, not only the core set.
     offer_all_builtin: std::sync::atomic::AtomicBool,
+    /// The operator's toolset selection: exactly these built-ins are offered.
+    offered_toolset: std::sync::RwLock<Option<std::collections::HashSet<String>>>,
     /// When set, models are also offered [`BROWSER_TOOL_NAMES`].
     offer_browser: std::sync::atomic::AtomicBool,
     /// When set, models are also offered [`MESSAGING_TOOL_NAMES`].
@@ -824,6 +834,7 @@ impl ToolRegistry {
             command_templates: DashMap::new(),
             inspection_commands: dashmap::DashSet::new(),
             offer_all_builtin: std::sync::atomic::AtomicBool::new(false),
+            offered_toolset: std::sync::RwLock::new(None),
             offer_browser: std::sync::atomic::AtomicBool::new(false),
             offer_messaging: std::sync::atomic::AtomicBool::new(false),
             offer_desktop: std::sync::atomic::AtomicU8::new(0),
@@ -2132,7 +2143,16 @@ impl ToolRegistry {
         registry.register_skill_tools();
         registry.register_desktop_tools();
         registry.register_computer_use_tools();
+        registry.register_driver_tools();
         registry
+    }
+
+    /// Register the tools of every driver family ([`crate::drivers`]).
+    pub fn register_driver_tools(&self) {
+        for (_, tool) in crate::drivers::catalog() {
+            self.register(tool.binding())
+                .unwrap_or_else(|error| panic!("driver tool {} is invalid: {error}", tool.name));
+        }
     }
 
     /// Install the classifier for desktop actions. Only the first
@@ -2418,6 +2438,29 @@ impl ToolRegistry {
             .map(|binding| Self::definition(binding.value()))
     }
 
+    /// Names of every registered tool, sorted.
+    pub fn list_tools(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.security_catalog().into_keys().collect();
+        names.sort();
+        names
+    }
+
+    /// Offer exactly these built-in tools to models ([`crate::toolsets`]);
+    /// `None` restores the default offering. Tools that are not built in are
+    /// always offered. Registration and authorization are unaffected.
+    pub fn set_offered_toolset(&self, tools: Option<std::collections::HashSet<String>>) {
+        *self
+            .offered_toolset
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tools;
+    }
+
+    /// Whether `name` is in the set offered to models before the per-agent
+    /// checks (namespace, sandbox, static denials).
+    pub fn offers(&self, name: &str) -> bool {
+        self.offered_by_default(name)
+    }
+
     /// Names of the registered core tools (see [`CORE_TOOL_NAMES`]), sorted.
     pub fn core_tool_names(&self) -> Vec<String> {
         let mut names: Vec<String> = CORE_TOOL_NAMES
@@ -2439,6 +2482,14 @@ impl ToolRegistry {
     /// Whether `name` is in the default offered set: every tool that is not a
     /// built-in (MCP, custom, package tools), plus the built-in core tools.
     fn offered_by_default(&self, name: &str) -> bool {
+        if let Some(selected) = self
+            .offered_toolset
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return selected.contains(name) || !builtin_tool_names().contains(name);
+        }
         self.offer_all_builtin
             .load(std::sync::atomic::Ordering::Relaxed)
             || CORE_TOOL_NAMES.contains(&name)
@@ -2591,6 +2642,18 @@ impl ToolRegistry {
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
             }),
+            // A driver gets its bound target, the caller and the arguments.
+            (ResourceType::Driver, _) => {
+                let ResourceExtractor::Constant(target) = &binding_security.resource_extractor
+                else {
+                    return None;
+                };
+                serde_json::json!({
+                    crate::resources::BOUND_TARGET_PARAMETER: target,
+                    "agent": agent_id.to_string(),
+                    "arguments": tool_call.arguments.clone(),
+                })
+            }
             // The MCP target is the binding's own constant; the caller's
             // arguments are nested so they can never supply it.
             (ResourceType::Mcp, _) => {
