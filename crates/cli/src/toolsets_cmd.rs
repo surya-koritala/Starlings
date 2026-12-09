@@ -532,7 +532,7 @@ mod tests {
             std::env::temp_dir().join(format!("starlings-toolsets-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("config.toml");
-        std::fs::write(&path, "# kept\ndefault_model = \"m\"\n").unwrap();
+        std::fs::write(&path, "# kept\nllm_provider = \"local\"\ndefault_model = \"m\"\ndata_dir = \"/tmp/x\"\n[api_keys]\n").unwrap();
         assert_eq!(write_selection(&path, "coding", true).unwrap(), ["coding"]);
         assert_eq!(
             write_selection(&path, "web", true).unwrap(),

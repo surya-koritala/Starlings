@@ -381,7 +381,7 @@ mod tests {
         fn read(&self, path: &str) -> Result<String, String> {
             self.0
                 .borrow()
-                .get(path)
+                .get(path.trim_start_matches("./"))
                 .cloned()
                 .ok_or_else(|| "not found".to_string())
         }
