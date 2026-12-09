@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::channel::{BearerSource, HttpChannel, StaticBearer, StreamChannel};
 use super::secrets::{McpSecretStore, ENV_KEY_PREFIX};
-use super::{McpServerConfig, McpTransport};
+use super::McpServerConfig;
 use crate::netfilter::{EgressPolicy, EgressResolver, SystemResolver};
 use crate::process_sandbox::ProcessSandboxSettings;
 
@@ -414,15 +414,15 @@ pub(super) async fn pinned_client(
         .map_err(|_| "HTTP client unavailable".to_string())
 }
 
-/// Connect to a Streamable HTTP server through its egress allow-list. A
+/// The pinned client, checked URL and credentials of a remote server. A
 /// bearer token is read now (from the environment or the credential store)
 /// and kept only in memory; an OAuth sign-in is refreshed as needed.
-pub(super) async fn connect_http(
+async fn remote_parts(
     server: &McpServerConfig,
     settings: &ProcessSandboxSettings,
     secrets: Arc<dyn McpSecretStore>,
-) -> Result<HttpChannel, String> {
-    debug_assert_eq!(server.transport, McpTransport::Http);
+) -> Result<(reqwest::Client, reqwest::Url, Option<Arc<dyn BearerSource>>), String> {
+    debug_assert!(server.transport.is_remote());
     let url = server
         .url
         .as_deref()
@@ -447,7 +447,30 @@ pub(super) async fn connect_http(
         )?)),
         (None, None) => None,
     };
-    Ok(HttpChannel::new(client, url, auth))
+    Ok((client, url, auth))
+}
+
+/// Connect to a Streamable HTTP server through its egress allow-list.
+pub(super) async fn connect_http(
+    server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
+    secrets: Arc<dyn McpSecretStore>,
+) -> Result<HttpChannel, String> {
+    let (client, url, auth) = remote_parts(server, settings, secrets).await?;
+    Ok(HttpChannel::new(client, url, auth, server.event_stream))
+}
+
+/// Connect to a server of the older HTTP+SSE transport through its egress
+/// allow-list.
+pub(super) async fn connect_sse(
+    server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
+    secrets: Arc<dyn McpSecretStore>,
+) -> Result<super::channel::StreamChannel, String> {
+    let (client, url, auth) = remote_parts(server, settings, secrets).await?;
+    super::sse::connect(client, url, auth)
+        .await
+        .map_err(|error| format!("MCP server event stream: {error}"))
 }
 
 #[cfg(test)]

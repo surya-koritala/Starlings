@@ -857,21 +857,13 @@ pub async fn reload(chat: &mut Chat, words: &[&str]) -> Outcome {
                     Err(error) => shown.push(format!("config: not reloaded: {error}")),
                 }
             }
-            "mcp" => {
-                if let Err(error) = chat.kernel.configure_mcp(chat.config.mcp.clone()) {
-                    shown.push(format!("mcp: {error}"));
-                    continue;
-                }
-                let servers = chat.kernel.connect_mcp_servers().await;
-                shown.push(format!(
-                    "mcp: {} server(s), {} tool(s)",
-                    servers.len(),
-                    servers
-                        .iter()
-                        .map(|server| server.tools.len())
-                        .sum::<usize>()
-                ));
-            }
+            // Unchanged servers keep their connections.
+            "mcp" => shown.push(
+                match chat.kernel.reload_mcp(chat.config.mcp.clone()).await {
+                    Ok(report) => format!("mcp: {}", crate::mcp_chat::reloaded(Some(report))),
+                    Err(error) => format!("mcp: {error}"),
+                },
+            ),
             _ => {
                 chat.kernel
                     .context_manager

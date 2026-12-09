@@ -12,6 +12,8 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 pub mod acp;
 /// An external Agent Client Protocol agent used as a model (`acp-agent`).
 pub mod acp_backend;
+/// The HTTP API server: OpenAI-compatible routes, sessions and jobs.
+pub mod api_server;
 /// The chat backend shared by the desktop app and the web dashboard.
 pub mod app;
 /// `starlings login`, `logout` and `auth`: provider sign-in and stored keys.
@@ -42,6 +44,8 @@ pub mod extensions;
 pub mod first_run;
 /// `starlings gateway` (chat platforms) and `starlings jobs` (scheduled jobs).
 pub mod gateway_cmd;
+/// `starlings hooks`: list, test and check the configured hooks.
+pub mod hooks_cmd;
 /// `starlings import`: skills, memory, instructions and MCP servers from other agents.
 pub mod import_cmd;
 /// `starlings update` and `starlings uninstall` through the built-in installer.
@@ -55,6 +59,8 @@ pub mod lsp_cmd;
 /// MCP servers from the operator's side: credentials, configuration edits
 /// and the `mcpServers` import.
 pub mod mcp;
+/// `/mcp` and `/reload mcp` in the interactive session.
+pub mod mcp_chat;
 /// `/memory`: list, show, forget and pin memory entries.
 pub mod memory_cmd;
 /// Mixtures of agents: `/moa` and `starlings moa`.
@@ -94,6 +100,8 @@ pub mod run_flags;
 pub mod secret_store;
 /// `starlings security audit`: settings that weaken security, with fixes.
 pub mod security_cmd;
+/// `starlings serve`: run the HTTP API server.
+pub mod serve_cmd;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;
@@ -253,7 +261,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
     )
     .with(
         Feature::UserQuestions,
-        Support::Unsupported("ACP protocol version 1 has no free-text question to the user; the turn proceeds unanswered"),
+        Support::Partial("a form (`elicitation/create`) where the client declares `elicitation.form`; any other client gets a permission card with the suggested answers and Skip, so a question without suggestions can only be skipped there"),
     )
     .with(Feature::ToolApprovals, Support::Supported)
     .with(
@@ -263,7 +271,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
     .with(Feature::SubagentVisibility, Support::Supported)
     .with(
         Feature::MemoryCommands,
-        Support::Unsupported("ACP has no memory operations; use `starlingsctl memory`"),
+        Support::Partial("`/memory` as a prompt lists, shows, pins and forgets what the agent remembers; editing and exporting is `starlingsctl memory`"),
     )
     .with(Feature::Receipts, Support::Supported)
     .with_unbuilt(UnbuiltReasons::NOT_CALLED_YET)
@@ -275,7 +283,7 @@ pub fn acp_surface_capabilities() -> starlings_sdk::parity::SurfaceCapabilities 
     .with(Feature::DryRun, Support::Supported)
     .with(
         Feature::Compaction,
-        Support::Partial("automatic compaction applies to its turns; `starlings acp` has no `/compact` command, so there is no compacting by hand"),
+        Support::Partial("automatic compaction on every turn and `/compress [focus]` (also `/compact`) as a prompt"),
     )
     .with(
         Feature::ComputerControlVisibility,

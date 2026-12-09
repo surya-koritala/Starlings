@@ -637,7 +637,9 @@ impl AgentExecutor {
             .compaction_session
             .take()
             .map(|session| std::mem::replace(&mut self.session, session));
+        self.auxiliary_call = true;
         let call = self.observed_send(&[]).await;
+        self.auxiliary_call = false;
         if let Some(primary) = primary {
             self.compaction_session = Some(std::mem::replace(&mut self.session, primary));
         }

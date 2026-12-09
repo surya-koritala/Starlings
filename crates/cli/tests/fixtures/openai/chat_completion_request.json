@@ -1,0 +1,10 @@
+{
+  "messages": [
+    {"role": "system", "content": "Be brief."},
+    {"role": "user", "content": "Say hello."}
+  ],
+  "model": "starlings",
+  "max_completion_tokens": 256,
+  "temperature": 0.2,
+  "user": "client-test"
+}

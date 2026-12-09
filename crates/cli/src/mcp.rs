@@ -367,6 +367,32 @@ pub fn allow_url(server: &mut McpServerConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the pinned tool digests of `server` are kept.
+pub fn pin_path(data_dir: &Path, server: &str) -> PathBuf {
+    data_dir
+        .join("mcp")
+        .join(".pins")
+        .join(format!("{server}.json"))
+}
+
+/// The security scan of the MCP servers in `config`: each entry, its
+/// remembered tool list, and the tools pinned with `starlings mcp scan
+/// --pin`. Nothing is started and nobody is contacted.
+pub fn security_findings(config: &kernel::config::Config) -> Vec<kernel::mcp::scan::Finding> {
+    let manager = McpManager::standalone(
+        config.sandbox.resolved(&config.data_dir),
+        config.data_dir.join("mcp"),
+    );
+    kernel::mcp::scan::scan(
+        &config.mcp,
+        |server| manager.cached_tools(server),
+        |server| {
+            let bytes = std::fs::read(pin_path(&config.data_dir, server)).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        },
+    )
+}
+
 /// The servers of a document: an `mcpServers` (or `servers`) object, or a
 /// bare object of entries.
 pub fn entries(document: &Value) -> Result<Vec<(String, Value)>, String> {
@@ -412,11 +438,6 @@ pub fn import_entry(raw_name: &str, entry: &Value) -> Result<Imported, String> {
     let mut secrets = Vec::new();
     let mut notes = Vec::new();
     match (kind.as_str(), text("command"), text("url")) {
-        ("sse", _, _) => {
-            return Err(format!(
-                "'{raw_name}' uses the older HTTP+SSE transport, which is not supported; use the server's Streamable HTTP endpoint if it has one"
-            ))
-        }
         ("" | "stdio", Some(command), _) => {
             server.transport = McpTransport::Stdio;
             server.command = Some(command);
@@ -458,8 +479,12 @@ pub fn import_entry(raw_name: &str, entry: &Value) -> Result<Imported, String> {
                 notes.push("headers are not used by a stdio server".into());
             }
         }
-        ("" | "http" | "streamable-http" | "streamablehttp", None, Some(url)) => {
-            server.transport = McpTransport::Http;
+        ("" | "http" | "streamable-http" | "streamablehttp" | "sse", None, Some(url)) => {
+            server.transport = if kind == "sse" {
+                McpTransport::Sse
+            } else {
+                McpTransport::Http
+            };
             server.url = Some(url);
             allow_url(&mut server)?;
             for (header, value) in entry
@@ -602,8 +627,9 @@ mod tests {
         assert!(referenced.secrets.is_empty());
         assert!(referenced.server.allowed_ports.is_empty());
 
-        let old = import_entry("old", &document["mcpServers"]["old"]);
-        assert!(old.err().unwrap().contains("HTTP+SSE"));
+        let old = import_entry("old", &document["mcpServers"]["old"]).unwrap();
+        assert_eq!(old.server.transport, McpTransport::Sse);
+        assert_eq!(old.server.allowed_hosts, ["old.example.com"]);
         assert!(entries(&json!({"x": 1})).is_err());
         assert_eq!(
             entries(&json!({"servers": {"a": {"command": "x"}}}))

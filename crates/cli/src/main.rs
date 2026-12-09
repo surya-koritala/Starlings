@@ -53,11 +53,15 @@ USAGE:
   starlings --conversation ID        Resume a conversation (the ID printed by /id)
   starlings --orchestrate            Plan first: research runs, changes wait for approval
   starlings acp [--orchestrate]      Agent Client Protocol agent on stdin/stdout (docs/ACP.md)
+  starlings acp --check | --setup [zed|jetbrains|vscode|all] [--print]
+                                     Is it ready for an editor; add it to an editor's agents
   starlings --dry-run -c \"...\"       Plan only: read-only tools run, no changing tool executes
   starlings policy <ARGS...>         Validate or dry-run a policy document (offline)
   starlings models [--json] [--refresh]
                                      List the provider's models and capabilities
                                      (--refresh downloads the model catalog first)
+  starlings hooks <COMMAND>          List, test and check the configured hooks
+                                     (starlings hooks help, docs/HOOKS.md)
   starlings mcp <COMMAND>            Add, list, test, sign in to and remove MCP servers
                                      (starlings mcp help, docs/MCP.md)
   starlings flock run [OPTIONS] TASK...  A lead writes a skill per task family; followers
@@ -79,6 +83,9 @@ USAGE:
                                      files and MCP servers, untrusted until you enable them
   starlings gateway [setup|pair|status]  Talk to the agent from Telegram, Discord, Slack or
                                      email (starlings gateway --help, docs/GATEWAY.md)
+  starlings serve [--bind ADDR]      HTTP API: OpenAI-compatible /v1/chat/completions,
+                                     /v1/responses, /v1/models; sessions and jobs
+                                     (starlings serve --help, docs/API_SERVER.md)
   starlings device serve [OPTIONS]   Run a hosted agent's commands on this computer
                                      (starlings device --help, docs/SANDBOX.md)
   starlings jobs add|list|remove|pause|resume|run-now
@@ -269,6 +276,7 @@ async fn run(mut argv: Vec<String>) {
     // `skill` and `import` open the local store themselves; `setup`, `model`
     // and `doctor` read and write the configuration only.
     match argv.get(1).map(String::as_str) {
+        Some("hooks") => std::process::exit(starlings_cli::hooks_cmd::run(&argv).await),
         Some("skill") => {
             if let Some(code) = starlings_cli::skill_hub::run_cli(&argv[2..]).await {
                 std::process::exit(code);
@@ -283,6 +291,10 @@ async fn run(mut argv: Vec<String>) {
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
+        Some("serve") => {
+            logging::init_logging_to_stderr();
+            std::process::exit(starlings_cli::serve_cmd::run(&argv[2..]).await)
+        }
         Some("approvals") => {
             std::process::exit(starlings_cli::security_cmd::run_approvals(&argv[2..]))
         }
@@ -300,6 +312,12 @@ async fn run(mut argv: Vec<String>) {
             std::process::exit(starlings_cli::gateway_cmd::run_gateway(&argv[2..]).await)
         }
         _ => {}
+    }
+    // `acp --check` and `acp --setup` answer without a kernel.
+    if argv.get(1).map(String::as_str) == Some("acp") {
+        if let Some(status) = starlings_cli::acp::setup::run(&argv[2..]) {
+            std::process::exit(status);
+        }
     }
     // `flock` takes its own options and boots its own kernel.
     if argv.get(1).map(String::as_str) == Some("flock") {
@@ -403,19 +421,25 @@ async fn run(mut argv: Vec<String>) {
     if let Some(guidance) =
         starlings_cli::first_run::missing_provider_guidance(&config, &config_path)
     {
-        if !session_in_terminal || options.ignore_user_config {
-            eprintln!("starlings: {guidance}");
-            std::process::exit(1);
+        if acp {
+            // An editor is offered `starlings setup` as an authentication
+            // method instead (docs/ACP.md).
+            eprintln!("starlings: no model provider is set up; the editor is asked to set one up");
+        } else {
+            if !session_in_terminal || options.ignore_user_config {
+                eprintln!("starlings: {guidance}");
+                std::process::exit(1);
+            }
+            eprintln!(
+                "starlings: provider '{}' cannot be used: its key or address is missing.",
+                config.llm_provider
+            );
+            if let Err(error) = setup_cmd::first_run_setup().await {
+                fail(format!("setup: {error}"));
+            }
+            config = load();
+            starlings_cli::credentials::hydrate(&mut config);
         }
-        eprintln!(
-            "starlings: provider '{}' cannot be used: its key or address is missing.",
-            config.llm_provider
-        );
-        if let Err(error) = setup_cmd::first_run_setup().await {
-            fail(format!("setup: {error}"));
-        }
-        config = load();
-        starlings_cli::credentials::hydrate(&mut config);
     }
     // `-w/--worktree`: the session works in a git worktree of its own.
     if config.run.worktree {
@@ -486,6 +510,8 @@ async fn run(mut argv: Vec<String>) {
             );
         }
     }
+    // `[mcp]` changes in the configuration file apply while this runs.
+    let _mcp_watch = kernel::mcp::watch::spawn(&kernel, config_path.clone());
     // Browser control is compiled in only with the `browser` feature; without
     // it the kernel answers "browser unavailable" and offers no browser tools.
     #[cfg(feature = "browser")]
@@ -542,6 +568,7 @@ async fn run(mut argv: Vec<String>) {
             provider: config.llm_provider.clone(),
             profile: config.permission_profile.clone(),
             orchestrate: argv.iter().any(|a| a == "--orchestrate") || config.orchestrator.enabled,
+            config: config.clone(),
         };
         let served = starlings_cli::acp::serve(
             hub,

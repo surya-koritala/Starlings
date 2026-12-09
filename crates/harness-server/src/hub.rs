@@ -26,6 +26,7 @@ use kernel::execution::{
     AgentOutput, SteeringHandle, StreamEvent, ToolApprovalDecision, ToolGateDecision, UserQuestion,
     TOOL_APPROVAL_PAUSE,
 };
+use kernel::hooks::HookEvent;
 use kernel::receipt::{redacted_preview, ReceiptRange};
 use kernel::tools::ApprovalPolicy;
 use kernel::{AgentConfig, AgentId, AgentKernelImpl, KernelError, Priority};
@@ -198,7 +199,25 @@ impl ConversationHub {
             }),
         };
         kernel.set_conversation_host(Arc::new(hub.clone()));
+        kernel
+            .mcp()
+            .set_elicitation_handler(Arc::new(crate::elicit::HubElicitation(hub.clone())));
         hub
+    }
+
+    /// Every turn that is running now.
+    pub(crate) fn running_turns(&self) -> Vec<Arc<Turn>> {
+        self.inner
+            .threads
+            .iter()
+            .filter_map(|entry| entry.value().turn())
+            .filter(|turn| turn.is_running())
+            .collect()
+    }
+
+    /// How long a `user_question` waits.
+    pub(crate) fn question_timeout(&self) -> Duration {
+        self.inner.config.question_timeout
     }
 
     /// The approval settings in force.
@@ -270,7 +289,7 @@ impl ConversationHub {
         self.inner.threads.clear();
     }
 
-    fn kernel(&self) -> Result<Arc<AgentKernelImpl>, ConversationError> {
+    pub(crate) fn kernel(&self) -> Result<Arc<AgentKernelImpl>, ConversationError> {
         self.inner
             .kernel
             .upgrade()
@@ -367,6 +386,13 @@ impl ConversationHub {
             Some(agent) => {
                 // Attaching to an existing agent is idempotent.
                 if self.meta(&kernel, agent)?.is_some() {
+                    kernel
+                        .emit_hook(
+                            agent,
+                            HookEvent::SessionOpen,
+                            || serde_json::json!({ "created": false }),
+                        )
+                        .await;
                     return self.info(&kernel, agent);
                 }
                 kernel.get_agent_status(agent).map_err(kernel_error)?;
@@ -402,6 +428,13 @@ impl ConversationHub {
             owner: Some(caller.owner()),
         };
         self.write_meta(&kernel, agent, &meta)?;
+        kernel
+            .emit_hook(
+                agent,
+                HookEvent::SessionOpen,
+                || serde_json::json!({ "created": true, "title": meta.title }),
+            )
+            .await;
         self.info(&kernel, agent)
     }
 
@@ -470,7 +503,57 @@ impl ConversationHub {
                 owner: Some(caller.owner()),
             },
         )?;
+        kernel
+            .emit_hook(
+                thread,
+                HookEvent::SessionFork,
+                || serde_json::json!({ "child_id": result.child_id.to_string() }),
+            )
+            .await;
         self.info(&kernel, result.child_id)
+    }
+
+    /// Give a thread a new title.
+    pub fn rename_thread(&self, thread: AgentId, title: &str) -> Result<(), ConversationError> {
+        let title: String = title.trim().chars().take(200).collect();
+        if title.is_empty() {
+            return Err(ConversationError::invalid("a title cannot be empty"));
+        }
+        let kernel = self.kernel()?;
+        let mut meta = self.meta(&kernel, thread)?.ok_or_else(|| {
+            ConversationError::not_found("no thread has been started on this agent")
+        })?;
+        meta.title = title;
+        self.write_meta(&kernel, thread, &meta)
+    }
+
+    /// Stop a thread's agent and take the thread out of the list. Its
+    /// stored conversation and receipts are kept.
+    pub async fn delete_thread(&self, thread: AgentId) -> Result<(), ConversationError> {
+        let kernel = self.kernel()?;
+        if self.meta(&kernel, thread)?.is_none() {
+            return Err(ConversationError::not_found(
+                "no thread has been started on this agent",
+            ));
+        }
+        if self
+            .inner
+            .threads
+            .get(&thread)
+            .and_then(|entry| entry.turn())
+            .is_some_and(|turn| !turn.is_completed())
+        {
+            return Err(ConversationError::conflict(
+                "a thread cannot be deleted while a turn is in progress",
+            ));
+        }
+        let _ = kernel.kill_agent(thread).await;
+        kernel
+            .context_manager
+            .kv_delete(thread, THREAD_META_KEY)
+            .map_err(kernel_error)?;
+        self.inner.threads.remove(&thread);
+        Ok(())
     }
 
     fn thread_list(

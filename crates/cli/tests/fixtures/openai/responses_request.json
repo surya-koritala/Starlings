@@ -1,0 +1,8 @@
+{
+  "input": [
+    {"role": "user", "content": [{"type": "input_text", "text": "What is the plan?"}]}
+  ],
+  "instructions": "Answer in one line.",
+  "model": "starlings",
+  "metadata": {"ticket": "42"}
+}

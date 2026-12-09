@@ -81,11 +81,9 @@ impl HookRunner for InProcessRunner {
 fn hook(name: &str, event: HookEvent, tool: Option<&str>) -> HookSpec {
     HookSpec {
         name: Some(name.into()),
-        event,
         tool: tool.map(str::to_string),
-        command: vec!["policy-hook".into()],
         timeout_ms: 2_000,
-        read_only_paths: Vec::new(),
+        ..HookSpec::program(event, vec!["policy-hook".into()])
     }
 }
 
@@ -404,6 +402,179 @@ async fn post_and_turn_hooks_are_marked_and_listed_on_the_receipt() {
     assert_eq!(turn, vec!["end"]);
 }
 
+/// The model-call, provider-request, turn, tool and prompt events fire on a
+/// live turn with the scripted provider, each with its payload, and a
+/// `user_prompt_submit` hook adds marked context or refuses the message.
+#[tokio::test]
+async fn turn_and_model_events_fire_with_their_payloads() {
+    let rig = Rig::new("hooks-events");
+    std::fs::write(rig.workspace.join("notes.txt"), "hello").unwrap();
+    let runner = InProcessRunner::new(|event| match event["event"].as_str() {
+        Some("user_prompt_submit") if event["prompt"] == "forbidden" => {
+            reply(json!({"decision": "deny", "reason": "not on a Friday"}))
+        }
+        Some("user_prompt_submit") => reply(json!({"context": "the build is red"})),
+        _ => reply(json!({})),
+    });
+    let events = [
+        HookEvent::UserPromptSubmit,
+        HookEvent::SessionStart,
+        HookEvent::TurnStart,
+        HookEvent::PreLlmCall,
+        HookEvent::PreProviderRequest,
+        HookEvent::PostProviderRequest,
+        HookEvent::PostLlmCall,
+        HookEvent::ToolStart,
+        HookEvent::ToolError,
+        HookEvent::TurnEnd,
+    ];
+    let specs: Vec<HookSpec> = events
+        .iter()
+        .map(|event| HookSpec {
+            blocking: Some(true),
+            ..hook(event.as_str(), *event, None)
+        })
+        .collect();
+    rig.install(&specs, runner.clone());
+    let agent = rig.agent("standard", IsolationLevel::Trusted).await;
+    rig.queue(vec![
+        tool_call("call-1", "read_file", json!({"path": "notes.txt"})),
+        tool_call("call-2", "read_file", json!({"path": "missing.txt"})),
+        text("done"),
+    ]);
+    rig.kernel.send_message(agent, "read notes").await.unwrap();
+
+    let order: Vec<String> = runner
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|event| event["event"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        &order[..7],
+        [
+            "user_prompt_submit",
+            "session_start",
+            "turn_start",
+            "pre_llm_call",
+            "pre_provider_request",
+            "post_provider_request",
+            "post_llm_call",
+        ],
+        "{order:?}"
+    );
+    assert_eq!(order.last().map(String::as_str), Some("turn_end"));
+    assert_eq!(runner.events("pre_llm_call").len(), 3);
+    assert_eq!(runner.events("post_llm_call").len(), 3);
+    let first = &runner.events("post_llm_call")[0];
+    assert_eq!(first["provider"], "hooks-provider");
+    assert_eq!(first["tool_calls"], 1);
+    assert_eq!(first["agent_id"], agent.to_string());
+    assert!(first["thread_id"].is_string());
+    assert_eq!(runner.events("post_llm_call")[2]["content"], "done");
+    let started = runner.events("tool_start");
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0]["tool"], "read_file");
+    assert_eq!(started[0]["call_id"], "call-1");
+    let failed = runner.events("tool_error");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["call_id"], "call-2");
+    assert_eq!(
+        runner.events("user_prompt_submit")[0]["prompt"],
+        "read notes"
+    );
+
+    // The hook's context reached the model, marked as hook output.
+    {
+        let seen = rig.seen.lock().unwrap();
+        let user = seen[0]
+            .0
+            .iter()
+            .find(|message| message.role == "user")
+            .unwrap();
+        assert!(user.content.starts_with("read notes"), "{}", user.content);
+        assert!(user.content.contains("the build is red"));
+        assert!(user.content.contains("not written by the user"));
+    }
+
+    // The run receipt lists the waited-for turn-level runs.
+    let receipts = rig.receipts(agent);
+    let names: Vec<&str> = receipts
+        .last()
+        .unwrap()
+        .hooks
+        .iter()
+        .map(|run| run.hook.as_str())
+        .collect();
+    assert!(
+        names.contains(&"pre_llm_call") && names.contains(&"turn_end"),
+        "{names:?}"
+    );
+
+    // A refused message never reaches the model.
+    let calls_before = rig.seen.lock().unwrap().len();
+    rig.queue(vec![text("never sent")]);
+    let error = rig
+        .kernel
+        .send_message(agent, "forbidden")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not on a Friday"), "{error}");
+    assert_eq!(rig.seen.lock().unwrap().len(), calls_before);
+}
+
+/// Stopping a conversation's agent fires `session_end`; a sub-agent's start
+/// and end fire `subagent_start` and `subagent_stop` on its parent.
+#[tokio::test]
+async fn lifecycle_events_fire_for_agents_and_sub_agents() {
+    let rig = Rig::new("hooks-lifecycle");
+    let runner = InProcessRunner::new(|_| reply(json!({})));
+    let specs: Vec<HookSpec> = [
+        HookEvent::SubagentStart,
+        HookEvent::SubagentStop,
+        HookEvent::SessionEnd,
+        HookEvent::SessionDelete,
+    ]
+    .iter()
+    .map(|event| HookSpec {
+        blocking: Some(true),
+        ..hook(event.as_str(), *event, None)
+    })
+    .collect();
+    rig.install(&specs, runner.clone());
+    let parent = rig.agent("standard", IsolationLevel::Trusted).await;
+    let child = rig
+        .kernel
+        .spawn_supervised_agent(
+            parent,
+            kernel::supervisor::SubagentSpec {
+                name: "helper".into(),
+                task: "look".into(),
+                read_only: true,
+                drop_capabilities: Vec::new(),
+                private_workspace: false,
+                llm_provider: None,
+            },
+        )
+        .await
+        .unwrap();
+    let started = runner.events("subagent_start");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["agent_id"], parent.to_string());
+    assert_eq!(started[0]["child_id"], child.to_string());
+    assert_eq!(started[0]["name"], "helper");
+    rig.kernel.kill_agent(child).await.unwrap();
+    let stopped = runner.events("subagent_stop");
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0]["child_id"], child.to_string());
+    assert!(runner.events("session_delete").is_empty());
+    rig.kernel.stop_agent(parent).await.unwrap();
+    assert_eq!(runner.events("session_end").len(), 1);
+    assert_eq!(runner.events("session_end")[0]["how"], "stopped");
+}
+
 /// Real hook programs in the Linux process sandbox: a deny, a timeout, and
 /// malformed output each stop the call; a hook sees the workspace read-only.
 #[cfg(target_os = "linux")]
@@ -420,11 +591,12 @@ async fn sandboxed_hook_programs_fail_closed() {
     }
     let sh = |script: &str, timeout_ms: u64| HookSpec {
         name: Some("sandboxed".into()),
-        event: HookEvent::PreToolUse,
         tool: Some("write_file".into()),
-        command: vec!["/bin/sh".into(), "-c".into(), script.into()],
         timeout_ms,
-        read_only_paths: Vec::new(),
+        ..HookSpec::program(
+            HookEvent::PreToolUse,
+            vec!["/bin/sh".into(), "-c".into(), script.into()],
+        )
     };
     let cases = [
         (

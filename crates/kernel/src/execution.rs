@@ -276,6 +276,15 @@ fn default_true() -> bool {
     true
 }
 
+/// Text as a hook event carries it: at most 16 KiB, cut at a character.
+fn hook_text(text: &str) -> &str {
+    let mut end = text.len().min(crate::hooks::MAX_HOOK_RESULT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// One changing tool call a dry-run turn did not execute.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DryRunCall {
@@ -974,6 +983,8 @@ pub struct AgentExecutor {
     /// Set while a compaction summary is requested, so its text is not
     /// streamed to the caller as answer tokens.
     suppress_token_events: bool,
+    /// The provider call in flight is a summary call (auxiliary hooks).
+    auxiliary_call: bool,
     /// User messages queued for the running turn.
     steering: SteeringHandle,
     /// Whether a user is attached who can answer `ask_user` questions. When
@@ -1131,6 +1142,7 @@ impl AgentExecutor {
             summarize_on_budget_stop: true,
             compaction_summary_max_tokens: 0,
             suppress_token_events: false,
+            auxiliary_call: false,
             steering: SteeringHandle::default(),
             user_interactive: false,
             supervised: false,
@@ -1568,6 +1580,15 @@ impl AgentExecutor {
         if !manual && original_tokens <= budget {
             return Ok(None);
         }
+        self.fire_hook(crate::hooks::HookEvent::PreCompact, None, || {
+            serde_json::json!({
+                "active_tokens": original_tokens,
+                "budget_tokens": budget,
+                "messages": self.messages.len(),
+                "manual": manual,
+            })
+        })
+        .await;
         // A manual compaction with no configured budget is bounded only by
         // the messages it chooses to keep.
         let effective_budget = if budget == 0 { u32::MAX } else { budget };
@@ -2075,6 +2096,12 @@ impl AgentExecutor {
     /// is made again when the turn resumes: an approved call consumes the
     /// kernel's single-use grant, a denied call is reported to the model.
     pub fn supply_approval_decision(&mut self, call_id: &str, decision: ToolApprovalDecision) {
+        self.fire_hook_detached(crate::hooks::HookEvent::ApprovalResolved, || {
+            serde_json::json!({
+                "call_id": call_id,
+                "approved": matches!(decision, ToolApprovalDecision::Approved),
+            })
+        });
         self.approval_decisions
             .insert(call_id.to_string(), decision);
     }
@@ -2104,6 +2131,10 @@ impl AgentExecutor {
     /// Record the user's answer to a paused `ask_user` call. The answer
     /// becomes that call's tool result when the turn is resumed.
     pub fn supply_user_answer(&mut self, question_id: &str, answer: &str) {
+        self.fire_hook_detached(
+            crate::hooks::HookEvent::QuestionAnswered,
+            || serde_json::json!({ "question_id": question_id, "answer": hook_text(answer) }),
+        );
         self.user_answers
             .insert(question_id.to_string(), answer.to_string());
     }
@@ -2217,41 +2248,89 @@ impl AgentExecutor {
         }
     }
 
-    /// `send_with_retry` bracketed by the observer's provider-call callbacks.
+    /// `send_with_retry` bracketed by the observer's provider-call callbacks
+    /// and the model-call hooks.
     async fn observed_send(
         &self,
         tools: &[crate::connector::ToolDefinition],
     ) -> Result<ProviderCall, KernelError> {
-        let Some(observer) = self.turn_observer.clone() else {
-            return self.send_with_retry(tools).await;
+        use crate::hooks::HookEvent;
+        let (before, after) = if self.auxiliary_call {
+            (HookEvent::PreAuxiliaryCall, HookEvent::PostAuxiliaryCall)
+        } else {
+            (HookEvent::PreLlmCall, HookEvent::PostLlmCall)
         };
-        observer.on_provider_call_started(self.session.model_id());
+        self.fire_hook(before, None, || {
+            serde_json::json!({
+                "provider": self.session.provider_id(),
+                "model": self.session.model_id(),
+                "messages": self.messages.len(),
+                "tools": tools.len(),
+            })
+        })
+        .await;
+        if let Some(observer) = &self.turn_observer {
+            observer.on_provider_call_started(self.session.model_id());
+        }
         let result = self.send_with_retry(tools).await;
         match &result {
-            Ok(call) => observer.on_provider_call_finished(&ProviderCallObservation {
-                provider_id: &call.provider_id,
-                request_model: self.session.model_id(),
-                model_id: &call.model_id,
-                input_tokens: call.usage.input_tokens,
-                output_tokens: call.usage.output_tokens,
-                tool_tier: call.tool_tier,
-                content: &call.response.content,
-                error: None,
-                failovers: &call.failovers,
-            }),
+            Ok(call) => {
+                if let Some(observer) = &self.turn_observer {
+                    observer.on_provider_call_finished(&ProviderCallObservation {
+                        provider_id: &call.provider_id,
+                        request_model: self.session.model_id(),
+                        model_id: &call.model_id,
+                        input_tokens: call.usage.input_tokens,
+                        output_tokens: call.usage.output_tokens,
+                        tool_tier: call.tool_tier,
+                        content: &call.response.content,
+                        error: None,
+                        failovers: &call.failovers,
+                    });
+                }
+                self.fire_hook(after, None, || {
+                    serde_json::json!({
+                        "provider": call.provider_id,
+                        "model": call.model_id,
+                        "input_tokens": call.usage.input_tokens,
+                        "output_tokens": call.usage.output_tokens,
+                        "cached_tokens": call.usage.cached_tokens,
+                        "tool_calls": call.response.tool_calls.len(),
+                        "attempts": call.attempts,
+                        "latency_ms": call.latency_ms,
+                        "content": hook_text(&call.response.content),
+                    })
+                })
+                .await;
+            }
             Err(error) => {
                 let message = error.to_string();
-                observer.on_provider_call_finished(&ProviderCallObservation {
-                    provider_id: self.session.provider_id(),
-                    request_model: self.session.model_id(),
-                    model_id: self.session.model_id(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    tool_tier: None,
-                    content: "",
-                    error: Some(&message),
-                    failovers: &[],
-                });
+                if let Some(observer) = &self.turn_observer {
+                    observer.on_provider_call_finished(&ProviderCallObservation {
+                        provider_id: self.session.provider_id(),
+                        request_model: self.session.model_id(),
+                        model_id: self.session.model_id(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        tool_tier: None,
+                        content: "",
+                        error: Some(&message),
+                        failovers: &[],
+                    });
+                }
+                let event = if self.auxiliary_call {
+                    after
+                } else {
+                    HookEvent::LlmError
+                };
+                self.fire_hook(event, None, || {
+                    serde_json::json!({
+                        "provider": self.session.provider_id(),
+                        "model": self.session.model_id(),
+                        "error": hook_text(&message),
+                    })
+                })
+                .await;
             }
         }
         result
@@ -2272,6 +2351,9 @@ impl AgentExecutor {
 
     async fn emit(&self, event: StreamEvent) {
         self.note_activity();
+        if !matches!(event, StreamEvent::Token(_)) {
+            self.stream_event_hooks(&event).await;
+        }
         if let Some(observer) = &self.turn_observer {
             observer.on_event(&event);
         }
@@ -2443,10 +2525,24 @@ impl AgentExecutor {
         images: Vec<crate::connector::ImagePart>,
     ) -> Result<TurnResult, KernelError> {
         // A conversation without a user message yet is starting a session.
+        let notes = self.submit_prompt_hooks(user_message).await?;
+        let noted;
+        let user_message = if notes.is_empty() {
+            user_message
+        } else {
+            noted = format!("{user_message}{notes}");
+            &noted
+        };
         if !self.messages.iter().any(|message| message.role == "user") {
             self.run_turn_hooks(crate::hooks::HookEvent::SessionStart, serde_json::json!({}))
                 .await;
         }
+        self.fire_hook(
+            crate::hooks::HookEvent::TurnStart,
+            None,
+            || serde_json::json!({ "images": images.len() }),
+        )
+        .await;
         self.prepare_turn(user_message, images).await;
         let result = self
             .drive_loop(user_message.to_string(), 0, 0, UsageTelemetry::default())
@@ -2469,7 +2565,12 @@ impl AgentExecutor {
     /// away; see `SyscallGate::restrict_to_skill_tools`.
     fn apply_skill_scope(&self, skill: &str) {
         let store = crate::skills::SkillStore::from_store(self.context_manager.clone());
-        if let Some(tools) = store.turn_restriction(self.agent_id, skill) {
+        let restriction = store.turn_restriction(self.agent_id, skill);
+        self.fire_hook_detached(
+            crate::hooks::HookEvent::SkillLoaded,
+            || serde_json::json!({ "skill": skill, "restricted": restriction.is_some() }),
+        );
+        if let Some(tools) = restriction {
             self.syscall_gate
                 .restrict_to_skill_tools(self.agent_id, skill, tools);
         }
@@ -2560,6 +2661,12 @@ impl AgentExecutor {
             ));
         }
         self.restore_skill_scope();
+        self.fire_hook(
+            crate::hooks::HookEvent::TurnResumed,
+            None,
+            || serde_json::json!({ "tool_calls": checkpoint.tool_calls_made }),
+        )
+        .await;
         // If a streaming backend paused mid-token, the partial assistant text is
         // re-seeded as context so the continuation can build on it. Hosted APIs
         // never populate this (see GenerationCheckpoint docs), so this is a
@@ -3418,7 +3525,9 @@ impl AgentExecutor {
         // it, through the same admission and accounting.
         let auxiliary = self.auxiliary_session.take();
         let primary = auxiliary.map(|session| std::mem::replace(&mut self.session, session));
+        self.auxiliary_call = true;
         let call = self.observed_send(&[]).await;
+        self.auxiliary_call = false;
         let response = call.map(|call| self.account_provider_call(call, turn));
         if let Some(primary) = primary {
             self.auxiliary_session = Some(std::mem::replace(&mut self.session, primary));
@@ -3759,7 +3868,18 @@ impl AgentExecutor {
             if let Some(call) = call.as_mut() {
                 call.invoked();
             }
+            self.fire_hook(crate::hooks::HookEvent::PreProviderRequest, None, || {
+                serde_json::json!({
+                    "provider": self.session.provider_id(),
+                    "model": self.session.model_id(),
+                    "messages": clean_messages.len(),
+                    "tools": tools.len(),
+                    "estimated_input_tokens": estimated_input_tokens,
+                })
+            })
+            .await;
             let started = std::time::Instant::now();
+            let mut streamed_chars = 0usize;
             let (provider_events_tx, mut provider_events_rx) =
                 mpsc::channel(crate::wire_io::STREAM_EVENT_BUFFER_CAPACITY);
             let options = crate::connector::LlmRequestOptions {
@@ -3807,6 +3927,7 @@ impl AgentExecutor {
                     event = provider_events_rx.recv(), if provider_events_open => {
                         match event {
                             Some(crate::connector::ProviderStreamEvent::TextDelta(delta)) => {
+                                self.stream_delta_hooks(&mut streamed_chars, &delta).await;
                                 if !self.suppress_token_events {
                                     self.emit(StreamEvent::Token(delta)).await;
                                 }
@@ -3818,6 +3939,7 @@ impl AgentExecutor {
                         while let Ok(crate::connector::ProviderStreamEvent::TextDelta(delta)) =
                             provider_events_rx.try_recv()
                         {
+                            self.stream_delta_hooks(&mut streamed_chars, &delta).await;
                             if !self.suppress_token_events {
                                 self.emit(StreamEvent::Token(delta)).await;
                             }
@@ -3829,6 +3951,41 @@ impl AgentExecutor {
             provider_latency_ms = provider_latency_ms
                 .saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
             drop(_llm_core);
+            if streamed_chars > 0 {
+                self.fire_hook(
+                    crate::hooks::HookEvent::StreamEnd,
+                    None,
+                    || serde_json::json!({ "characters": streamed_chars, "ok": result.is_ok() }),
+                )
+                .await;
+            }
+            match &result {
+                Ok(response) => {
+                    self.fire_hook(crate::hooks::HookEvent::PostProviderRequest, None, || {
+                        serde_json::json!({
+                            "provider": self.session.provider_id(),
+                            "model": self.session.model_id(),
+                            "latency_ms": started.elapsed().as_millis() as u64,
+                            "input_tokens": response.usage.input_tokens,
+                            "output_tokens": response.usage.output_tokens,
+                            "tool_calls": response.tool_calls.len(),
+                        })
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    self.fire_hook(crate::hooks::HookEvent::ProviderRequestError, None, || {
+                        serde_json::json!({
+                            "provider": self.session.provider_id(),
+                            "model": self.session.model_id(),
+                            "latency_ms": started.elapsed().as_millis() as u64,
+                            "error": hook_text(&error.to_string()),
+                            "transient": crate::connector::is_transient(error),
+                        })
+                    })
+                    .await;
+                }
+            }
             match result {
                 Ok(response) => {
                     let usage = if response.usage.provider_reported && response.usage.total() > 0 {
@@ -4038,24 +4195,260 @@ impl AgentExecutor {
         }
     }
 
-    /// Run the hooks of a turn-level event and report each run to the turn
-    /// observer (the run receipt).
-    async fn run_turn_hooks(&self, event: crate::hooks::HookEvent, details: serde_json::Value) {
-        let Some(hooks) = self.tool_registry.hook_manager() else {
+    /// Fire `event` when a hook listens to it and report the runs that were
+    /// waited for to the turn observer (the run receipt). With no hook for
+    /// the event this is one lock read and a mask test; `details` is not
+    /// built.
+    async fn fire_hook(
+        &self,
+        event: crate::hooks::HookEvent,
+        tool: Option<&str>,
+        details: impl FnOnce() -> serde_json::Value,
+    ) {
+        let Some((hooks, context)) = self.hook_target(event) else {
             return;
         };
+        let runs = hooks.emit(&context, event, tool, details()).await;
+        if let Some(observer) = &self.turn_observer {
+            for run in &runs {
+                observer.on_hook_run(run);
+            }
+        }
+    }
+
+    /// `stream_start` on the first text of a reply and `stream_delta` on
+    /// every piece, when a hook listens.
+    async fn stream_delta_hooks(&self, streamed: &mut usize, delta: &str) {
+        let first = *streamed == 0;
+        *streamed += delta.chars().count();
+        if self.tool_registry.hook_manager().is_none() {
+            return;
+        }
+        if first {
+            self.fire_hook(
+                crate::hooks::HookEvent::StreamStart,
+                None,
+                || serde_json::json!({ "model": self.session.model_id() }),
+            )
+            .await;
+        }
+        self.fire_hook(
+            crate::hooks::HookEvent::StreamDelta,
+            None,
+            || serde_json::json!({ "text": delta }),
+        )
+        .await;
+    }
+
+    /// [`fire_hook`](Self::fire_hook) from code that cannot wait: the hooks
+    /// run in the background whatever their `blocking` setting.
+    fn fire_hook_detached(
+        &self,
+        event: crate::hooks::HookEvent,
+        details: impl FnOnce() -> serde_json::Value,
+    ) {
+        let Some((hooks, context)) = self.hook_target(event) else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let details = details();
+            runtime.spawn(async move {
+                hooks.emit(&context, event, None, details).await;
+            });
+        }
+    }
+
+    fn hook_target(
+        &self,
+        event: crate::hooks::HookEvent,
+    ) -> Option<(Arc<crate::hooks::HookManager>, crate::hooks::HookContext)> {
+        let hooks = self
+            .tool_registry
+            .hook_manager()
+            .filter(|hooks| hooks.listens(event))?;
         let context = crate::hooks::HookContext {
             agent_id: self.agent_id,
             pid: self.syscall_gate.pid_of(self.agent_id).unwrap_or(0),
             thread_id: Some(self.conversation_id.clone()),
             call_id: None,
         };
-        let runs = hooks.observe(&context, event, details).await;
+        Some((hooks, context))
+    }
+
+    /// The hook events that follow from what the loop reports to clients.
+    async fn stream_event_hooks(&self, event: &StreamEvent) {
+        use crate::hooks::HookEvent;
+        if self.tool_registry.hook_manager().is_none() {
+            return;
+        }
+        match event {
+            StreamEvent::ToolCallStarted {
+                call_id,
+                name,
+                arguments,
+            } => {
+                self.fire_hook(HookEvent::ToolStart, Some(name), || {
+                    serde_json::json!({
+                        "tool": name,
+                        "call_id": call_id,
+                        "arguments": hook_text(arguments),
+                    })
+                })
+                .await;
+            }
+            StreamEvent::ToolCallResult {
+                name,
+                result,
+                receipt,
+            } => {
+                if let Some(failure) = &receipt.failure {
+                    self.fire_hook(HookEvent::ToolError, Some(name), || {
+                        serde_json::json!({
+                            "tool": name,
+                            "call_id": receipt.call_id,
+                            "executed": receipt.executed,
+                            "failure": hook_text(failure),
+                            "result": hook_text(result),
+                        })
+                    })
+                    .await;
+                } else if receipt.executed
+                    && matches!(
+                        name.as_str(),
+                        "memory_store" | "memory_update" | "memory_delete"
+                    )
+                {
+                    self.fire_hook(HookEvent::MemoryWrite, None, || {
+                        serde_json::json!({
+                            "tool": name,
+                            "call_id": receipt.call_id,
+                            "result": hook_text(result),
+                        })
+                    })
+                    .await;
+                }
+            }
+            StreamEvent::SteeringApplied { message } => {
+                self.fire_hook(
+                    HookEvent::SteeringApplied,
+                    None,
+                    || serde_json::json!({ "message": hook_text(message) }),
+                )
+                .await;
+            }
+            StreamEvent::UserQuestion {
+                id,
+                question,
+                choices,
+            } => {
+                self.fire_hook(HookEvent::QuestionAsked, None, || {
+                    serde_json::json!({
+                        "question_id": id,
+                        "question": hook_text(question),
+                        "choices": choices,
+                    })
+                })
+                .await;
+            }
+            StreamEvent::ToolApprovalRequested {
+                id,
+                tool,
+                arguments,
+                ..
+            } => {
+                self.fire_hook(HookEvent::ApprovalRequested, Some(tool), || {
+                    serde_json::json!({
+                        "tool": tool,
+                        "call_id": id,
+                        "arguments": hook_text(arguments),
+                    })
+                })
+                .await;
+            }
+            StreamEvent::Cancelled { tool_calls_made } => {
+                self.fire_hook(
+                    HookEvent::TurnInterrupted,
+                    None,
+                    || serde_json::json!({ "tool_calls": tool_calls_made }),
+                )
+                .await;
+            }
+            StreamEvent::Paused { tool_calls_made } => {
+                self.fire_hook(
+                    HookEvent::TurnPaused,
+                    None,
+                    || serde_json::json!({ "tool_calls": tool_calls_made }),
+                )
+                .await;
+            }
+            StreamEvent::ContextPressure {
+                active_tokens,
+                budget_tokens,
+                evicted_messages,
+                spill_key,
+            } => {
+                self.fire_hook(HookEvent::PostCompact, None, || {
+                    serde_json::json!({
+                        "active_tokens": active_tokens,
+                        "budget_tokens": budget_tokens,
+                        "evicted_messages": evicted_messages,
+                        "spill_key": spill_key,
+                    })
+                })
+                .await;
+            }
+            StreamEvent::RateLimited {
+                reason,
+                retry_at_unix_ms,
+            } => {
+                self.fire_hook(HookEvent::RateLimited, None, || {
+                    serde_json::json!({
+                        "reason": hook_text(reason),
+                        "retry_at_unix_ms": retry_at_unix_ms,
+                    })
+                })
+                .await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Run the hooks of a turn-level event and report each run to the turn
+    /// observer (the run receipt).
+    async fn run_turn_hooks(&self, event: crate::hooks::HookEvent, details: serde_json::Value) {
+        self.fire_hook(event, None, || details).await;
+    }
+
+    /// The `user_prompt_submit` hooks: a denial refuses the turn, and notes
+    /// are returned to be appended to the message, marked as hook output.
+    async fn submit_prompt_hooks(&self, user_message: &str) -> Result<String, KernelError> {
+        let event = crate::hooks::HookEvent::UserPromptSubmit;
+        let Some((hooks, context)) = self.hook_target(event) else {
+            return Ok(String::new());
+        };
+        let verdict = hooks
+            .decide(
+                &context,
+                event,
+                serde_json::json!({ "prompt": hook_text(user_message) }),
+            )
+            .await;
         if let Some(observer) = &self.turn_observer {
-            for run in &runs {
+            for run in &verdict.runs {
                 observer.on_hook_run(run);
             }
         }
+        if let Some(denial) = verdict.denial {
+            return Err(KernelError::Policy(format!(
+                "message refused by hook '{}': {}",
+                denial.hook, denial.reason
+            )));
+        }
+        Ok(verdict
+            .context
+            .iter()
+            .map(|note| note.render_context())
+            .collect())
     }
 
     /// `turn_end` hooks for a turn that finished (a paused turn has not).
@@ -4409,6 +4802,7 @@ impl AgentExecutor {
         );
         scope.conversation_messages = self.turn_messages_before;
         scope.user_message_digest = self.turn_user_digest.clone();
+        scope.agent = Some(self.agent_id);
         let skill_load = prepared_tool.request.resource_type
             == crate::resources::ResourceType::Memory
             && prepared_tool.request.operation == "skill_load";

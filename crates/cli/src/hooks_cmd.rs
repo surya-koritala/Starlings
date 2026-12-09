@@ -1,0 +1,311 @@
+//! `starlings hooks`: list the configured hooks and every event, run the
+//! hooks of one event with a sample payload, and check that they can run.
+//!
+//! Hooks are operator configuration (`[[hooks]]`, docs/HOOKS.md); these
+//! commands read it and never change it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use kernel::config::Config;
+use kernel::hooks::{HookContext, HookEvent, HookPower, HookSpec};
+use kernel::AgentKernelImpl;
+use serde_json::{json, Value};
+
+/// Usage of `starlings hooks`.
+pub const USAGE: &str = "Usage: starlings hooks [--config PATH] [--json] COMMAND
+
+Commands:
+  list                         configured hooks
+  events                       every event a hook can run for
+  test EVENT [--tool NAME] [--payload JSON]
+                               run the hooks of EVENT now and show each reply
+  doctor                       check that every hook can run
+
+Hooks are configured in `[[hooks]]` tables (docs/HOOKS.md).";
+
+fn target(spec: &HookSpec) -> String {
+    spec.url.clone().unwrap_or_else(|| spec.command.join(" "))
+}
+
+fn waits(spec: &HookSpec) -> bool {
+    spec.event.power() != HookPower::Observe
+        || spec.blocking.unwrap_or(spec.event.blocks_by_default())
+}
+
+fn name(spec: &HookSpec, index: usize) -> String {
+    spec.name
+        .clone()
+        .unwrap_or_else(|| format!("operator-{index}"))
+}
+
+fn power(event: HookEvent) -> &'static str {
+    match event.power() {
+        HookPower::Gate => "deny (fails closed)",
+        HookPower::Decide => "deny or add context",
+        HookPower::Note => "add a note",
+        HookPower::Observe => "observe",
+    }
+}
+
+/// The configured hooks, one line each.
+pub fn list_lines(config: &Config) -> Vec<String> {
+    if config.hooks.is_empty() {
+        return vec![
+            "No hooks. Add a [[hooks]] table to the configuration (docs/HOOKS.md); `starlings hooks events` lists the events.".into(),
+        ];
+    }
+    let mut lines: Vec<String> = config
+        .hooks
+        .iter()
+        .enumerate()
+        .map(|(index, spec)| {
+            format!(
+                "{:<20} {:<22} {:<10} {}{}",
+                name(spec, index),
+                spec.event.as_str(),
+                if waits(spec) { "waits" } else { "background" },
+                spec.tool
+                    .as_ref()
+                    .map(|tool| format!("[{tool}] "))
+                    .unwrap_or_default(),
+                target(spec),
+            )
+        })
+        .collect();
+    if config.allow_workspace_hooks {
+        lines.push("Workspace hooks (.starlings/hooks.toml) are also honoured.".into());
+    }
+    lines
+}
+
+fn list_json(config: &Config) -> Value {
+    json!({
+        "allow_workspace_hooks": config.allow_workspace_hooks,
+        "hooks": config.hooks.iter().enumerate().map(|(index, spec)| json!({
+            "name": name(spec, index),
+            "event": spec.event.as_str(),
+            "tool": spec.tool,
+            "kind": if spec.url.is_some() { "url" } else { "command" },
+            "target": target(spec),
+            "blocking": waits(spec),
+            "timeout_ms": spec.timeout_ms,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn events_json() -> Value {
+    json!(HookEvent::ALL
+        .iter()
+        .map(|event| json!({
+            "event": event.as_str(),
+            "family": event.family(),
+            "when": event.summary(),
+            "reply": power(*event),
+            "waits_by_default": event.blocks_by_default(),
+            "tool_matcher": event.is_tool_event(),
+        }))
+        .collect::<Vec<_>>())
+}
+
+/// A kernel with the configuration's hooks and sandbox settings on a
+/// scratch data directory, so a test run never touches the real store.
+fn scratch_kernel(config: &Config) -> Result<(Arc<AgentKernelImpl>, tempfile::TempDir), String> {
+    let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let mut config = config.clone();
+    config.data_dir = scratch.path().to_path_buf();
+    config.mcp = Default::default();
+    let kernel = AgentKernelImpl::from_config(&config).map_err(|error| error.to_string())?;
+    Ok((Arc::new(kernel), scratch))
+}
+
+async fn test(config: &Config, args: &[String], as_json: bool) -> Result<i32, String> {
+    let mut args = args.to_vec();
+    let tool = take_option(&mut args, "--tool")?;
+    let payload = take_option(&mut args, "--payload")?;
+    let [event] = args.as_slice() else {
+        return Err("`test` takes one EVENT".into());
+    };
+    let event = HookEvent::parse(event)
+        .ok_or_else(|| format!("unknown event `{event}`; see `starlings hooks events`"))?;
+    let mut details = match payload {
+        Some(text) => serde_json::from_str::<Value>(&text)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or("--payload must be one JSON object")?,
+        None => json!({ "test": true }),
+    };
+    if let (Some(tool), Some(object)) = (&tool, details.as_object_mut()) {
+        object.entry("tool").or_insert_with(|| json!(tool));
+    }
+    let (kernel, _scratch) = scratch_kernel(config)?;
+    let Some(hooks) = kernel.tool_registry.hook_manager() else {
+        println!("No hooks are configured.");
+        return Ok(0);
+    };
+    let context = HookContext {
+        agent_id: kernel::AgentId::nil(),
+        pid: 0,
+        thread_id: None,
+        call_id: None,
+    };
+    let runs = hooks
+        .run_all(&context, event, tool.as_deref(), details)
+        .await?;
+    let failed = runs.iter().filter(|(run, _)| run.detail.is_some()).count();
+    if as_json {
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|(run, reply)| json!({ "run": run, "reply": reply }))
+            .collect();
+        println!("{}", json!({ "event": event.as_str(), "runs": runs }));
+    } else if runs.is_empty() {
+        println!("No hook is configured for {}.", event.as_str());
+    } else {
+        for (run, reply) in &runs {
+            match (&run.detail, reply) {
+                (Some(problem), _) => {
+                    println!("{}: failed in {} ms: {problem}", run.hook, run.duration_ms)
+                }
+                (None, reply) => println!(
+                    "{}: ok in {} ms, replied {}",
+                    run.hook,
+                    run.duration_ms,
+                    reply.clone().unwrap_or(Value::Null)
+                ),
+            }
+        }
+    }
+    Ok(i32::from(failed > 0))
+}
+
+/// What is wrong with the configured hooks; empty when nothing is.
+pub fn problems(config: &Config) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Err(error) = kernel::hooks::validate_hooks(&config.hooks) {
+        problems.push(error);
+    }
+    let commands = config
+        .hooks
+        .iter()
+        .filter(|spec| spec.url.is_none())
+        .count();
+    if commands > 0 || config.allow_workspace_hooks {
+        if let Some(reason) = sandbox_problem(config) {
+            problems.push(format!(
+                "{commands} command hook(s) cannot run: {reason}. A pre_tool_use hook that cannot run denies its calls; `url` hooks are not affected."
+            ));
+        }
+    }
+    problems
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_problem(config: &Config) -> Option<String> {
+    kernel::process_sandbox::availability(&config.sandbox.resolved(&config.data_dir))
+        .err()
+        .map(|reason| reason.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sandbox_problem(_config: &Config) -> Option<String> {
+    Some("command hooks run only in the Linux process sandbox".into())
+}
+
+fn take_option(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, String> {
+    let Some(at) = args.iter().position(|arg| arg == flag) else {
+        return Ok(None);
+    };
+    if at + 1 >= args.len() {
+        return Err(format!("{flag} needs a value"));
+    }
+    args.remove(at);
+    Ok(Some(args.remove(at)))
+}
+
+/// Run `starlings hooks ...` (`argv[0]` is the program, `argv[1]` is `hooks`).
+pub async fn run(argv: &[String]) -> i32 {
+    let mut args: Vec<String> = argv.iter().skip(2).cloned().collect();
+    let config_path = match take_option(&mut args, "--config") {
+        Ok(path) => path.map(PathBuf::from),
+        Err(error) => {
+            eprintln!("starlings hooks: {error}\n\n{USAGE}");
+            return 2;
+        }
+    };
+    let as_json = match args.iter().position(|arg| arg == "--json") {
+        Some(at) => {
+            args.remove(at);
+            true
+        }
+        None => false,
+    };
+    let command = args.first().cloned().unwrap_or_else(|| "list".into());
+    if matches!(command.as_str(), "help" | "--help" | "-h") {
+        println!("{USAGE}");
+        return 0;
+    }
+    if command == "events" {
+        if as_json {
+            println!("{}", events_json());
+        } else {
+            for event in HookEvent::ALL {
+                println!(
+                    "{:<24} {:<9} {:<20} {}",
+                    event.as_str(),
+                    event.family(),
+                    power(event),
+                    event.summary()
+                );
+            }
+        }
+        return 0;
+    }
+    let path = config_path.unwrap_or_else(kernel::config::config_file_path);
+    let config = match Config::try_load_from(&path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("starlings hooks: {error}");
+            return 1;
+        }
+    };
+    match command.as_str() {
+        "list" => {
+            if as_json {
+                println!("{}", list_json(&config));
+            } else {
+                for line in list_lines(&config) {
+                    println!("{line}");
+                }
+            }
+            0
+        }
+        "test" => match test(&config, &args[1..], as_json).await {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("starlings hooks: {error}");
+                2
+            }
+        },
+        "doctor" => {
+            let problems = problems(&config);
+            if as_json {
+                println!(
+                    "{}",
+                    json!({ "hooks": config.hooks.len(), "problems": problems })
+                );
+            } else if problems.is_empty() {
+                println!("{} hook(s) configured; all can run.", config.hooks.len());
+            } else {
+                for problem in &problems {
+                    println!("problem: {problem}");
+                }
+            }
+            i32::from(!problems.is_empty())
+        }
+        other => {
+            eprintln!("starlings hooks: unknown command `{other}`\n\n{USAGE}");
+            2
+        }
+    }
+}

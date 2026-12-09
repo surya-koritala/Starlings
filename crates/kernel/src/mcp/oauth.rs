@@ -3,7 +3,10 @@
 //! metadata, RFC 8414 / OpenID metadata), dynamic client registration
 //! (RFC 7591), resource indicators (RFC 8707), and refresh.
 //!
-//! The operator signs in with [`start_login`] (the CLI opens the browser);
+//! The operator signs in with [`start_login`] (the CLI opens the browser;
+//! [`PendingLogin::finish_with_redirect`] takes a pasted redirect address
+//! when the browser is on another machine) or, with no browser at all,
+//! with the device flow of RFC 8628 ([`start_device_login`]);
 //! the token set is kept in the [`McpSecretStore`]. When the kernel
 //! connects, the bearer source sends the access token, refreshes it shortly
 //! before it expires, and once more when the server answers 401.
@@ -275,6 +278,8 @@ struct AuthorizationServer {
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: Option<String>,
+    /// Where a device sign-in (RFC 8628) starts, when the server has one.
+    device_authorization_endpoint: Option<String>,
     scopes: Vec<String>,
 }
 
@@ -385,6 +390,7 @@ async fn discover(
                 token_endpoint: field(&document, "token_endpoint")
                     .ok_or("the authorization server metadata has no token_endpoint")?,
                 registration_endpoint: field(&document, "registration_endpoint"),
+                device_authorization_endpoint: field(&document, "device_authorization_endpoint"),
                 scopes: Vec::new(),
             }
         }
@@ -399,6 +405,7 @@ async fn discover(
                 authorization_endpoint: at("/authorize"),
                 token_endpoint: at("/token"),
                 registration_endpoint: Some(at("/register")),
+                device_authorization_endpoint: None,
                 scopes: Vec::new(),
             }
         }
@@ -412,6 +419,9 @@ async fn discover(
     fetcher.admit(&server.token_endpoint, "the token endpoint")?;
     if let Some(endpoint) = &server.registration_endpoint {
         fetcher.admit(endpoint, "the registration endpoint")?;
+    }
+    if let Some(endpoint) = &server.device_authorization_endpoint {
+        fetcher.admit(endpoint, "the device authorization endpoint")?;
     }
     Ok(AuthorizationServer { scopes, ..server })
 }
@@ -460,6 +470,19 @@ async fn token_request(
     form: &[(&str, &str)],
     template: &TokenSet,
 ) -> Result<TokenSet, String> {
+    token_post(client, endpoint, form, template)
+        .await
+        .map_err(|(_, message)| message)
+}
+
+/// [`token_request`], with the OAuth `error` code next to the message.
+async fn token_post(
+    client: &reqwest::Client,
+    endpoint: &str,
+    form: &[(&str, &str)],
+    template: &TokenSet,
+) -> Result<TokenSet, (String, String)> {
+    let plain = |message: String| (String::new(), message);
     let response = client
         .post(endpoint)
         .timeout(HTTP_TIMEOUT)
@@ -468,24 +491,25 @@ async fn token_request(
         .send()
         .await
         .map_err(|error| {
-            format!(
+            plain(format!(
                 "the token endpoint could not be reached: {}",
                 error.without_url()
-            )
+            ))
         })?;
     let status = response.status();
     let body = json_body(response).await.unwrap_or(Value::Null);
     if !status.is_success() {
-        return Err(oauth_error(status, &body));
+        let code = body.get("error").and_then(Value::as_str).unwrap_or("");
+        return Err((code.to_string(), oauth_error(status, &body)));
     }
     let access_token = body
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .ok_or("the token answer has no access_token")?;
+        .ok_or_else(|| plain("the token answer has no access_token".into()))?;
     if let Some(kind) = body.get("token_type").and_then(Value::as_str) {
         if !kind.eq_ignore_ascii_case("bearer") {
-            return Err(format!("the token type {kind} is not supported"));
+            return Err(plain(format!("the token type {kind} is not supported")));
         }
     }
     Ok(TokenSet {
@@ -509,6 +533,58 @@ async fn token_request(
         client_secret: template.client_secret.clone(),
         resource: template.resource.clone(),
     })
+}
+
+/// Register a public client (RFC 7591): its id and, if the server issued
+/// one, its secret.
+async fn register(
+    fetcher: &Fetcher,
+    authorization: &AuthorizationServer,
+    redirect_uris: &[&str],
+    grant_types: &[&str],
+    scopes: &[String],
+) -> Result<(String, Option<String>), LoginError> {
+    let endpoint = authorization.registration_endpoint.as_deref().ok_or(
+        "the authorization server offers no dynamic client registration; register a client and set oauth.client_id",
+    )?;
+    let mut request = serde_json::json!({
+        "client_name": "Starlings",
+        "redirect_uris": redirect_uris,
+        "grant_types": grant_types,
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    });
+    if !scopes.is_empty() {
+        request["scope"] = Value::String(scopes.join(" "));
+    }
+    let endpoint = fetcher.admit(endpoint, "the registration endpoint")?;
+    let response = fetcher
+        .client(&endpoint)
+        .await?
+        .post(endpoint)
+        .timeout(HTTP_TIMEOUT)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|error| format!("client registration failed: {}", error.without_url()))?;
+    let status = response.status();
+    let body = json_body(response).await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(format!(
+            "client registration was refused: {}",
+            oauth_error(status, &body)
+        )
+        .into());
+    }
+    let id = body
+        .get("client_id")
+        .and_then(Value::as_str)
+        .ok_or("the client registration answer has no client_id")?;
+    let secret = body
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok((id.to_string(), secret))
 }
 
 /// A sign-in waiting for the browser: open [`PendingLogin::url`], then
@@ -563,47 +639,14 @@ pub async fn start_login(
     let (client_id, client_secret) = match &options.client_id {
         Some(id) => (id.clone(), client_secret.map(str::to_string)),
         None => {
-            let endpoint = authorization.registration_endpoint.as_deref().ok_or(
-                "the authorization server offers no dynamic client registration; register a client and set oauth.client_id",
-            )?;
-            let mut request = serde_json::json!({
-                "client_name": "Starlings",
-                "redirect_uris": [redirect_uri],
-                "grant_types": ["authorization_code", "refresh_token"],
-                "response_types": ["code"],
-                "token_endpoint_auth_method": "none",
-            });
-            if !scopes.is_empty() {
-                request["scope"] = Value::String(scopes.join(" "));
-            }
-            let endpoint = fetcher.admit(endpoint, "the registration endpoint")?;
-            let response = fetcher
-                .client(&endpoint)
-                .await?
-                .post(endpoint)
-                .timeout(HTTP_TIMEOUT)
-                .json(&request)
-                .send()
-                .await
-                .map_err(|error| format!("client registration failed: {}", error.without_url()))?;
-            let status = response.status();
-            let body = json_body(response).await.unwrap_or(Value::Null);
-            if !status.is_success() {
-                return Err(format!(
-                    "client registration was refused: {}",
-                    oauth_error(status, &body)
-                )
-                .into());
-            }
-            let id = body
-                .get("client_id")
-                .and_then(Value::as_str)
-                .ok_or("the client registration answer has no client_id")?;
-            let secret = body
-                .get("client_secret")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            (id.to_string(), secret)
+            register(
+                &fetcher,
+                &authorization,
+                &[redirect_uri.as_str()],
+                &["authorization_code", "refresh_token"],
+                &scopes,
+            )
+            .await?
         }
     };
     let state = random_text()?;
@@ -735,6 +778,19 @@ impl PendingLogin {
         })
         .await
         .map_err(|_| format!("no sign-in arrived within {} seconds", timeout.as_secs()))??;
+        self.exchange(code).await
+    }
+
+    /// Finish with what the operator pasted: the whole address the browser
+    /// was sent back to (`http://127.0.0.1:<port>/callback?code=...`), or
+    /// the authorization code alone. For a browser on another machine,
+    /// where the loopback redirect cannot arrive.
+    pub async fn finish_with_redirect(self, pasted: &str) -> Result<TokenSet, String> {
+        let code = pasted_code(pasted, &self.state)?;
+        self.exchange(code).await
+    }
+
+    async fn exchange(self, code: Zeroizing<String>) -> Result<TokenSet, String> {
         let endpoint = self
             .fetcher
             .admit(&self.template.token_endpoint, "the token endpoint")
@@ -763,6 +819,264 @@ impl PendingLogin {
         )
         .await
         .map_err(|error| format!("the authorization code could not be exchanged: {error}"))
+    }
+}
+
+/// The authorization code in what the operator pasted: a redirect address
+/// whose `state` must be `state`, or a bare code.
+fn pasted_code(pasted: &str, state: &str) -> Result<Zeroizing<String>, String> {
+    let pasted = pasted.trim();
+    if pasted.is_empty() {
+        return Err("nothing was pasted".into());
+    }
+    let address = pasted.starts_with("http://") || pasted.starts_with("https://");
+    let query = match reqwest::Url::parse(pasted) {
+        Ok(url) if address => url.query().unwrap_or_default().to_string(),
+        _ if address => return Err("the pasted address is not a valid URL".into()),
+        _ if pasted.contains("code=") => pasted.trim_start_matches('?').to_string(),
+        // A bare code: its state cannot be checked, PKCE still binds it.
+        _ => return Ok(Zeroizing::new(pasted.to_string())),
+    };
+    let value = |key: &str| {
+        reqwest::Url::parse(&format!("http://127.0.0.1/?{query}"))
+            .ok()?
+            .query_pairs()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.into_owned())
+    };
+    if let Some(error) = value("error") {
+        let description = value("error_description").unwrap_or_default();
+        let text: String = super::printable(format!("{error} {description}").trim())
+            .chars()
+            .take(300)
+            .collect();
+        return Err(format!(
+            "the authorization server refused the sign-in: {text}"
+        ));
+    }
+    if value("state").as_deref() != Some(state) {
+        return Err(
+            "the pasted address belongs to another sign-in (its state does not match)".into(),
+        );
+    }
+    value("code")
+        .filter(|code| !code.is_empty())
+        .map(Zeroizing::new)
+        .ok_or_else(|| "the pasted address carries no authorization code".to_string())
+}
+
+/// The grant type of a device sign-in (RFC 8628).
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// A device sign-in waiting for the operator: show
+/// [`verification_uri`](Self::verification_uri) and
+/// [`user_code`](Self::user_code), then await [`finish`](Self::finish).
+pub struct PendingDeviceLogin {
+    fetcher: Fetcher,
+    device_code: Zeroizing<String>,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    interval: Duration,
+    expires_in: Duration,
+    template: TokenSet,
+}
+
+/// Start a device sign-in (RFC 8628): no browser on this machine and no
+/// redirect are needed; the operator opens a page on any device and types a
+/// short code. The authorization server must offer a device authorization
+/// endpoint. Requests go through the server's egress policy, as in
+/// [`start_login`].
+pub async fn start_device_login(
+    server: &McpServerConfig,
+    settings: &ProcessSandboxSettings,
+    client_secret: Option<&str>,
+) -> Result<PendingDeviceLogin, LoginError> {
+    let options = server.oauth.clone().unwrap_or_default();
+    let text = server
+        .url
+        .as_deref()
+        .ok_or("OAuth sign-in needs an HTTP server with a url")?;
+    let fetcher = Fetcher {
+        policy: super::launch::egress_policy(server, settings),
+    };
+    let url = fetcher.admit(text, "the MCP server url")?;
+    let authorization = discover(&fetcher, &url).await?;
+    let endpoint = authorization.device_authorization_endpoint.clone().ok_or(
+        "the authorization server offers no device sign-in; use `starlings mcp login` with a browser, or --paste",
+    )?;
+    let scopes = if options.scopes.is_empty() {
+        authorization.scopes.clone()
+    } else {
+        options.scopes.clone()
+    };
+    let (client_id, client_secret) = match &options.client_id {
+        Some(id) => (id.clone(), client_secret.map(str::to_string)),
+        None => {
+            register(
+                &fetcher,
+                &authorization,
+                &[],
+                &[DEVICE_GRANT, "refresh_token"],
+                &scopes,
+            )
+            .await?
+        }
+    };
+    let endpoint = fetcher.admit(&endpoint, "the device authorization endpoint")?;
+    let scope = scopes.join(" ");
+    let mut form = vec![("client_id", client_id.as_str()), ("resource", text)];
+    if !scope.is_empty() {
+        form.push(("scope", scope.as_str()));
+    }
+    if let Some(secret) = &client_secret {
+        form.push(("client_secret", secret));
+    }
+    let response = fetcher
+        .client(&endpoint)
+        .await?
+        .post(endpoint)
+        .timeout(HTTP_TIMEOUT)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "the device sign-in could not start: {}",
+                error.without_url()
+            )
+        })?;
+    let status = response.status();
+    let body = json_body(response).await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(format!(
+            "the device sign-in was refused: {}",
+            oauth_error(status, &body)
+        )
+        .into());
+    }
+    let field = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
+    let shown = |text: String| {
+        super::printable(&text)
+            .chars()
+            .take(500)
+            .collect::<String>()
+    };
+    let verification_uri = field("verification_uri")
+        .or_else(|| field("verification_url"))
+        .ok_or("the device sign-in answer has no verification_uri")?;
+    // Shown to the operator and opened by hand: it must be a web address.
+    checked_url(&verification_uri, "the verification address")?;
+    Ok(PendingDeviceLogin {
+        fetcher,
+        device_code: Zeroizing::new(
+            field("device_code").ok_or("the device sign-in answer has no device_code")?,
+        ),
+        user_code: shown(field("user_code").ok_or("the device sign-in answer has no user_code")?),
+        verification_uri: shown(verification_uri),
+        verification_uri_complete: field("verification_uri_complete")
+            .filter(|uri| checked_url(uri, "the verification address").is_ok())
+            .map(shown),
+        interval: Duration::from_secs(
+            body.get("interval")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .clamp(1, 60),
+        ),
+        expires_in: Duration::from_secs(
+            body.get("expires_in")
+                .and_then(Value::as_u64)
+                .unwrap_or(600)
+                .clamp(1, 3600),
+        ),
+        template: TokenSet {
+            access_token: String::new(),
+            refresh_token: None,
+            expires_at: None,
+            scope: (!scope.is_empty()).then_some(scope),
+            token_endpoint: authorization.token_endpoint,
+            client_id,
+            client_secret,
+            resource: text.to_string(),
+        },
+    })
+}
+
+impl PendingDeviceLogin {
+    /// The code the operator types.
+    pub fn user_code(&self) -> &str {
+        &self.user_code
+    }
+
+    /// The page the operator opens, on any device.
+    pub fn verification_uri(&self) -> &str {
+        &self.verification_uri
+    }
+
+    /// The same page with the code filled in, when the server gives one.
+    pub fn verification_uri_complete(&self) -> Option<&str> {
+        self.verification_uri_complete.as_deref()
+    }
+
+    /// Ask the token endpoint, at the server's interval, until the operator
+    /// has approved, refused, or the code (or `timeout`) ran out.
+    pub async fn finish(self, timeout: Duration) -> Result<TokenSet, String> {
+        let endpoint = self
+            .fetcher
+            .admit(&self.template.token_endpoint, "the token endpoint")
+            .map_err(|error| error.to_string())?;
+        let client = self
+            .fetcher
+            .client(&endpoint)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut form = vec![
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", self.device_code.as_str()),
+            ("client_id", self.template.client_id.as_str()),
+            ("resource", self.template.resource.as_str()),
+        ];
+        if let Some(secret) = &self.template.client_secret {
+            form.push(("client_secret", secret));
+        }
+        let limit = timeout.min(self.expires_in);
+        let mut interval = self.interval;
+        tokio::time::timeout(limit, async {
+            loop {
+                tokio::time::sleep(interval).await;
+                match token_post(
+                    &client,
+                    &self.template.token_endpoint,
+                    &form,
+                    &self.template,
+                )
+                .await
+                {
+                    Ok(tokens) => return Ok(tokens),
+                    Err((code, _)) if code == "authorization_pending" => {}
+                    Err((code, _)) if code == "slow_down" => {
+                        interval += Duration::from_secs(5);
+                    }
+                    Err((code, _)) if code == "access_denied" => {
+                        return Err("the sign-in was refused".to_string())
+                    }
+                    Err((code, _)) if code == "expired_token" => {
+                        return Err("the code expired before the sign-in was approved".to_string())
+                    }
+                    Err((_, message)) => {
+                        return Err(format!("the device sign-in failed: {message}"))
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "the sign-in was not approved within {} seconds",
+                limit.as_secs()
+            )
+        })?
     }
 }
 
@@ -924,6 +1238,29 @@ mod tests {
         );
         assert!(checked_url("http://auth.example.com/x", "u").is_err());
         assert!(checked_url("http://127.0.0.1:9/x", "u").is_ok());
+    }
+
+    #[test]
+    fn a_pasted_redirect_yields_its_code_only_for_this_sign_in() {
+        let code = |pasted: &str| pasted_code(pasted, "st4te").map(|code| code.to_string());
+        assert_eq!(
+            code(" http://127.0.0.1:7/callback?code=abc%2F1&state=st4te ").unwrap(),
+            "abc/1"
+        );
+        assert_eq!(code("?state=st4te&code=xyz").unwrap(), "xyz");
+        assert_eq!(code("barecode").unwrap(), "barecode");
+        assert!(code("http://127.0.0.1:7/callback?code=abc&state=other")
+            .unwrap_err()
+            .contains("another sign-in"));
+        assert!(code("http://127.0.0.1:7/callback?state=st4te")
+            .unwrap_err()
+            .contains("no authorization code"));
+        assert!(
+            code("http://127.0.0.1:7/callback?error=access_denied&state=st4te")
+                .unwrap_err()
+                .contains("access_denied")
+        );
+        assert!(code("  ").is_err());
     }
 
     #[test]

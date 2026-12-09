@@ -61,9 +61,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         crate::memory_cmd::MEMORY_USAGE,
         "what Starlings remembers about you and this project",
     ),
+    ("/hooks", "the configured hooks (see `starlings hooks`)"),
     (
-        "/mcp",
-        "MCP servers and their tools (manage with `starlings mcp`)",
+        crate::mcp_chat::MCP_USAGE,
+        "MCP servers and their tools; enable, disable, restart, reload",
     ),
     (
         "/cost",
@@ -460,7 +461,11 @@ impl Chat {
             "/memory" => {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
-            "/mcp" => self.mcp().await,
+            "/hooks" => Outcome::lines(crate::hooks_cmd::list_lines(&self.config)),
+            "/mcp" => Outcome::lines(
+                crate::mcp_chat::run(&self.kernel, &kernel::config::config_file_path(), &rest)
+                    .await,
+            ),
             "/moa" => match crate::moa::parse(&self.config, argument) {
                 crate::moa::Request::List => Outcome::lines(crate::moa::list_lines(&self.config)),
                 crate::moa::Request::Run { preset, prompt } => {
@@ -704,7 +709,14 @@ impl Chat {
         {
             Ok(thread) => {
                 self.kernel.set_dry_run(thread, self.dry_run);
-                self.thread = thread;
+                let previous = std::mem::replace(&mut self.thread, thread);
+                self.kernel
+                    .emit_hook(
+                        previous,
+                        kernel::hooks::HookEvent::SessionReset,
+                        || serde_json::json!({ "new_thread_id": thread.to_string() }),
+                    )
+                    .await;
                 crate::slash::entered(self).await;
                 Outcome {
                     lines: vec![format!("New conversation {thread}.")],
@@ -785,39 +797,6 @@ impl Chat {
                 new: false,
             },
         }
-    }
-
-    /// `/mcp`: each configured server's state and tool count.
-    async fn mcp(&self) -> Outcome {
-        let statuses = self.kernel.mcp().status().await;
-        if statuses.is_empty() {
-            return Outcome::text(
-                "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).",
-            );
-        }
-        Outcome::lines(
-            statuses
-                .into_iter()
-                .map(|status| {
-                    let state = if status.running {
-                        "running"
-                    } else if status.on_demand {
-                        "starts on first call"
-                    } else {
-                        "stopped"
-                    };
-                    format!(
-                        "  {}  {state}  {} tools{}",
-                        status.name,
-                        status.tools.len(),
-                        status
-                            .last_error
-                            .map(|error| format!("  error: {}", kernel::mcp::printable(&error)))
-                            .unwrap_or_default()
-                    )
-                })
-                .collect(),
-        )
     }
 }
 

@@ -10,6 +10,46 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- MCP client (`docs/MCP.md`): servers may ask the model for completions
+  (sampling, per-server `sampling`, `sampling_provider`,
+  `sampling_max_tokens`) and the user for values (elicitation, shown as
+  questions in the conversation); the older HTTP+SSE transport (`transport =
+  "sse"`, tried automatically when a server refuses Streamable HTTP); a
+  standalone event stream on Streamable HTTP, so list changes apply between
+  calls; per-server `tools` / `exclude_tools` and `starlings mcp configure`;
+  `starlings mcp presets` and `mcp add --preset`; `[mcp] auto_reload`,
+  `/reload mcp` and `/mcp enable|disable|restart|tools`; server
+  notifications delivered to a signed webhook (`[mcp.events]`); `starlings
+  mcp scan` with tool pinning; `starlings mcp login --paste` and `--device`.
+- HTTP API server: `starlings serve` (also inside `starlings gateway` with
+  `[api_server] enabled = true`, and `starlings-server` with
+  `STARLINGS_SERVER_API=1`) serves the OpenAI shapes, `/v1/chat/completions`
+  and `/v1/responses` with streaming, stored responses and
+  `previous_response_id`, `/v1/models`, plus `/v1/capabilities`, `/v1/skills`,
+  `/v1/toolsets`, a sessions REST API (`/api/sessions`: create, list, chat,
+  stream, fork, rename, delete, model, steer, interrupt, answer a question or
+  an approval) and a jobs API (`/api/jobs`, `/api/cron/fire`). A request is a
+  turn on the conversation hub with the agent's own tools; requests carry a
+  bearer key (`STARLINGS_API_KEY`, or one generated on first start). Every
+  behaviour is a key of `[api_server]` (`docs/API_SERVER.md`).
+- `starlings acp`: `session/list`, `session/resume` and `session/fork`;
+  session modes (`direct`, `auto`, `orchestrate`, `dry-run`) and a model
+  switch from the editor (`session/set_mode`, `session/set_model`,
+  `session/set_config_option`); authentication methods (`authenticate`,
+  with `starlings setup` as a terminal method, so the agent starts without a
+  provider); images in prompts; the agent's questions as an
+  `elicitation/create` form or a permission card; the chat's slash commands
+  (`/model`, `/compress`, `/status`, `/retry`, ...); `starlings acp --check`
+  and `starlings acp --setup` for Zed and JetBrains IDEs; `[acp]`
+  configuration table (`docs/ACP.md`).
+- Hooks: 48 events instead of 4 (tool, model call, provider request, stream,
+  turn, session, context compaction, approvals and questions, sub-agents,
+  skills, memory, the messaging gateway and scheduled jobs), `url` hooks that
+  receive the event as an HTTP `POST`, `blocking` and `fail_closed` per hook,
+  `user_prompt_submit` and `pre_gateway_dispatch` hooks that can refuse, and
+  `starlings hooks list|events|test|doctor` with `/hooks` in the chat. Only
+  `pre_tool_use` sits on the gate; no hook reply approves anything
+  (`docs/HOOKS.md`).
 - Plugins: programs that speak JSON-RPC on standard input and output (MCP
   plus `starlings/` methods) and add tools, slash commands, hooks, a model
   provider (`llm_provider = "plugin:NAME"`), a gateway chat platform, an

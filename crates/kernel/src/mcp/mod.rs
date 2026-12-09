@@ -22,15 +22,29 @@
 //!   `trust_read_only_hints` for that server. Other tools need the server's
 //!   `approval` (default `user`), and so do its resource and prompt tools
 //!   unless the operator trusts its hints. Every result is marked untrusted.
+//! * A server that speaks only the older **HTTP+SSE** transport is reached
+//!   the same way (`transport = "sse"`, or automatically when it refuses
+//!   Streamable HTTP and `[mcp] legacy_sse_fallback` is on).
+//! * A server may ask the client's model for a completion ([`sampling`])
+//!   and the user for a few values ([`elicitation`]); both are per-server
+//!   settings, and neither gives the server a tool, a credential or the
+//!   conversation.
 //! * A server whose tool list is cached from an earlier start is registered
 //!   from the cache and started at its first call (`[mcp] lazy`).
 //!
 //! Starlings is also an MCP *server* (`crate::mcp_server`); that is separate.
 
 mod channel;
+pub mod elicitation;
+pub mod events;
 mod launch;
 pub mod oauth;
+pub mod presets;
+pub mod sampling;
+pub mod scan;
 pub mod secrets;
+mod sse;
+pub mod watch;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -162,8 +176,19 @@ pub enum McpTransport {
     /// Standard input and output of a sandboxed child process.
     #[default]
     Stdio,
-    /// Streamable HTTP.
+    /// Streamable HTTP. A server that refuses it is tried over HTTP+SSE
+    /// when `[mcp] legacy_sse_fallback` is on.
     Http,
+    /// The older HTTP+SSE transport: a long-lived event stream, and POSTs
+    /// to the endpoint the stream names.
+    Sse,
+}
+
+impl McpTransport {
+    /// Whether the server is reached over the network by URL.
+    pub fn is_remote(self) -> bool {
+        !matches!(self, Self::Stdio)
+    }
 }
 
 fn default_approval() -> ApprovalPolicy {
@@ -235,6 +260,36 @@ pub struct McpServerConfig {
     /// Start this server and offer its tools (default `true`).
     #[serde(default = "enabled", skip_serializing_if = "is_true")]
     pub enabled: bool,
+    /// The only tools of this server to offer, by the server's own names.
+    /// Empty (default): all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// Tools of this server that are not offered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tools: Vec<String>,
+    /// Let the server ask the model for completions (default `true`).
+    #[serde(default = "enabled", skip_serializing_if = "is_true")]
+    pub sampling: bool,
+    /// The model provider that serves this server's sampling requests.
+    /// Unset: the default provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_provider: Option<String>,
+    /// Upper bound on the output tokens of one sampling request. Unset:
+    /// what the server asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_max_tokens: Option<u32>,
+    /// Let the server ask the user questions (default `true`). A question
+    /// reaches a person only in a conversation whose client can show it.
+    #[serde(default = "enabled", skip_serializing_if = "is_true")]
+    pub elicitation: bool,
+    /// http: keep a stream open for the server's notifications and
+    /// requests between calls (default `true`).
+    #[serde(default = "enabled", skip_serializing_if = "is_true")]
+    pub event_stream: bool,
+    /// Resource URIs to watch: the server is asked to announce their
+    /// updates (`resources/subscribe`), which `[mcp.events]` can deliver.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscribe: Vec<String>,
 }
 
 impl Default for McpServerConfig {
@@ -256,6 +311,14 @@ impl Default for McpServerConfig {
             trust_read_only_hints: false,
             group: None,
             enabled: true,
+            tools: Vec::new(),
+            exclude_tools: Vec::new(),
+            sampling: true,
+            sampling_provider: None,
+            sampling_max_tokens: None,
+            elicitation: true,
+            event_stream: true,
+            subscribe: Vec::new(),
         }
     }
 }
@@ -281,7 +344,7 @@ impl McpServerConfig {
                     ));
                 }
             }
-            McpTransport::Http => {
+            McpTransport::Http | McpTransport::Sse => {
                 if self.url.is_none()
                     || self.command.is_some()
                     || !self.args.is_empty()
@@ -313,10 +376,23 @@ impl McpServerConfig {
         Ok(())
     }
 
+    /// Whether the tool the server calls `tool` is offered.
+    pub fn offers(&self, tool: &str) -> bool {
+        (self.tools.is_empty() || self.tools.iter().any(|name| name == tool))
+            && !self.exclude_tools.iter().any(|name| name == tool)
+    }
+
     /// What identifies this server's discovered tools: any change to the
     /// entry invalidates its cached tool list.
     fn fingerprint(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        // The cache holds every tool the server listed; which of them the
+        // entry offers is applied when they are registered.
+        let unfiltered = Self {
+            tools: Vec::new(),
+            exclude_tools: Vec::new(),
+            ..self.clone()
+        };
+        let bytes = serde_json::to_vec(&unfiltered).unwrap_or_default();
         ring::digest::digest(&ring::digest::SHA256, &bytes)
             .as_ref()
             .iter()
@@ -359,8 +435,25 @@ pub struct McpConfig {
     /// Register a server's cached tool list at boot and start the server at
     /// its first call (default). Off: every server starts at boot.
     pub lazy: bool,
+    /// Apply changes to `[mcp]` in the configuration file while running
+    /// (default): servers are added, removed and restarted as it changes.
+    pub auto_reload: bool,
+    /// Try the older HTTP+SSE transport when an `http` server refuses
+    /// Streamable HTTP (default).
+    pub legacy_sse_fallback: bool,
+    /// The model provider that serves sampling requests of servers that
+    /// name none. Unset: the default provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling_provider: Option<String>,
+    /// Where server notifications are delivered.
+    #[serde(skip_serializing_if = "is_default_events")]
+    pub events: events::McpEventsConfig,
     /// The servers.
     pub servers: Vec<McpServerConfig>,
+}
+
+fn is_default_events(events: &events::McpEventsConfig) -> bool {
+    *events == events::McpEventsConfig::default()
 }
 
 impl Default for McpConfig {
@@ -369,6 +462,10 @@ impl Default for McpConfig {
             max_restarts: 3,
             call_timeout_secs: 60,
             lazy: true,
+            auto_reload: true,
+            legacy_sse_fallback: true,
+            sampling_provider: None,
+            events: events::McpEventsConfig::default(),
             servers: Vec::new(),
         }
     }
@@ -387,6 +484,7 @@ pub(crate) fn valid_server_name(name: &str) -> bool {
 impl McpConfig {
     /// Check the configuration before any server is started.
     pub fn validate(&self) -> Result<(), String> {
+        self.events.validate()?;
         let mut names = HashSet::new();
         for server in &self.servers {
             server.validate()?;
@@ -413,7 +511,9 @@ fn read_only_security(server: &McpServerConfig, resource: &str) -> ToolSecurity 
         }
         McpTransport::Stdio => ToolSecurity::constant(SecurityAction::Read, resource)
             .with_capability(CapabilitySet::CAP_NET_ACCESS),
-        McpTransport::Http => ToolSecurity::constant(SecurityAction::Network, resource),
+        McpTransport::Http | McpTransport::Sse => {
+            ToolSecurity::constant(SecurityAction::Network, resource)
+        }
     }
 }
 
@@ -434,7 +534,7 @@ fn changing_security(server: &McpServerConfig, resource: &str) -> ToolSecurity {
                 security.with_capability(CapabilitySet::CAP_NET_ACCESS)
             }
         }
-        McpTransport::Http => {
+        McpTransport::Http | McpTransport::Sse => {
             ToolSecurity::constant(SecurityAction::Network, resource).with_approval(server.approval)
         }
     }
@@ -486,8 +586,12 @@ fn derive_binding(server: &McpServerConfig, tool: &DiscoveredTool) -> Result<Too
     let (operation, security) = match (server.transport, read_only) {
         (McpTransport::Stdio, true) => ("call_read_only", read_only_security(server, &resource)),
         (McpTransport::Stdio, false) => ("call", changing_security(server, &resource)),
-        (McpTransport::Http, true) => ("remote_read_only", read_only_security(server, &resource)),
-        (McpTransport::Http, false) => ("remote_call", changing_security(server, &resource)),
+        (McpTransport::Http | McpTransport::Sse, true) => {
+            ("remote_read_only", read_only_security(server, &resource))
+        }
+        (McpTransport::Http | McpTransport::Sse, false) => {
+            ("remote_call", changing_security(server, &resource))
+        }
     };
     let description: String = tool
         .description
@@ -535,7 +639,7 @@ fn protocol_bindings(server: &McpServerConfig, info: &ServerInfo) -> Vec<ToolBin
                 (McpTransport::Stdio, true) => {
                     ((*operation).to_string(), read_only_security(server, &resource))
                 }
-                (McpTransport::Http, true) => (
+                (McpTransport::Http | McpTransport::Sse, true) => (
                     format!("remote_{operation}"),
                     read_only_security(server, &resource),
                 ),
@@ -543,7 +647,7 @@ fn protocol_bindings(server: &McpServerConfig, info: &ServerInfo) -> Vec<ToolBin
                     "protocol_call".to_string(),
                     changing_security(server, &resource),
                 ),
-                (McpTransport::Http, false) => (
+                (McpTransport::Http | McpTransport::Sse, false) => (
                     "remote_protocol_call".to_string(),
                     changing_security(server, &resource),
                 ),
@@ -576,6 +680,9 @@ pub struct McpServerStatus {
     pub tools: Vec<String>,
     /// Discovered tools that are not offered, with the reason.
     pub skipped: Vec<String>,
+    /// Discovered tools the server entry's `tools` / `exclude_tools` hide,
+    /// by the server's own names.
+    pub hidden: Vec<String>,
     /// The last start or connection failure.
     pub last_error: Option<String>,
     /// What the server reported: `name version`.
@@ -632,6 +739,7 @@ struct SlotState {
     info: Option<ServerInfo>,
     discovered: Option<Vec<DiscoveredTool>>,
     skipped: Vec<String>,
+    hidden: Vec<String>,
     last_error: Option<String>,
     start_ms: Option<u64>,
 }
@@ -640,6 +748,154 @@ struct ServerSlot {
     config: McpServerConfig,
     namespace: Option<NamespaceId>,
     state: tokio::sync::Mutex<SlotState>,
+    /// Each tool call in flight on this server: whom a request from the
+    /// server is for.
+    callers: Callers,
+}
+
+/// One tool call in flight: its progress token, and the agent,
+/// conversation and turn that made it.
+#[derive(Clone)]
+struct Caller {
+    token: String,
+    scope: (Option<uuid::Uuid>, Option<String>, Option<String>),
+}
+
+type Callers = Arc<std::sync::Mutex<Vec<Caller>>>;
+
+/// Keeps one caller listed while its call runs.
+struct CallerGuard(Callers, String);
+
+impl CallerGuard {
+    fn enter(callers: &Callers) -> Self {
+        let caller = Caller {
+            token: format!("call-{}", uuid::Uuid::new_v4()),
+            scope: crate::file_checkpoints::current_caller(),
+        };
+        let token = caller.token.clone();
+        if let Ok(mut listed) = callers.lock() {
+            listed.push(caller);
+        }
+        Self(callers.clone(), token)
+    }
+}
+
+impl Drop for CallerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut listed) = self.0.lock() {
+            listed.retain(|caller| caller.token != self.1);
+        }
+    }
+}
+
+/// The call a server's request belongs to: the one whose progress token it
+/// names (or a related request id equal to one), else the only call in
+/// flight. `None` when it names a token of no running call, or names none
+/// while several calls run: such a request is put to nobody.
+fn caller_of(callers: &[Caller], params: &Value) -> Option<Caller> {
+    let text = |value: Option<&Value>| match value? {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    let meta = params.get("_meta");
+    let progress = text(meta.and_then(|meta| meta.get("progressToken")));
+    let related = text(meta.and_then(|meta| meta.get("relatedRequestId")))
+        .or_else(|| text(params.get("relatedRequestId")));
+    let named = |token: &Option<String>| {
+        token
+            .as_ref()
+            .and_then(|token| callers.iter().find(|caller| caller.token == *token))
+            .cloned()
+    };
+    if let Some(caller) = named(&progress).or_else(|| named(&related)) {
+        return Some(caller);
+    }
+    match (progress, callers) {
+        (None, [only]) => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// The client side of one server's session: sampling, elicitation, and
+/// what its notifications set off.
+struct ServerInbound {
+    config: McpServerConfig,
+    manager: std::sync::Weak<McpManager>,
+    callers: Callers,
+}
+
+#[async_trait::async_trait]
+impl channel::Inbound for ServerInbound {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        let refused = |message: &str| Err((-32601, message.to_string()));
+        let Some(manager) = self.manager.upgrade() else {
+            return refused("the client is shutting down");
+        };
+        match method {
+            "sampling/createMessage" => {
+                let handler = manager.sampling.read().ok().and_then(|h| h.clone());
+                let Some(handler) = handler.filter(|_| self.config.sampling) else {
+                    return refused("sampling is not enabled for this server");
+                };
+                let provider = self
+                    .config
+                    .sampling_provider
+                    .clone()
+                    .or_else(|| manager.settings.read().ok()?.sampling_provider.clone())
+                    .or_else(|| manager.default_sampling_provider.read().ok()?.clone());
+                let request = sampling::parse(&params, self.config.sampling_max_tokens, provider)
+                    .map_err(|error| (-32602, error))?;
+                handler
+                    .sample(&self.config.name, request)
+                    .await
+                    .map(|answer| sampling::result(&answer))
+                    .map_err(|error| (-32603, printable(&error).chars().take(500).collect()))
+            }
+            "elicitation/create" => {
+                if !self.config.elicitation {
+                    return refused("elicitation is not enabled for this server");
+                }
+                let handler = manager.elicitation.read().ok().and_then(|h| h.clone());
+                let Some(handler) = handler else {
+                    return Ok(elicitation::result(elicitation::ElicitationOutcome::Cancel));
+                };
+                let caller = self
+                    .callers
+                    .lock()
+                    .ok()
+                    .and_then(|listed| caller_of(&listed, &params));
+                let request = elicitation::parse(
+                    &self.config.name,
+                    caller.map(|caller| caller.scope).unwrap_or_default(),
+                    &params,
+                )
+                .map_err(|error| (-32602, error))?;
+                // A question that cannot be tied to one call's agent and
+                // turn is put to nobody.
+                if request.agent.is_none() || request.turn.is_none() {
+                    return Ok(elicitation::result(elicitation::ElicitationOutcome::Cancel));
+                }
+                Ok(elicitation::result(handler.elicit(request).await))
+            }
+            "roots/list" => Ok(json!({"roots": []})),
+            _ => refused("method not supported by this client"),
+        }
+    }
+
+    fn notification(&self, method: &str, params: &Value) {
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        if let Ok(settings) = manager.settings.read() {
+            events::deliver(&settings.events, &self.config.name, method, params);
+        }
+        if method == "notifications/tools/list_changed" {
+            // Offer the new list now, not at this server's next call.
+            let server = self.config.name.clone();
+            tokio::spawn(async move { manager.refresh_changed(&server).await });
+        }
+    }
 }
 
 /// Opens a channel to a server. The production opener sandboxes stdio
@@ -676,6 +932,9 @@ impl Opener for SandboxedOpener {
             }
             McpTransport::Http => Ok(Arc::new(
                 launch::connect_http(server, &settings, secrets).await?,
+            )),
+            McpTransport::Sse => Ok(Arc::new(
+                launch::connect_sse(server, &settings, secrets).await?,
             )),
         }
     }
@@ -742,6 +1001,27 @@ pub struct McpManager {
     settings: std::sync::RwLock<McpConfig>,
     slots: std::sync::RwLock<Vec<Arc<ServerSlot>>>,
     closed: std::sync::atomic::AtomicBool,
+    me: std::sync::Weak<McpManager>,
+    sampling: std::sync::RwLock<Option<Arc<dyn sampling::SamplingHandler>>>,
+    elicitation: std::sync::RwLock<Option<Arc<dyn elicitation::ElicitationHandler>>>,
+    default_sampling_provider: std::sync::RwLock<Option<String>>,
+}
+
+/// What [`McpManager::reload`] changed, by server name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct McpReloadReport {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    /// Servers whose entry changed: stopped and started again.
+    pub restarted: Vec<String>,
+    pub unchanged: Vec<String>,
+}
+
+impl McpReloadReport {
+    /// Whether any server was added, removed or restarted.
+    pub fn changed(&self) -> bool {
+        !(self.added.is_empty() && self.removed.is_empty() && self.restarted.is_empty())
+    }
 }
 
 impl McpManager {
@@ -756,7 +1036,11 @@ impl McpManager {
         sandbox: Arc<crate::sandbox::SandboxManagerImpl>,
         state_root: PathBuf,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            sampling: std::sync::RwLock::new(None),
+            elicitation: std::sync::RwLock::new(None),
+            default_sampling_provider: std::sync::RwLock::new(None),
             registry,
             gate,
             opener: std::sync::RwLock::new(Arc::new(SandboxedOpener {
@@ -807,6 +1091,70 @@ impl McpManager {
         }
     }
 
+    /// Serve the servers' sampling requests with `handler`. Without one,
+    /// no server is told that sampling is available.
+    pub fn set_sampling_handler(&self, handler: Arc<dyn sampling::SamplingHandler>) {
+        if let Ok(mut current) = self.sampling.write() {
+            *current = Some(handler);
+        }
+    }
+
+    /// The provider of sampling requests when neither the server's entry
+    /// nor `[mcp] sampling_provider` names one.
+    pub fn set_default_sampling_provider(&self, provider: Option<String>) {
+        if let Ok(mut current) = self.default_sampling_provider.write() {
+            *current = provider;
+        }
+    }
+
+    /// Whether `agent` may see `server`: it is configured, and its group's
+    /// namespace (if it has one) is one of the agent's. This holds in every
+    /// security mode; a question from a server goes only to a user whose
+    /// agent may call it.
+    pub fn server_visible_to(&self, server: &str, agent: uuid::Uuid) -> bool {
+        let Ok(slot) = self.slot_for(server) else {
+            return false;
+        };
+        match slot.namespace {
+            None => true,
+            Some(namespace) => self
+                .gate
+                .namespace_membership(agent)
+                .is_some_and(|(_, namespaces, _)| namespaces.contains(&namespace)),
+        }
+    }
+
+    /// Put the servers' questions to users through `handler`. Without one,
+    /// every question is answered `cancel`.
+    pub fn set_elicitation_handler(&self, handler: Arc<dyn elicitation::ElicitationHandler>) {
+        if let Ok(mut current) = self.elicitation.write() {
+            *current = Some(handler);
+        }
+    }
+
+    /// The client capabilities announced to `server` in `initialize`.
+    fn capabilities(&self, server: &McpServerConfig) -> Value {
+        let mut capabilities = serde_json::Map::new();
+        if server.sampling && self.sampling.read().is_ok_and(|h| h.is_some()) {
+            capabilities.insert("sampling".into(), json!({}));
+        }
+        // Announced even before a conversation host is installed: a server
+        // that starts first still learns of it, and a question that nobody
+        // can take is answered `cancel`.
+        if server.elicitation {
+            capabilities.insert("elicitation".into(), json!({}));
+        }
+        Value::Object(capabilities)
+    }
+
+    /// The configuration in force.
+    pub fn config(&self) -> McpConfig {
+        self.settings
+            .read()
+            .map(|settings| settings.clone())
+            .unwrap_or_default()
+    }
+
     /// The credential store in use.
     pub fn secret_store(&self) -> Arc<dyn McpSecretStore> {
         self.secrets
@@ -839,6 +1187,7 @@ impl McpManager {
                 config: server.clone(),
                 namespace,
                 state: tokio::sync::Mutex::new(SlotState::default()),
+                callers: Callers::default(),
             }));
         }
         *self
@@ -850,6 +1199,116 @@ impl McpManager {
             .write()
             .map_err(|_| "MCP state poisoned".to_string())? = config;
         Ok(())
+    }
+
+    /// Replace the configuration while running. A server whose entry is
+    /// unchanged keeps its connection and tools; a changed or removed one
+    /// is stopped and its tools withdrawn; new and changed ones are then
+    /// registered as at boot ([`connect_all`](Self::connect_all)).
+    pub async fn reload(
+        self: &Arc<Self>,
+        config: McpConfig,
+        namespaces: impl Fn(&str) -> Option<NamespaceId>,
+    ) -> Result<McpReloadReport, String> {
+        config.validate()?;
+        let mut report = McpReloadReport::default();
+        let old = self.slots();
+        let mut slots = Vec::with_capacity(config.servers.len());
+        for server in &config.servers {
+            let namespace = match &server.group {
+                Some(group) => Some(namespaces(group).ok_or_else(|| {
+                    format!(
+                        "MCP server '{}': group '{group}' has no namespace",
+                        server.name
+                    )
+                })?),
+                None => None,
+            };
+            let kept = old.iter().find(|slot| slot.config.name == server.name);
+            match kept {
+                Some(slot) if slot.config == *server && slot.namespace == namespace => {
+                    report.unchanged.push(server.name.clone());
+                    slots.push(slot.clone());
+                    continue;
+                }
+                Some(_) => report.restarted.push(server.name.clone()),
+                None => report.added.push(server.name.clone()),
+            }
+            slots.push(Arc::new(ServerSlot {
+                config: server.clone(),
+                namespace,
+                state: tokio::sync::Mutex::new(SlotState::default()),
+                callers: Callers::default(),
+            }));
+        }
+        for slot in &old {
+            if slots.iter().any(|kept| Arc::ptr_eq(kept, slot)) {
+                continue;
+            }
+            if !config.servers.iter().any(|s| s.name == slot.config.name) {
+                report.removed.push(slot.config.name.clone());
+                self.forget(&slot.config.name);
+            }
+            let mut state = slot.state.lock().await;
+            self.unpublish(&mut state);
+            if let Some(channel) = state.channel.take() {
+                channel.close().await;
+            }
+        }
+        *self
+            .slots
+            .write()
+            .map_err(|_| "MCP state poisoned".to_string())? = slots;
+        *self
+            .settings
+            .write()
+            .map_err(|_| "MCP state poisoned".to_string())? = config;
+        self.connect_all().await;
+        Ok(report)
+    }
+
+    /// Stop `server` (or every server) and start it again, re-reading its
+    /// tool list. The names of the servers restarted.
+    pub async fn restart(self: &Arc<Self>, server: Option<&str>) -> Result<Vec<String>, String> {
+        if let Some(server) = server {
+            self.slot_for(server)?;
+        }
+        let mut restarted = Vec::new();
+        for slot in self.slots() {
+            if server.is_some_and(|name| name != slot.config.name) || !slot.config.enabled {
+                continue;
+            }
+            let mut state = slot.state.lock().await;
+            self.unpublish(&mut state);
+            if let Some(channel) = state.channel.take() {
+                channel.close().await;
+            }
+            *state = SlotState::default();
+            if let Err(error) = self.start(&slot, &mut state).await {
+                tracing::warn!(server = %slot.config.name, "MCP server not started: {error}");
+            }
+            restarted.push(slot.config.name.clone());
+        }
+        Ok(restarted)
+    }
+
+    /// Re-read the tool list of `server` if it announced a change.
+    async fn refresh_changed(&self, server: &str) {
+        let Ok(slot) = self.slot_for(server) else {
+            return;
+        };
+        let mut state = slot.state.lock().await;
+        let Some(channel) = state.channel.clone().filter(|channel| channel.alive()) else {
+            return;
+        };
+        if channel.take_tools_changed() {
+            if let Err(error) = self
+                .refresh(&slot, &mut state, channel.as_ref(), false)
+                .await
+            {
+                tracing::warn!(server, "MCP tool list refresh failed: {error}");
+            }
+        }
     }
 
     fn slots(&self) -> Vec<Arc<ServerSlot>> {
@@ -919,6 +1378,22 @@ impl McpManager {
         self.cached(server).map(|cached| cached.tools.len())
     }
 
+    /// The remembered tool list of `server` (every tool it listed, whether
+    /// or not the entry offers it), if its cache matches.
+    pub fn cached_tools(&self, server: &McpServerConfig) -> Option<Vec<scan::ToolText>> {
+        self.cached(server).map(|cached| {
+            cached
+                .tools
+                .into_iter()
+                .map(|tool| scan::ToolText {
+                    name: tool.name,
+                    description: tool.description,
+                    schema: tool.input_schema.to_string(),
+                })
+                .collect()
+        })
+    }
+
     /// Register every enabled server's tools: from its cache when `[mcp]
     /// lazy` is on and the cache matches (the server starts at its first
     /// call), otherwise by starting it now. Servers start concurrently; one
@@ -964,6 +1439,7 @@ impl McpManager {
                 restarts: state.restarts,
                 tools,
                 skipped: state.skipped.clone(),
+                hidden: state.hidden.clone(),
                 last_error: state.last_error.clone(),
                 server: state
                     .info
@@ -986,9 +1462,46 @@ impl McpManager {
             .map(|o| o.clone())
             .map_err(|_| "MCP state poisoned".to_string())?;
         let began = Instant::now();
+        let fallback = slot.config.transport == McpTransport::Http
+            && self
+                .settings
+                .read()
+                .map(|s| s.legacy_sse_fallback)
+                .unwrap_or(false);
+        let capabilities = self.capabilities(&slot.config);
+        let open = |config: McpServerConfig| {
+            let (opener, capabilities) = (opener.clone(), capabilities.clone());
+            let inbound = Arc::new(ServerInbound {
+                config: config.clone(),
+                manager: self.me.clone(),
+                callers: slot.callers.clone(),
+            });
+            let secrets = self.secret_store();
+            async move {
+                let channel = opener.open(&config, secrets).await?;
+                channel.set_inbound(inbound);
+                let outcome =
+                    channel::initialize(channel.as_ref(), INITIALIZE_TIMEOUT, capabilities).await;
+                Ok::<_, String>((channel, outcome))
+            }
+        };
         let opened = async {
-            let channel = opener.open(&slot.config, self.secret_store()).await?;
-            match channel::initialize(channel.as_ref(), INITIALIZE_TIMEOUT).await {
+            let (mut channel, mut outcome) = open(slot.config.clone()).await?;
+            // A server of the older revision answers a Streamable HTTP
+            // POST with 404, 405 or 400: try its event stream.
+            if fallback
+                && matches!(&outcome, Err(McpError::Protocol(reason)) if reason.starts_with("HTTP "))
+            {
+                let legacy = McpServerConfig {
+                    transport: McpTransport::Sse,
+                    ..slot.config.clone()
+                };
+                if let Ok((legacy_channel, legacy_outcome @ Ok(_))) = open(legacy).await {
+                    channel.close().await;
+                    (channel, outcome) = (legacy_channel, legacy_outcome);
+                }
+            }
+            match outcome {
                 Ok(info) => Ok((channel, info)),
                 Err(error) => {
                     let reason = match error {
@@ -1021,6 +1534,17 @@ impl McpManager {
                 if let Err(error) = self.refresh(slot, state, channel.as_ref(), changed).await {
                     state.last_error = Some(error.clone());
                     return Err(error);
+                }
+                for uri in &slot.config.subscribe {
+                    if let Err(error) = channel
+                        .request("resources/subscribe", json!({"uri": uri}), self.timeout())
+                        .await
+                    {
+                        tracing::warn!(
+                            server = %slot.config.name,
+                            "MCP resource {uri} is not watched: {error}"
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -1064,9 +1588,17 @@ impl McpManager {
             .as_ref()
             .map(|info| protocol_bindings(&slot.config, info))
             .unwrap_or_default();
-        let discovered = tools.iter().map(|tool| {
-            derive_binding(&slot.config, tool).map(|binding| (binding, tool.name.clone()))
-        });
+        state.hidden = tools
+            .iter()
+            .filter(|tool| !slot.config.offers(&tool.name))
+            .map(|tool| printable(&tool.name).chars().take(MAX_NAME_BYTES).collect())
+            .collect();
+        let discovered = tools
+            .iter()
+            .filter(|tool| slot.config.offers(&tool.name))
+            .map(|tool| {
+                derive_binding(&slot.config, tool).map(|binding| (binding, tool.name.clone()))
+            });
         let candidates = protocol
             .into_iter()
             .map(|binding| {
@@ -1077,6 +1609,11 @@ impl McpManager {
                     .unwrap_or_default()
                     .to_string();
                 Ok((binding, tool))
+            })
+            .filter(|candidate| {
+                candidate
+                    .as_ref()
+                    .is_ok_and(|(_, tool)| !slot.config.exclude_tools.contains(tool))
             })
             .chain(discovered);
         for candidate in candidates {
@@ -1214,9 +1751,17 @@ impl McpManager {
             }
             _ => {
                 let channel = self.live_channel(&slot).await?;
-                let outcome = channel::call_tool(channel.as_ref(), tool, arguments, self.timeout())
-                    .await
-                    .map_err(|error| call_error(&slot.config, error))?;
+                let caller = CallerGuard::enter(&slot.callers);
+                let outcome = channel::call_tool(
+                    channel.as_ref(),
+                    tool,
+                    arguments,
+                    Some(&caller.1),
+                    self.timeout(),
+                )
+                .await
+                .map_err(|error| call_error(&slot.config, error))?;
+                drop(caller);
                 let mut result = json!({
                     "tool": tool,
                     "is_error": outcome.is_error,
@@ -1501,6 +2046,9 @@ impl ResourceProvider for McpResourceProvider {
             .map_err(ResourceError::OperationFailed)
     }
 }
+
+#[cfg(test)]
+mod client_side_tests;
 
 #[cfg(test)]
 mod tests {
