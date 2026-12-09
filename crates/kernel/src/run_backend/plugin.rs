@@ -308,15 +308,25 @@ impl RunBackend for PluginBackend {
             ));
         }
         let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        // A command cannot outlive its sandbox; without a limit of its own it
+        // gets the sandbox's whole lifetime.
+        let minutes = self
+            .settings
+            .options
+            .get("timeout_minutes")
+            .and_then(|minutes| minutes.parse::<u64>().ok())
+            .unwrap_or(24 * 60);
+        let lifetime = Duration::from_secs(minutes.max(1) * 60);
+        let timeout = command.timeout.min(lifetime);
         let reply = Self::exchange(
             driver,
             json!({
                 "op": "run",
                 "script": command.script,
                 "stdin_base64": command.stdin.as_deref().map(encode),
-                "timeout_secs": command.timeout.as_secs(),
+                "timeout_secs": timeout.as_secs(),
             }),
-            command.timeout + Duration::from_secs(30),
+            timeout + Duration::from_secs(30),
             &self.settings.name,
         )
         .await;
