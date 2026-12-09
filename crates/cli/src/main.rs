@@ -617,6 +617,7 @@ async fn run(argv: Vec<String>) {
         orchestrated,
         dry_run,
         workspace: std::env::current_dir().ok(),
+        session: starlings_cli::slash::Session::persistent(&config, config_path.clone()),
     };
     chat.refresh_model();
     // A resumed orchestrated conversation shows a plan left waiting again.
@@ -627,7 +628,7 @@ async fn run(argv: Vec<String>) {
             mode,
             history: Some(config.data_dir.join("input_history")),
             continue_run,
-            theme: starlings_tui::chat::Theme::default(),
+            theme: chat.session.theme(),
         };
         let chat = starlings_cli::chat::run_terminal(chat, options)
             .await
@@ -680,11 +681,35 @@ async fn run(argv: Vec<String>) {
         (io::stdin().lock().read_line(&mut line).unwrap_or(0) != 0).then_some(line)
     };
     let mut pending_input = continue_run.then(String::new);
+    for line in starlings_cli::slash::startup(&chat).await {
+        eprintln!("\x1b[90m{}\x1b[0m", inert(&line));
+    }
+    // `/approvals` and the `always` rules answer approvals here too.
+    {
+        let session = chat.session.clone();
+        let answer: starlings_cli::session::AutoAnswer =
+            Arc::new(move |body: &kernel::conversation::ServerRequestBody| {
+                starlings_cli::slash::auto_answer(&session, body)
+            });
+        starlings_cli::session::set_auto_answer(Some(answer));
+    }
 
     loop {
         let input = match pending_input.take() {
             Some(input) => input,
             None => {
+                // Background work that ended, then work the session has by
+                // itself: a queued prompt, a loop that is due.
+                for notice in chat.session.take_notices() {
+                    eprintln!("\x1b[90m{}\x1b[0m", inert(&notice));
+                }
+                if let Some(prompt) =
+                    starlings_cli::slash::work::next(&chat.session, None, std::time::Instant::now())
+                {
+                    eprintln!("\x1b[36m❯ \x1b[0m{}", inert(&prompt));
+                    pending_input = Some(prompt);
+                    continue;
+                }
                 let Some(line) = read_line("❯ ") else { break };
                 let line = line.trim().to_string();
                 if line.is_empty() {
@@ -701,6 +726,13 @@ async fn run(argv: Vec<String>) {
                     Effect::None => {}
                     Effect::Exit => break,
                     Effect::Turn(input) => pending_input = Some(input),
+                    Effect::Client(effect) => {
+                        let (lines, prompt) = starlings_cli::slash::plain_effect(&chat, effect);
+                        for text in &lines {
+                            eprintln!("\x1b[90m{}\x1b[0m", inert(text));
+                        }
+                        pending_input = prompt;
+                    }
                     Effect::Pick(sessions) => {
                         for (index, session) in sessions.iter().enumerate() {
                             eprintln!(
@@ -726,9 +758,32 @@ async fn run(argv: Vec<String>) {
                         }
                     }
                 }
+                if let Some(draft) = chat.session.take_draft() {
+                    eprintln!("\x1b[90m  the prompt was:\x1b[0m {}", inert(&draft));
+                }
                 continue;
             }
         };
+
+        // What `!command`s printed, `@references` and attached images go
+        // with the message.
+        let (input, attached, notes) = starlings_cli::slash::prepare(&chat, &input).await;
+        for note in &notes {
+            eprintln!("\x1b[90m  {}\x1b[0m", inert(note));
+        }
+        let images: Vec<kernel::conversation::TurnImage> = attached
+            .iter()
+            .map(|image| {
+                kernel::conversation::TurnImage::from_bytes(image.media_type.clone(), &image.bytes)
+            })
+            .collect();
+        let images = kernel::conversation::turn_images(&images).unwrap_or_else(|error| {
+            eprintln!(
+                "\x1b[33m  images were not sent: {}\x1b[0m",
+                inert(&error.message)
+            );
+            Vec::new()
+        });
 
         in_turn.store(true, Ordering::SeqCst);
         let result = {
@@ -741,12 +796,41 @@ async fn run(argv: Vec<String>) {
                 events: None,
                 stream_text: Some(&mut stdout),
             };
-            run_turn(&hub, chat.thread, &input, mode, &mut terminal).await
+            starlings_cli::session::run_turn_images(
+                &hub,
+                chat.thread,
+                &input,
+                mode,
+                &mut terminal,
+                images,
+            )
+            .await
         };
         in_turn.store(false, Ordering::SeqCst);
-        match result {
-            Ok(report) => print_turn(&report),
-            Err(e) => eprintln!("\x1b[31m  Error: {}\x1b[0m\n", inert(&e.to_string())),
+        let ended = match result {
+            Ok(report) => {
+                print_turn(&report);
+                starlings_cli::slash::work::TurnEnd {
+                    reply: report.outcome.content.clone(),
+                    stopped: report.outcome.stop_reason != StopReason::Completed,
+                }
+            }
+            Err(e) => {
+                eprintln!("\x1b[31m  Error: {}\x1b[0m\n", inert(&e.to_string()));
+                starlings_cli::slash::work::TurnEnd {
+                    reply: String::new(),
+                    stopped: true,
+                }
+            }
+        };
+        // The goal goes on, the queue's next prompt runs.
+        pending_input = starlings_cli::slash::work::next(
+            &chat.session,
+            Some(&ended),
+            std::time::Instant::now(),
+        );
+        if let Some(prompt) = &pending_input {
+            eprintln!("\x1b[36m❯ \x1b[0m{}", inert(prompt));
         }
     }
     finish_background_reviews(&kernel).await;
