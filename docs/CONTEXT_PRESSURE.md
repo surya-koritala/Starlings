@@ -151,6 +151,26 @@ truth; the call happens only under pressure and is bounded and charged; and
 untrusted text stays marked. Turn it off with `compaction_summary_max_tokens
 = 0` when a deployment must not spend extra model calls on compaction.
 
+### When automatic compaction starts and how far it goes
+
+```toml
+[compaction]
+threshold = 1.0        # start when the prompt passes this share of its budget
+target_ratio = 1.0     # then bring it down to this share (at most threshold)
+protect_last_n = 0     # newest messages never compacted, while they fit the budget
+micro_compact = false  # first shorten older tool results; stop there if that is enough
+```
+
+The defaults keep the behaviour above: compaction starts when the next
+request would exceed the budget and keeps as much of the newest context as
+fits. With `threshold = 0.8, target_ratio = 0.5`, compaction starts at 80% and
+leaves room for several more rounds before the next one. `protect_last_n`
+widens back so a protected tool result keeps its call. Micro-compaction
+shortens each tool result outside the pinned and protected messages that is
+longer than 2,048 bytes to its first 1,024 bytes and a note naming the
+context spill that holds it in full (read back with `kv_get`); when the prompt
+is then under the threshold, nothing is paged out and no summary is written.
+
 ### Manual compaction
 
 `thread_compact {thread_id, focus?}` on the wire, `ThreadClient::compact` and

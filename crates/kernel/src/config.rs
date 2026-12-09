@@ -1663,6 +1663,63 @@ pub struct Config {
     /// `[security]`: open or guarded mode. See `docs/SECURITY_MODES.md`.
     #[serde(default, skip_serializing_if = "SecuritySettings::is_default")]
     pub security: SecuritySettings,
+    /// `[compaction]`: when automatic compaction starts, how far it goes,
+    /// what it never touches, and micro-compaction. See
+    /// `docs/CONTEXT_PRESSURE.md`.
+    #[serde(default, skip_serializing_if = "CompactionSettings::is_default")]
+    pub compaction: CompactionSettings,
+}
+
+/// `[compaction]`. The defaults keep the earlier behaviour: compaction starts
+/// when the prompt is over its budget and keeps as much of the newest
+/// context as fits.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionSettings {
+    /// Share of the context budget at which automatic compaction starts
+    /// (`0 < threshold <= 1`; default `1.0`, when the prompt would exceed it).
+    pub threshold: f32,
+    /// Share of the context budget the prompt is brought down to once
+    /// compaction runs (`0 < target_ratio <= threshold`; default `1.0`, as
+    /// much as fits).
+    pub target_ratio: f32,
+    /// Newest messages never compacted, besides the ones compaction always
+    /// keeps (default `0`). They are kept as long as they fit the budget.
+    pub protect_last_n: u32,
+    /// Before paging messages out, shorten older tool results to their
+    /// start and a note naming the spill that holds them in full; when that
+    /// is enough, nothing else is compacted (default `false`).
+    pub micro_compact: bool,
+}
+
+impl Default for CompactionSettings {
+    fn default() -> Self {
+        Self {
+            threshold: 1.0,
+            target_ratio: 1.0,
+            protect_last_n: 0,
+            micro_compact: false,
+        }
+    }
+}
+
+impl CompactionSettings {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Check the ratios.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.threshold > 0.0 && self.threshold <= 1.0) {
+            return Err("compaction.threshold must be above 0 and at most 1".into());
+        }
+        if !(self.target_ratio > 0.0 && self.target_ratio <= self.threshold) {
+            return Err(
+                "compaction.target_ratio must be above 0 and at most compaction.threshold".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// `[acp]`: what `starlings acp` offers an editor.
@@ -2410,6 +2467,7 @@ impl Default for Config {
             acp: AcpSettings::default(),
             chat: toml::Table::new(),
             security: SecuritySettings::default(),
+            compaction: CompactionSettings::default(),
         }
     }
 }
@@ -2676,6 +2734,13 @@ impl Config {
         })?;
         config
             .budgets
+            .validate()
+            .map_err(|message| ConfigLoadError::Budget {
+                path: path.to_path_buf(),
+                message,
+            })?;
+        config
+            .compaction
             .validate()
             .map_err(|message| ConfigLoadError::Budget {
                 path: path.to_path_buf(),
