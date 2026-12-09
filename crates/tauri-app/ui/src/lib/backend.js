@@ -51,10 +51,17 @@ export function splitLines(buffer) {
   return [buffer.slice(0, at).split('\n').filter(Boolean), buffer.slice(at + 1)];
 }
 
+// The token when there is one; on its own server a page signed in with
+// OpenID Connect sends its session cookie and the CSRF header instead.
 async function webCall(command, args, onEvent, remote = null) {
+  const token = remote ? remote.token : webToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (!remote) headers['X-Starlings-CSRF'] = '1';
   const response = await fetch(`${remote?.url ?? ''}/api/call`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${remote ? remote.token : webToken()}` },
+    credentials: 'same-origin',
+    headers,
     body: JSON.stringify({ command, args }),
   });
   if (!response.ok) {

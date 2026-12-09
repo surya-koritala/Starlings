@@ -10,6 +10,11 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Web dashboard: OpenID Connect sign-in for remote access (`[dashboard.oidc]`):
+  authorization code with PKCE, `state` and `nonce`, ID tokens checked
+  against the issuer's keys (RS256/ES256 and more), an allow-list of emails,
+  domains, subjects and groups, and an HttpOnly session cookie whose calls
+  need the dashboard's origin or its CSRF header.
 - Web dashboard and desktop pages for sessions, analytics (with
   achievements and a map of learned skills and memories), jobs (add, edit,
   run now, last result), models, every configuration key, provider keys,

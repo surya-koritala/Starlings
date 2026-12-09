@@ -236,6 +236,71 @@ therefore needs `public_url`). The server refuses to start with
 `trusted_proxies` and no secret, or with an unspecified address such as
 `0.0.0.0`.
 
+### Sign in with OpenID Connect
+
+For remote access without a proxy that signs people in, the dashboard can
+send people to an OpenID Connect issuer (Google, Microsoft Entra ID, Okta,
+Auth0, Keycloak, Authentik and others) and keep them signed in with a
+session cookie:
+
+```toml
+[dashboard]
+enabled = true
+address = "127.0.0.1:7780"            # behind a TLS proxy or tunnel
+public_url = "https://agent.example.com"
+
+[dashboard.oidc]
+issuer = "https://accounts.google.com"
+client_id = "1234-abcd.apps.googleusercontent.com"
+scopes = ["openid", "email", "profile"]    # openid is always added
+allowed_emails = ["ada@example.com"]
+allowed_domains = []                  # e.g. ["example.com"]: any verified address there
+allowed_subjects = []                 # `sub` claims
+trust_unverified_email = false        # true also matches emails the issuer did not verify
+groups_claim = "groups"
+allowed_groups = []                   # when set, the user must also be in one
+session_hours = 12
+```
+
+What to register at the issuer: an OAuth client of type *web application*
+with the redirect URI `<public_url>/auth/callback`
+(`https://agent.example.com/auth/callback` above), allowed to use the
+authorization-code grant. Put its client id in `client_id` and its secret
+in `STARLINGS_DASHBOARD_OIDC_SECRET` or the stored credential
+`dashboard.oidc_client_secret`. For `allowed_groups`, have the issuer put
+the groups in the ID token under `groups_claim`.
+
+The server refuses to start without `public_url` (https, or http on a
+loopback host only), with an issuer that is not https, without the client
+secret, or without at least one of `allowed_emails`, `allowed_domains`,
+`allowed_subjects` and `allowed_groups`: an issuer such as Google would
+otherwise let anyone with an account in.
+
+How it works: `/auth/login` reads `<issuer>/.well-known/openid-configuration`
+and sends the browser to the issuer with the authorization-code flow, PKCE
+(S256), a `state` (also kept in a short-lived cookie, so a sign-in started
+in another browser is refused) and a `nonce`. `/auth/callback` takes each
+state once, exchanges the code at the token endpoint and checks the ID
+token: its signature with the issuer's published keys (RS256, RS384, RS512,
+PS256, ES256, ES384; `none` and shared-secret algorithms are refused), the
+issuer, the audience (`client_id`), the expiry and issue time (one minute of
+clock skew) and the nonce. Emails count only when the token says
+`email_verified` is true; an issuer that never sends that claim is matched
+with `allowed_subjects` (or, if you trust its addresses,
+`trust_unverified_email = true`). The browser then gets a `starlings_session` cookie: a random id,
+`HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on an https
+`public_url`; the server keeps the session with its expiry, in memory (a
+restart signs everyone out). `/auth/logout` ends it.
+
+A session counts like the token for `POST /api/call`, on the `public_url`
+host only. Because a browser sends cookies by itself, a call signed in by
+cookie must also prove it comes from the dashboard's page: its `Origin` is
+the `public_url` origin, or, with no `Origin`, it carries the
+`X-Starlings-CSRF` header the dashboard sends. Opening the `public_url`
+without a session goes to `/auth/login`; the token link on the loopback
+address keeps working as before, as do `[dashboard]` basic sign-in and
+trusted proxies.
+
 ### Language
 
 The dashboard and the desktop app speak English, Afrikaans, Arabic, German,

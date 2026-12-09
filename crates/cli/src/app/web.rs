@@ -10,8 +10,9 @@
 //!
 //! `[dashboard]` opens it further for a deployment that wants that: a public
 //! address behind a proxy or tunnel, other origins that may call the API,
-//! HTTP basic sign-in on every request, and reverse proxies whose forwarded
-//! user stands in for the token.
+//! HTTP basic sign-in on every request, reverse proxies whose forwarded
+//! user stands in for the token, and OpenID Connect sign-in ([`oidc`]) whose
+//! session cookie stands in for it.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -28,6 +29,9 @@ use super::App;
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 }
+
+pub mod oidc;
+pub use oidc::OidcOptions;
 
 const MAX_HEAD: usize = 16 * 1024;
 /// Four 5 MiB images in base64 and the rest of the request.
@@ -61,6 +65,8 @@ pub struct WebOptions {
     pub proxy_user_header: Option<String>,
     /// The users that header may name; empty accepts any.
     pub proxy_users: Vec<String>,
+    /// OpenID Connect sign-in (needs `public_url`).
+    pub oidc: Option<OidcOptions>,
 }
 
 impl WebOptions {
@@ -132,6 +138,36 @@ impl WebOptions {
                 .ok_or("[dashboard] basic_auth_user is set but there is no password: set STARLINGS_DASHBOARD_PASSWORD or store the credential dashboard.basic")?;
             self.basic = Some((user, password));
         }
+        let oidc = &settings.oidc;
+        if let Some(issuer) = oidc
+            .issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|issuer| !issuer.is_empty())
+        {
+            let mut options = OidcOptions {
+                issuer: issuer.to_string(),
+                client_id: oidc.client_id.clone().unwrap_or_default(),
+                client_secret: None,
+                scopes: oidc.scopes.clone(),
+                allowed_emails: oidc.allowed_emails.clone(),
+                allowed_domains: oidc.allowed_domains.clone(),
+                allowed_subjects: oidc.allowed_subjects.clone(),
+                trust_unverified_email: oidc.trust_unverified_email,
+                groups_claim: oidc.groups_claim.clone(),
+                allowed_groups: oidc.allowed_groups.clone(),
+                session_lifetime: Duration::from_secs(oidc.session_hours.saturating_mul(3600)),
+            };
+            oidc::check(&options, self.public_url.as_deref())?;
+            options.client_secret = Some(
+                std::env::var("STARLINGS_DASHBOARD_OIDC_SECRET")
+                    .ok()
+                    .filter(|secret| !secret.is_empty())
+                    .or_else(|| crate::credentials::load("dashboard.oidc_client_secret").map(|(secret, _)| secret))
+                    .ok_or("[dashboard.oidc] needs the client secret: set STARLINGS_DASHBOARD_OIDC_SECRET or store the credential dashboard.oidc_client_secret")?,
+            );
+            self.oidc = Some(options);
+        }
         Ok(self)
     }
 }
@@ -164,14 +200,21 @@ pub fn new_token() -> String {
 /// Serve until the listener fails.
 pub async fn serve(listener: TcpListener, app: Arc<App>, options: WebOptions) {
     let options = Arc::new(options);
+    // A configuration that does not check signs nobody in.
+    let oidc = options.oidc.as_ref().and_then(|oidc| {
+        oidc::Oidc::new(oidc, options.public_url.as_deref())
+            .map_err(|error| tracing::error!(%error, "dashboard sign-in is off"))
+            .ok()
+            .map(Arc::new)
+    });
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             continue;
         };
         let _ = stream.set_nodelay(true);
-        let (app, options) = (Arc::clone(&app), Arc::clone(&options));
+        let (app, options, oidc) = (Arc::clone(&app), Arc::clone(&options), oidc.clone());
         tokio::spawn(async move {
-            if let Err(error) = handle(stream, peer.ip(), app, &options).await {
+            if let Err(error) = handle(stream, peer.ip(), app, &options, oidc.as_deref()).await {
                 tracing::debug!(%error, "web request ended");
             }
         });
@@ -181,6 +224,7 @@ pub async fn serve(listener: TcpListener, app: Arc<App>, options: WebOptions) {
 struct Request {
     method: String,
     path: String,
+    query: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -239,10 +283,12 @@ async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>
         body.extend_from_slice(&chunk[..read]);
     }
     body.truncate(length);
-    let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
+    let target = target.split('#').next().unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     Ok(Some(Request {
         method,
-        path,
+        path: path.to_string(),
+        query: query.to_string(),
         headers,
         body,
     }))
@@ -366,6 +412,7 @@ async fn handle(
     peer: IpAddr,
     app: Arc<App>,
     options: &WebOptions,
+    oidc: Option<&oidc::Oidc>,
 ) -> std::io::Result<()> {
     let Some(request) = read_request(&mut stream).await? else {
         return error(
@@ -424,6 +471,37 @@ async fn handle(
             .await;
         }
     }
+    if let Some(oidc) = oidc.filter(|_| request.path.starts_with("/auth/")) {
+        // The cookies are the public host's; sign in there.
+        if !public_host {
+            return error(
+                &mut stream,
+                "421 Misdirected Request",
+                "sign in at the public address",
+            )
+            .await;
+        }
+        let cookies = request.header("cookie");
+        let answer = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/auth/login") => oidc.login().await,
+            ("GET", "/auth/callback") => oidc.callback(&request.query, cookies).await,
+            ("GET" | "POST", "/auth/logout") => oidc.logout(cookies),
+            _ => return error(&mut stream, "404 Not Found", "not found").await,
+        };
+        return respond_with(
+            &mut stream,
+            answer.status,
+            answer.content_type,
+            "no-store",
+            &answer.headers,
+            answer.body.as_bytes(),
+        )
+        .await;
+    }
+    let signed_in = || {
+        public_host
+            && oidc.is_some_and(|oidc| oidc.session_user(request.header("cookie")).is_some())
+    };
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/health") => {
             respond(
@@ -457,8 +535,21 @@ async fn handle(
                             && (options.proxy_users.is_empty()
                                 || options.proxy_users.iter().any(|allowed| allowed == user))
                     });
-            if !by_token && !by_proxy {
+            let by_session = !by_token && !by_proxy && signed_in();
+            if !by_token && !by_proxy && !by_session {
                 return error(&mut stream, "401 Unauthorized", "a valid token is required").await;
+            }
+            // A browser sends the cookie on its own: the call must also show
+            // it comes from the dashboard's own page (its origin, or with no
+            // Origin the header no form or cross-site page can send).
+            if by_session {
+                let proof = match origin.as_deref() {
+                    Some(origin) => public.as_ref().is_some_and(|(public, _)| public == origin),
+                    None => request.header(oidc::CSRF_HEADER).is_some(),
+                };
+                if !proof {
+                    return error(&mut stream, "403 Forbidden", "cross-site request").await;
+                }
             }
             if let Some(origin) = origin.as_deref() {
                 let own = origin == format!("http://{host}")
@@ -477,6 +568,18 @@ async fn handle(
                 .to_string();
             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
             stream_call(stream, app, command, args, &cors).await
+        }
+        ("GET", "/" | "/index.html") if oidc.is_some() && public_host && !signed_in() => {
+            let location = oidc.map(oidc::Oidc::to_login).unwrap_or_default();
+            respond_with(
+                &mut stream,
+                "302 Found",
+                "text/plain",
+                "no-store",
+                &location,
+                b"",
+            )
+            .await
         }
         ("GET", path) => {
             let name = path.trim_start_matches('/');
@@ -628,6 +731,44 @@ mod tests {
             ..Default::default()
         };
         assert!(WebOptions::default().with_settings(&bad).is_err());
+    }
+
+    #[test]
+    fn oidc_settings_never_open_the_door() {
+        use crate::app::settings::{DashboardSettings, OidcSettings};
+        let oidc = OidcSettings {
+            issuer: Some("https://id.example.com".into()),
+            client_id: Some("dashboard".into()),
+            ..OidcSettings::default()
+        };
+        let with = |public_url: Option<&str>, oidc: OidcSettings| {
+            WebOptions::default()
+                .with_settings(&DashboardSettings {
+                    public_url: public_url.map(str::to_string),
+                    oidc,
+                    ..DashboardSettings::default()
+                })
+                .err()
+                .unwrap_or_default()
+        };
+        let public = Some("https://agent.example.com");
+        assert!(with(public, oidc.clone()).contains("allowed_"));
+        let listed = OidcSettings {
+            allowed_emails: vec!["ada@example.com".into()],
+            ..oidc
+        };
+        assert!(with(None, listed.clone()).contains("public_url"));
+        assert!(with(Some("http://agent.example.com"), listed.clone()).contains("https"));
+        let plain_issuer = OidcSettings {
+            issuer: Some("http://id.example.com".into()),
+            ..listed.clone()
+        };
+        assert!(with(public, plain_issuer).contains("issuer"));
+        if std::env::var_os("STARLINGS_DASHBOARD_OIDC_SECRET").is_none()
+            && crate::credentials::load("dashboard.oidc_client_secret").is_none()
+        {
+            assert!(with(public, listed).contains("secret"));
+        }
     }
 
     #[test]
