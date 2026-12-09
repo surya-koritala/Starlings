@@ -1793,6 +1793,9 @@ impl AgentKernelImpl {
         kernel.configure_desktop(config.desktop.clone());
         kernel.set_computer_use_enabled(config.computer_use.enabled);
         kernel.configure_mcp(config.mcp.clone())?;
+        kernel
+            .mcp
+            .set_default_sampling_provider(Some(config.llm_provider.clone()));
         kernel.set_prompt_caching(config.provider.prompt_caching);
         *kernel
             .reasoning_effort
@@ -2082,6 +2085,11 @@ impl AgentKernelImpl {
                     std::env::temp_dir().join(format!("starlings-mcp-{}", uuid::Uuid::new_v4()))
                 }),
         );
+        // A server's sampling requests run on a registered provider; the
+        // default one unless the server's entry or `[mcp]` names another.
+        mcp.set_sampling_handler(Arc::new(crate::mcp::sampling::ConnectorSampling::new(
+            connector.clone(),
+        )));
         resource_broker
             .register_provider(Box::new(crate::mcp::McpResourceProvider::new(mcp.clone())))
             .expect("built-in MCP provider registration must be unique");
@@ -2515,6 +2523,18 @@ impl AgentKernelImpl {
     pub fn configure_mcp(&self, config: crate::mcp::McpConfig) -> Result<(), KernelError> {
         self.mcp
             .configure(config, |group| self.namespaces_for_group(Some(group)).1)
+            .map_err(|error| KernelError::Policy(format!("invalid [mcp] configuration: {error}")))
+    }
+
+    /// Replace the `[mcp]` configuration while running: unchanged servers
+    /// keep their connections, the rest are stopped, started or restarted.
+    pub async fn reload_mcp(
+        &self,
+        config: crate::mcp::McpConfig,
+    ) -> Result<crate::mcp::McpReloadReport, KernelError> {
+        self.mcp
+            .reload(config, |group| self.namespaces_for_group(Some(group)).1)
+            .await
             .map_err(|error| KernelError::Policy(format!("invalid [mcp] configuration: {error}")))
     }
 

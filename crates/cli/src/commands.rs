@@ -49,8 +49,12 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/hooks", "the configured hooks (see `starlings hooks`)"),
     (
-        "/mcp",
-        "MCP servers and their tools (manage with `starlings mcp`)",
+        crate::mcp_chat::MCP_USAGE,
+        "MCP servers and their tools; enable, disable, restart, reload",
+    ),
+    (
+        "/reload [mcp]",
+        "apply configuration changes to the running session",
     ),
     (
         "/cost",
@@ -404,7 +408,13 @@ impl Chat {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
             "/hooks" => Outcome::lines(crate::hooks_cmd::list_lines(&self.config)),
-            "/mcp" => self.mcp().await,
+            "/mcp" => Outcome::lines(
+                crate::mcp_chat::run(&self.kernel, &kernel::config::config_file_path(), &rest)
+                    .await,
+            ),
+            "/reload" if matches!(rest.as_slice(), [] | ["mcp"]) => Outcome::text(
+                crate::mcp_chat::reload(&self.kernel, &kernel::config::config_file_path()).await,
+            ),
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
                     [] => !self.dry_run,
@@ -719,39 +729,6 @@ impl Chat {
                 new: false,
             },
         }
-    }
-
-    /// `/mcp`: each configured server's state and tool count.
-    async fn mcp(&self) -> Outcome {
-        let statuses = self.kernel.mcp().status().await;
-        if statuses.is_empty() {
-            return Outcome::text(
-                "No MCP servers. Add one with `starlings mcp add` (docs/MCP.md).",
-            );
-        }
-        Outcome::lines(
-            statuses
-                .into_iter()
-                .map(|status| {
-                    let state = if status.running {
-                        "running"
-                    } else if status.on_demand {
-                        "starts on first call"
-                    } else {
-                        "stopped"
-                    };
-                    format!(
-                        "  {}  {state}  {} tools{}",
-                        status.name,
-                        status.tools.len(),
-                        status
-                            .last_error
-                            .map(|error| format!("  error: {}", kernel::mcp::printable(&error)))
-                            .unwrap_or_default()
-                    )
-                })
-                .collect(),
-        )
     }
 }
 

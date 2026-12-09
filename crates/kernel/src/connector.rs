@@ -2015,6 +2015,13 @@ impl AgentConnectorImpl {
         info.capabilities
     }
 
+    /// The registered adapter of `provider`.
+    pub fn provider(&self, provider: &ProviderId) -> Option<Arc<dyn LlmProviderAdapter>> {
+        self.providers
+            .get(provider)
+            .map(|adapter| Arc::clone(adapter.value()))
+    }
+
     /// Effective information for `model_id` on `provider`: discovery, then
     /// the adapter's configuration, then the operator's overrides. `None`
     /// for an unregistered provider. Discovery failure is not an error.

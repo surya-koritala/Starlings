@@ -331,6 +331,13 @@ async fn main() {
             );
         }
     }
+    // `[mcp]` changes in the configuration file apply while this runs.
+    let _mcp_watch = kernel::mcp::watch::spawn(
+        &kernel,
+        explicit_config
+            .clone()
+            .unwrap_or_else(kernel::config::config_file_path),
+    );
 
     // The conversation layer (`thread_*`, `turn_*`, server requests) is
     // served by a user-space host: it runs each thread's turns, including

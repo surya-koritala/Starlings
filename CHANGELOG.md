@@ -10,6 +10,17 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- MCP client (`docs/MCP.md`): servers may ask the model for completions
+  (sampling, per-server `sampling`, `sampling_provider`,
+  `sampling_max_tokens`) and the user for values (elicitation, shown as
+  questions in the conversation); the older HTTP+SSE transport (`transport =
+  "sse"`, tried automatically when a server refuses Streamable HTTP); a
+  standalone event stream on Streamable HTTP, so list changes apply between
+  calls; per-server `tools` / `exclude_tools` and `starlings mcp configure`;
+  `starlings mcp presets` and `mcp add --preset`; `[mcp] auto_reload`,
+  `/reload mcp` and `/mcp enable|disable|restart|tools`; server
+  notifications delivered to a signed webhook (`[mcp.events]`); `starlings
+  mcp scan` with tool pinning; `starlings mcp login --paste` and `--device`.
 - HTTP API server: `starlings serve` (also inside `starlings gateway` with
   `[api_server] enabled = true`, and `starlings-server` with
   `STARLINGS_SERVER_API=1`) serves the OpenAI shapes, `/v1/chat/completions`

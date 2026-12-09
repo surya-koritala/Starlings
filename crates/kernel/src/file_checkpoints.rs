@@ -530,6 +530,13 @@ fn current_scope() -> Option<StepScope> {
     STEP_SCOPE.try_with(Clone::clone).ok()
 }
 
+/// The conversation and turn of the tool call this task is executing.
+pub(crate) fn current_conversation_turn() -> (Option<String>, Option<String>) {
+    current_scope()
+        .map(|scope| (scope.conversation, scope.turn))
+        .unwrap_or_default()
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()

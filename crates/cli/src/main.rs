@@ -379,6 +379,8 @@ async fn run(argv: Vec<String>) {
             );
         }
     }
+    // `[mcp]` changes in the configuration file apply while this runs.
+    let _mcp_watch = kernel::mcp::watch::spawn(&kernel, config_path.clone());
     // Browser control is compiled in only with the `browser` feature; without
     // it the kernel answers "browser unavailable" and offers no browser tools.
     #[cfg(feature = "browser")]
