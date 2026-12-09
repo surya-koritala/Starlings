@@ -108,6 +108,9 @@ pub struct RemoteOptions {
     /// Most bytes one sync moves in one direction; the rest waits for the
     /// next command.
     pub sync_max_bytes: u64,
+    /// Take the backend's executable bit for files fetched from it. Off:
+    /// fetched files keep the local mode (new ones get the default).
+    pub sync_modes: bool,
     /// Environment variables of this process passed to every command.
     pub env_passthrough: Vec<String>,
     /// Variables set for every command.
@@ -126,6 +129,7 @@ impl Default for RemoteOptions {
                 .map(String::from)
                 .to_vec(),
             sync_max_bytes: 256 * 1024 * 1024,
+            sync_modes: false,
             env_passthrough: Vec::new(),
             env: BTreeMap::new(),
             timeout_secs: 600,
@@ -318,11 +322,6 @@ pub fn build(
 ) -> Result<Arc<dyn RunBackend>, String> {
     check(settings)?;
     let backends = &settings.backends;
-    let data_dir = settings
-        .protected_host_paths
-        .first()
-        .cloned()
-        .unwrap_or_else(std::env::temp_dir);
     Ok(match settings.isolation {
         DefaultIsolation::Ssh => Arc::new(crate::ssh_sandbox::SshBackend::new(
             settings.ssh.clone().unwrap_or_default(),
@@ -342,8 +341,7 @@ pub fn build(
         }
         DefaultIsolation::Modal => Arc::new(plugin::PluginBackend::modal(
             backends.modal.clone().unwrap_or_default(),
-            &data_dir,
-        )?),
+        )),
         DefaultIsolation::Daytona => Arc::new(cloud::DaytonaBackend::new(
             backends.daytona.clone().unwrap_or_default(),
         )),

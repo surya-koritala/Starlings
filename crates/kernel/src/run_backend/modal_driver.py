@@ -6,9 +6,13 @@ driver protocol on standard input and output: one JSON object per line
 (`modal token new`, or MODAL_TOKEN_ID and MODAL_TOKEN_SECRET).
 """
 
-import base64
-import json
 import sys
+
+# Run with `python -c`: never import from the current directory.
+sys.path[:] = [entry for entry in sys.path if entry not in ("", ".")]
+
+import base64  # noqa: E402
+import json  # noqa: E402
 
 
 def encode(data):

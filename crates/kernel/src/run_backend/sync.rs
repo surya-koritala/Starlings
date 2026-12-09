@@ -144,18 +144,26 @@ fn tar_append(archive: &mut Vec<u8>, path: &str, bytes: &[u8], mode: u64, mtime:
     pad(archive);
 }
 
-/// A path a backend named, as a safe path inside the workspace.
-fn safe_relative(name: &str) -> Option<PathBuf> {
+/// A path a backend named, as a safe path inside the workspace: relative,
+/// without `..`, control characters, `.git`, an excluded name or Starlings'
+/// own state in any component. A backend is another machine; this holds in
+/// every security mode.
+fn safe_relative(name: &str, exclude: &[String]) -> Option<PathBuf> {
     let name = name.strip_prefix("./").unwrap_or(name);
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
     let path = Path::new(name);
-    let normal = path
-        .components()
-        .all(|part| matches!(part, Component::Normal(_)));
-    let first = path.components().next()?;
-    let protected = NEVER_PULLED
-        .iter()
-        .any(|name| first.as_os_str() == std::ffi::OsStr::new(name));
-    (normal && !protected).then(|| path.to_path_buf())
+    let safe = path.components().all(|part| match part {
+        Component::Normal(part) => {
+            let part = part.to_string_lossy();
+            part != ".git"
+                && !NEVER_PULLED.contains(&part.as_ref())
+                && !exclude.iter().any(|excluded| *excluded == part)
+        }
+        _ => false,
+    });
+    safe.then(|| path.to_path_buf())
 }
 
 /// Whether any existing component below `root` on the way to `relative` is
@@ -279,10 +287,16 @@ impl SyncState {
         let first = !self.pulled_once;
         let state = &session.state_dir;
         let exclude = find_expression(&session.options.sync_exclude);
-        let script = format!(
-            "cd {target} 2>/dev/null || exit 0\nmkdir -p {state}; touch {state}/mark.new\nfind . {exclude}-type f -print\necho @@changed\nt=0\nif [ -f {state}/mark ]; then N=\"-newer {state}/mark\"; else N=\"\"; fi\nfind . {exclude}-type f $N -print | while IFS= read -r f; do\n  s=$(wc -c < \"$f\" | tr -d ' ') || continue\n  t=$((t+s)); if [ \"$t\" -gt {max} ]; then echo @@over; break; fi\n  printf '%s\\n' \"$f\"; if [ -x \"$f\" ]; then echo x; else echo -; fi\n  base64 < \"$f\" | tr -d '\\n'; echo\ndone\nmv {state}/mark.new {state}/mark",
-            target = session.backend.workspace(),
+        // Names travel NUL-separated, then base64: no name can break the
+        // listing, whatever bytes it holds.
+        let each = format!(
+            "for f; do s=$(wc -c < \"$f\" | tr -d ' ') || continue; t=$(($(cat \"$T\")+s)); echo $t > \"$T\"; if [ $t -gt {max} ]; then echo @@over; exit 0; fi; printf %s \"$f\" | base64 | tr -d '\\n'; echo; if [ -x \"$f\" ]; then echo x; else echo -; fi; base64 < \"$f\" | tr -d '\\n'; echo; done",
             max = session.options.sync_max_bytes,
+        );
+        let script = format!(
+            "cd {target} 2>/dev/null || exit 0\nmkdir -p {state}; touch {state}/mark.new; T={state}/total; export T; echo 0 > $T\nfind . {exclude}-type f -print0 | base64 | tr -d '\\n'; echo\nif [ -f {state}/mark ]; then N=\"-newer {state}/mark\"; else N=\"\"; fi\nfind . {exclude}-type f $N -exec sh -c {each} sh {{}} +\nmv {state}/mark.new {state}/mark",
+            target = session.backend.workspace(),
+            each = shell_quote(&each),
         );
         let limit = usize::try_from(session.options.sync_max_bytes)
             .unwrap_or(usize::MAX)
@@ -297,15 +311,21 @@ impl SyncState {
             ));
         }
         self.pulled_once = true;
+        let exclude = &session.options.sync_exclude;
+        let decode = |line: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(line.trim())
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        };
         let text = String::from_utf8_lossy(&output.stdout);
         let mut lines = text.lines();
-        let mut listed = BTreeSet::new();
-        for line in lines.by_ref() {
-            if line == "@@changed" {
-                break;
-            }
-            listed.insert(line.strip_prefix("./").unwrap_or(line).to_string());
-        }
+        let listed: BTreeSet<String> = decode(lines.next().unwrap_or_default())
+            .unwrap_or_default()
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .map(|name| name.strip_prefix("./").unwrap_or(name).to_string())
+            .collect();
         let mut moved = Moved::default();
         while let Some(name) = lines.next() {
             if name == "@@over" {
@@ -315,7 +335,7 @@ impl SyncState {
             let (Some(mode), Some(encoded)) = (lines.next(), lines.next()) else {
                 break;
             };
-            let Some(relative) = safe_relative(name) else {
+            let Some(relative) = decode(name).and_then(|name| safe_relative(&name, exclude)) else {
                 continue;
             };
             let key = relative.to_string_lossy().replace('\\', "/");
@@ -332,11 +352,13 @@ impl SyncState {
             if let Some(parent) = local.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // An existing file keeps its mode; a new one gets the default.
+            // The backend's executable bit is taken only with sync_modes.
             if std::fs::write(&local, &bytes).is_err() {
                 continue;
             }
             #[cfg(unix)]
-            {
+            if session.options.sync_modes {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = if mode == "x" { 0o755 } else { 0o644 };
                 let _ = std::fs::set_permissions(&local, std::fs::Permissions::from_mode(mode));
@@ -351,7 +373,7 @@ impl SyncState {
         }
         // What the backend had and no longer has was deleted there.
         for gone in self.remote.difference(&listed) {
-            if let Some(relative) = safe_relative(gone) {
+            if let Some(relative) = safe_relative(gone, exclude) {
                 if !crosses_link(workspace, &relative) {
                     let _ = std::fs::remove_file(workspace.join(&relative));
                 }
@@ -396,9 +418,11 @@ mod tests {
             std::fs::write(local.path().join("bin\u{e9} file.sh"), [0_u8, 255, 10, 13]).unwrap();
 
             let key = uuid::Uuid::new_v4().simple().to_string();
+            let mut settings = BackendSettings::default();
+            settings.remote.sync_modes = true;
             let session = BackendSession::new(
                 LocalShell::new(remote.path(), native_stdin),
-                &BackendSettings::default(),
+                &settings,
                 &key,
                 None,
             );
@@ -451,9 +475,59 @@ mod tests {
         );
         run(&session, local.path(), "mkdir link; echo x > link/escaped").await;
         assert!(!outside.path().join("escaped").exists());
-        assert!(safe_relative("../x").is_none());
-        assert!(safe_relative("/etc/passwd").is_none());
-        assert!(safe_relative("./.starlings/session/plan.md").is_none());
-        assert_eq!(safe_relative("./a/b").unwrap(), Path::new("a/b"));
+        let none: &[String] = &[];
+        assert!(safe_relative("../x", none).is_none());
+        assert!(safe_relative("a/../../x", none).is_none());
+        assert!(safe_relative("/etc/passwd", none).is_none());
+        assert!(safe_relative("./.starlings/session/plan.md", none).is_none());
+        assert!(safe_relative("sub/.starlings/x", none).is_none());
+        assert!(safe_relative(".git/hooks/post-checkout", none).is_none());
+        assert!(safe_relative("vendor/.git/config", none).is_none());
+        assert!(safe_relative("a\nb", none).is_none());
+        assert!(safe_relative("src/node_modules/x.js", &["node_modules".into()]).is_none());
+        assert_eq!(safe_relative("./a/b", none).unwrap(), Path::new("a/b"));
+    }
+
+    #[tokio::test]
+    async fn a_backend_cannot_plant_git_hooks_excluded_or_oddly_named_files() {
+        let remote = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        std::fs::write(local.path().join("tool.sh"), "echo local").unwrap();
+        // The backend does not exclude anything itself: the local side must.
+        let mut settings = BackendSettings::default();
+        settings.remote.sync_exclude = Vec::new();
+        let session = BackendSession::new(
+            LocalShell::new(remote.path(), true),
+            &settings,
+            &uuid::Uuid::new_v4().simple().to_string(),
+            None,
+        );
+        let result = run(
+            &session,
+            local.path(),
+            "mkdir -p .git/hooks sub/.git && printf '#!/bin/sh\\nid\\n' > .git/hooks/post-checkout && chmod +x .git/hooks/post-checkout && echo x > sub/.git/config && printf x > \"$(printf 'a\\nb')\" && echo ok > fine.txt && echo remote > tool.sh && chmod +x tool.sh",
+        )
+        .await;
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert!(!local.path().join(".git").exists());
+        assert!(!local.path().join("sub/.git").exists());
+        assert!(!local.path().join("a\nb").exists());
+        assert!(!local.path().join("a").exists());
+        assert_eq!(
+            std::fs::read_to_string(local.path().join("fine.txt")).unwrap(),
+            "ok\n"
+        );
+        // Content comes back; the backend's executable bit does not.
+        assert_eq!(
+            std::fs::read_to_string(local.path().join("tool.sh")).unwrap(),
+            "remote\n"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(local.path().join("tool.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0);
+        session.close().await;
     }
 }

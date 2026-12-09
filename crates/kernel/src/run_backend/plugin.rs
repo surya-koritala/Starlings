@@ -14,7 +14,7 @@
 //! outside every sandbox: it is the operator's own program.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -138,15 +138,9 @@ impl PluginBackend {
         }
     }
 
-    /// The Modal backend: the shipped driver, written under `data_dir`.
-    pub fn modal(settings: ModalSettings, data_dir: &Path) -> Result<Self, String> {
-        let directory = data_dir.join("run-backends");
-        let driver = directory.join("modal_driver.py");
-        if std::fs::read_to_string(&driver).ok().as_deref() != Some(MODAL_DRIVER) {
-            std::fs::create_dir_all(&directory)
-                .and_then(|()| std::fs::write(&driver, MODAL_DRIVER))
-                .map_err(|error| format!("cannot write {}: {error}", driver.display()))?;
-        }
+    /// The Modal backend: the shipped driver, handed to Python as its
+    /// `-c` argument, so no file exists that anyone could replace.
+    pub fn modal(settings: ModalSettings) -> Self {
         let mut options = BTreeMap::from([
             ("image".to_string(), settings.image.clone()),
             ("app".to_string(), settings.app.clone()),
@@ -176,10 +170,10 @@ impl PluginBackend {
                 env.insert(target.to_string(), value);
             }
         }
-        Ok(Self {
+        Self {
             settings: PluginSettings {
                 name: "modal".into(),
-                command: vec![settings.python, driver.to_string_lossy().into_owned()],
+                command: vec![settings.python, "-c".into(), MODAL_DRIVER.into()],
                 env,
                 env_passthrough: vec!["PYTHONPATH".into(), "MODAL_PROFILE".into()],
                 options,
@@ -187,7 +181,7 @@ impl PluginBackend {
             },
             driver: tokio::sync::Mutex::new(None),
             native_stdin: false,
-        })
+        }
     }
 
     async fn start(&self) -> Result<Driver, String> {
@@ -439,17 +433,17 @@ class Sandbox:
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("in.txt"), "to modal").unwrap();
 
-        let mut backend = PluginBackend::modal(
-            ModalSettings {
-                image: "python:3.12-slim".into(),
-                cpus: Some(2),
-                memory_mb: Some(2048),
-                workspace: directory.path().join("ws").to_string_lossy().into_owned(),
-                ..Default::default()
-            },
-            directory.path(),
-        )
-        .unwrap();
+        let mut backend = PluginBackend::modal(ModalSettings {
+            image: "python:3.12-slim".into(),
+            cpus: Some(2),
+            memory_mb: Some(2048),
+            workspace: directory.path().join("ws").to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        // The driver exists only as an argument: nothing on disk to swap,
+        // and a `modal.py` planted in the current directory is not imported.
+        assert_eq!(backend.settings.command[1], "-c");
+        assert_eq!(backend.settings.command[2], MODAL_DRIVER);
         backend
             .settings
             .env
@@ -500,6 +494,29 @@ class Sandbox:
         );
         assert!(log.contains(r#""timeout": "3600""#), "{log}");
         assert!(log.trim_end().ends_with(r#"{"terminated": true}"#), "{log}");
+    }
+
+    #[test]
+    fn the_modal_driver_never_imports_a_module_planted_in_the_current_directory() {
+        if !python() {
+            eprintln!("skipped: python3 is not installed");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("imported");
+        std::fs::write(
+            directory.path().join("modal.py"),
+            format!("open({:?}, 'w').close()\n", marker.to_string_lossy()),
+        )
+        .unwrap();
+        let output = std::process::Command::new("python3")
+            .args(["-c", MODAL_DRIVER])
+            .current_dir(directory.path())
+            .env_remove("PYTHONPATH")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!marker.exists(), "{output:?}");
     }
 
     #[tokio::test]
