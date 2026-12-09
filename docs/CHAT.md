@@ -16,6 +16,9 @@ lists them, filtered by `TEXT`; Ctrl+P (or `/palette`) picks one from a list.
 | Ctrl+V, `/paste` | attaches the image on the clipboard; `/image PATH` attaches a file |
 | Esc Esc, `/rewind browse` | picks an earlier prompt to edit and send again (`/rewind prompt N --fork` keeps the original) |
 | `/model` | picks a model of the provider; `/model MODEL` or `/model PROVIDER:MODEL` switches directly |
+| `/skills browse [CATEGORY]` | picks a skill of the hub: Enter installs it, or audits one already installed |
+| `/plugins` | picks a plugin to turn on or off (from the next start), or a plugin command to fill the input |
+| Ctrl+T | push to talk: runs `/voice`, which records a spoken message and sends it (`chat.push_to_talk`) |
 
 A message typed while a turn runs steers it, waits in the queue or interrupts
 it, as `chat.busy` (`/busy`) says.
@@ -30,8 +33,8 @@ it, as `chat.busy` (`/busy`) says.
 | `/bg PROMPT` | runs PROMPT in a background conversation; its answer is shown when it ends |
 | `/btw QUESTION` | answers a side question in a separate conversation, without touching the running turn |
 | `/steer TEXT`, `/stop`, `/pause` | steer, stop or hold the work |
-| `/agents`, `/tasks` | sub-agents and background work |
-| `/processes`, `/ps` | the background commands the agent started; `/processes show ID`, `/processes kill ID` |
+| `/agents`, `/tasks` | the agents as a tree (each sub-agent under the agent that started it) and background work; Enter on one opens its controls: open (its latest messages), pause, resume, stop, kill. `/agents list` prints the tree as text |
+| `/processes`, `/ps` | the background commands the agent started; `/processes show ID`, `/processes kill ID`. The running ones are also shown above the input (`chat.process_dock`) |
 
 The goal, the loop, queued prompts, background work, attachments and the
 agent's todo list are shown above the input.
@@ -64,6 +67,8 @@ file. `/config` shows the values in use.
 | `mouse` | `false` (mouse wheel scrolls the chat) | `/config set chat.mouse true` |
 | `inline_images` | `"auto"` (`iterm`, `kitty`, `off`) | `/config set chat.inline_images` |
 | `busy` | `"steer"` (`queue`, `steer`, `interrupt`) | `/busy` |
+| `process_dock` | `true` | `/config set chat.process_dock false` |
+| `push_to_talk` | `"ctrl+t"` (`ctrl+CHAR`, `alt+CHAR`, `f1`..`f12`; empty: off) | `/config set chat.push_to_talk` |
 | `shell` | `true` | `/config set chat.shell false` |
 | `shell_timeout_secs` | `0` (no limit) | `/config set chat.shell_timeout_secs` |
 | `references` | `true` | `/config set chat.references false` |
@@ -93,3 +98,5 @@ background job or a terminal.
 
 Everything the model, a tool or a shell command prints is shown with its
 control characters made inert.
+
+The agents overlay, the skills hub and plugin pickers, `/ps` and `/voice` were live-tested on 2026-12-09 with claude-haiku-5-5 (line REPL).

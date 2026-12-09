@@ -267,7 +267,7 @@ pub async fn platforms(chat: &mut Chat, words: &[&str], argument: &str) -> Outco
 
 /// `/voice` and `/wake`.
 pub async fn voice(chat: &mut Chat, name: &str, words: &[&str], argument: &str) -> Outcome {
-    if !matches!(words, [] | ["on" | "off" | "tts" | "status"]) {
+    if !matches!(words, [] | ["talk" | "on" | "off" | "tts" | "status"]) {
         return text(if name == "/wake" {
             "Use: /wake [on|off|status]"
         } else {

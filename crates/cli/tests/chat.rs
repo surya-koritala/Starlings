@@ -467,6 +467,51 @@ async fn the_goal_the_queue_and_shell_commands_drive_turns() {
 }
 
 #[tokio::test]
+async fn the_agents_overlay_is_a_tree_with_controls_per_agent() {
+    let rig = Rig::new(|_| Reply::Text("hello there".into())).await;
+    let child = rig
+        .kernel
+        .spawn_supervised_agent(
+            rig.agent,
+            kernel::supervisor::SubagentSpec {
+                name: "helper".into(),
+                task: "look around".into(),
+                read_only: true,
+                drop_capabilities: Vec::new(),
+                private_workspace: false,
+                llm_provider: None,
+            },
+        )
+        .await
+        .unwrap();
+    let child_id: String = child.to_string().chars().take(8).collect();
+    let term = start(chat_for(&rig), None);
+    term.type_text("first question\n");
+    term.wait_turns(1).await;
+
+    // The overlay: this conversation with its sub-agent under it.
+    term.type_text("/agents\n");
+    let screen = term.wait_for("Agents (Enter for its controls)").await;
+    assert!(screen.contains("this conversation"), "{screen}");
+    assert!(screen.contains(&format!("└ {child_id} helper")), "{screen}");
+    // Its controls; `open` shows its messages, `stop` ends it.
+    term.key(Key::plain(KeyCode::Down));
+    term.key(Key::plain(KeyCode::Enter));
+    let screen = term.wait_for("go on").await;
+    assert!(screen.contains("end it at once"), "{screen}");
+    term.type_text("stop");
+    term.key(Key::plain(KeyCode::Enter));
+    term.wait_for(&format!("{child_id} helper: stopped")).await;
+    // This conversation cannot be stopped from here.
+    let own: String = rig.agent.to_string().chars().take(8).collect();
+    term.type_text(&format!("/agents stop {own}\n"));
+    term.wait_for("This is the conversation itself").await;
+    term.type_text(&format!("/agents show {own}\n"));
+    term.wait_for("● hello there").await;
+    term.quit().await;
+}
+
+#[tokio::test]
 async fn the_line_repl_streams_the_answer_as_it_arrives() {
     use starlings_cli::session::{run_turn, Terminal};
     let rig = Rig::new(|_| Reply::stream(0, &["one ", "two ", "three"], 5)).await;

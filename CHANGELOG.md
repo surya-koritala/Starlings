@@ -24,6 +24,11 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   requests, and accepts a proxied user only for the `public_url` host.
 - Release archives carry the web dashboard in `starlings-server`; CI runs it
   end to end in Chromium.
+- Chat: `/agents` opens the agents as a tree (sub-agents under the agent
+  that started them) with controls for each (open, pause, resume, stop,
+  kill); `/skills browse` and `/plugins` open pickers; the running
+  background commands show above the input (`chat.process_dock`); Ctrl+T is
+  push to talk (`chat.push_to_talk`), recording through `/voice`.
 - MCP client (`docs/MCP.md`): servers may ask the model for completions
   (sampling, per-server `sampling`, `sampling_provider`,
   `sampling_max_tokens`) and the user for values (elicitation, shown as

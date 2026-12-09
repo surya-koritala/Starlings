@@ -46,13 +46,16 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/skills search|browse|install|audit|update ...",
-        "the skills hub (also /NAME runs an enabled skill)",
+        "the skills hub; browse picks from it (also /NAME runs an enabled skill)",
     ),
     (
         "/learn [WHAT]",
         "write a skill from this chat, a directory or a URL",
     ),
-    ("/plugins", "installed plugins and their commands"),
+    (
+        "/plugins [list|enable NAME|disable NAME]",
+        "installed plugins and their commands, to pick from",
+    ),
     (
         "/personality [NAME|none]",
         "how the agent speaks (SOUL.md and named personalities)",
@@ -434,6 +437,21 @@ impl Chat {
             "/continue" => Outcome::text(t!(
                 "Only an orchestrated run (--orchestrate) can be continued."
             )),
+            "/skills" if rest.first() == Some(&"browse") && rest.len() <= 2 => {
+                let data_dir = self.config.data_dir.clone();
+                match crate::skill_hub::chat_picker(&self.kernel, &data_dir, rest.get(1).copied())
+                    .await
+                {
+                    Ok(items) => Outcome {
+                        lines: Vec::new(),
+                        effect: Effect::Client(crate::slash::ClientEffect::Choose {
+                            title: t!("Skills hub (Enter installs; ✓ installed, Enter audits)"),
+                            items,
+                        }),
+                    },
+                    Err(shown) => Outcome::text(shown),
+                }
+            }
             "/skills" if !rest.is_empty() => {
                 let data_dir = self.config.data_dir.clone();
                 match crate::skill_hub::chat_command(&self.kernel, &data_dir, &rest).await {

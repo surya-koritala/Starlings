@@ -133,7 +133,7 @@ fn spoken(duration: Duration) -> String {
     }
 }
 
-fn first_line(text: &str, columns: usize) -> String {
+pub(crate) fn first_line(text: &str, columns: usize) -> String {
     starlings_tui::chat::truncate(text.lines().next().unwrap_or("").trim(), columns)
 }
 
@@ -817,16 +817,17 @@ pub async fn side_question(chat: &mut Chat, argument: &str) -> Outcome {
 /// `/agents`: every agent of this process and the background work.
 pub async fn agents(chat: &mut Chat) -> Outcome {
     let mut shown = Vec::new();
-    let mut agents = chat.kernel.agent_manager.list_agents(None);
-    agents.sort_by_key(|agent| agent.created_at);
-    for agent in agents {
+    let agents = chat.kernel.agent_manager.list_agents(None);
+    for (prefix, agent) in
+        super::overlays::tree(&agents, |id| chat.kernel.spawn_parent(id), chat.thread)
+    {
         let task = chat
             .kernel
             .agent_manager
             .get_agent_task(agent.id)
             .unwrap_or_default();
         shown.push(format!(
-            "  {} {:<10} {}{}{}",
+            "  {prefix}{} {:<10} {}{}{}",
             short(agent.id),
             format!("{:?}", agent.state).to_lowercase(),
             agent.name,

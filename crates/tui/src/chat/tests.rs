@@ -890,3 +890,25 @@ fn panel_and_picker_text_from_the_model_is_inert() {
     let joined = out.join("\n");
     assert!(!joined.contains('\x1b'), "{joined:?}");
 }
+
+#[test]
+fn the_push_to_talk_key_runs_voice_and_keys_parse() {
+    assert_eq!(Key::parse("ctrl+t"), Some(Key::ctrl('t')));
+    assert_eq!(Key::parse(" Alt+V "), Some(Key::alt(KeyCode::Char('v'))));
+    assert_eq!(Key::parse("f5"), Some(Key::plain(KeyCode::F(5))));
+    for bad in ["", "ctrl+", "ctrl+tt", "f13", "shift+a", "t"] {
+        assert_eq!(Key::parse(bad), None, "{bad}");
+    }
+    let mut view = view();
+    let now = Instant::now();
+    // Off: Ctrl+T does nothing.
+    assert_eq!(view.on_input(Input::Key(Key::ctrl('t')), now), None);
+    view.display.push_to_talk = Key::parse("ctrl+t");
+    type_text(&mut view, "draft");
+    assert_eq!(
+        view.on_input(Input::Key(Key::ctrl('t')), now),
+        Some(ChatAction::Command("/voice".into()))
+    );
+    // The draft stays for after the recording.
+    assert_eq!(view.editor.text(), "draft");
+}

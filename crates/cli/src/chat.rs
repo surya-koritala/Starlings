@@ -188,6 +188,8 @@ struct Loop<'a, W: Write> {
     battery: Option<(Option<String>, Instant)>,
     /// The agent's todo list as panel lines, read when it may have changed.
     todos: Vec<StyledLine>,
+    /// The running background commands as panel lines.
+    processes: Vec<StyledLine>,
 }
 
 impl<W: Write> Loop<'_, W> {
@@ -236,6 +238,7 @@ impl<W: Write> Loop<'_, W> {
             let _ = self.view.apply(ChatUpdate::Draft(draft), Instant::now());
         }
         let mut panels = self.todos.clone();
+        panels.extend(self.processes.iter().cloned());
         panels.extend(session.panels(Instant::now()));
         let _ = self.view.apply(ChatUpdate::Panels(panels), Instant::now());
     }
@@ -728,6 +731,7 @@ pub async fn run_with<W: Write>(
         ended: None,
         battery: None,
         todos: Vec::new(),
+        processes: Vec::new(),
     };
     session.todos = work::todo_panel(&session.chat);
     let started = slash::startup(&session.chat).await;
@@ -777,6 +781,7 @@ pub async fn run_with<W: Write>(
             }
             _ = work_ticker.tick() => {
                 let before = session.view.panels().to_vec();
+                session.processes = slash::overlays::process_panel(&session.chat).await;
                 session.sync();
                 quit = session.next_work(None).await?;
                 now_please = before != session.view.panels();

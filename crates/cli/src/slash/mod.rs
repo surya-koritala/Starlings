@@ -18,6 +18,7 @@ mod control;
 mod display;
 mod fronts;
 mod info;
+pub mod overlays;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -35,7 +36,10 @@ use settings::ChatSettings;
 /// it does.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("!COMMAND", "run a shell command"),
-    ("/agents", "agents and background work (also /tasks)"),
+    (
+        "/agents [list|ID|show ID|stop ID|kill ID|pause ID|resume ID]",
+        "the agents tree and its controls (also /tasks)",
+    ),
     (
         "/approvals [manual|smart|off|forget|allow …] [--save]",
         "who answers approvals: you, a screening model, or nobody; kept rules",
@@ -425,6 +429,7 @@ impl Session {
             battery: None,
             pet: display::pet_faces(&settings.pet),
             attention: settings.bell || settings.notify,
+            push_to_talk: starlings_tui::chat::Key::parse(&settings.push_to_talk),
         }
     }
 
@@ -706,7 +711,7 @@ pub async fn run(chat: &mut Chat, line: &str) -> Option<Outcome> {
         "/loop" => work::repeat(chat, argument),
         "/bg" | "/background" => work::background(chat, argument).await,
         "/btw" => work::side_question(chat, argument).await,
-        "/agents" | "/tasks" => work::agents(chat).await,
+        "/agents" | "/tasks" => overlays::agents(chat, &words).await,
         "/steer" | "/s" => {
             if argument.is_empty() {
                 text("Use: /steer TEXT")

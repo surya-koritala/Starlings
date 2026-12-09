@@ -394,5 +394,7 @@
   "No MCP server is enabled.": "No MCP server is enabled.",
   "Restarted: {names}.": "Restarted: {names}.",
   "the configured hooks (see `starlings hooks`)": "the configured hooks (see `starlings hooks`)",
-  "MCP servers and their tools; enable, disable, restart, reload": "MCP servers and their tools; enable, disable, restart, reload"
+  "MCP servers and their tools; enable, disable, restart, reload": "MCP servers and their tools; enable, disable, restart, reload",
+  "Skills hub (Enter installs; ✓ installed, Enter audits)": "Skills hub (Enter installs; ✓ installed, Enter audits)",
+  "push to talk: record a spoken message (chat.push_to_talk)": "push to talk: record a spoken message (chat.push_to_talk)"
 }

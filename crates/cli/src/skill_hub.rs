@@ -1157,6 +1157,68 @@ pub async fn chat_command(
     Some(chat_reply(&hub, action, words).await)
 }
 
+/// The hub's skills as picker entries, from what [`Hub::search`] found:
+/// picking one installs it, or audits it when it is installed already.
+/// Index text is not ours: every field is made inert.
+pub fn hub_choices(found: &Value) -> Vec<starlings_tui::chat::Choice> {
+    use starlings_tui::chat::{sanitize, Choice};
+    found["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|skill| {
+            let name = skill["name"]
+                .as_str()
+                .filter(|name| kernel::skills::validate_skill_name(name).is_ok())?;
+            let installed = skill["installed"] == true;
+            let field = |key: &str| sanitize(skill[key].as_str().unwrap_or_default()).into_owned();
+            Some(Choice {
+                label: format!("{}{name}", if installed { "✓ " } else { "  " }),
+                detail: format!("{} · {}", field("category"), field("description")),
+                key: name.to_string(),
+                run: starlings_tui::chat::ChoiceRun::Command(if installed {
+                    format!("/skills audit {name}")
+                } else {
+                    format!("/skills install {name}")
+                }),
+            })
+        })
+        .collect()
+}
+
+/// `/skills browse [CATEGORY]` in the chat: the hub as a picker. `Err`
+/// with the text to show when there is nothing to pick.
+pub async fn chat_picker(
+    kernel: &kernel::AgentKernelImpl,
+    data_dir: &Path,
+    category: Option<&str>,
+) -> Result<Vec<starlings_tui::chat::Choice>, String> {
+    let settings = HubSettings::load()?;
+    let hub = Hub {
+        store: SkillStore::from_store(kernel.context_manager.clone()),
+        tenant: kernel::context::DEFAULT_TENANT.to_string(),
+        settings,
+        data_dir: data_dir.to_path_buf(),
+    };
+    let found = hub.search("", category, None).await;
+    let choices = hub_choices(&found);
+    if choices.is_empty() {
+        let problems: Vec<&str> = found["problems"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        return Err(starlings_tui::chat::sanitize_lines(&format!(
+            "No skills found.{}{}",
+            if problems.is_empty() { "" } else { "\n" },
+            problems.join("\n")
+        ))
+        .into_owned());
+    }
+    Ok(choices)
+}
+
 /// The text `/skills ACTION WORDS` shows. Index and skill text is not
 /// ours: the whole reply is made inert before display.
 async fn chat_reply(hub: &Hub, action: &str, words: &[&str]) -> String {
@@ -1331,6 +1393,27 @@ pub fn learn_prompt(what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hub_picker_installs_or_audits_and_is_inert() {
+        let found = json!({"skills": [
+            {"name": "pdf-tools", "category": "docs", "description": "read PDFs", "installed": false},
+            {"name": "git-flow", "category": "dev", "description": "x\u{1b}[2Jy", "installed": true},
+            {"name": "../evil", "category": "", "description": "", "installed": false},
+        ]});
+        let choices = hub_choices(&found);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(
+            choices[0].run,
+            starlings_tui::chat::ChoiceRun::Command("/skills install pdf-tools".into())
+        );
+        assert_eq!(
+            choices[1].run,
+            starlings_tui::chat::ChoiceRun::Command("/skills audit git-flow".into())
+        );
+        assert!(choices[1].label.starts_with('✓'));
+        assert!(!choices[1].detail.contains('\u{1b}'));
+    }
 
     fn hub(temp: &Path, settings: HubSettings) -> Hub {
         let context =

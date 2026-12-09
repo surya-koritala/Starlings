@@ -397,17 +397,10 @@ mod tests {
     fn the_editor_is_run_on_a_file_and_its_text_comes_back() {
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("editor.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf ' from the editor\\n' >> \"$1\"\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let editor = editor_command(&script.display().to_string());
+        std::fs::write(&script, "printf ' from the editor\\n' >> \"$1\"\n").unwrap();
+        // Run through `sh`: executing a file just written races other
+        // test threads' forks (ETXTBSY).
+        let editor = editor_command(&format!("sh {}", script.display()));
         assert_eq!(compose(&editor, "draft").unwrap(), "draft from the editor");
         let failing = editor_command("false");
         assert!(compose(&failing, "draft")
