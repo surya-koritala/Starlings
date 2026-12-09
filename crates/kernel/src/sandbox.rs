@@ -3780,7 +3780,14 @@ impl SandboxManager for SandboxManagerImpl {
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, SandboxError> {
         let process =
-            Self::process_id_parameter(parameters, true, &["timeout_secs"])?.unwrap_or_default();
+            Self::process_id_parameter(parameters, true, &["timeout_secs", "until_output"])?
+                .unwrap_or_default();
+        let until_output = match parameters.get("until_output") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                SandboxError::BoundaryViolation("until_output must be true or false".into())
+            })?,
+        };
         let timeout = match parameters.get("timeout_secs") {
             None | Some(serde_json::Value::Null) => crate::resources::MAX_PROCESS_TIMEOUT_SECS,
             Some(value) => value
@@ -3793,7 +3800,11 @@ impl SandboxManager for SandboxManagerImpl {
                 .min(crate::resources::MAX_PROCESS_WAIT_SECS),
         };
         self.table_with(sandbox_id, process)?
-            .wait(process, std::time::Duration::from_secs(timeout))
+            .wait(
+                process,
+                std::time::Duration::from_secs(timeout),
+                until_output,
+            )
             .await
             .map_err(SandboxError::BoundaryViolation)
     }

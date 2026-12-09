@@ -373,9 +373,15 @@ impl ProcessTable {
             .ok_or_else(|| format!("no background process '{id}'"))
     }
 
-    /// Wait until job `id` has ended or `timeout` has passed, then report it
-    /// like [`poll`](Self::poll); `waited` is `ended` or `timeout`.
-    pub async fn wait(&self, id: &str, timeout: Duration) -> Result<serde_json::Value, String> {
+    /// Wait until job `id` has ended (or, with `until_output`, has new
+    /// output) or `timeout` has passed, then report it like
+    /// [`poll`](Self::poll); `waited` is `ended`, `output` or `timeout`.
+    pub async fn wait(
+        &self,
+        id: &str,
+        timeout: Duration,
+        until_output: bool,
+    ) -> Result<serde_json::Value, String> {
         let state = self
             .jobs()
             .iter()
@@ -383,22 +389,23 @@ impl ProcessTable {
             .map(|job| Arc::clone(&job.state))
             .ok_or_else(|| format!("no background process '{id}'"))?;
         let deadline = tokio::time::Instant::now() + timeout;
-        let ended = loop {
-            if state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .ended
-                .is_some()
+        let waited = loop {
             {
-                break true;
+                let state = state.lock().unwrap_or_else(|error| error.into_inner());
+                if state.ended.is_some() {
+                    break "ended";
+                }
+                if until_output && state.produced != state.delivered {
+                    break "output";
+                }
             }
             if tokio::time::Instant::now() >= deadline {
-                break false;
+                break "timeout";
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let mut description = self.poll(id)?;
-        description["waited"] = if ended { "ended" } else { "timeout" }.into();
+        description["waited"] = waited.into();
         Ok(description)
     }
 
@@ -710,15 +717,30 @@ mod tests {
         }
         assert_eq!(seen, "got first\n");
         // Nothing new: the earlier output is not repeated.
-        let waited = table.wait(&id, Duration::from_millis(100)).await.unwrap();
+        let waited = table
+            .wait(&id, Duration::from_millis(100), false)
+            .await
+            .unwrap();
         assert_eq!(waited["waited"], "timeout");
         assert_eq!(waited["stdout"], "");
         assert_eq!(waited["status"], "running");
+        // With until_output a wait ends at the first new output.
+        table.write(&id, b"mid\n", false).await.unwrap();
+        let waited = table
+            .wait(&id, Duration::from_secs(10), true)
+            .await
+            .unwrap();
+        assert_eq!(waited["waited"], "output");
+        assert_eq!(waited["status"], "running");
+        assert!(waited["stdout"].as_str().unwrap().starts_with("got mid"));
 
         let written = table.write(&id, b"second\n", true).await.unwrap();
         assert_eq!(written["written_bytes"], 7);
         assert_eq!(written["stdin"], "closed");
-        let done = table.wait(&id, Duration::from_secs(10)).await.unwrap();
+        let done = table
+            .wait(&id, Duration::from_secs(10), false)
+            .await
+            .unwrap();
         assert_eq!(done["waited"], "ended");
         assert_eq!(done["status"], "exited");
         assert_eq!(done["exit_code"], 0);
@@ -727,14 +749,14 @@ mod tests {
         // The full listing still has everything.
         assert_eq!(
             table.list(Some(&id)).unwrap()["processes"][0]["stdout"],
-            "got first\ngot second\nclosed\n"
+            "got first\ngot mid\ngot second\nclosed\n"
         );
         assert!(table
             .write(&id, b"x", false)
             .await
             .unwrap_err()
             .contains("has ended"));
-        assert!(table.wait("p99", Duration::ZERO).await.is_err());
+        assert!(table.wait("p99", Duration::ZERO, false).await.is_err());
     }
 
     #[tokio::test]
@@ -780,7 +802,10 @@ mod tests {
             })
             .unwrap();
         table.write(&id, b"hello\n", false).await.unwrap();
-        let done = table.wait(&id, Duration::from_secs(10)).await.unwrap();
+        let done = table
+            .wait(&id, Duration::from_secs(10), false)
+            .await
+            .unwrap();
         assert_eq!(done["status"], "exited", "{done}");
         assert_eq!(done["terminal"], true);
         let output = done["stdout"].as_str().unwrap();

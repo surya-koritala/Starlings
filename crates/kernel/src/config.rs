@@ -1467,6 +1467,13 @@ pub struct Config {
     /// See `docs/SANDBOX.md`.
     #[serde(default)]
     pub sandbox: crate::process_sandbox::ProcessSandboxSettings,
+    /// `[terminal]`: the shell of `run_command` with `shell`, the sudo
+    /// password variable and background command limits.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::process_sandbox::TerminalSettings::is_default"
+    )]
+    pub terminal: crate::process_sandbox::TerminalSettings,
     /// Operator hooks (`[[hooks]]`): programs run in the process sandbox
     /// before and after tool calls, at turn end and at session start. See
     /// `docs/HOOKS.md`.
@@ -2016,6 +2023,7 @@ impl Default for Config {
             storage_encryption: StorageEncryptionConfig::default(),
             cluster_raft: ClusterRaftConfig::default(),
             sandbox: crate::process_sandbox::ProcessSandboxSettings::default(),
+            terminal: Default::default(),
             hooks: Vec::new(),
             allow_workspace_hooks: false,
             orchestrator: OrchestratorSettings::default(),
