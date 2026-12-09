@@ -10,7 +10,9 @@ description = "Resource providers for Starlings agents: governed filesystem, net
 # Default lean: only the kernel. Each backend is opt-in.
 default = []
 # The Chromium driver for the kernel's browser subsystem (chromiumoxide).
-browser = ["dep:chromiumoxide", "dep:futures", "dep:base64", "dep:serde_json", "dep:serde"]
+browser = ["camofox", "dep:chromiumoxide", "dep:futures", "dep:async-tungstenite", "dep:serde"]
+# The Camofox (REST) driver alone; `browser` includes it.
+camofox = ["dep:reqwest", "dep:base64", "dep:serde_json"]
 # Desktop control: the `starlings-desktop-helper` binary and its accessibility
 # backend (Linux AT-SPI2 over D-Bus, X11 for screenshots and window focus).
 desktop = ["dep:atspi", "dep:x11rb", "dep:png"]
@@ -24,6 +26,8 @@ serde_json = { workspace = true, optional = true }
 chromiumoxide = { workspace = true, optional = true }
 futures = { version = "0.3", optional = true }
 base64 = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+async-tungstenite = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 atspi = { workspace = true, optional = true }

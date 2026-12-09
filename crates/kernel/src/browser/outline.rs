@@ -1,7 +1,8 @@
 //! Accessibility-tree outline: the compact text form in which a model reads
 //! a page.
 //!
-//! The driver hands over the raw accessibility nodes of the main frame. This
+//! The driver hands over the raw accessibility nodes of the page and its
+//! frames. This
 //! module drops nodes that carry no meaning (ignored nodes, layout wrappers,
 //! text runs that only repeat their parent's name), assigns refs, and renders
 //! a bounded, indented outline such as:
@@ -41,6 +42,10 @@ pub struct AxNode {
     pub expanded: Option<bool>,
     /// Whether the node is required.
     pub required: bool,
+    /// Driver id of the frame the node belongs to; `None` for the main
+    /// frame. The root node of a frame's document is parented to the
+    /// `<iframe>` element's node when the driver knows it.
+    pub frame: Option<String>,
 }
 
 /// Most outline lines returned by one snapshot.

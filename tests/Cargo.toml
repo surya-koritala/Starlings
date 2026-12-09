@@ -30,7 +30,7 @@ desktop = ["resources/desktop"]
 kernel = { package = "starlings-kernel", path = "../crates/kernel", version = "=0.4.0-rc.1" }
 starlings-sdk = { path = "../crates/sdk", version = "=0.4.0-rc.1" }
 adapters = { package = "starlings-adapters", path = "../crates/adapters", version = "=0.4.0-rc.1" }
-resources = { package = "starlings-resources", path = "../crates/resources", version = "=0.4.0-rc.1" }
+resources = { package = "starlings-resources", path = "../crates/resources", version = "=0.4.0-rc.1", features = ["camofox"] }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }

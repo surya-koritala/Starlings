@@ -111,6 +111,9 @@ mod subagent_workspaces;
 #[cfg(test)]
 mod browser_action_props;
 
+#[cfg(test)]
+mod browser_camofox;
+
 #[cfg(all(test, feature = "browser"))]
 mod browser_chromium;
 

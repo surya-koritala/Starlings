@@ -25,6 +25,7 @@
 
 pub mod action;
 pub mod backend;
+mod frames;
 pub mod outline;
 mod script;
 pub mod vault;
@@ -369,6 +370,21 @@ pub struct LiveElement {
     pub facts: ElementFacts,
 }
 
+/// One frame (iframe) of a page other than its main frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageFrame {
+    /// Driver frame id; the `frame` of the frame's [`AxNode`]s.
+    pub id: String,
+    /// Driver id of the parent frame; `None` for a child of the main frame.
+    pub parent: Option<String>,
+    /// Frame URL.
+    pub url: String,
+    /// The frame's `name`.
+    pub name: String,
+    /// Whether the driver can read and drive the frame's content.
+    pub reachable: bool,
+}
+
 /// Low-level browser driver. Implementations speak to a real browser; the
 /// kernel never does.
 #[async_trait::async_trait]
@@ -377,8 +393,9 @@ pub trait BrowserDriver: Send + Sync {
     async fn launch(&self, launch: BrowserLaunch) -> Result<Arc<dyn BrowserPage>, String>;
 }
 
-/// One page of a launched browser. Elements are addressed by backend DOM
-/// node id, never by coordinates or selectors.
+/// One page of a launched browser. Elements are addressed by a driver node
+/// id that is unique across the page's frames, never by coordinates or
+/// selectors. Frames are addressed by driver frame id.
 #[async_trait::async_trait]
 pub trait BrowserPage: Send + Sync {
     /// Navigate the page and wait for the load.
@@ -387,8 +404,15 @@ pub trait BrowserPage: Send + Sync {
     async fn back(&self) -> Result<bool, String>;
     /// Current URL, title and document identity.
     async fn location(&self) -> Result<PageLocation, String>;
-    /// The main frame's accessibility tree, in document order.
+    /// The accessibility tree of the main frame and of every reachable frame
+    /// listed by [`Self::frames`], in document order, each node tagged with
+    /// its frame.
     async fn accessibility_tree(&self) -> Result<Vec<AxNode>, String>;
+    /// The page's frames other than the main frame, parents before their
+    /// children.
+    async fn frames(&self) -> Result<Vec<PageFrame>, String> {
+        Ok(Vec::new())
+    }
     /// DOM facts of one element.
     async fn element_facts(&self, node: i64) -> Result<ElementFacts, String>;
     /// Role, name and DOM facts of one element, read from the live page.
@@ -402,8 +426,14 @@ pub trait BrowserPage: Send + Sync {
     async fn select(&self, node: i64, value: &str) -> Result<String, String>;
     /// Press `key`, after focusing `node` when given.
     async fn press(&self, node: Option<i64>, key: &str) -> Result<(), String>;
-    /// Visible text of the element, or of the page.
-    async fn text(&self, node: Option<i64>, max_chars: usize) -> Result<String, String>;
+    /// Visible text of the element, else of the frame `frame`, else of the
+    /// page.
+    async fn text(
+        &self,
+        node: Option<i64>,
+        frame: Option<&str>,
+        max_chars: usize,
+    ) -> Result<String, String>;
     /// PNG of the element, or of the viewport.
     async fn screenshot(&self, node: Option<i64>) -> Result<Vec<u8>, String>;
     /// Close the browser and reap its process.
@@ -417,19 +447,22 @@ pub trait BrowserPage: Send + Sync {
     async fn handle_dialog(&self, _accept: bool, _prompt_text: Option<&str>) -> Result<(), String> {
         Err(UNSUPPORTED_BY_BACKEND.into())
     }
-    /// Send one raw DevTools protocol method to the page's session.
+    /// Send one raw DevTools protocol method to the page's session, or to
+    /// the session that holds frame `frame`.
     async fn cdp(
         &self,
+        _frame: Option<&str>,
         _method: &str,
         _params: serde_json::Value,
         _timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         Err(UNSUPPORTED_BY_BACKEND.into())
     }
-    /// Run `script` as the body of an async function in the page and return
-    /// its JSON value.
+    /// Run `script` as the body of an async function in the page (or in
+    /// frame `frame`) and return its JSON value.
     async fn run_script(
         &self,
+        _frame: Option<&str>,
         _script: &str,
         _timeout: Duration,
     ) -> Result<serde_json::Value, String> {
@@ -455,12 +488,33 @@ struct SnapshotElement {
     role: String,
     name: String,
     facts: Option<ElementFacts>,
+    /// Driver id and host of the frame the element is in.
+    frame: Option<(String, String)>,
 }
 
 struct Snapshot {
     document: String,
     page_host: String,
     elements: HashMap<String, SnapshotElement>,
+    frames: Vec<frames::FrameView>,
+}
+
+impl Snapshot {
+    /// The usable frame with ref `reference`.
+    fn frame(&self, reference: &str) -> Result<&frames::FrameView, String> {
+        let view = self
+            .frames
+            .iter()
+            .find(|view| view.reference == reference)
+            .ok_or_else(|| stale_frame(reference))?;
+        match &view.refusal {
+            Some(reason) => Err(format!(
+                "frame {reference} ({}) cannot be used: {reason}",
+                view.host
+            )),
+            None => Ok(view),
+        }
+    }
 }
 
 struct Live {
@@ -527,6 +581,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn unavailable(reason: &str) -> String {
     format!("browser unavailable: {reason}")
+}
+
+fn stale_frame(reference: &str) -> String {
+    format!(
+        "stale frame '{reference}': it is not a frame of the latest snapshot of the current page. Call browser_snapshot again and use a frame from its result."
+    )
 }
 
 fn stale_ref(reference: &str) -> String {
@@ -604,11 +664,13 @@ fn verb_for(
 fn build_context(
     verb: ActionVerb,
     page_url_host: &str,
+    frame_host: &str,
     role: &str,
     name: &str,
     facts: &ElementFacts,
 ) -> ActionContext {
     ActionContext {
+        frame_host: frame_host.to_string(),
         verb,
         page_host: page_url_host.to_string(),
         role: role.to_string(),
@@ -642,10 +704,12 @@ fn assessment_value(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assess_element(
     operation: &str,
     parameters: &serde_json::Value,
     page_host: &str,
+    frame_host: &str,
     role: &str,
     name: &str,
     facts: Option<&ElementFacts>,
@@ -655,6 +719,7 @@ fn assess_element(
             let context = build_context(
                 verb_for(operation, parameters, role, Some(facts)),
                 page_host,
+                frame_host,
                 role,
                 name,
                 facts,
@@ -675,6 +740,7 @@ fn assess_element(
             let context = build_context(
                 verb_for(operation, parameters, role, None),
                 page_host,
+                frame_host,
                 role,
                 name,
                 &ElementFacts::default(),
@@ -698,14 +764,18 @@ pub fn action_class_of_result(result: &str) -> Option<&str> {
 
 fn public_element(assessment: &serde_json::Value) -> serde_json::Value {
     let element = &assessment["element"];
-    serde_json::json!({
+    let mut public = serde_json::json!({
         "role": element["role"],
         "name": element["name"],
         "page_host": element["page_host"],
         "input_type": element["input_type"],
         "form_action_host": element["form_action_host"],
         "link_host": element["link_host"],
-    })
+    });
+    if let Some(host) = element.get("frame_host") {
+        public["frame_host"] = host.clone();
+    }
+    public
 }
 
 /// Per-agent browser sessions and the policy around them.
@@ -1082,7 +1152,7 @@ impl BrowserManager {
                 match guard.as_mut() {
                     None => Err("no page is open; call browser_navigate first".into()),
                     Some(live) => match operation {
-                        "dialog" => self.dialog(agent, live, parameters).await,
+                        "dialog" => self.dialog(agent, &slot, live, parameters).await,
                         "cdp" | "exec" => {
                             self.script(agent, &slot, live, operation, parameters).await
                         }
@@ -1208,6 +1278,21 @@ impl BrowserManager {
     ) -> Result<serde_json::Value, String> {
         let location = live.page.location().await?;
         let nodes = live.page.accessibility_tree().await?;
+        let frame_views = frames::judge(
+            &live.policy,
+            &location.url,
+            &live.page.frames().await.unwrap_or_default(),
+        );
+        let nodes = frames::visible_nodes(nodes, &frame_views);
+        let frame_of: HashMap<i64, (String, String)> = nodes
+            .iter()
+            .filter_map(|node| {
+                let view = frame_views
+                    .iter()
+                    .find(|view| Some(&view.id) == node.frame.as_ref())?;
+                Some((node.dom_node?, (view.id.clone(), view.host.clone())))
+            })
+            .collect();
         let (entries, mut truncated) = outline::outline_entries(&nodes);
         if live.refs_document != location.document {
             live.refs.clear();
@@ -1260,6 +1345,7 @@ impl BrowserManager {
                     role: entry.role.clone(),
                     name: entry.name.clone(),
                     facts,
+                    frame: frame_of.get(&node).cloned(),
                 },
             );
         }
@@ -1274,6 +1360,7 @@ impl BrowserManager {
             document: location.document,
             page_host: page_host.clone(),
             elements,
+            frames: frame_views.clone(),
         }));
         self.log(agent, "snapshot", "read", &page_host, "");
         Ok(serde_json::json!({
@@ -1283,6 +1370,7 @@ impl BrowserManager {
             "outline": text,
             "node_count": node_count,
             "truncated": truncated || cut,
+            "frames": frame_views.iter().map(frames::FrameView::report).collect::<Vec<_>>(),
             "blocked_requests": slot.drain_blocked(),
             "trust": UNTRUSTED_WEB_CONTENT,
         }))
@@ -1315,11 +1403,79 @@ impl BrowserManager {
         match parameters.get("ref") {
             None | Some(serde_json::Value::Null) => Ok(None),
             Some(serde_json::Value::String(reference)) => {
-                let (snapshot, _) = Self::resolve(slot, live, reference).await?;
-                Ok(snapshot.elements.get(reference).map(|element| element.node))
+                let (snapshot, location) = Self::resolve(slot, live, reference).await?;
+                let element = snapshot
+                    .elements
+                    .get(reference)
+                    .ok_or_else(|| stale_ref(reference))?;
+                Self::check_element_frame(live, &location, element).await?;
+                Ok(Some(element.node))
             }
             Some(_) => Err("'ref' must be a string".into()),
         }
+    }
+
+    /// The domain policy on the frame an element is in, as the page is now:
+    /// the frame must still be there, on the host it had, and allowed.
+    async fn check_element_frame(
+        live: &Live,
+        location: &PageLocation,
+        element: &SnapshotElement,
+    ) -> Result<(), String> {
+        match &element.frame {
+            None => Ok(()),
+            Some((id, host)) => Self::check_frame(live, location, id, host).await,
+        }
+    }
+
+    async fn check_frame(
+        live: &Live,
+        location: &PageLocation,
+        id: &str,
+        host: &str,
+    ) -> Result<(), String> {
+        let views = frames::judge(&live.policy, &location.url, &live.page.frames().await?);
+        let view = views
+            .iter()
+            .find(|view| view.id == id)
+            .ok_or("the frame is no longer part of the page; call browser_snapshot again")?;
+        if let Some(reason) = &view.refusal {
+            return Err(format!(
+                "the frame ({}) cannot be used: {reason}",
+                view.host
+            ));
+        }
+        if view.host != host {
+            return Err(
+                "the frame moved to another host since the last snapshot; call browser_snapshot again"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The driver id of the frame named by the `frame` argument, checked
+    /// against the latest snapshot and the live page.
+    async fn optional_frame(
+        slot: &Arc<Slot>,
+        live: &Live,
+        parameters: &serde_json::Value,
+    ) -> Result<Option<String>, String> {
+        let reference = match parameters.get("frame") {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(serde_json::Value::String(reference)) => reference,
+            Some(_) => return Err("'frame' must be a string".into()),
+        };
+        let snapshot = lock(&slot.snapshot)
+            .clone()
+            .ok_or_else(|| stale_frame(reference))?;
+        let view = snapshot.frame(reference)?;
+        let location = live.page.location().await?;
+        if location.document != snapshot.document {
+            return Err(stale_frame(reference));
+        }
+        Self::check_frame(live, &location, &view.id, &view.host).await?;
+        Ok(Some(view.id.clone()))
     }
 
     async fn read(
@@ -1330,6 +1486,10 @@ impl BrowserManager {
         parameters: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let node = Self::optional_node(slot, live, parameters).await?;
+        let frame = match node {
+            Some(_) => None,
+            None => Self::optional_frame(slot, live, parameters).await?,
+        };
         let limit = parameters
             .get("max_chars")
             .and_then(serde_json::Value::as_u64)
@@ -1338,7 +1498,7 @@ impl BrowserManager {
                     .unwrap_or(MAX_READ_CHARS)
                     .clamp(1, MAX_READ_CHARS)
             });
-        let text = live.page.text(node, limit + 1).await?;
+        let text = live.page.text(node, frame.as_deref(), limit + 1).await?;
         let truncated = text.chars().count() > limit;
         let text: String = text.chars().take(limit).collect();
         let location = live.page.location().await?;
@@ -1384,7 +1544,7 @@ impl BrowserManager {
             let present = match (wanted_text, node) {
                 (Some(text), _) => live
                     .page
-                    .text(None, MAX_READ_CHARS * 4)
+                    .text(None, None, MAX_READ_CHARS * 4)
                     .await
                     .is_ok_and(|page| page.contains(text)),
                 (None, Some(node)) => live.page.element(node).await.is_ok(),
@@ -1482,6 +1642,7 @@ impl BrowserManager {
                     .elements
                     .get(reference)
                     .ok_or_else(|| stale_ref(reference))?;
+                Self::check_element_frame(live, &location, element).await?;
                 // Recompute the context from the page as it is now.
                 let current = live
                     .page
@@ -1493,6 +1654,7 @@ impl BrowserManager {
                     operation,
                     parameters,
                     &host_label(&location.url),
+                    element.frame.as_ref().map_or("", |(_, host)| host),
                     &current.role,
                     &current.name,
                     facts,
@@ -1627,12 +1789,11 @@ impl CallAssessor for BrowserManager {
     ) -> Result<CallAssessment, String> {
         self.availability()?;
         if !ELEMENT_OPERATIONS.contains(&operation) {
-            let cached = self
-                .slots
-                .get(&agent)
-                .and_then(|slot| lock(&slot.dialog).clone());
+            let slot = self.slots.get(&agent).map(|slot| Arc::clone(slot.value()));
+            let cached = slot.as_ref().and_then(|slot| lock(&slot.dialog).clone());
+            let snapshot = slot.as_ref().and_then(|slot| lock(&slot.snapshot).clone());
             let (context, approval) =
-                self.assess_page_call(operation, parameters, cached.as_ref())?;
+                self.assess_page_call(operation, parameters, cached.as_ref(), snapshot.as_deref())?;
             return Ok(CallAssessment {
                 context,
                 approval,
@@ -1669,6 +1830,7 @@ impl CallAssessor for BrowserManager {
                     operation,
                     parameters,
                     &snapshot.page_host,
+                    element.frame.as_ref().map_or("", |(_, host)| host),
                     &element.role,
                     &element.name,
                     element.facts.as_ref(),
@@ -1908,6 +2070,7 @@ mod tests {
             "click",
             &serde_json::json!({}),
             "example.com",
+            "",
             "paragraph",
             "Hi",
             None,

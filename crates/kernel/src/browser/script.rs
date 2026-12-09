@@ -12,8 +12,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::{
-    host_label, lock, outline, parse_http_url, ActionClass, BrowserManager, BrowserPage, Live,
-    PageDialog, Slot, ACTION_CONTEXT_PARAMETER, UNTRUSTED_WEB_CONTENT,
+    host_label, lock, outline, parse_http_url, stale_frame, ActionClass, BrowserManager,
+    BrowserPage, Live, PageDialog, Slot, Snapshot, ACTION_CONTEXT_PARAMETER, UNTRUSTED_WEB_CONTENT,
 };
 use crate::tools::ApprovalPolicy;
 use crate::AgentId;
@@ -70,6 +70,21 @@ fn required<'a>(parameters: &'a Value, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("'{name}' must be a non-empty string"))
 }
 
+/// The `frame` a script or DevTools call is scoped to, as bound into its
+/// context: the frame's ref and host from the latest snapshot.
+fn frame_context(parameters: &Value, snapshot: Option<&Snapshot>) -> Result<Value, String> {
+    match parameters.get("frame") {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::String(reference)) => {
+            let view = snapshot
+                .ok_or_else(|| stale_frame(reference))?
+                .frame(reference)?;
+            Ok(json!({"ref": view.reference, "host": view.host}))
+        }
+        Some(_) => Err("'frame' must be a string".into()),
+    }
+}
+
 fn read_only_method(method: &str) -> bool {
     method.split_once('.').is_some_and(|(_, name)| {
         READ_METHOD_PREFIXES
@@ -81,12 +96,14 @@ fn read_only_method(method: &str) -> bool {
 impl BrowserManager {
     /// Classify a dialog, DevTools, script or saved-login call: the context
     /// bound into the request and the approval it needs. `dialog` is the
-    /// dialog the page had open when last seen.
+    /// dialog the page had open when last seen, `snapshot` the latest
+    /// snapshot (for a `frame` argument).
     pub(super) fn assess_page_call(
         &self,
         operation: &str,
         parameters: &Value,
         dialog: Option<&PageDialog>,
+        snapshot: Option<&Snapshot>,
     ) -> Result<(Value, ApprovalPolicy), String> {
         let settings = self.settings();
         match operation {
@@ -112,12 +129,17 @@ impl BrowserManager {
                     return Err("'params' must be an object".into());
                 }
                 let read = read_only_method(method);
+                let mut context = json!({
+                    "class": if read { ActionClass::Read } else { ActionClass::Unknown }.as_str(),
+                    "method": method,
+                    "params_sha256": crate::resources::opaque_identity(params.to_string().as_bytes()),
+                });
+                let frame = frame_context(parameters, snapshot)?;
+                if !frame.is_null() {
+                    context["frame"] = frame;
+                }
                 Ok((
-                    json!({
-                        "class": if read { ActionClass::Read } else { ActionClass::Unknown }.as_str(),
-                        "method": method,
-                        "params_sha256": crate::resources::opaque_identity(params.to_string().as_bytes()),
-                    }),
+                    context,
                     if read {
                         ApprovalPolicy::None
                     } else {
@@ -132,14 +154,16 @@ impl BrowserManager {
                         "'script' is longer than {MAX_SCRIPT_BYTES} bytes or contains NUL"
                     ));
                 }
-                Ok((
-                    json!({
-                        "class": ActionClass::Unknown.as_str(),
-                        "script_bytes": script.len(),
-                        "script_sha256": crate::resources::opaque_identity(script.as_bytes()),
-                    }),
-                    settings.script_approval.policy(),
-                ))
+                let mut context = json!({
+                    "class": ActionClass::Unknown.as_str(),
+                    "script_bytes": script.len(),
+                    "script_sha256": crate::resources::opaque_identity(script.as_bytes()),
+                });
+                let frame = frame_context(parameters, snapshot)?;
+                if !frame.is_null() {
+                    context["frame"] = frame;
+                }
+                Ok((context, settings.script_approval.policy()))
             }
             "vault" => match action_of(parameters) {
                 "list" => Ok((
@@ -173,13 +197,24 @@ impl BrowserManager {
 
     /// The context the gate bound into this call, checked against the page
     /// as it is now. A call that never passed the gate does not run.
-    fn gated(&self, operation: &str, parameters: &Value, live: &Live) -> Result<Value, String> {
+    fn gated(
+        &self,
+        operation: &str,
+        parameters: &Value,
+        slot: &Slot,
+        live: &Live,
+    ) -> Result<Value, String> {
         let gated = parameters
             .get(ACTION_CONTEXT_PARAMETER)
             .filter(|context| context.is_object())
             .ok_or("browser call has no kernel action context")?;
-        let (current, _) =
-            self.assess_page_call(operation, parameters, live.page.dialog().as_ref())?;
+        let snapshot = lock(&slot.snapshot).clone();
+        let (current, _) = self.assess_page_call(
+            operation,
+            parameters,
+            live.page.dialog().as_ref(),
+            snapshot.as_deref(),
+        )?;
         if &current != gated {
             return Err("the page changed since this call was checked, so it was not performed; look at the page again".into());
         }
@@ -189,10 +224,11 @@ impl BrowserManager {
     pub(super) async fn dialog(
         &self,
         agent: AgentId,
+        slot: &Arc<Slot>,
         live: &mut Live,
         parameters: &Value,
     ) -> Result<Value, String> {
-        let gated = self.gated("dialog", parameters, live)?;
+        let gated = self.gated("dialog", parameters, slot, live)?;
         let accept = action_of(parameters) == "accept";
         let prompt_text = parameters.get("prompt_text").and_then(Value::as_str);
         let host = host_label(
@@ -229,7 +265,8 @@ impl BrowserManager {
         operation: &str,
         parameters: &Value,
     ) -> Result<Value, String> {
-        let gated = self.gated(operation, parameters, live)?;
+        let gated = self.gated(operation, parameters, slot, live)?;
+        let frame = Self::optional_frame(slot, live, parameters).await?;
         let settings = self.settings();
         let timeout = Duration::from_secs(
             settings
@@ -246,10 +283,12 @@ impl BrowserManager {
                     format!("navigation denied by the browser domain policy: {denial}")
                 })?;
             }
-            live.page.cdp(method, params, timeout).await?
+            live.page
+                .cdp(frame.as_deref(), method, params, timeout)
+                .await?
         } else {
             live.page
-                .run_script(required(parameters, "script")?, timeout)
+                .run_script(frame.as_deref(), required(parameters, "script")?, timeout)
                 .await?
         };
         // The page may have changed in any way: the snapshot's refs are void.
@@ -282,8 +321,10 @@ impl BrowserManager {
         } else {
             result["result"] = value;
         }
-        if let Some(method) = gated.get("method") {
-            result["method"] = method.clone();
+        for key in ["method", "frame"] {
+            if let Some(value) = gated.get(key) {
+                result[key] = value.clone();
+            }
         }
         report_dialog(&mut result, live.page.as_ref());
         self.log(
@@ -320,7 +361,7 @@ impl BrowserManager {
         if let Some(dialog) = live.page.dialog() {
             return Err(dialog_blocks(&dialog));
         }
-        let gated = self.gated("vault", parameters, live)?;
+        let gated = self.gated("vault", parameters, slot, live)?;
         let vault = self
             .vault()
             .ok_or("no saved-login vault is installed in this kernel")?;

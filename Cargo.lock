@@ -6830,11 +6830,13 @@ name = "starlings-resources"
 version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
+ "async-tungstenite",
  "atspi",
  "base64 0.23.1",
  "chromiumoxide",
  "futures",
  "png",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "starlings-kernel",
