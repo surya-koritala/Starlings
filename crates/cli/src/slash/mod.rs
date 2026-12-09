@@ -2,11 +2,11 @@
 //! lines: the work queue, a standing goal, a loop, background sessions,
 //! attachments and the `[chat]` settings.
 //!
-//! [`run`] gets every line before the commands of [`crate::commands`] and
+//! [`run`](crate::slash::run) gets every line before the commands of [`crate::commands`] and
 //! takes the ones it knows. Like those, each command is an action of the
 //! local operator; none is a tool a model can call. What only a client can
 //! do (open an editor, repaint, copy to the clipboard, open a picker) comes
-//! back as a [`ClientEffect`].
+//! back as a [`ClientEffect`](crate::slash::ClientEffect).
 
 pub mod ext;
 pub mod host;
