@@ -7,7 +7,13 @@
 //! browser sends an `Origin`, come from the dashboard's own origin. A
 //! response to `/api/call` is newline-delimited JSON: `{"event": ...}` for
 //! each turn item as it happens, then `{"result": ...}` or `{"error": ...}`.
+//!
+//! `[dashboard]` opens it further for a deployment that wants that: a public
+//! address behind a proxy or tunnel, other origins that may call the API,
+//! HTTP basic sign-in on every request, and reverse proxies whose forwarded
+//! user stands in for the token.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +35,7 @@ const MAX_BODY: usize = 32 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How the dashboard is served.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct WebOptions {
     /// The bearer token every API request must carry.
     pub token: String,
@@ -37,6 +43,74 @@ pub struct WebOptions {
     pub allow_remote: bool,
     /// Serve the UI from this directory instead of the embedded build.
     pub ui_dir: Option<PathBuf>,
+    /// The address people open (`https://agent.example.com`); its host and
+    /// origin are accepted.
+    pub public_url: Option<String>,
+    /// Other origins whose pages may call the API.
+    pub allowed_origins: Vec<String>,
+    /// User name and password every request must carry (HTTP basic).
+    pub basic: Option<(String, String)>,
+    /// Reverse proxies: requests from them may name any host.
+    pub trusted_proxies: Vec<IpAddr>,
+    /// The header a trusted proxy sets to the signed-in user; such a request
+    /// needs no token.
+    pub proxy_user_header: Option<String>,
+    /// The users that header may name; empty accepts any.
+    pub proxy_users: Vec<String>,
+}
+
+impl WebOptions {
+    /// Apply `[dashboard]`. The basic password is the stored credential
+    /// `dashboard.basic` or `STARLINGS_DASHBOARD_PASSWORD`; a user name with
+    /// no password is an error, never an open door.
+    pub fn with_settings(
+        mut self,
+        settings: &super::settings::DashboardSettings,
+    ) -> Result<Self, String> {
+        self.public_url = settings
+            .public_url
+            .clone()
+            .filter(|url| !url.trim().is_empty());
+        self.allowed_origins = settings
+            .allowed_origins
+            .iter()
+            .map(|origin| origin.trim_end_matches('/').to_string())
+            .collect();
+        self.trusted_proxies = settings
+            .trusted_proxies
+            .iter()
+            .map(|address| {
+                address.parse().map_err(|_| {
+                    format!("[dashboard] trusted_proxies: '{address}' is not an IP address")
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        self.proxy_user_header = settings
+            .trusted_proxy_user_header
+            .as_ref()
+            .map(|header| header.trim().to_ascii_lowercase())
+            .filter(|header| !header.is_empty());
+        self.proxy_users = settings.trusted_proxy_users.clone();
+        if let Some(user) = settings
+            .basic_auth_user
+            .clone()
+            .filter(|user| !user.is_empty())
+        {
+            let password = std::env::var("STARLINGS_DASHBOARD_PASSWORD")
+                .ok()
+                .filter(|password| !password.is_empty())
+                .or_else(|| crate::credentials::load("dashboard.basic").map(|(password, _)| password))
+                .ok_or("[dashboard] basic_auth_user is set but there is no password: set STARLINGS_DASHBOARD_PASSWORD or store the credential dashboard.basic")?;
+            self.basic = Some((user, password));
+        }
+        Ok(self)
+    }
+}
+
+fn origin_of(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split('/').next()?.to_string();
+    Some((format!("{scheme}://{host}"), host))
 }
 
 /// Whether the binary carries a built UI.
@@ -57,13 +131,13 @@ pub fn new_token() -> String {
 pub async fn serve(listener: TcpListener, app: Arc<App>, options: WebOptions) {
     let options = Arc::new(options);
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((stream, peer)) = listener.accept().await else {
             continue;
         };
         let _ = stream.set_nodelay(true);
         let (app, options) = (Arc::clone(&app), Arc::clone(&options));
         tokio::spawn(async move {
-            if let Err(error) = handle(stream, app, &options).await {
+            if let Err(error) = handle(stream, peer.ip(), app, &options).await {
                 tracing::debug!(%error, "web request ended");
             }
         });
@@ -149,8 +223,20 @@ async fn respond(
     cache: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    respond_with(stream, status, content_type, cache, "", body).await
+}
+
+/// `extra` is whole header lines, each ending in CRLF.
+async fn respond_with(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    cache: &str,
+    extra: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n{SECURITY_HEADERS}\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n{extra}{SECURITY_HEADERS}\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -221,7 +307,32 @@ fn asset(options: &WebOptions, name: &str) -> Option<Vec<u8>> {
 
 const NOT_BUILT: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Starlings</title></head><body><h1>Starlings</h1><p>This build has no web UI. Build it with <code>npm ci &amp;&amp; npm run build</code> in <code>crates/tauri-app/ui</code> and rebuild <code>starlings-server</code>, or point <code>STARLINGS_WEB_UI_DIR</code> at the built <code>dist</code> directory.</p></body></html>";
 
-async fn handle(mut stream: TcpStream, app: Arc<App>, options: &WebOptions) -> std::io::Result<()> {
+/// Whether the request carries the configured basic credentials.
+fn basic_ok(request: &Request, user: &str, password: &str) -> bool {
+    request
+        .header("authorization")
+        .and_then(|value| value.strip_prefix("Basic "))
+        .and_then(|encoded| super::pages::unbase64(encoded.trim()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|pair| same_secret(&pair, &format!("{user}:{password}")))
+}
+
+/// The CORS lines for `origin` when it is another origin that may call.
+fn cors(options: &WebOptions, origin: Option<&str>) -> String {
+    match origin {
+        Some(origin) if options.allowed_origins.iter().any(|allowed| allowed == origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: authorization, content-type, x-starlings-token\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Max-Age: 600\r\n"
+        ),
+        _ => String::new(),
+    }
+}
+
+async fn handle(
+    mut stream: TcpStream,
+    peer: IpAddr,
+    app: Arc<App>,
+    options: &WebOptions,
+) -> std::io::Result<()> {
     let Some(request) = read_request(&mut stream).await? else {
         return error(
             &mut stream,
@@ -231,13 +342,46 @@ async fn handle(mut stream: TcpStream, app: Arc<App>, options: &WebOptions) -> s
         .await;
     };
     let host = request.header("host").unwrap_or_default().to_string();
-    if !options.allow_remote && !loopback_host(&host) {
+    let from_proxy = options.trusted_proxies.contains(&peer);
+    let public = options.public_url.as_deref().and_then(origin_of);
+    let public_host = public.as_ref().is_some_and(|(_, public)| *public == host);
+    if !options.allow_remote && !from_proxy && !public_host && !loopback_host(&host) {
         return error(
             &mut stream,
             "421 Misdirected Request",
             "use the loopback address",
         )
         .await;
+    }
+    let origin = request.header("origin").map(str::to_string);
+    let cors = cors(options, origin.as_deref());
+    if request.method == "OPTIONS" {
+        return if cors.is_empty() {
+            error(&mut stream, "403 Forbidden", "cross-origin request").await
+        } else {
+            respond_with(
+                &mut stream,
+                "204 No Content",
+                "text/plain",
+                "no-store",
+                &cors,
+                b"",
+            )
+            .await
+        };
+    }
+    if let Some((user, password)) = &options.basic {
+        if request.path != "/api/health" && !basic_ok(&request, user, password) {
+            return respond_with(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json",
+                "no-store",
+                "WWW-Authenticate: Basic realm=\"Starlings\", charset=\"UTF-8\"\r\n",
+                b"{\"error\":\"sign in\"}",
+            )
+            .await;
+        }
     }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/health") => {
@@ -251,15 +395,34 @@ async fn handle(mut stream: TcpStream, app: Arc<App>, options: &WebOptions) -> s
             .await
         }
         ("POST", "/api/call") => {
-            let authorized = request
-                .header("authorization")
-                .and_then(|value| value.strip_prefix("Bearer "))
+            let by_token = request
+                .header("x-starlings-token")
+                .or_else(|| {
+                    request
+                        .header("authorization")
+                        .and_then(|value| value.strip_prefix("Bearer "))
+                })
                 .is_some_and(|token| same_secret(token.trim(), &options.token));
-            if !authorized {
+            // A trusted proxy that signed the person in names them.
+            let by_proxy = from_proxy
+                && options
+                    .proxy_user_header
+                    .as_deref()
+                    .and_then(|header| request.header(header))
+                    .map(str::trim)
+                    .is_some_and(|user| {
+                        !user.is_empty()
+                            && (options.proxy_users.is_empty()
+                                || options.proxy_users.iter().any(|allowed| allowed == user))
+                    });
+            if !by_token && !by_proxy {
                 return error(&mut stream, "401 Unauthorized", "a valid token is required").await;
             }
-            if let Some(origin) = request.header("origin") {
-                if origin != format!("http://{host}") {
+            if let Some(origin) = origin.as_deref() {
+                let own = origin == format!("http://{host}")
+                    || ((from_proxy || public_host) && origin == format!("https://{host}"))
+                    || public.as_ref().is_some_and(|(public, _)| public == origin);
+                if !own && cors.is_empty() {
                     return error(&mut stream, "403 Forbidden", "cross-origin request").await;
                 }
             }
@@ -272,7 +435,7 @@ async fn handle(mut stream: TcpStream, app: Arc<App>, options: &WebOptions) -> s
                 .unwrap_or_default()
                 .to_string();
             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-            stream_call(stream, app, command, args).await
+            stream_call(stream, app, command, args, &cors).await
         }
         ("GET", path) => {
             let name = path.trim_start_matches('/');
@@ -319,6 +482,7 @@ async fn stream_call(
     app: Arc<App>,
     command: String,
     args: Value,
+    cors: &str,
 ) -> std::io::Result<()> {
     let (sender, mut events) = mpsc::unbounded_channel::<Value>();
     let task = tokio::spawn(async move {
@@ -328,7 +492,7 @@ async fn stream_call(
         app.call(&command, args, &send).await
     });
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{SECURITY_HEADERS}\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{cors}{SECURITY_HEADERS}\r\n"
     );
     let mut open = stream.write_all(head.as_bytes()).await.is_ok();
     let mut batch = Vec::new();
@@ -386,6 +550,37 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_settings_shape_the_options() {
+        let settings = crate::app::settings::DashboardSettings {
+            public_url: Some("https://agent.example.com/".into()),
+            allowed_origins: vec!["tauri://localhost/".into()],
+            trusted_proxies: vec!["10.0.0.5".into()],
+            trusted_proxy_user_header: Some("X-Forwarded-User".into()),
+            ..Default::default()
+        };
+        let options = WebOptions::default().with_settings(&settings).unwrap();
+        assert_eq!(
+            origin_of(options.public_url.as_deref().unwrap()).unwrap(),
+            (
+                "https://agent.example.com".to_string(),
+                "agent.example.com".to_string()
+            )
+        );
+        assert_eq!(
+            options.proxy_user_header.as_deref(),
+            Some("x-forwarded-user")
+        );
+        assert!(cors(&options, Some("tauri://localhost"))
+            .contains("Access-Control-Allow-Origin: tauri://localhost"));
+        assert!(cors(&options, Some("https://evil.example")).is_empty());
+        let bad = crate::app::settings::DashboardSettings {
+            trusted_proxies: vec!["proxy.internal".into()],
+            ..Default::default()
+        };
+        assert!(WebOptions::default().with_settings(&bad).is_err());
+    }
+
+    #[test]
     fn secrets_compare_whole() {
         assert!(same_secret("abc", "abc"));
         assert!(!same_secret("abd", "abc"));
@@ -396,8 +591,8 @@ mod tests {
     fn asset_names_cannot_climb() {
         let options = WebOptions {
             token: "t".into(),
-            allow_remote: false,
             ui_dir: Some(std::env::temp_dir()),
+            ..WebOptions::default()
         };
         assert!(asset(&options, "../etc/passwd").is_none());
         assert!(asset(&options, ".hidden").is_none());

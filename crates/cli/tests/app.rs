@@ -560,8 +560,7 @@ async fn web(rig: &Rig) -> (String, &'static str) {
         app,
         WebOptions {
             token: TOKEN.into(),
-            allow_remote: false,
-            ui_dir: None,
+            ..WebOptions::default()
         },
     ));
     (address, TOKEN)

@@ -133,6 +133,26 @@ pub fn store(provider: &str, key: &str) -> Result<KeyLocation, String> {
     write_file(&keys).map(KeyLocation::File)
 }
 
+/// Forget the stored key of `provider`, in the file and in the credential
+/// store; whether there was one.
+pub fn remove(provider: &str) -> Result<bool, String> {
+    let mut keys = read_file();
+    let mut removed = keys.remove(provider).is_some();
+    if removed {
+        write_file(&keys)?;
+    }
+    if !file_only() {
+        let account = account(provider);
+        removed |= bounded(move || {
+            keyring::Entry::new(CREDENTIAL_SERVICE, &account)
+                .and_then(|entry| entry.delete_credential())
+                .ok()
+        })
+        .is_some();
+    }
+    Ok(removed)
+}
+
 /// The stored key of `provider` and where it was found.
 pub fn load(provider: &str) -> Option<(String, KeyLocation)> {
     if let Some(key) = read_file().remove(provider).filter(|key| !key.is_empty()) {

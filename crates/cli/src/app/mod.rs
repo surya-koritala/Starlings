@@ -30,6 +30,10 @@ use tokio::sync::Mutex;
 
 use crate::commands::{configured_model, new_conversation, recent_history, Chat, Effect};
 
+/// The pages beside the chat.
+mod pages;
+/// The configuration file as the settings pages edit it.
+pub mod settings;
 /// The HTTP server of the web dashboard.
 pub mod web;
 
@@ -253,7 +257,10 @@ impl App {
             }
             "setup_catalog" => Ok(self.setup_catalog()),
             "setup_save" => self.setup_save(args).await,
-            other => Err(format!("unknown command `{other}`")),
+            other => match self.page(other, &args).await {
+                Some(result) => result,
+                None => Err(format!("unknown command `{other}`")),
+            },
         }
     }
 
@@ -299,6 +306,8 @@ impl App {
             "image_types": kernel::vision::IMAGE_MEDIA_TYPES,
             "max_images": kernel::vision::MAX_IMAGES_PER_REQUEST,
             "max_image_bytes": kernel::vision::MAX_IMAGE_BYTES,
+            "language": settings::language(&self.config_path),
+            "profile": kernel::config::active_profile(),
         })
     }
 
@@ -307,16 +316,38 @@ impl App {
             .and_then(|thread| thread.parse().ok())
             .unwrap_or_else(AgentId::nil);
         let threads = self.hub.threads().await.map_err(|error| error.message)?;
-        let sessions = crate::commands::sessions(&self.kernel, &threads, current);
+        let archived = arg::<Option<bool>>(&args, "archived")?.unwrap_or(false);
+        let meta = self.session_meta();
+        let mut sessions: Vec<(bool, Value)> =
+            crate::commands::sessions(&self.kernel, &threads, current)
+                .into_iter()
+                .filter_map(|session| {
+                    let mark = meta
+                        .get(&session.thread.to_string())
+                        .cloned()
+                        .unwrap_or_default();
+                    if mark.archived != archived {
+                        return None;
+                    }
+                    Some((
+                        mark.pinned,
+                        json!({
+                            "thread": session.thread.to_string(),
+                            "title": mark.title.unwrap_or(session.title),
+                            "updated": session.updated,
+                            "when": crate::commands::when(&session.updated),
+                            "current": session.current,
+                            "pinned": mark.pinned,
+                            "archived": mark.archived,
+                        }),
+                    ))
+                })
+                .collect();
+        // Pinned first; each group stays newest first.
+        sessions.sort_by_key(|(pinned, _)| !pinned);
         Ok(json!(sessions
             .into_iter()
-            .map(|session| json!({
-                "thread": session.thread.to_string(),
-                "title": session.title,
-                "updated": session.updated,
-                "when": crate::commands::when(&session.updated),
-                "current": session.current,
-            }))
+            .map(|(_, session)| session)
             .collect::<Vec<_>>()))
     }
 

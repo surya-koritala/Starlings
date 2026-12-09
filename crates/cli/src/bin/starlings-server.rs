@@ -355,15 +355,25 @@ async fn main() {
 
     // The web dashboard, when asked for: the desktop's chat UI on a
     // loopback port, every API call authenticated with a token.
+    // `[dashboard]` of the configuration file turns it on and shapes it too.
+    let dashboard_config_path = explicit_config
+        .clone()
+        .unwrap_or_else(kernel::config::config_file_path);
+    let dashboard = starlings_cli::app::settings::dashboard(&dashboard_config_path);
     if let Some(web) = kernel::config::legacy_env::var("STARLINGS_SERVER_WEB")
         .ok()
-        .filter(|value| !value.is_empty() && !matches!(value.as_str(), "0" | "false" | "no"))
+        .filter(|value| !value.is_empty())
+        .or_else(|| dashboard.enabled.then(|| "1".to_string()))
+        .filter(|value| !matches!(value.as_str(), "0" | "false" | "no"))
     {
         let web_addr = if matches!(web.as_str(), "1" | "true" | "yes") {
-            "127.0.0.1:7780".to_string()
+            dashboard.address.clone()
         } else {
             web
         };
+        if dashboard.log_file {
+            let _ = logging::tee_to_file(&config.data_dir.join("logs").join("server.log"));
+        }
         if !is_loopback_bind(&web_addr) && !allow_insecure_remote {
             eprintln!(
                 "starlings-server: refusing non-loopback web bind {web_addr}; set \
@@ -411,15 +421,21 @@ async fn main() {
             eprintln!("starlings-server: this build has no web UI; set STARLINGS_WEB_UI_DIR to a built crates/tauri-app/ui/dist");
         }
         eprintln!("starlings-server: web dashboard at http://{bound}/#token={token}");
-        tokio::spawn(starlings_cli::app::web::serve(
-            listener,
-            app,
-            starlings_cli::app::web::WebOptions {
-                token,
-                allow_remote: allow_insecure_remote,
-                ui_dir,
-            },
-        ));
+        let options = match (starlings_cli::app::web::WebOptions {
+            token,
+            allow_remote: allow_insecure_remote,
+            ui_dir,
+            ..Default::default()
+        })
+        .with_settings(&dashboard)
+        {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("starlings-server: {error}");
+                std::process::exit(1);
+            }
+        };
+        tokio::spawn(starlings_cli::app::web::serve(listener, app, options));
     }
     let _hub = hub;
 

@@ -29,11 +29,71 @@ pub fn redirect_to_file(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// When set, every log line is also appended here, without colour codes
+/// (the dashboard's logs page reads it).
+static TEE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+/// Also append every later log line to `path`.
+#[allow(dead_code)] // `starlings` includes this file and does not use it.
+pub fn tee_to_file(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let _ = TEE.set(Mutex::new(file));
+    Ok(())
+}
+
+/// `text` without ANSI colour sequences.
+fn plain(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == 0x1b {
+            for next in bytes.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(byte);
+        }
+    }
+    out
+}
+
+fn tee(buf: &[u8]) {
+    if let Some(file) = TEE.get() {
+        let _ = file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_all(&plain(buf));
+    }
+}
+
+/// Standard output, and the tee file once one is set.
+struct Stdout;
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        tee(buf);
+        std::io::stdout().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().flush()
+    }
+}
+
 /// Standard error, or the redirect file once one is set.
 struct Stderr;
 
 impl Write for Stderr {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        tee(buf);
         match REDIRECT.get() {
             Some(file) => file
                 .lock()
@@ -100,11 +160,13 @@ fn init(stderr: bool) {
             // so an operator can follow wire → kernel → provider/tool/storage.
             .with_current_span(true)
             .with_span_list(true)
+            .with_writer(|| Stdout)
             .try_init();
     } else {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_target(false)
+            .with_writer(|| Stdout)
             .try_init();
     }
 }

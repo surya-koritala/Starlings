@@ -36,6 +36,7 @@ mod session_search;
 pub use approval_rules::ApprovalRuleRecord;
 #[path = "context/shared_spills.rs"]
 mod shared_spills;
+mod usage_insights;
 pub use branching::{
     ExecutionSnapshotMetadata, EXECUTION_SNAPSHOT_VERSION, MAX_EXECUTION_SNAPSHOT_BYTES,
     MAX_EXECUTION_SNAPSHOT_DEPTH,
@@ -53,6 +54,7 @@ pub use memory_store::{
 };
 pub use scheduled_jobs::{ScheduledJob, MAX_JOB_OUTPUT_BYTES};
 pub use session_search::{ConversationHit, MAX_SESSION_HITS, MAX_SESSION_READ_BYTES};
+pub use usage_insights::DailyUsage;
 
 /// A message in the agent's conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
