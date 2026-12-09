@@ -850,11 +850,12 @@ mod tests {
 
     #[test]
     fn removed_commands_stay_unknown() {
-        // `/plan` and `/learn` once printed success without doing anything.
+        // `/plan` and `/unlearn` once printed success without doing anything.
+        // (`/learn` is back as a real turn: see `skill_hub::learn_prompt`.)
         let source = include_str!("commands.rs");
         let start = source.find("Some(match name {").unwrap();
         let body = &source[start..start + source[start..].find("fn status(").unwrap()];
-        for removed in ["/plan", "/learn", "/unlearn"] {
+        for removed in ["/plan", "/unlearn"] {
             assert!(!body.contains(&format!("\"{removed}\"")), "{removed}");
             assert!(!COMMANDS.iter().any(|(usage, _)| usage.starts_with(removed)));
         }

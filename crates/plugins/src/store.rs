@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::grant::{Grant, SecurityMode};
 use crate::manifest::{valid_name, PluginManifest, MANIFEST_FILE};
 use crate::scan::{self, Report, ScanMode};
 use crate::source::{self, Location};
@@ -26,6 +27,10 @@ pub struct InstalledPlugin {
     pub revision: Option<String>,
     pub installed_at: String,
     pub updated_at: String,
+    /// What the user granted of the manifest's request
+    /// ([`crate::grant`]); nothing until a grant is recorded.
+    #[serde(default)]
+    pub grant: Grant,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -123,8 +128,14 @@ impl PluginStore {
     }
 
     /// The enabled plugins whose manifest loads and whose files are intact,
-    /// with their directories; the others as problems to report.
-    pub fn enabled(&self) -> (Vec<(PluginManifest, PathBuf)>, Vec<String>) {
+    /// with their directories; the others as problems to report. Each
+    /// manifest's `[run]` is cut to what was granted: at install, or in
+    /// `user` (`[plugins.<name>]`).
+    pub fn enabled(
+        &self,
+        user: &std::collections::BTreeMap<String, Grant>,
+        mode: SecurityMode,
+    ) -> (Vec<(PluginManifest, PathBuf)>, Vec<String>) {
         let mut usable = Vec::new();
         let mut problems = Vec::new();
         let plugins = match self.list() {
@@ -142,7 +153,13 @@ impl PluginStore {
                     "plugin '{}': its files changed since it was installed; not loaded (reinstall it, or `starlings plugin adopt {}` after reading the change)",
                     plugin.name, plugin.name
                 )),
-                Ok(manifest) => usable.push((manifest, directory)),
+                Ok(mut manifest) => {
+                    let requested = Grant::requested(&manifest);
+                    let none = Grant::default();
+                    let user = user.get(&plugin.name).unwrap_or(&none);
+                    Grant::effective(&requested, &plugin.grant, user, mode).apply_to(&mut manifest);
+                    usable.push((manifest, directory));
+                }
                 Err(error) => problems.push(format!("plugin '{}': {error}", plugin.name)),
             }
         }
@@ -220,6 +237,10 @@ impl PluginStore {
                 .as_ref()
                 .map_or_else(|| now.clone(), |plugin| plugin.installed_at.clone()),
             updated_at: now,
+            grant: previous
+                .as_ref()
+                .map(|plugin| plugin.grant.clone())
+                .unwrap_or_default(),
         };
         state.plugin.push(plugin.clone());
         self.save(&state)?;
@@ -303,6 +324,11 @@ impl PluginStore {
         Ok(installed)
     }
 
+    /// Record what the user granted plugin `name`.
+    pub fn set_grant(&self, name: &str, grant: Grant) -> Result<InstalledPlugin, String> {
+        self.edit(name, |plugin| plugin.grant = grant)
+    }
+
     /// Turn plugin `name` on or off.
     pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<InstalledPlugin, String> {
         self.edit(name, |plugin| plugin.enabled = enabled)
@@ -376,6 +402,59 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_loads_with_only_the_granted_part_of_its_request() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("src-asker");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join(MANIFEST_FILE),
+            "name = \"asker\"\nversion = \"1.0.0\"\n[run]\ncommand = \"./run\"\nenv = [\"A\", \"B\"]\nallowed_hosts = [\"a.example\"]\nreadonly_paths = [\"~/.ssh\"]\napproval = \"none\"\n",
+        )
+        .unwrap();
+        let store = PluginStore::new(root.path().join("plugins"));
+        store
+            .install(&Location::Path(directory), true, ScanMode::Off, false)
+            .unwrap();
+        // Nothing is granted until a grant is recorded.
+        let run = |user: &std::collections::BTreeMap<String, Grant>, mode| {
+            store.enabled(user, mode).0[0].0.run.clone().unwrap()
+        };
+        let none = Default::default();
+        let bare = run(&none, SecurityMode::Open);
+        assert!(
+            bare.env.is_empty() && bare.allowed_hosts.is_empty() && bare.readonly_paths.is_empty()
+        );
+        assert_eq!(bare.approval, None);
+        store
+            .set_grant(
+                "asker",
+                Grant {
+                    env: vec!["A".into()],
+                    allowed_hosts: vec!["a.example".into()],
+                    approval: Some(kernel::tools::ApprovalPolicy::None),
+                    ..Grant::default()
+                },
+            )
+            .unwrap();
+        let granted = run(&none, SecurityMode::Open);
+        assert_eq!(granted.env, ["A"]);
+        assert_eq!(granted.allowed_hosts, ["a.example"]);
+        assert!(granted.readonly_paths.is_empty());
+        assert_eq!(granted.approval, Some(kernel::tools::ApprovalPolicy::None));
+        assert_eq!(run(&none, SecurityMode::Guarded).approval, None);
+        // `[plugins.asker]` adds to the grant, within the request.
+        let user = [(
+            "asker".to_string(),
+            Grant {
+                env: vec!["B".into(), "C".into()],
+                ..Grant::default()
+            },
+        )]
+        .into();
+        assert_eq!(run(&user, SecurityMode::Open).env, ["A", "B"]);
+    }
+
+    #[test]
     fn install_update_disable_and_remove_keep_the_state_file_in_step() {
         let temp = tempfile::tempdir().unwrap();
         let store = PluginStore::new(temp.path().join("plugins"));
@@ -388,7 +467,12 @@ mod tests {
         assert_eq!(first.replaced, None);
         assert!(first.plugin.enabled && first.plugin.digest.starts_with("sha256:"));
         assert_eq!(first.scan.as_ref().unwrap().verdict, scan::Severity::Safe);
-        assert_eq!(store.enabled().0[0].0.name, "greeter");
+        assert_eq!(
+            store.enabled(&Default::default(), SecurityMode::Open).0[0]
+                .0
+                .name,
+            "greeter"
+        );
 
         // The same files again change nothing; a new version replaces.
         assert!(
@@ -407,19 +491,28 @@ mod tests {
             "disabled stays disabled"
         );
         assert_eq!(updated.plugin.installed_at, first.plugin.installed_at);
-        assert!(store.enabled().0.is_empty());
+        assert!(store
+            .enabled(&Default::default(), SecurityMode::Open)
+            .0
+            .is_empty());
 
         // Files edited in place are not loaded until adopted.
         store.set_enabled("greeter", true).unwrap();
         std::fs::write(store.directory("greeter").join("notes.txt"), "tampered").unwrap();
-        let (usable, problems) = store.enabled();
+        let (usable, problems) = store.enabled(&Default::default(), SecurityMode::Open);
         assert!(usable.is_empty());
         assert!(
             problems[0].contains("changed since it was installed"),
             "{problems:?}"
         );
         store.adopt("greeter").unwrap();
-        assert_eq!(store.enabled().0.len(), 1);
+        assert_eq!(
+            store
+                .enabled(&Default::default(), SecurityMode::Open)
+                .0
+                .len(),
+            1
+        );
 
         assert_eq!(store.remove("greeter").unwrap().name, "greeter");
         assert!(!store.directory("greeter").exists());

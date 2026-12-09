@@ -27,6 +27,7 @@
 //! ([`provider`], [`platform`], [`memory`]).
 
 pub mod example;
+pub mod grant;
 pub mod host;
 pub mod index;
 pub mod manifest;
@@ -66,6 +67,10 @@ pub struct PluginSettings {
     pub scan: scan::ScanMode,
     /// Fetch every plugin again when an interactive session starts.
     pub auto_update: bool,
+    /// `[plugins.<name>]`: what the user grants a plugin beyond its
+    /// install-time grant (see [`grant`]).
+    #[serde(flatten)]
+    pub grants: std::collections::BTreeMap<String, grant::Grant>,
 }
 
 impl Default for PluginSettings {
@@ -76,6 +81,7 @@ impl Default for PluginSettings {
             indexes: vec![index::DEFAULT_INDEX.to_string()],
             scan: scan::ScanMode::Warn,
             auto_update: false,
+            grants: Default::default(),
         }
     }
 }
@@ -160,6 +166,12 @@ mod tests {
         assert!(!custom.enabled);
         assert_eq!(custom.indexes.len(), 2);
         assert_eq!(custom.scan, scan::ScanMode::Block);
+        let granted: PluginSettings = toml::from_str(
+            "scan = \"off\"\n[weather]\nenv = [\"WEATHER_KEY\"]\nreadonly_paths = [\"/srv/maps\"]\n",
+        )
+        .unwrap();
+        assert_eq!(granted.grants["weather"].env, ["WEATHER_KEY"]);
+        assert!(toml::from_str::<PluginSettings>("[weather]\nshell = true\n").is_err());
         if std::env::var_os(PLUGINS_DIR_ENV).is_none() {
             assert_eq!(custom.directory(), PathBuf::from("/srv/plugins"));
         }

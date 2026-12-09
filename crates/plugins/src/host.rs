@@ -72,7 +72,9 @@ impl Loaded {
         if !settings.enabled {
             return Self::default();
         }
-        let (plugins, problems) = settings.store().enabled();
+        let (plugins, problems) = settings
+            .store()
+            .enabled(&settings.grants, crate::grant::SecurityMode::load());
         Self { plugins, problems }
     }
 

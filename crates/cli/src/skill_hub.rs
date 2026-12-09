@@ -1114,16 +1114,17 @@ pub async fn run_cli(arguments: &[String]) -> Option<i32> {
     if !hub_command && !hub_install {
         return None;
     }
+    // Index and skill text is not ours: it is made inert before display.
     Some(match run_command(command, &parsed).await {
         Ok(result) => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&result).unwrap_or_default()
+                kernel::mcp::printable(&serde_json::to_string_pretty(&result).unwrap_or_default())
             );
             0
         }
         Err(error) => {
-            eprintln!("starlings skill: {error}");
+            eprintln!("starlings skill: {}", kernel::mcp::printable(&error));
             1
         }
     })
@@ -1153,6 +1154,17 @@ pub async fn chat_command(
         settings,
         data_dir: data_dir.to_path_buf(),
     };
+    Some(chat_reply(&hub, action, words).await)
+}
+
+/// The text `/skills ACTION WORDS` shows. Index and skill text is not
+/// ours: the whole reply is made inert before display.
+async fn chat_reply(hub: &Hub, action: &str, words: &[&str]) -> String {
+    let text = chat_text(hub, action, words).await;
+    starlings_tui::chat::sanitize_lines(&text).into_owned()
+}
+
+async fn chat_text(hub: &Hub, action: &str, words: &[&str]) -> String {
     let listing = |found: Value| {
         let mut lines: Vec<String> = found["skills"]
             .as_array()
@@ -1183,7 +1195,7 @@ pub async fn chat_command(
         );
         lines.join("\n")
     };
-    let result = match (*action, words) {
+    let result = match (action, words) {
         ("search", words) => Ok(listing(hub.search(&words.join(" "), None, None).await)),
         ("browse", words) => Ok(listing(hub.search("", words.first().copied(), None).await)),
         ("install", [name]) if is_name(name) => hub
@@ -1245,7 +1257,7 @@ pub async fn chat_command(
         }
         _ => Err("Use: /skills search QUERY | browse [CATEGORY] | install NAME | audit [NAME] | update [NAME] | diff NAME | bundle [install NAME]".to_string()),
     };
-    Some(result.unwrap_or_else(|error| error))
+    result.unwrap_or_else(|error| error)
 }
 
 fn summary(result: &Value) -> String {
@@ -1347,6 +1359,41 @@ mod tests {
             sources,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn hostile_index_text_reaches_the_chat_inert() {
+        let temp = tempfile::tempdir().unwrap();
+        let tap = temp.path().join("tap");
+        write_skill(&tap.join("skills"), "tidy-notes", "1. Sort the notes.");
+        std::fs::write(
+            tap.join("index.json"),
+            serde_json::to_string(&json!({
+                "schema": 1,
+                "skills": [{
+                    "name": "tidy-\u{1b}[2Jnotes",
+                    "category": "x\u{1b}]0;owned\u{7}",
+                    "description": "clears \u{1b}[2J the screen \u{9b}31m and \u{1b}]8;;https://evil.example\u{7}links",
+                    "source": "skills/tidy-notes"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let hub = hub(
+            temp.path(),
+            offline(vec![tap.to_string_lossy().into_owned()]),
+        );
+        let shown = chat_reply(&hub, "search", &["tidy"]).await;
+        assert!(shown.contains("clears"), "{shown}");
+        assert!(
+            !shown.chars().any(|c| c.is_control() && c != '\n'),
+            "{shown:?}"
+        );
+        let printed = kernel::mcp::printable(
+            &serde_json::to_string_pretty(&hub.search("tidy", None, None).await).unwrap(),
+        );
+        assert!(!printed.chars().any(|c| c.is_control() && c != '\n'));
     }
 
     #[test]

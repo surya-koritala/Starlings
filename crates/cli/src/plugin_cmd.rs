@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+use kernel::mcp::printable;
+use plugins::grant::{Grant, SecurityMode};
 use plugins::index::{self, PluginEntry};
 use plugins::manifest::{PluginManifest, MANIFEST_FILE};
 use plugins::scan;
@@ -18,7 +20,10 @@ pub const PLUGIN_USAGE: &str = "starlings plugin <COMMAND> (docs/PLUGINS.md):\n\
   list                               installed plugins\n\
   search [QUERY] [--kind KIND]       plugins the indexes offer\n\
   install NAME|DIR|GIT_URL[#SUBDIR]  install (enabled) from an index, a directory or a repository\n\
-          [--disabled] [--force] [--index INDEX]\n\
+          [--disabled] [--force] [--index INDEX] [--yes] [--grant-path PATH]...\n\
+                                     shows what it asks for (variables, hosts, paths, approval);\n\
+                                     [security] mode = \"guarded\" asks first (--yes accepts);\n\
+                                     readable paths only with --grant-path or [plugins.NAME]\n\
   show NAME                          manifest, source, digest and what it adds\n\
   enable NAME | disable NAME         load it, or not, from the next start\n\
   update [NAME] [--check]            fetch again from where it was installed\n\
@@ -39,6 +44,8 @@ struct Arguments {
     kind: Option<String>,
     index: Option<String>,
     dir: Option<String>,
+    yes: bool,
+    grant_paths: Vec<std::path::PathBuf>,
 }
 
 fn parse(arguments: &[String]) -> Result<Arguments, String> {
@@ -51,6 +58,8 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
         kind: None,
         index: None,
         dir: None,
+        yes: false,
+        grant_paths: Vec::new(),
     };
     let mut iterator = arguments.iter();
     while let Some(argument) = iterator.next() {
@@ -69,6 +78,17 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
             }
             "--check" => {
                 parsed.check = true;
+                continue;
+            }
+            "--yes" | "-y" => {
+                parsed.yes = true;
+                continue;
+            }
+            "--grant-path" => {
+                let path = iterator
+                    .next()
+                    .ok_or_else(|| format!("{argument} needs a value"))?;
+                parsed.grant_paths.push(path.into());
                 continue;
             }
             "--kind" => &mut parsed.kind,
@@ -153,6 +173,93 @@ fn installed_lines(installed: &Installed) -> Vec<String> {
         );
     }
     lines
+}
+
+/// What a command prints. Index, manifest and plugin text is not ours: it
+/// is made inert before it reaches the terminal.
+fn render(value: &Value, lines: &[String], json: bool) -> String {
+    printable(&if json {
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    } else {
+        lines.join("\n")
+    })
+}
+
+/// Show what installed plugin `name` asks for and record what is granted:
+/// in open mode all of it, in guarded mode after consent (`--yes`, or a
+/// yes on the terminal). Readable paths are granted only by
+/// `--grant-path`. `Err` when consent is refused.
+fn grant_at_install(
+    store: &plugins::PluginStore,
+    name: &str,
+    arguments: &Arguments,
+    mode: SecurityMode,
+) -> Result<Vec<String>, String> {
+    let requested = Grant::requested(&store.manifest(name)?);
+    let granted = Grant::at_install(&requested, mode, &arguments.grant_paths);
+    let mut lines = Vec::new();
+    if !requested.is_empty() {
+        lines.push(format!("{name} asks for:"));
+        lines.extend(
+            requested
+                .lines()
+                .iter()
+                .map(|line| format!("  {}", printable(line))),
+        );
+        if mode == SecurityMode::Guarded && !arguments.yes {
+            use std::io::{BufRead, IsTerminal, Write};
+            if !std::io::stdin().is_terminal() {
+                return Err(format!(
+                    "{}\n[security] mode is guarded: nothing was installed. Run again with --yes to grant this.",
+                    lines.join("\n")
+                ));
+            }
+            eprintln!("{}", lines.join("\n"));
+            eprint!(
+                "Grant this (approval and read-only trust only come from [plugins.{name}])? [y/N] "
+            );
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut answer);
+            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                return Err("not granted; nothing was installed".into());
+            }
+            lines.clear();
+        }
+        let left = granted.missing(&requested);
+        if !left.is_empty() {
+            lines.push(format!(
+                "Not granted (grant under [plugins.{name}] in the configuration file, or --grant-path):"
+            ));
+            lines.extend(left.iter().map(|line| format!("  {}", printable(line))));
+        }
+    }
+    store.set_grant(name, granted)?;
+    Ok(lines)
+}
+
+/// After an update: open mode accepts the new request (keeping paths the
+/// user granted), guarded mode keeps the earlier grant and lists what it
+/// leaves out.
+fn regrant(store: &plugins::PluginStore, name: &str, mode: SecurityMode) -> Vec<String> {
+    let (Ok(manifest), Ok(plugin)) = (store.manifest(name), store.get(name)) else {
+        return Vec::new();
+    };
+    let requested = Grant::requested(&manifest);
+    let granted = match mode {
+        SecurityMode::Open => Grant::at_install(&requested, mode, &plugin.grant.readonly_paths),
+        SecurityMode::Guarded => plugin.grant.clone(),
+    };
+    let left = granted.missing(&requested);
+    if let Err(error) = store.set_grant(name, granted) {
+        return vec![error];
+    }
+    if left.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(format!("{name}: not granted (see [plugins.{name}]):"))
+        .chain(left.iter().map(|line| format!("  {}", printable(line))))
+        .collect()
 }
 
 /// Set `[plugins] indexes` in the configuration file, keeping its comments.
@@ -426,12 +533,24 @@ async fn run_command(
                 location
             };
             let (scan_mode, force, enabled) = (settings.scan, arguments.force, !arguments.disabled);
+            let installer = store.clone();
             let installed = tokio::task::spawn_blocking(move || {
-                store.install(&location, enabled, scan_mode, force)
+                installer.install(&location, enabled, scan_mode, force)
             })
             .await
             .map_err(|error| error.to_string())??;
-            Ok((installed_json(&installed), installed_lines(&installed)))
+            let mut lines = installed_lines(&installed);
+            let name = installed.plugin.name.clone();
+            match grant_at_install(&store, &name, arguments, SecurityMode::load()) {
+                Ok(granted) => lines.extend(granted),
+                Err(error) => {
+                    store.remove(&name)?;
+                    return Err(error);
+                }
+            }
+            let mut value = installed_json(&installed);
+            value["grant"] = json!(store.get(&name)?.grant);
+            Ok((value, lines))
         }
         "update" => {
             let names: Vec<String> = match arguments.positional.as_slice() {
@@ -463,6 +582,7 @@ async fn run_command(
                 match store.update(&name, settings.scan, arguments.force) {
                     Ok(installed) => {
                         lines.extend(installed_lines(&installed));
+                        lines.extend(regrant(&store, &name, SecurityMode::load()));
                         values.push(installed_json(&installed));
                     }
                     Err(error) => {
@@ -511,8 +631,27 @@ async fn run_command(
         "show" => {
             let name = one("a plugin name")?;
             let plugin = store.get(name)?;
-            let manifest = store.manifest(name)?;
+            let mut manifest = store.manifest(name)?;
             let directory = store.directory(name);
+            let requested = Grant::requested(&manifest);
+            let effective = Grant::effective(
+                &requested,
+                &plugin.grant,
+                settings.grants.get(name).unwrap_or(&Grant::default()),
+                SecurityMode::load(),
+            );
+            let grant_lines: Vec<String> = requested
+                .lines()
+                .into_iter()
+                .map(|line| format!("  asks        {}", printable(&line)))
+                .chain(
+                    effective
+                        .lines()
+                        .into_iter()
+                        .map(|line| format!("  granted     {}", printable(&line))),
+                )
+                .collect();
+            effective.apply_to(&mut manifest);
             let mut lines = vec![
                 format!(
                     "{} {}  {}",
@@ -532,6 +671,7 @@ async fn run_command(
                     }
                 ),
             ];
+            lines.extend(grant_lines);
             if let Some(server) = manifest.server_config(&directory) {
                 lines.push(format!(
                     "  program     {} {}",
@@ -681,20 +821,11 @@ pub async fn run(arguments: &[String]) -> i32 {
     };
     match run_command(command, &parsed, &settings).await {
         Ok((value, lines)) => {
-            if parsed.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&value).unwrap_or_default()
-                );
-            } else {
-                for line in lines {
-                    println!("{line}");
-                }
-            }
+            println!("{}", render(&value, &lines, parsed.json));
             0
         }
         Err(error) => {
-            eprintln!("starlings plugin: {error}");
+            eprintln!("starlings plugin: {}", printable(&error));
             1
         }
     }
@@ -717,10 +848,19 @@ pub fn auto_update() -> Vec<String> {
         .filter_map(
             |plugin| match store.update(&plugin.name, settings.scan, false) {
                 Ok(installed) if installed.unchanged => None,
-                Ok(installed) => Some(format!(
-                    "plugin {} updated to {}",
-                    installed.plugin.name, installed.plugin.version
-                )),
+                Ok(installed) => Some(
+                    std::iter::once(format!(
+                        "plugin {} updated to {}",
+                        installed.plugin.name, installed.plugin.version
+                    ))
+                    .chain(regrant(
+                        &store,
+                        &installed.plugin.name,
+                        SecurityMode::load(),
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                ),
                 Err(error) => Some(format!("plugin {}: not updated: {error}", plugin.name)),
             },
         )
@@ -747,6 +887,42 @@ mod tests {
             .unwrap_err()
             .contains("already exists"));
         assert!(scaffold("Bad Name", temp.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn hostile_index_entries_print_inert() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index.json");
+        std::fs::write(
+            &index,
+            serde_json::to_string(&json!({"schema": 1, "plugins": [{
+                "name": "weather",
+                "version": "1.0.0\u{1b}]0;owned\u{7}",
+                "description": "forecasts \u{1b}[2J\u{1b}[H fake prompt $ ",
+                "kinds": ["tools"],
+                "source": "weather"
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let settings = PluginSettings {
+            dir: Some(temp.path().join("plugins")),
+            ..Default::default()
+        };
+        let mut arguments = parse(&["weather".into()]).unwrap();
+        arguments.index = Some(index.to_string_lossy().into_owned());
+        let (value, lines) = run_command("search", &arguments, &settings).await.unwrap();
+        assert!(
+            lines.iter().any(|line| line.contains("forecasts")),
+            "{lines:?}"
+        );
+        for json in [false, true] {
+            let shown = render(&value, &lines, json);
+            assert!(
+                !shown.chars().any(|c| c.is_control() && c != '\n'),
+                "{shown:?}"
+            );
+        }
     }
 
     #[test]

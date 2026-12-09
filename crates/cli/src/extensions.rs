@@ -216,6 +216,9 @@ pub fn plugins_lines() -> Vec<String> {
         }
     }
     lines
+        .iter()
+        .map(|line| starlings_tui::chat::sanitize(line).into_owned())
+        .collect()
 }
 
 /// The commands this module adds by name.
@@ -272,10 +275,13 @@ pub fn help_lines(skills: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(loaded) = loaded() {
         for (manifest, command) in loaded.commands() {
-            lines.push(format!(
-                "/{:<22} {} (plugin {})",
-                command.name, command.description, manifest.name
-            ));
+            lines.push(
+                starlings_tui::chat::sanitize(&format!(
+                    "/{:<22} {} (plugin {})",
+                    command.name, command.description, manifest.name
+                ))
+                .into_owned(),
+            );
         }
     }
     if !skills.is_empty() {
