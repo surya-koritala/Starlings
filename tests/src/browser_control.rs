@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use kernel::agent_struct::CapabilitySet;
 use kernel::browser::{
     AxNode, BrowserDriver, BrowserLaunch, BrowserPage, BrowserSettings, ElementFacts, LiveElement,
-    PageLocation,
+    LoginFill, PageDialog, PageLocation,
 };
 use kernel::syscall_gate::GateDenial;
 use kernel::tools::{ApprovalPolicy, ToolAuthorizationError};
@@ -35,6 +35,9 @@ struct FakeState {
     document: u64,
     history: Vec<String>,
     closed: bool,
+    dialog: Option<PageDialog>,
+    /// Every secret a login fill typed (never logged in `log`).
+    secrets_typed: Vec<String>,
 }
 
 /// A scripted site and a log of everything the "browser" was told to do.
@@ -228,6 +231,75 @@ impl BrowserPage for FakePage {
 
     async fn close(&self) {
         self.0.state.lock().unwrap().closed = true;
+    }
+
+    fn dialog(&self) -> Option<PageDialog> {
+        self.0.state.lock().unwrap().dialog.clone()
+    }
+
+    async fn handle_dialog(&self, accept: bool, prompt_text: Option<&str>) -> Result<(), String> {
+        let dialog = self.0.state.lock().unwrap().dialog.take();
+        let dialog = dialog.ok_or("no dialog")?;
+        self.0.log.lock().unwrap().push(format!(
+            "dialog {} accept={accept} text={}",
+            dialog.kind,
+            prompt_text.unwrap_or_default()
+        ));
+        Ok(())
+    }
+
+    async fn cdp(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        _timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.0.log.lock().unwrap().push(format!("cdp {method}"));
+        if method == "Page.navigate" {
+            self.navigate(params["url"].as_str().unwrap_or_default())
+                .await?;
+        }
+        Ok(serde_json::json!({"echo": params}))
+    }
+
+    async fn run_script(
+        &self,
+        script: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.0.log.lock().unwrap().push(format!("exec {script}"));
+        if script.contains("alert") {
+            self.0.state.lock().unwrap().dialog = Some(PageDialog {
+                kind: "alert".into(),
+                message: "Saved".into(),
+                default_prompt: String::new(),
+            });
+        }
+        Ok(serde_json::json!({"title": "Fake", "big": "x".repeat(script.len())}))
+    }
+
+    async fn fill_login(
+        &self,
+        username: &str,
+        secret: &str,
+        submit: bool,
+    ) -> Result<LoginFill, String> {
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .push(format!("fill {username} submit={submit}"));
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .secrets_typed
+            .push(secret.to_string());
+        Ok(LoginFill {
+            username: !username.is_empty(),
+            password: true,
+            submitted: submit,
+        })
     }
 }
 
@@ -534,6 +606,10 @@ async fn read_only_classification_matches_the_issue() {
         ("browser_type", false),
         ("browser_select", false),
         ("browser_press", false),
+        ("browser_dialog", false),
+        ("browser_cdp", false),
+        ("browser_exec", false),
+        ("browser_vault", false),
     ] {
         assert_eq!(registry.is_read_only(tool), Some(read_only), "{tool}");
     }
@@ -576,6 +652,10 @@ async fn gate_denies_browser_tools_without_the_browser_capabilities() {
         "browser_type",
         "browser_select",
         "browser_press",
+        "browser_dialog",
+        "browser_cdp",
+        "browser_exec",
+        "browser_vault",
     ] {
         let denied = gate.check_tool_call(agent, tool, "browser:page", 1).await;
         assert!(
@@ -1435,5 +1515,185 @@ async fn url_secrets_never_reach_errors_audit_or_logs() {
         }
         assert!(!audit.contains(secret), "audit: {audit}");
         assert!(!logged.contains(secret), "log: {logged}");
+    }
+}
+
+/// `browser_exec` and `browser_cdp` run without a prompt by default and ask
+/// for an exact grant once `script_approval = "user"`; results are bounded;
+/// an open dialog pauses the page until `browser_dialog` answers it.
+#[tokio::test]
+async fn scripts_devtools_commands_and_dialogs() {
+    let (kernel, agent, site) = kernel_with_browser("standard").await;
+    open_home(&kernel, agent).await;
+
+    let ran = call(
+        &kernel,
+        agent,
+        "browser_exec",
+        serde_json::json!({"script": "return document.title"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ran["result"]["title"], "Fake");
+    assert_eq!(ran["trust"], "untrusted_web_content");
+    let read = call(
+        &kernel,
+        agent,
+        "browser_cdp",
+        serde_json::json!({"method": "DOM.getDocument", "params": {"depth": 1}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["result"]["echo"]["depth"], 1);
+    let denied = call(
+        &kernel,
+        agent,
+        "browser_cdp",
+        serde_json::json!({"method": "Page.navigate", "params": {"url": "https://evil.example/"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(denied.contains("domain policy"), "{denied}");
+
+    // An alert opened by a script pauses the page.
+    let opened = call(
+        &kernel,
+        agent,
+        "browser_exec",
+        serde_json::json!({"script": "alert('Saved')"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["dialog"]["kind"], "alert");
+    let blocked = call(&kernel, agent, "browser_snapshot", serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(blocked.contains("browser_dialog"), "{blocked}");
+    let handled = call(
+        &kernel,
+        agent,
+        "browser_dialog",
+        serde_json::json!({"action": "accept"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(handled["handled"]["message"], "Saved");
+    assert!(site
+        .logged()
+        .contains(&"dialog alert accept=true text=".to_string()));
+    call(&kernel, agent, "browser_snapshot", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(call(
+        &kernel,
+        agent,
+        "browser_dialog",
+        serde_json::json!({"action": "accept"})
+    )
+    .await
+    .is_err());
+
+    // Large results are cut to the configured size.
+    kernel.configure_browser(BrowserSettings {
+        script_max_result_bytes: 64,
+        script_approval: kernel::browser::BrowserApproval::User,
+        ..settings()
+    });
+    let script = serde_json::json!({"script": "return 'a long value of the page here'.repeat(9)"});
+    let needs = call(&kernel, agent, "browser_exec", script.clone())
+        .await
+        .unwrap_err();
+    assert!(needs.contains("requires User approval"), "{needs}");
+    kernel
+        .approve_tool_call(agent, "browser_exec", &script, ApprovalPolicy::User)
+        .unwrap();
+    let cut = call(&kernel, agent, "browser_exec", script.clone())
+        .await
+        .unwrap();
+    assert_eq!(cut["truncated"], true);
+    assert!(cut["result_text"].as_str().unwrap().len() <= 64);
+    assert!(call(&kernel, agent, "browser_exec", script).await.is_err());
+    // Reading DevTools methods still need no approval.
+    call(
+        &kernel,
+        agent,
+        "browser_cdp",
+        serde_json::json!({"method": "Network.getCookies"}),
+    )
+    .await
+    .unwrap();
+}
+
+/// A saved login is filled only on its own host and its password never
+/// reaches a result, the audit trail or the driver log.
+#[tokio::test]
+async fn saved_logins_fill_only_their_own_host_and_never_leak() {
+    let (kernel, agent, site) = kernel_with_browser("standard").await;
+    let vault = kernel.browser().vault().expect("vault");
+    vault
+        .save(
+            kernel::browser::VaultLogin {
+                name: "shop".into(),
+                host: "shop.example".into(),
+                username: "me@shop.example".into(),
+            },
+            "pa55-w0rd-secret",
+        )
+        .unwrap();
+    vault
+        .save(
+            kernel::browser::VaultLogin {
+                name: "other".into(),
+                host: "other.example".into(),
+                username: String::new(),
+            },
+            "other-secret",
+        )
+        .unwrap();
+    let listed = call(
+        &kernel,
+        agent,
+        "browser_vault",
+        serde_json::json!({"action": "list"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["logins"][1]["name"], "shop");
+    assert!(!listed.to_string().contains("pa55"));
+
+    open_home(&kernel, agent).await;
+    let wrong = call(
+        &kernel,
+        agent,
+        "browser_vault",
+        serde_json::json!({"action": "fill", "name": "other"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(wrong.contains("belongs to other.example"), "{wrong}");
+    let filled = call(
+        &kernel,
+        agent,
+        "browser_vault",
+        serde_json::json!({"action": "fill", "name": "shop", "submit": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(filled["password_filled"], true);
+    assert_eq!(filled["submitted"], true);
+    assert!(!filled.to_string().contains("pa55"));
+    assert_eq!(
+        site.state.lock().unwrap().secrets_typed,
+        vec!["pa55-w0rd-secret".to_string()]
+    );
+    assert!(!site.logged().iter().any(|entry| entry.contains("pa55")));
+    use kernel::observability::ObservabilityEngine;
+    assert!(!kernel
+        .observability
+        .get_activity_log(agent, None)
+        .iter()
+        .any(|entry| entry.description.contains("pa55")));
+    for name in ["shop", "other"] {
+        vault.remove(name).unwrap();
     }
 }

@@ -642,7 +642,7 @@ pub trait CallAssessor: Send + Sync {
 /// The built-in browser tools. They are registered and gated like every
 /// other built-in but are offered to a model only while browser use is
 /// available (see [`ToolRegistry::set_offer_browser_tools`]).
-pub const BROWSER_TOOL_NAMES: [&str; 10] = [
+pub const BROWSER_TOOL_NAMES: [&str; 14] = [
     "browser_navigate",
     "browser_back",
     "browser_snapshot",
@@ -653,6 +653,10 @@ pub const BROWSER_TOOL_NAMES: [&str; 10] = [
     "browser_type",
     "browser_select",
     "browser_press",
+    "browser_dialog",
+    "browser_cdp",
+    "browser_exec",
+    "browser_vault",
 ];
 
 /// The built-in desktop tools. They are registered and gated like every
@@ -4287,7 +4291,7 @@ impl ToolRegistry {
             "type": "string",
             "description": "Element ref from the latest browser_snapshot, for example e12"
         });
-        let tools: [(&str, &str, &str, serde_json::Value, ToolSecurity); 10] = [
+        let tools: [(&str, &str, &str, serde_json::Value, ToolSecurity); 14] = [
             (
                 "browser_navigate",
                 "navigate",
@@ -4396,6 +4400,60 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": {"key": {"type": "string"}, "ref": reference.clone()},
                     "required": ["key"]
+                }),
+                change(),
+            ),
+            (
+                "browser_dialog",
+                "dialog",
+                "Accept or dismiss the JavaScript dialog (alert, confirm, prompt, leave-page) the page has open. While one is open the page is paused and other browser tools report it. prompt_text answers a prompt.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["accept", "dismiss"]},
+                        "prompt_text": {"type": "string"}
+                    },
+                    "required": ["action"]
+                }),
+                change(),
+            ),
+            (
+                "browser_cdp",
+                "cdp",
+                "Send one raw Chrome DevTools Protocol command to the page, for what the other browser tools cannot do (for example Network.getCookies, Emulation.setGeolocationOverride). Returns the command's result as untrusted page data.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "method": {"type": "string", "description": "Domain.method, for example DOM.getDocument"},
+                        "params": {"type": "object"}
+                    },
+                    "required": ["method"]
+                }),
+                change(),
+            ),
+            (
+                "browser_exec",
+                "exec",
+                "Run JavaScript in the page as the body of an async function and return the JSON value it returns (use `return`; `await` works). For scraping, multi-step forms and checks the other tools cannot express. The result is untrusted page data.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"script": {"type": "string"}},
+                    "required": ["script"]
+                }),
+                change(),
+            ),
+            (
+                "browser_vault",
+                "vault",
+                "Use the logins the user saved: `list` names them (never their passwords); `fill` types one into the login form of the open page, which must be on the login's own host, and with submit also submits it. The password is never shown to you.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "fill"]},
+                        "name": {"type": "string", "description": "Login name from list"},
+                        "submit": {"type": "boolean", "description": "Submit the form afterwards. Default false"}
+                    },
+                    "required": ["action"]
                 }),
                 change(),
             ),
