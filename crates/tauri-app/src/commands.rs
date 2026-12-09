@@ -13,7 +13,7 @@ use kernel::config::Config;
 use serde::Serialize;
 use std::path::PathBuf;
 use tauri::{ipc::Channel, AppHandle, State};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::Update;
 use zeroize::Zeroizing;
 
 const MAX_UPDATE_VERSION_BYTES: usize = 128;
@@ -49,7 +49,7 @@ pub struct DesktopUpdateView {
 }
 
 impl DesktopUpdateView {
-    fn try_from_update(update: &Update) -> Result<Self, String> {
+    pub(crate) fn try_from_update(update: &Update) -> Result<Self, String> {
         validate_update_field(
             "current update version",
             &update.current_version,
@@ -776,9 +776,7 @@ fn validate_system_audit_limit(limit: usize) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle) -> Result<Option<DesktopUpdateView>, String> {
-    let update = app
-        .updater()
-        .map_err(|error| format!("updater configuration is invalid: {error}"))?
+    let update = crate::shell::updater(&app)?
         .check()
         .await
         .map_err(|error| format!("signed update check failed: {error}"))?;
@@ -800,9 +798,7 @@ pub async fn install_update(
         MAX_UPDATE_VERSION_BYTES,
     )?;
     let _install_guard = update_state.begin_install().map_err(str::to_string)?;
-    let update = app
-        .updater()
-        .map_err(|error| format!("updater configuration is invalid: {error}"))?
+    let update = crate::shell::updater(&app)?
         .check()
         .await
         .map_err(|error| format!("signed update check failed: {error}"))?
