@@ -292,13 +292,14 @@ pub enum ChatAction {
         request_id: String,
         answer: ServerRequestAnswer,
     },
-    /// Approve the pending tool call for this session with `rule`, and
-    /// keep the rule for later sessions.
+    /// Approve the pending tool call once, and keep an exact rule for it:
+    /// a later call of the same tool with the same arguments, in the same
+    /// workspace, is approved without asking.
     AnswerAlways {
         request_id: String,
         tool: String,
-        rule: starlings_sdk::SessionRuleRequest,
-        offer: starlings_sdk::SessionRuleOffer,
+        /// The digest of the call's arguments: what the kept rule matches.
+        digest: String,
     },
     /// A command for the event loop, as typed (`/name …` or `!shell`).
     Command(String),
@@ -1399,6 +1400,7 @@ impl ChatView {
                 tool,
                 session_rule,
                 origin,
+                arguments_digest,
                 ..
             } => match key.code {
                 _ if ctrl_c => self.answer(ServerRequestAnswer::Deny { reason: None }),
@@ -1410,17 +1412,15 @@ impl ChatView {
                         approved_by: String::new(),
                     })
                 }
-                // Always: this session's rule, which the event loop also
-                // keeps for later sessions.
-                KeyCode::Char('a' | 'A') if origin.is_none() => {
-                    let offer = session_rule?;
+                // Always: this exact call is approved now, and the event
+                // loop keeps it for later sessions in this workspace.
+                KeyCode::Char('a' | 'A') if origin.is_none() && !arguments_digest.is_empty() => {
                     let request_id = self.pending.as_ref()?.request_id.clone();
                     self.answering = true;
                     Some(ChatAction::AnswerAlways {
                         request_id,
                         tool,
-                        rule: suggested_rule(&offer),
-                        offer,
+                        digest: arguments_digest,
                     })
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
@@ -1924,14 +1924,15 @@ impl ChatView {
                     .push("y", Tone::Accent)
                     .push(" once  ", Tone::Plain);
                 if let (Some(offer), None) = (&session_rule, &origin) {
+                    line = line.push("s", Tone::Accent).push(
+                        format!(" this session ({})  ", session_rule_label(offer)),
+                        Tone::Plain,
+                    );
+                }
+                if origin.is_none() {
                     line = line
-                        .push("s", Tone::Accent)
-                        .push(
-                            format!(" this session ({})  ", session_rule_label(offer)),
-                            Tone::Plain,
-                        )
                         .push("a", Tone::Accent)
-                        .push(" always  ", Tone::Plain);
+                        .push(" always (this exact call, here)  ", Tone::Plain);
                 }
                 live.push(
                     line.push("n", Tone::Accent)

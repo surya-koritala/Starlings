@@ -295,7 +295,11 @@ impl<W: Write> Loop<'_, W> {
                 // and the call like any other.
                 TurnEvent::Request(request)
                 | TurnEvent::Item(TurnItem::ServerRequest { request }) => {
-                    if let Some(answer) = slash::auto_answer(&self.chat.session, &request.body) {
+                    if let Some(answer) = slash::auto_answer(
+                        &self.chat.session,
+                        self.chat.workspace.as_deref(),
+                        &request.body,
+                    ) {
                         self.answer(request.request_id.clone(), answer);
                     }
                 }
@@ -554,20 +558,18 @@ impl<W: Write> Loop<'_, W> {
             ChatAction::AnswerAlways {
                 request_id,
                 tool,
-                rule,
-                offer,
+                digest,
             } => {
-                let kept = slash::remember_always(&self.chat.session, &tool, &offer);
+                let kept = slash::remember_always(
+                    &self.chat.session,
+                    self.chat.workspace.as_deref(),
+                    &tool,
+                    &digest,
+                );
                 let _ = self
                     .view
                     .apply(ChatUpdate::Lines(command_lines(vec![kept])), Instant::now());
-                self.answer(
-                    request_id,
-                    ServerRequestAnswer::ApproveSession {
-                        rule,
-                        approved_by: String::new(),
-                    },
-                );
+                self.answer(request_id, ServerRequestAnswer::Approve);
             }
             ChatAction::Command(line) => {
                 let name = line.split_whitespace().next().unwrap_or("").to_string();

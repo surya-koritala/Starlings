@@ -2,6 +2,7 @@
 //! branching and going back, compaction, tools, approvals, reasoning,
 //! personalities, attachments and on-demand reviews.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use starlings_tui::chat::{truncate, Choice, ChoiceRun, ReasoningView};
@@ -491,11 +492,14 @@ pub fn approvals(chat: &mut Chat, words: &[&str]) -> Outcome {
                 approvals_explained(mode)
             )];
             for rule in &settings.always_allow {
+                let what = match rule.kind.as_str() {
+                    "exact_arguments" => format!("exactly the call {}", rule.digest),
+                    "command_prefix" => format!("{} *", rule.prefix.join(" ")),
+                    _ => format!("path {}", rule.prefix.join(" ")),
+                };
                 shown.push(format!(
-                    "  always: {} {} {}",
-                    rule.tool,
-                    rule.kind,
-                    rule.prefix.join(" ")
+                    "  always: {} {what} (in {})",
+                    rule.tool, rule.workspace
                 ));
             }
             lines(shown)
@@ -517,9 +521,10 @@ pub fn approvals(chat: &mut Chat, words: &[&str]) -> Outcome {
                     chat.session.keep(save)
                 ))
             }
-            None => text("Use: /approvals [manual|smart|off|forget] [--save]"),
+            None => text("Use: /approvals [manual|smart|off|forget|allow …] [--save]"),
         },
-        _ => text("Use: /approvals [manual|smart|off|forget] [--save]"),
+        ["allow", rest @ ..] => allow(&chat.session, chat.workspace.as_deref(), rest),
+        _ => text("Use: /approvals [manual|smart|off|forget|allow …] [--save]"),
     }
 }
 
@@ -541,8 +546,11 @@ pub fn yolo(chat: &mut Chat) -> Outcome {
 
 /// The answer the settings give a tool approval without asking, if any.
 /// The kernel still checks the answer and the call like any other.
+/// `workspace` is the chat's: a kept rule applies only in the workspace it
+/// was made in.
 pub fn auto_answer(
     session: &super::Session,
+    workspace: Option<&Path>,
     body: &starlings_sdk::ServerRequestBody,
 ) -> Option<starlings_sdk::ServerRequestAnswer> {
     use starlings_sdk::{ServerRequestAnswer, ServerRequestBody};
@@ -551,48 +559,123 @@ pub fn auto_answer(
         policy,
         origin,
         session_rule,
+        arguments_digest,
         ..
     } = body
     else {
         return None;
     };
     let settings = session.settings();
-    let rule_answer =
-        |offer: &starlings_sdk::SessionRuleOffer| ServerRequestAnswer::ApproveSession {
-            rule: starlings_tui::chat::suggested_rule(offer),
-            approved_by: String::new(),
-        };
-    // A rule kept with `a`: the same tool, and an offer that starts with it.
-    if let (Some(offer), None) = (session_rule, origin) {
-        if settings.always_allow.iter().any(|rule| {
-            rule.tool == *tool
-                && rule.kind == offer.kind
-                && offer.suggested.starts_with(&rule.prefix)
+    // A kept rule, for the person's own calls only (never a sub-agent's).
+    if origin.is_none() {
+        let here = workspace.map(workspace_key);
+        if let Some(answer) = settings.always_allow.iter().find_map(|rule| {
+            rule_answer(
+                rule,
+                here.as_deref(),
+                tool,
+                arguments_digest,
+                session_rule.as_ref(),
+            )
         }) {
-            return Some(rule_answer(offer));
+            return Some(answer);
         }
     }
     match settings.approval_mode() {
         Approvals::Manual => None,
+        // The kernel's own offer for this call, as `s` would answer it.
         Approvals::Smart => session_rule
             .as_ref()
             .filter(|_| origin.is_none())
-            .map(rule_answer),
+            .map(|offer| ServerRequestAnswer::ApproveSession {
+                rule: starlings_tui::chat::suggested_rule(offer),
+                approved_by: String::new(),
+            }),
         Approvals::Off => (policy == "user").then_some(ServerRequestAnswer::Approve),
     }
 }
 
-/// Keep `offer` for `tool` as an `always` rule (the `a` key).
-pub fn remember_always(
-    session: &super::Session,
+/// The answer `rule` gives a call of `tool`, or `None` when it does not
+/// cover it. An exact rule approves only the same arguments, once each
+/// time. A prefix rule (made with a trailing `*`) approves with the kept
+/// prefix itself, never the call's broader offer, and only where the kernel
+/// offers a rule at all: it offers none for an escalation, another working
+/// directory or a background job, so a prefix rule never covers those.
+fn rule_answer(
+    rule: &super::settings::AlwaysRule,
+    workspace: Option<&str>,
     tool: &str,
-    offer: &starlings_sdk::SessionRuleOffer,
-) -> String {
-    let rule = super::settings::AlwaysRule {
-        tool: tool.to_string(),
-        kind: offer.kind.clone(),
-        prefix: offer.suggested.clone(),
+    digest: &str,
+    offer: Option<&starlings_sdk::SessionRuleOffer>,
+) -> Option<starlings_sdk::ServerRequestAnswer> {
+    use starlings_sdk::{ServerRequestAnswer, SessionRuleRequest};
+    if rule.tool != tool || rule.workspace.is_empty() || Some(rule.workspace.as_str()) != workspace
+    {
+        return None;
+    }
+    let session = |rule: SessionRuleRequest| ServerRequestAnswer::ApproveSession {
+        rule,
+        approved_by: String::new(),
     };
+    match rule.kind.as_str() {
+        "exact_arguments" => (!rule.digest.is_empty() && rule.digest == digest)
+            .then_some(ServerRequestAnswer::Approve),
+        "command_prefix" => {
+            let offer = offer.filter(|offer| offer.kind == "command_prefix")?;
+            let words = &rule.prefix;
+            (!words.is_empty()
+                && words.iter().all(|word| !word.is_empty())
+                && offer.suggested.len() >= words.len()
+                && offer.suggested[..words.len()] == words[..])
+                .then(|| {
+                    session(SessionRuleRequest {
+                        command_prefix: Some(words.clone()),
+                        ..SessionRuleRequest::default()
+                    })
+                })
+        }
+        "path_prefix" => {
+            let offer = offer.filter(|offer| offer.kind == "path_prefix")?;
+            let [kept] = rule.prefix.as_slice() else {
+                return None;
+            };
+            let kept_path = clean_path(kept)?;
+            let asked = clean_path(offer.suggested.first()?)?;
+            (kept_path.components().next().is_some() && asked.starts_with(&kept_path)).then(|| {
+                session(SessionRuleRequest {
+                    path_prefix: Some(kept.clone()),
+                    ..SessionRuleRequest::default()
+                })
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `path` by its components, without `.`; `None` when it climbs (`..`).
+fn clean_path(path: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut clean = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+            other => clean.push(other),
+        }
+    }
+    Some(clean)
+}
+
+/// How a kept rule names its workspace: the canonical path where there is
+/// one.
+pub fn workspace_key(workspace: &Path) -> String {
+    std::fs::canonicalize(workspace)
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn keep_rule(session: &super::Session, rule: super::settings::AlwaysRule) -> String {
     {
         let mut state = session.lock();
         if !state.settings.always_allow.contains(&rule) {
@@ -600,9 +683,67 @@ pub fn remember_always(
         }
     }
     format!(
-        "Always allowed from now on.{} /approvals lists the rules; /approvals forget drops them.",
+        "Always allowed in this workspace from now on.{} /approvals lists the rules; /approvals forget drops them.",
         session.keep(true)
     )
+}
+
+/// Keep the call of `tool` whose arguments have `digest` as an exact
+/// `always` rule for `workspace` (the `a` key).
+pub fn remember_always(
+    session: &super::Session,
+    workspace: Option<&Path>,
+    tool: &str,
+    digest: &str,
+) -> String {
+    let Some(workspace) = workspace else {
+        return "Not kept: this chat has no workspace to keep the rule for.".into();
+    };
+    if tool.is_empty() || digest.is_empty() {
+        return "Not kept: the request names no exact call.".into();
+    }
+    keep_rule(
+        session,
+        super::settings::AlwaysRule {
+            tool: tool.to_string(),
+            kind: "exact_arguments".into(),
+            prefix: Vec::new(),
+            digest: digest.to_string(),
+            workspace: workspace_key(workspace),
+        },
+    )
+}
+
+/// `/approvals allow TOOL WORD… *` (a command prefix) or `/approvals allow
+/// TOOL path PATH` (a workspace path and what is under it).
+fn allow(session: &super::Session, workspace: Option<&Path>, words: &[&str]) -> Outcome {
+    const USE: &str = "Use: /approvals allow TOOL WORD… * (commands starting with those words) or /approvals allow TOOL path PATH";
+    let Some(workspace) = workspace else {
+        return text("Not kept: this chat has no workspace to keep the rule for.");
+    };
+    let (kind, prefix) = match words {
+        [_, "path", path] => match clean_path(path) {
+            Some(clean) if clean.components().next().is_some() => {
+                ("path_prefix", vec![(*path).to_string()])
+            }
+            _ => return text("The path must name something and not climb out with `..`."),
+        },
+        [_, argv @ .., "*"] if !argv.is_empty() && !argv.contains(&"*") => (
+            "command_prefix",
+            argv.iter().map(|word| (*word).to_string()).collect(),
+        ),
+        _ => return text(USE),
+    };
+    text(keep_rule(
+        session,
+        super::settings::AlwaysRule {
+            tool: words[0].to_string(),
+            kind: kind.into(),
+            prefix,
+            digest: String::new(),
+            workspace: workspace_key(workspace),
+        },
+    ))
 }
 
 /// `/reasoning [low|medium|high|default | show|hide|full] [--save]`.
@@ -1192,14 +1333,17 @@ pub fn bundles(chat: &mut Chat) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use starlings_sdk::{ServerRequestAnswer, ServerRequestBody, SessionRuleOffer};
+    use starlings_sdk::{
+        ApprovalOrigin, ServerRequestAnswer, ServerRequestBody, SessionRuleOffer,
+        SessionRuleRequest,
+    };
 
-    fn approval(policy: &str, offer: Option<SessionRuleOffer>) -> ServerRequestBody {
+    fn call(policy: &str, digest: &str, offer: Option<SessionRuleOffer>) -> ServerRequestBody {
         ServerRequestBody::ToolApproval {
             call_id: "c".into(),
             tool: "run_command".into(),
             arguments_summary: String::new(),
-            arguments_digest: String::new(),
+            arguments_digest: digest.into(),
             action: None,
             policy: policy.into(),
             origin: None,
@@ -1207,43 +1351,230 @@ mod tests {
         }
     }
 
+    fn approval(policy: &str, offer: Option<SessionRuleOffer>) -> ServerRequestBody {
+        call(policy, "", offer)
+    }
+
+    fn offer(kind: &str, suggested: &[&str]) -> SessionRuleOffer {
+        SessionRuleOffer {
+            kind: kind.into(),
+            suggested: suggested.iter().map(|word| word.to_string()).collect(),
+        }
+    }
+
+    fn rule(kind: &str, prefix: &[&str], digest: &str, workspace: &str) -> AlwaysRule {
+        AlwaysRule {
+            tool: "run_command".into(),
+            kind: kind.into(),
+            prefix: prefix.iter().map(|word| word.to_string()).collect(),
+            digest: digest.into(),
+            workspace: workspace.into(),
+        }
+    }
+
+    use super::super::settings::AlwaysRule;
+
     #[test]
-    fn approvals_are_answered_by_mode_and_by_the_rules_kept() {
+    fn approvals_are_answered_by_mode() {
         let session = super::super::Session::default();
-        let offer = SessionRuleOffer {
-            kind: "command_prefix".into(),
-            suggested: vec!["cargo".into(), "test".into()],
-        };
+        let cargo = offer("command_prefix", &["cargo", "test"]);
         // Manual: everything is shown.
         assert_eq!(
-            auto_answer(&session, &approval("user", Some(offer.clone()))),
+            auto_answer(&session, None, &approval("user", Some(cargo.clone()))),
             None
         );
-        // Smart: a call a rule can cover is approved with the rule.
+        // Smart: the kernel's offer for the call, as `s` answers it.
         session.lock().settings.approvals = "smart".into();
         assert!(matches!(
-            auto_answer(&session, &approval("user", Some(offer.clone()))),
+            auto_answer(&session, None, &approval("user", Some(cargo))),
             Some(ServerRequestAnswer::ApproveSession { .. })
         ));
-        assert_eq!(auto_answer(&session, &approval("user", None)), None);
+        assert_eq!(auto_answer(&session, None, &approval("user", None)), None);
         // Off: what a user may approve; never what needs an administrator.
         session.lock().settings.approvals = "off".into();
         assert_eq!(
-            auto_answer(&session, &approval("user", None)),
+            auto_answer(&session, None, &approval("user", None)),
             Some(ServerRequestAnswer::Approve)
         );
         assert_eq!(
-            auto_answer(&session, &approval("administrator", None)),
+            auto_answer(&session, None, &approval("administrator", None)),
             None
         );
-        // An `always` rule answers in manual mode, for what it covers only.
-        session.lock().settings.approvals = "manual".into();
-        remember_always(&session, "run_command", &offer);
-        assert!(auto_answer(&session, &approval("user", Some(offer))).is_some());
-        let other = SessionRuleOffer {
-            kind: "command_prefix".into(),
-            suggested: vec!["cargo".into(), "publish".into()],
+    }
+
+    #[test]
+    fn the_a_key_keeps_the_exact_call_for_its_workspace_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let (here, there) = (directory.path().join("a"), directory.path().join("b"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let session = super::super::Session::default();
+        // Nothing to keep without a digest or a workspace.
+        assert!(remember_always(&session, Some(&here), "run_command", "").starts_with("Not kept"));
+        assert!(remember_always(&session, None, "run_command", "sha256:1").starts_with("Not kept"));
+        assert!(session.settings().always_allow.is_empty());
+        remember_always(&session, Some(&here), "run_command", "sha256:1");
+        let any = Some(offer("command_prefix", &["git"]));
+        // The same call, here: approved once, as itself (not a session rule).
+        assert_eq!(
+            auto_answer(
+                &session,
+                Some(&here),
+                &call("user", "sha256:1", any.clone())
+            ),
+            Some(ServerRequestAnswer::Approve)
+        );
+        // Other arguments, another workspace, another tool: asked.
+        assert_eq!(
+            auto_answer(
+                &session,
+                Some(&here),
+                &call("user", "sha256:2", any.clone())
+            ),
+            None
+        );
+        assert_eq!(
+            auto_answer(
+                &session,
+                Some(&there),
+                &call("user", "sha256:1", any.clone())
+            ),
+            None
+        );
+        assert_eq!(
+            auto_answer(&session, None, &call("user", "sha256:1", any.clone())),
+            None
+        );
+        let mut other_tool = call("user", "sha256:1", any.clone());
+        if let ServerRequestBody::ToolApproval { tool, .. } = &mut other_tool {
+            *tool = "write_file".into();
+        }
+        assert_eq!(auto_answer(&session, Some(&here), &other_tool), None);
+        // A sub-agent's call is never answered by a kept rule.
+        let mut delegated = call("user", "sha256:1", any);
+        if let ServerRequestBody::ToolApproval { origin, .. } = &mut delegated {
+            *origin = Some(ApprovalOrigin {
+                agent_id: "a".into(),
+                step_id: "s".into(),
+                role: "implementer".into(),
+            });
+        }
+        assert_eq!(auto_answer(&session, Some(&here), &delegated), None);
+    }
+
+    #[test]
+    fn prefix_rules_match_whole_words_or_path_components_and_answer_with_the_kept_prefix() {
+        let ws = "/work";
+        let git = rule("command_prefix", &["git", "status"], "", ws);
+        let answer = |rule: &AlwaysRule, offer: Option<SessionRuleOffer>| {
+            rule_answer(rule, Some(ws), "run_command", "sha256:9", offer.as_ref())
         };
-        assert_eq!(auto_answer(&session, &approval("user", Some(other))), None);
+        // Approved with the kept prefix, not the call's broader offer.
+        assert_eq!(
+            answer(
+                &git,
+                Some(offer("command_prefix", &["git", "status", "--short"]))
+            ),
+            Some(ServerRequestAnswer::ApproveSession {
+                rule: SessionRuleRequest {
+                    command_prefix: Some(vec!["git".into(), "status".into()]),
+                    ..SessionRuleRequest::default()
+                },
+                approved_by: String::new(),
+            })
+        );
+        // Words, not characters; no offer (an escalation, cwd or
+        // background call) or another kind: asked.
+        assert_eq!(
+            answer(&git, Some(offer("command_prefix", &["git", "statusx"]))),
+            None
+        );
+        assert_eq!(answer(&git, Some(offer("command_prefix", &["git"]))), None);
+        assert_eq!(answer(&git, None), None);
+        assert_eq!(answer(&git, Some(offer("path_prefix", &["git"]))), None);
+        // An empty prefix, an empty word or an exact rule without a digest
+        // covers nothing.
+        for broken in [
+            rule("command_prefix", &[], "", ws),
+            rule("command_prefix", &[""], "", ws),
+            rule("exact_arguments", &[], "", ws),
+            rule("path_prefix", &[], "", ws),
+            rule("path_prefix", &[""], "", ws),
+            rule("unknown", &["git"], "", ws),
+        ] {
+            assert_eq!(
+                answer(&broken, Some(offer("command_prefix", &["git"]))),
+                None
+            );
+            assert_eq!(answer(&broken, Some(offer("path_prefix", &["src"]))), None);
+        }
+        assert_eq!(
+            rule_answer(
+                &rule("exact_arguments", &[], "", ws),
+                Some(ws),
+                "run_command",
+                "",
+                None
+            ),
+            None
+        );
+        // Paths by component: proj covers proj/a, not project-secrets, and
+        // nothing that climbs out.
+        let proj = rule("path_prefix", &["home/u/proj"], "", ws);
+        assert!(answer(&proj, Some(offer("path_prefix", &["home/u/proj/a.rs"]))).is_some());
+        assert!(answer(&proj, Some(offer("path_prefix", &["./home/u/proj"]))).is_some());
+        assert_eq!(
+            answer(
+                &proj,
+                Some(offer("path_prefix", &["home/u/project-secrets"]))
+            ),
+            None
+        );
+        assert_eq!(
+            answer(
+                &proj,
+                Some(offer("path_prefix", &["home/u/proj/../secrets"]))
+            ),
+            None
+        );
+        // A rule without a workspace applies nowhere.
+        let nowhere = rule("command_prefix", &["git"], "", "");
+        assert_eq!(
+            rule_answer(
+                &nowhere,
+                Some(""),
+                "run_command",
+                "",
+                Some(&offer("command_prefix", &["git"]))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_prefix_rule_needs_an_explicit_wildcard() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = super::super::Session::default();
+        let here = Some(directory.path());
+        for refused in [
+            &["run_command", "git", "status"][..],
+            &["run_command", "*"],
+            &["run_command", "git", "*", "x", "*"],
+            &["write_file", "path", ".."],
+            &["write_file", "path", "."],
+        ] {
+            allow(&session, here, refused);
+        }
+        assert!(session.settings().always_allow.is_empty());
+        allow(&session, None, &["run_command", "git", "*"]);
+        assert!(session.settings().always_allow.is_empty());
+        allow(&session, here, &["run_command", "git", "status", "*"]);
+        allow(&session, here, &["write_file", "path", "src"]);
+        let kept = session.settings().always_allow;
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].kind, "command_prefix");
+        assert_eq!(kept[0].prefix, ["git", "status"]);
+        assert_eq!(kept[0].workspace, workspace_key(directory.path()));
+        assert_eq!(kept[1].kind, "path_prefix");
     }
 }

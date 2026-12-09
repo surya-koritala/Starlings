@@ -199,8 +199,9 @@ fn an_approval_is_one_key_and_never_enter() {
     ));
     let prompt = texts(&frame.live).join("\n");
     assert!(
-        prompt
-            .contains("y once  s this session (commands starting `git status`)  a always  n deny"),
+        prompt.contains(
+            "y once  s this session (commands starting `git status`)  a always (this exact call, here)  n deny"
+        ),
         "{prompt}"
     );
     let now = Instant::now();
@@ -257,6 +258,19 @@ fn an_approval_is_one_key_and_never_enter() {
             ..
         })
     ));
+    // `a` keeps this exact call (by its arguments' digest), offer or not.
+    view.apply(
+        ChatUpdate::Turn(Box::new(TurnEvent::Request(approval(None)))),
+        now,
+    );
+    assert_eq!(
+        view.on_input(Input::Key(Key::plain(KeyCode::Char('a'))), now),
+        Some(ChatAction::AnswerAlways {
+            request_id: "req-1".into(),
+            tool: "run_command".into(),
+            digest: "sha256:1".into(),
+        })
+    );
 }
 
 #[test]

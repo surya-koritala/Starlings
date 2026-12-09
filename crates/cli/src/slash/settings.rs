@@ -9,18 +9,26 @@ use kernel::config::Config;
 use serde::{Deserialize, Serialize};
 use starlings_tui::chat::{Busy, ReasoningView, Verbosity};
 
-/// A tool-approval rule kept between sessions (the `a` key at an approval):
-/// a later request for the same tool whose offered rule starts the same way
-/// is approved for the session without asking.
+/// A tool-approval rule kept between sessions, for one workspace. The `a`
+/// key keeps an exact rule (the same tool with the same arguments);
+/// `/approvals allow` keeps a prefix rule, only with an explicit `*`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlwaysRule {
     pub tool: String,
-    /// `command_prefix`, `path_prefix` or `exact_arguments`.
+    /// `exact_arguments`, `command_prefix` or `path_prefix`.
     pub kind: String,
-    /// The prefix approved: argv tokens, or a one-element path.
-    #[serde(default)]
+    /// `command_prefix`: the argv words before the `*`; `path_prefix`: one
+    /// workspace path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefix: Vec<String>,
+    /// `exact_arguments`: the digest of the call's arguments.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub digest: String,
+    /// The canonical path of the workspace the rule was made in; it applies
+    /// there only (a rule without one applies nowhere).
+    #[serde(default)]
+    pub workspace: String,
 }
 
 /// The `[chat]` table.
@@ -365,6 +373,8 @@ mod tests {
             tool: "run_command".into(),
             kind: "command_prefix".into(),
             prefix: vec!["cargo".into(), "test".into()],
+            digest: String::new(),
+            workspace: "/work".into(),
         });
         save(&path, &settings).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

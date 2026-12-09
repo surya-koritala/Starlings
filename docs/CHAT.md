@@ -77,11 +77,15 @@ file. `/config` shows the values in use.
 | `[chat.personalities]` | none | `/personality NAME` adds the text to the system prompt |
 | `[chat.bundles]` | none | `/NAME` turns these skills on together |
 | `[chat.skins.NAME]` | none | tone name to SGR parameters, over the default skin |
-| `[[chat.always_allow]]` | none | written by `a` at an approval prompt; `/approvals forget` drops them |
+| `[[chat.always_allow]]` | none | kept approval rules, each for the workspace it was made in: `a` at an approval prompt keeps that exact call (same tool, same arguments); `/approvals allow TOOL WORD… *` keeps commands starting with those words, `/approvals allow TOOL path PATH` a workspace path and what is under it; `/approvals forget` drops them |
 
-`/approvals smart|off` and the `always` rules answer an approval request on
-your behalf; the kernel checks that answer and the call exactly as if you had
-typed it, and a call that needs an administrator is always shown.
+`/approvals smart|off` and the kept rules answer an approval request on your
+behalf; the kernel checks that answer and the call exactly as if you had typed
+it, and a call that needs an administrator is always shown. A kept rule never
+answers a sub-agent's call. A prefix rule is answered with the kept prefix
+itself, matches whole command words or whole path components, and never covers
+a call the kernel offers no session rule for (a sandbox escalation, another
+working directory, a background job).
 
 Everything the model, a tool or a shell command prints is shown with its
 control characters made inert.
