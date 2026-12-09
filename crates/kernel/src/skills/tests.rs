@@ -1093,7 +1093,10 @@ fn skill_manage_changes_only_the_agents_own_skills_and_never_widens_them() {
         serde_json::json!({"action": "edit", "name": "tidy-notes", "body": "1. Sort the notes by date.\n2. Merge duplicates.\n"}),
     )
     .unwrap();
-    assert_eq!(edited["enabled"], true);
+    assert_eq!(
+        edited["enabled"], false,
+        "an edited draft waits for the user again"
+    );
     let record = rig.store.get(TENANT, None, "tidy-notes").unwrap();
     assert_eq!(record.trust, SkillTrust::Untrusted);
     assert_eq!(record.version.to_string(), "0.1.1");
@@ -1198,8 +1201,14 @@ fn template_variables_expand_and_inline_commands_wait_for_the_executor() {
     assert_eq!(
         commands,
         [
-            ("git".to_string(), vec!["branch".to_string(), "--show-current".to_string()]),
-            ("git".to_string(), vec!["status".to_string(), "--short".to_string()]),
+            (
+                "git".to_string(),
+                vec!["branch".to_string(), "--show-current".to_string()]
+            ),
+            (
+                "git".to_string(),
+                vec!["status".to_string(), "--short".to_string()]
+            ),
         ]
     );
     assert!(text.contains("Branch: [[inline command 0]]") && text.contains("Not a command: `ls`"));
@@ -1212,7 +1221,14 @@ fn template_variables_expand_and_inline_commands_wait_for_the_executor() {
         Some(Path::new("/work/app")),
         None,
     );
-    assert!(expanded.starts_with(&format!("demo on {}/{} in /work/app at 2", std::env::consts::OS, std::env::consts::ARCH)), "{expanded}");
+    assert!(
+        expanded.starts_with(&format!(
+            "demo on {}/{} in /work/app at 2",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )),
+        "{expanded}"
+    );
 
     // Only a trusted skill asks the executor to run commands.
     let rig = rig();
@@ -1224,12 +1240,21 @@ fn template_variables_expand_and_inline_commands_wait_for_the_executor() {
     let agent = agent(&rig);
     let untrusted = rig.store.tool_load(agent, "repo-status", None).unwrap();
     assert!(untrusted.get(INLINE_COMMANDS_FIELD).is_none());
-    assert!(untrusted["body"].as_str().unwrap().contains("!`git branch --show-current`"));
-    assert!(untrusted["body"].as_str().unwrap().contains("Skill repo-status."));
+    assert!(untrusted["body"]
+        .as_str()
+        .unwrap()
+        .contains("!`git branch --show-current`"));
+    assert!(untrusted["body"]
+        .as_str()
+        .unwrap()
+        .contains("Skill repo-status."));
     rig.store
         .set_user_trust(TENANT, "system", None, "repo-status", true)
         .unwrap();
     let trusted = rig.store.tool_load(agent, "repo-status", None).unwrap();
     assert_eq!(trusted[INLINE_COMMANDS_FIELD][0][0], "git");
-    assert!(trusted["body"].as_str().unwrap().contains("[[inline command 0]]"));
+    assert!(trusted["body"]
+        .as_str()
+        .unwrap()
+        .contains("[[inline command 0]]"));
 }

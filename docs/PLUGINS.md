@@ -312,7 +312,18 @@ beside the configuration file (only when it is valid configuration; the old
 copy is kept otherwise), and sessions and the gateway refresh it when it is
 older than `refresh_hours`. The local file always wins: the remote document
 only fills in keys the local file leaves unset, and it cannot name another
-backend.
+backend. The address must be `https://` (or `http://` to exactly
+`localhost`, `127.0.0.1` or `[::1]`), may not carry a user name or password,
+and redirects are not followed.
+
+Until you trust it, a remote document can only set the model, budgets,
+memory, orchestrator, model and display settings, the time zone and skill
+curation: everything that could run a program, reach an address or raise a
+privilege (hooks, MCP servers, the security and approval modes, the
+permission profile, plugins, providers and their addresses, run and sandbox
+settings, paths, skill sources and directories) is held, and `config pull`
+lists it. `starlings config trust-remote` trusts the fetched document as it
+is; a changed document is held again until trusted.
 
 ## Limits
 

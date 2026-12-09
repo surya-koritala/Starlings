@@ -77,8 +77,6 @@ pub mod orchestrate;
 pub mod peripheral;
 /// `SOUL.md` and named personalities (`/personality`).
 pub mod persona;
-/// `[config_backend]`: configuration fetched from a server (`starlings config pull`).
-pub mod remote_config;
 /// `starlings plugin ...`: install, list, enable, update, search and remove plugins.
 pub mod plugin_cmd;
 /// Policy authoring reports for `starlings policy` and `starlingsctl policy-*`.
@@ -94,6 +92,8 @@ pub mod profile_cmd;
 pub mod providers;
 /// Rendering and answering `ask_user` questions in the interactive session.
 pub mod questions;
+/// `[config_backend]`: configuration fetched from a server (`starlings config pull`).
+pub mod remote_config;
 /// `starlings logs`, `dump`, `status`, `prompt-size` and `debug`.
 pub mod report_cmd;
 /// The interactive session's `/checkpoints`, `/rewind` and `/undo` commands.

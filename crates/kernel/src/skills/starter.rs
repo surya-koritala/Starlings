@@ -227,6 +227,7 @@ impl SkillStore {
                 action: "skill-starter",
                 probation: None,
                 provenance: None,
+                replaces_own: false,
             })?;
             written += 1;
         }

@@ -189,8 +189,11 @@ impl SkillStore {
     /// The `skill_manage` tool: `create` drafts a skill (as `skill_propose`);
     /// `edit`, `patch` and `delete` change or remove a skill this agent
     /// wrote. A skill someone installed, trusted or that another agent
-    /// wrote is refused; an edit keeps the skill untrusted, its declared
-    /// tools and whether it is enabled, so it can never widen a right.
+    /// wrote is refused; an edit keeps the skill untrusted and its declared
+    /// tools, so it can never widen a right. A draft the user enabled goes
+    /// back to waiting for the user after an edit (`skill pending`); a
+    /// skill on probation from a review stays enabled, as a review's patch
+    /// does.
     pub fn tool_manage(
         &self,
         agent: AgentId,
@@ -280,12 +283,13 @@ impl SkillStore {
             claimed_signer: None,
             trust: SkillTrust::Untrusted,
             source: SkillSource::AgentAuthored,
-            enabled: record.enabled,
+            enabled: record.enabled && record.probation.is_some(),
             proposed_by: Some(agent),
             archive: None,
             action: "skill-manage",
             probation: record.probation.clone(),
             provenance: record.provenance.clone(),
+            replaces_own: true,
         })?;
         Ok(serde_json::json!({
             "updated": updated.name,
@@ -462,6 +466,7 @@ impl SkillStore {
                 previous_version,
                 previous_digest,
             }),
+            replaces_own: false,
         })
     }
 
@@ -586,6 +591,7 @@ impl SkillStore {
             action: "skill-import",
             probation: None,
             provenance: None,
+            replaces_own: false,
         })
     }
 }

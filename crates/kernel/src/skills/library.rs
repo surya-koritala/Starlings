@@ -773,6 +773,7 @@ impl SkillStore {
             action: "skill-shipped",
             probation: None,
             provenance: None,
+            replaces_own: false,
         })
     }
 }

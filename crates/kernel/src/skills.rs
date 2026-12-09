@@ -1280,6 +1280,9 @@ struct InstallInput<'a> {
     action: &'a str,
     probation: Option<SkillProbation>,
     provenance: Option<SkillProvenance>,
+    /// `skill_manage`: a new version of a skill the same agent wrote may
+    /// replace it even while it is in use.
+    replaces_own: bool,
 }
 
 impl SkillStore {
@@ -1452,8 +1455,14 @@ impl SkillStore {
                     previous.version
                 )));
             }
+            let own = input.replaces_own
+                && previous.source == SkillSource::AgentAuthored
+                && previous.trust != SkillTrust::Trusted
+                && previous.proposed_by.is_some()
+                && previous.proposed_by == input.proposed_by;
             if input.source == SkillSource::AgentAuthored
                 && !same_flock
+                && !own
                 && (previous.enabled
                     || previous.source != SkillSource::AgentAuthored
                     || record.probation.is_some())
@@ -1571,6 +1580,7 @@ impl SkillStore {
                     action: "skill-install",
                     probation: None,
                     provenance: None,
+                    replaces_own: false,
                 })
             }
             None => {
@@ -1591,6 +1601,7 @@ impl SkillStore {
                     action: "skill-install-unsigned",
                     probation: None,
                     provenance: None,
+                    replaces_own: false,
                 })
             }
         }
@@ -1620,6 +1631,7 @@ impl SkillStore {
             action: "skill-install-unsigned",
             probation: None,
             provenance: None,
+            replaces_own: false,
         })
     }
 
@@ -1677,6 +1689,7 @@ impl SkillStore {
             action: "skill-propose",
             probation: None,
             provenance: None,
+            replaces_own: false,
         })
     }
 
@@ -1756,6 +1769,7 @@ impl SkillStore {
                 reason: None,
             }),
             provenance: Some(provenance),
+            replaces_own: false,
         })
     }
 
