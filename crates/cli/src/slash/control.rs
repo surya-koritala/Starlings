@@ -628,14 +628,21 @@ fn allow_rule(workspace: Option<&Path>, words: &[&str]) -> Result<AllowRule, &'s
     };
     match words {
         [_, "path", path] => {
-            let climbs = Path::new(path)
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir));
+            let climbs = path.starts_with(['/', '\\'])
+                || path.as_bytes().get(1) == Some(&b':')
+                || Path::new(path).components().any(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                });
             let names = Path::new(path)
                 .components()
                 .any(|part| matches!(part, std::path::Component::Normal(_)));
             if climbs || !names {
-                return Err("The path must name something and not climb out with `..`.");
+                return Err("The path must be inside the workspace: relative, naming something, without `..`.");
             }
             rule.path = Some(format!("{}/*", path.trim_end_matches('/')));
         }
@@ -1271,6 +1278,8 @@ mod tests {
             &["run_command", "git", "*", "x", "*"],
             &["write_file", "path", ".."],
             &["write_file", "path", "."],
+            &["write_file", "path", "/etc"],
+            &["write_file", "path", "C:\\x"],
             &[],
         ] {
             assert!(allow_rule(here, refused).is_err(), "{refused:?}");
