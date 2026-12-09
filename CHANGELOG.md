@@ -10,6 +10,17 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- MCP client (`docs/MCP.md`): servers may ask the model for completions
+  (sampling, per-server `sampling`, `sampling_provider`,
+  `sampling_max_tokens`) and the user for values (elicitation, shown as
+  questions in the conversation); the older HTTP+SSE transport (`transport =
+  "sse"`, tried automatically when a server refuses Streamable HTTP); a
+  standalone event stream on Streamable HTTP, so list changes apply between
+  calls; per-server `tools` / `exclude_tools` and `starlings mcp configure`;
+  `starlings mcp presets` and `mcp add --preset`; `[mcp] auto_reload`,
+  `/reload mcp` and `/mcp enable|disable|restart|tools`; server
+  notifications delivered to a signed webhook (`[mcp.events]`); `starlings
+  mcp scan` with tool pinning; `starlings mcp login --paste` and `--device`.
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup
