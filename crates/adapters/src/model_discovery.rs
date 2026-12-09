@@ -337,14 +337,19 @@ fn openai_entry(entry: &Value) -> Option<DiscoveredModel> {
     // gateways list `capabilities`.
     let parameters = &entry["supported_parameters"];
     let capabilities = &entry["capabilities"];
+    // Mistral lists `capabilities` as an object of flags.
+    let flag = |name: &str| capabilities.get(name).and_then(Value::as_bool);
     let tool_calls = string_list_contains(parameters, &["tools"])
-        .or_else(|| string_list_contains(capabilities, &["tools", "tool_calls"]));
+        .or_else(|| string_list_contains(capabilities, &["tools", "tool_calls"]))
+        .or_else(|| flag("function_calling"));
     let json_schema_output = string_list_contains(parameters, &["structured_outputs"])
         .or_else(|| string_list_contains(&entry["reply_forms"], &["json_schema"]));
     let reasoning_content = string_list_contains(parameters, &["reasoning", "include_reasoning"])
         .or_else(|| string_list_contains(capabilities, &["thinking", "reasoning"]));
     let vision = string_list_contains(&entry["architecture"]["input_modalities"], &["image"])
-        .or_else(|| string_list_contains(capabilities, &["vision"]));
+        .or_else(|| string_list_contains(&entry["input_modalities"], &["image"]))
+        .or_else(|| string_list_contains(capabilities, &["vision"]))
+        .or_else(|| flag("vision"));
     // A listing that prices cache writes says the model caches only what
     // the request marks (explicit breakpoints); automatic caches price only
     // the reads.

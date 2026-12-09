@@ -408,6 +408,8 @@ pub struct ProviderCallObservation<'a> {
     pub content: &'a str,
     /// Error text when the call failed.
     pub error: Option<&'a str>,
+    /// Providers the call failed over from before one answered.
+    pub failovers: &'a [crate::connector::ProviderFailover],
 }
 
 /// Kernel-internal tap on a running turn.
@@ -859,6 +861,7 @@ struct ProviderCall {
     latency_ms: u64,
     tool_degradation: Option<crate::connector::ProviderToolDegradation>,
     tool_tier: Option<crate::connector::ToolCallTier>,
+    failovers: Vec<crate::connector::ProviderFailover>,
 }
 
 /// The agent executor — drives the think→act→observe loop.
@@ -986,6 +989,8 @@ pub struct AgentExecutor {
     /// Session on the smaller auxiliary model, used for the forced closing
     /// summary of a budget stop.
     auxiliary_session: Option<Box<dyn LlmSession>>,
+    /// Serves compaction summaries instead of `session` when set.
+    compaction_session: Option<Box<dyn LlmSession>>,
     /// Accounting of the latest turn that ended in an error (tool calls,
     /// tokens, usage), until the kernel records it.
     failed_turn: Option<(usize, u32, UsageTelemetry)>,
@@ -1099,6 +1104,7 @@ impl AgentExecutor {
             reasoning_effort: None,
             prompt_cache: true,
             auxiliary_session: None,
+            compaction_session: None,
             failed_turn: None,
             next_shim_call: 0,
         }
@@ -1925,6 +1931,12 @@ impl AgentExecutor {
         self.auxiliary_session = session;
     }
 
+    /// Write compaction summaries with `session` (a model configured for
+    /// compaction), or with the agent's own model with `None`.
+    pub fn set_compaction_session(&mut self, session: Option<Box<dyn LlmSession>>) {
+        self.compaction_session = session;
+    }
+
     /// Set an event channel for streaming events to the caller.
     pub fn set_event_channel(&mut self, tx: mpsc::Sender<StreamEvent>) {
         self.event_tx = Some(tx);
@@ -2125,6 +2137,7 @@ impl AgentExecutor {
                 tool_tier: call.tool_tier,
                 content: &call.response.content,
                 error: None,
+                failovers: &call.failovers,
             }),
             Err(error) => {
                 let message = error.to_string();
@@ -2137,6 +2150,7 @@ impl AgentExecutor {
                     tool_tier: None,
                     content: "",
                     error: Some(&message),
+                    failovers: &[],
                 });
             }
         }
@@ -3660,6 +3674,7 @@ impl AgentExecutor {
                         latency_ms: provider_latency_ms,
                         tool_degradation: self.session.last_tool_degradation(),
                         tool_tier: self.session.last_tool_tier(),
+                        failovers: self.session.last_failovers(),
                     });
                 }
                 Err(e) => {

@@ -125,8 +125,28 @@ fn sandbox(config: &Config) -> Check {
     } else {
         "see docs/SANDBOX.md"
     };
+    if settings.isolation == DefaultIsolation::Ssh {
+        return match settings.ssh.as_ref().map(|ssh| (ssh, ssh.validate())) {
+            Some((ssh, Ok(()))) => check(
+                "sandbox",
+                Status::Ok,
+                format!(
+                    "commands run on {} over SSH, each with your approval; file tools stay in the local workspace",
+                    ssh.host
+                ),
+            ),
+            Some((_, Err(error))) => check("sandbox", Status::Fail, error)
+                .fix("correct [sandbox.ssh]; see docs/SANDBOX.md"),
+            None => check(
+                "sandbox",
+                Status::Fail,
+                "isolation = \"ssh\" without [sandbox.ssh]: commands are refused",
+            )
+            .fix("add [sandbox.ssh] host and allowed_hosts; see docs/SANDBOX.md"),
+        };
+    }
     match (settings.isolation, backend_check(&settings)) {
-        (DefaultIsolation::Filesystem, _) => check(
+        (DefaultIsolation::Filesystem | DefaultIsolation::Ssh, _) => check(
             "sandbox",
             Status::Info,
             "[sandbox] isolation = \"filesystem\": commands are refused and command tools are not offered",
@@ -430,6 +450,63 @@ pub async fn run(config_path: &Path, call: bool) -> Vec<Check> {
                     )),
                 ),
             }
+        }
+        let pool = crate::providers::pool_keys(&config).len();
+        if !config.provider.api_key_envs.is_empty() {
+            checks.push(check(
+                "key pool",
+                if pool > 0 { Status::Ok } else { Status::Warn },
+                format!(
+                    "{} keys ({} of {} api_key_envs set); a rate-limited key cools down and the next one serves",
+                    pool + 1,
+                    pool,
+                    config.provider.api_key_envs.len()
+                ),
+            ));
+        }
+        for (index, entry) in config.fallback.iter().enumerate() {
+            let mut fallback = config.clone();
+            if entry.provider != config.llm_provider {
+                fallback.provider = kernel::config::ProviderSettings::default();
+            }
+            fallback.llm_provider = entry.provider.clone();
+            fallback.default_model = entry.model.clone().unwrap_or_default();
+            if entry.base_url.is_some() {
+                fallback.provider.base_url = entry.base_url.clone();
+            }
+            let name = format!(
+                "{}{}",
+                entry.provider,
+                entry
+                    .model
+                    .as_deref()
+                    .map(|model| format!(" {model}"))
+                    .unwrap_or_default()
+            );
+            checks.push(match provider_from_config(&fallback) {
+                Some(_) => check("fallback", Status::Ok, format!("{}: {name}", index + 1)),
+                None => check(
+                    "fallback",
+                    Status::Warn,
+                    format!("{}: {name} cannot be set up and is skipped", index + 1),
+                )
+                .fix(format!(
+                    "run `starlings setup --provider {}` or export its key",
+                    entry.provider
+                )),
+            });
+        }
+        if provider_from_config(&config).is_none() && !provider.is_empty() {
+            checks.push(
+                check(
+                    "provider setup",
+                    Status::Fail,
+                    format!(
+                        "{provider} cannot be set up: a key, address, region or project is missing"
+                    ),
+                )
+                .fix("see docs/PROVIDERS.md for what it needs"),
+            );
         }
         if let Some(adapter) = provider_from_config(&config) {
             let started = Instant::now();

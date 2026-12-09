@@ -25,6 +25,159 @@ pub const GLYD_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8000/v1";
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// Default address of a local llama.cpp server (`llama-server`).
 pub const LLAMACPP_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
+/// Default address of LM Studio's server.
+pub const LMSTUDIO_DEFAULT_BASE_URL: &str = "http://127.0.0.1:1234/v1";
+
+/// Capabilities of a well-known model, used when the provider's listing
+/// does not report them. A listing and the operator's overrides both win.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelHint {
+    /// Model id, or a prefix of it ending in `*`.
+    pub model: &'static str,
+    pub context_window: u32,
+    pub vision: bool,
+}
+
+/// A hosted service that speaks the chat-completions API, configured as a
+/// preset of [`OpenAiCompatibleAdapter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostedPreset {
+    /// Provider id (`llm_provider`).
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Base URL including any version suffix.
+    pub base_url: &'static str,
+    /// Environment variables read for the key, in order.
+    pub key_env: &'static [&'static str],
+    /// Model used when none is configured.
+    pub default_model: &'static str,
+    /// The service calls tools natively.
+    pub tool_calls: bool,
+    /// The service lists its models at `GET {base}/models`.
+    pub model_discovery: bool,
+    /// The service holds a reply to a JSON schema (`response_format`).
+    pub json_schema_output: bool,
+    pub hints: &'static [ModelHint],
+}
+
+const fn hint(model: &'static str, context_window: u32, vision: bool) -> ModelHint {
+    ModelHint {
+        model,
+        context_window,
+        vision,
+    }
+}
+
+/// Hosted chat-completions services offered as presets. DeepSeek and Groq
+/// have their own adapters; OpenRouter has [`OpenAiCompatibleAdapter::openrouter`].
+pub const HOSTED_PRESETS: &[HostedPreset] = &[
+    HostedPreset {
+        id: "mistral",
+        name: "Mistral AI",
+        base_url: "https://api.mistral.ai/v1",
+        key_env: &["MISTRAL_API_KEY"],
+        default_model: "mistral-medium-latest",
+        tool_calls: true,
+        model_discovery: true,
+        json_schema_output: true,
+        hints: &[
+            hint("mistral-medium*", 131_072, true),
+            hint("mistral-large*", 131_072, true),
+            hint("mistral-small*", 131_072, true),
+            hint("codestral*", 262_144, false),
+            hint("devstral*", 131_072, false),
+            hint("pixtral*", 131_072, true),
+        ],
+    },
+    HostedPreset {
+        id: "xai",
+        name: "xAI (Grok)",
+        base_url: "https://api.x.ai/v1",
+        key_env: &["XAI_API_KEY"],
+        default_model: "grok-4",
+        tool_calls: true,
+        model_discovery: true,
+        json_schema_output: true,
+        hints: &[
+            hint("grok-4-fast*", 2_000_000, true),
+            hint("grok-4*", 256_000, true),
+            hint("grok-code-fast*", 256_000, false),
+            hint("grok-3*", 131_072, false),
+        ],
+    },
+    HostedPreset {
+        id: "together",
+        name: "Together AI",
+        base_url: "https://api.together.xyz/v1",
+        key_env: &["TOGETHER_API_KEY"],
+        default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        tool_calls: true,
+        model_discovery: true,
+        json_schema_output: true,
+        hints: &[hint("meta-llama/Llama-3.3-70B*", 131_072, false)],
+    },
+    HostedPreset {
+        id: "fireworks",
+        name: "Fireworks AI",
+        base_url: "https://api.fireworks.ai/inference/v1",
+        key_env: &["FIREWORKS_API_KEY"],
+        default_model: "accounts/fireworks/models/llama-v3p3-70b-instruct",
+        tool_calls: true,
+        model_discovery: true,
+        json_schema_output: true,
+        hints: &[hint(
+            "accounts/fireworks/models/llama-v3p3-70b*",
+            131_072,
+            false,
+        )],
+    },
+    HostedPreset {
+        id: "cerebras",
+        name: "Cerebras",
+        base_url: "https://api.cerebras.ai/v1",
+        key_env: &["CEREBRAS_API_KEY"],
+        default_model: "gpt-oss-120b",
+        tool_calls: true,
+        model_discovery: true,
+        json_schema_output: true,
+        hints: &[
+            hint("gpt-oss-120b", 131_072, false),
+            hint("llama-3.3-70b", 65_536, false),
+        ],
+    },
+    HostedPreset {
+        id: "perplexity",
+        name: "Perplexity",
+        base_url: "https://api.perplexity.ai",
+        key_env: &["PERPLEXITY_API_KEY", "PPLX_API_KEY"],
+        default_model: "sonar-pro",
+        // Sonar models answer with web search; they do not call tools, so
+        // tools reach them through the prompt tier.
+        tool_calls: false,
+        model_discovery: false,
+        json_schema_output: true,
+        hints: &[
+            hint("sonar-pro", 200_000, true),
+            hint("sonar-reasoning*", 128_000, true),
+            hint("sonar*", 128_000, true),
+        ],
+    },
+];
+
+/// The hosted preset registered as `id`.
+pub fn hosted_preset(id: &str) -> Option<&'static HostedPreset> {
+    HOSTED_PRESETS.iter().find(|preset| preset.id == id)
+}
+
+fn hint_for(hints: &[ModelHint], model: &str) -> Option<ModelHint> {
+    hints
+        .iter()
+        .copied()
+        .find(|hint| match hint.model.strip_suffix('*') {
+            Some(prefix) => model.starts_with(prefix),
+            None => model == hint.model,
+        })
+}
 
 /// Time allowed for a discovery or availability request.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,6 +191,8 @@ struct Endpoint {
     model: String,
     /// Shown instead of the transport error when nothing is listening.
     connection_hint: Option<String>,
+    /// Fields merged into every chat request body.
+    extra_body: Arc<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Endpoint {
@@ -54,7 +209,19 @@ impl Endpoint {
     }
 
     fn chat<B: serde::Serialize + ?Sized>(&self, body: &B) -> reqwest::RequestBuilder {
-        self.authorize(self.client.post(self.url("chat/completions")).json(body))
+        let request = self.client.post(self.url("chat/completions"));
+        if self.extra_body.is_empty() {
+            return self.authorize(request.json(body));
+        }
+        let mut body = serde_json::to_value(body).unwrap_or_default();
+        if let Some(object) = body.as_object_mut() {
+            for (key, value) in self.extra_body.iter() {
+                if !matches!(key.as_str(), "messages" | "tools" | "model" | "stream") {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        self.authorize(request.json(&body))
     }
 
     fn not_running(&self) -> Option<ConnectorError> {
@@ -125,6 +292,8 @@ pub struct OpenAiCompatibleAdapter {
     overrides: CapabilityOverrides,
     /// Also read llama.cpp's `/props` for the context the server runs with.
     probe_props: bool,
+    /// Known models' capabilities, for those the listing does not describe.
+    hints: &'static [ModelHint],
     /// Models from the last successful discovery, before overrides.
     discovered: Arc<RwLock<Option<Vec<ModelInfo>>>>,
 }
@@ -143,6 +312,7 @@ impl OpenAiCompatibleAdapter {
                 base_url: base_url.into(),
                 model: model.into(),
                 connection_hint: None,
+                extra_body: Arc::default(),
             },
             provider_type: None,
             defaults: ProviderCapabilities {
@@ -156,6 +326,7 @@ impl OpenAiCompatibleAdapter {
             },
             overrides: CapabilityOverrides::default(),
             probe_props: false,
+            hints: &[],
             discovered: Arc::new(RwLock::new(None)),
         }
     }
@@ -182,6 +353,44 @@ impl OpenAiCompatibleAdapter {
             .with_name("OpenRouter")
             .with_api_key(api_key)
             .with_provider_type(ProviderType::Cloud)
+    }
+
+    /// Preset for one of the [`HOSTED_PRESETS`].
+    pub fn hosted(
+        preset: &HostedPreset,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        let mut adapter = Self::new(preset.base_url, model)
+            .with_id(preset.id)
+            .with_name(preset.name)
+            .with_api_key(api_key)
+            .with_provider_type(ProviderType::Cloud);
+        adapter.defaults.tool_calls = preset.tool_calls;
+        adapter.defaults.parallel_tool_calls = preset.tool_calls;
+        adapter.defaults.model_discovery = preset.model_discovery;
+        adapter.defaults.json_schema_output = preset.json_schema_output;
+        adapter.hints = preset.hints;
+        adapter
+    }
+
+    /// Preset for LM Studio's local server.
+    pub fn lmstudio(model: impl Into<String>) -> Self {
+        Self::new(LMSTUDIO_DEFAULT_BASE_URL, model)
+            .with_id("lmstudio")
+            .with_name("LM Studio")
+            .with_connection_hint(
+                "LM Studio's server is not running: start it in LM Studio (Developer, Start \
+                 Server) or with `lms server start`, and load a model",
+            )
+    }
+
+    /// Fields added to every chat request body, such as OpenRouter's
+    /// `provider` routing preferences and `models` fallback list. They never
+    /// replace `messages`, `tools` or `model`.
+    pub fn with_extra_body(mut self, extra: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.endpoint.extra_body = Arc::new(extra);
+        self
     }
 
     /// Preset for a local llama.cpp server. The context the server was
@@ -283,6 +492,12 @@ impl OpenAiCompatibleAdapter {
         let mut info = self.cached(model_id).unwrap_or_else(|| {
             ModelInfo::new(model_id, self.defaults.clone(), ModelSource::Default)
         });
+        if let Some(hint) = hint_for(self.hints, model_id) {
+            if info.context_window.is_none() {
+                info.set_context_window(Some(hint.context_window));
+            }
+            info.capabilities.vision |= hint.vision;
+        }
         if model_id == self.endpoint.model {
             self.overrides.apply(&mut info);
         }
@@ -586,6 +801,7 @@ impl LlmProviderAdapter for OpenAiCompatibleAdapter {
                 base_url: self.endpoint.base_url.clone(),
                 model: self.endpoint.model.clone(),
                 connection_hint: self.endpoint.connection_hint.clone(),
+                extra_body: Arc::clone(&self.endpoint.extra_body),
             }),
             model_info: self.effective(&self.endpoint.model),
         }))

@@ -73,7 +73,16 @@ mod e2e_pipeline;
 mod gemini_history;
 
 #[cfg(test)]
+mod provider_breadth;
+
+#[cfg(test)]
+mod provider_live;
+
+#[cfg(test)]
 mod provider_policy;
+
+#[cfg(test)]
+mod ssh_backend;
 
 #[cfg(test)]
 mod model_router;

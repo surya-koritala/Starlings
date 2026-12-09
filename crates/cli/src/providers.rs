@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use adapters::anthropic::AnthropicAdapter;
+use adapters::anthropic::{AnthropicAdapter, BedrockAuth, VertexToken};
 use adapters::azure_openai::AzureOpenAiAdapter;
 use adapters::deepseek::DeepseekAdapter;
 use adapters::gemini::GeminiAdapter;
@@ -13,7 +13,7 @@ use adapters::groq::GroqAdapter;
 use adapters::huggingface::HuggingFaceAdapter;
 use adapters::local::LocalLlmAdapter;
 use adapters::openai::OpenAiAdapter;
-use adapters::openai_compatible::OpenAiCompatibleAdapter;
+use adapters::openai_compatible::{hosted_preset, OpenAiCompatibleAdapter};
 use adapters::vllm::VllmAdapter;
 use kernel::config::Config;
 use kernel::connector::LlmProviderAdapter;
@@ -36,7 +36,45 @@ pub fn register_providers(kernel: &AgentKernelImpl, config: &Config) {
         .set_capability_overrides(&id, config.provider.capabilities.clone());
     if kernel.register_provider(adapter).is_ok() {
         report_tool_tier(kernel, &id);
+        register_fallbacks(kernel, config, &id);
     }
+}
+
+/// Id under which the `index`-th (from 1) `[[fallback]]` entry is
+/// registered.
+pub fn fallback_id(index: usize) -> String {
+    format!("fallback-{index}")
+}
+
+/// Register the `[[fallback]]` chain behind `primary`: each entry backs up
+/// the one before it. An entry that cannot be built (no key) is skipped
+/// with a warning. Returns the ids registered, in order.
+pub fn register_fallbacks(
+    kernel: &AgentKernelImpl,
+    config: &Config,
+    primary: &kernel::ProviderId,
+) -> Vec<String> {
+    let mut previous = primary.clone();
+    let mut chain = Vec::new();
+    for (index, entry) in config.fallback.iter().enumerate() {
+        let id = fallback_id(index + 1);
+        match register_role_provider(
+            kernel,
+            config,
+            &id,
+            Some(&entry.provider),
+            Some(entry.model.as_deref().unwrap_or("")),
+            entry.base_url.as_deref(),
+        ) {
+            Ok(id) => {
+                kernel.connector.set_backup(&previous, &id);
+                previous = id.clone();
+                chain.push(id);
+            }
+            Err(error) => tracing::warn!(fallback = index + 1, %error, "fallback skipped"),
+        }
+    }
+    chain
 }
 
 /// Register the provider for one role of a flock (`id`, for example
@@ -55,13 +93,22 @@ pub fn register_role_provider(
         return Ok(config.llm_provider.clone());
     }
     let mut role = config.clone();
+    role.fallback.clear();
     if let Some(provider) = provider.filter(|provider| *provider != config.llm_provider) {
         role.llm_provider = provider.to_string();
-        // The configured provider's overrides describe its own model.
-        role.provider.capabilities = kernel::connector::CapabilityOverrides::default();
-        role.provider.base_url = None;
+        // The configured provider's settings describe its own endpoint,
+        // keys and model.
+        role.provider = kernel::config::ProviderSettings {
+            tool_mode: role.provider.tool_mode,
+            max_offered_tools: role.provider.max_offered_tools,
+            core_tools: role.provider.core_tools.clone(),
+            context_bytes_per_token: role.provider.context_bytes_per_token,
+            prompt_caching: role.provider.prompt_caching,
+            ..Default::default()
+        };
+        role.default_model = String::new();
     }
-    if let Some(model) = model {
+    if let Some(model) = model.filter(|model| !model.is_empty()) {
         role.default_model = model.to_string();
     }
     if let Some(base_url) = base_url {
@@ -93,9 +140,17 @@ pub fn register_role_provider(
 /// its triage. A no-op without an auxiliary model or when the provider
 /// cannot be built; the main model then serves everything.
 pub fn register_auxiliary_model(kernel: &AgentKernelImpl, config: &Config) {
-    let Some(model) = config.models.auxiliary() else {
+    let Some(spec) = config.models.auxiliary() else {
         return;
     };
+    if let (Some(_), _) = split_model_spec(spec) {
+        // Another provider: registered as a role under the auxiliary id.
+        if let Some(id) = register_task_model(kernel, config, "auxiliary") {
+            kernel.set_auxiliary_provider(Some(id));
+        }
+        return;
+    }
+    let model = spec;
     let mut auxiliary = config.clone();
     auxiliary.default_model = model.to_string();
     // The main model's capability overrides describe the main model.
@@ -120,6 +175,45 @@ pub fn register_auxiliary_model(kernel: &AgentKernelImpl, config: &Config) {
     {
         kernel.set_auxiliary_provider(Some(id));
     }
+}
+
+/// Split a `[models]` value into its provider (when it names a known one
+/// before a colon) and model. `qwen3:8b` is a model; `groq:llama-3.3-70b`
+/// names the provider.
+pub fn split_model_spec(spec: &str) -> (Option<&str>, &str) {
+    match spec.split_once(':') {
+        Some((provider, model)) if known_provider(provider).is_some() => (Some(provider), model),
+        _ => (None, spec),
+    }
+}
+
+/// Register the model `[models]` names for `task` under the id `task`
+/// (`compaction`, `subagent`, ...). `None` when none is named or it cannot
+/// be built (then the agent's own model serves, with a warning).
+pub fn register_task_model(
+    kernel: &AgentKernelImpl,
+    config: &Config,
+    task: &str,
+) -> Option<kernel::ProviderId> {
+    let spec = config.models.task(task)?;
+    let (provider, model) = split_model_spec(spec);
+    match register_role_provider(kernel, config, task, provider, Some(model), None) {
+        Ok(id) => Some(id),
+        Err(error) => {
+            tracing::warn!(task, %error, "the model for this task could not be set up; the main model serves it");
+            None
+        }
+    }
+}
+
+/// Register every per-task model of `[models]` and route its task to it:
+/// the auxiliary model (memory and skill reviews, triage, budget-stop
+/// summaries), compaction summaries and sub-agents. Flock roles are read by
+/// `starlings flock run`.
+pub fn register_task_models(kernel: &AgentKernelImpl, config: &Config) {
+    register_auxiliary_model(kernel, config);
+    kernel.set_compaction_provider(register_task_model(kernel, config, "compaction"));
+    kernel.set_subagent_provider(register_task_model(kernel, config, "subagent"));
 }
 
 /// A provider registered under another id, so a second model (or a second
@@ -440,6 +534,65 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         "gpt-4o",
         false,
     ),
+    hosted(
+        "mistral",
+        "Mistral AI",
+        &["MISTRAL_API_KEY"],
+        "mistral-medium-latest",
+        false,
+    ),
+    hosted("xai", "xAI (Grok)", &["XAI_API_KEY"], "grok-4", false),
+    hosted(
+        "together",
+        "Together AI",
+        &["TOGETHER_API_KEY"],
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        false,
+    ),
+    hosted(
+        "fireworks",
+        "Fireworks AI",
+        &["FIREWORKS_API_KEY"],
+        "accounts/fireworks/models/llama-v3p3-70b-instruct",
+        false,
+    ),
+    hosted(
+        "cerebras",
+        "Cerebras",
+        &["CEREBRAS_API_KEY"],
+        "gpt-oss-120b",
+        false,
+    ),
+    hosted(
+        "perplexity",
+        "Perplexity",
+        &["PERPLEXITY_API_KEY", "PPLX_API_KEY"],
+        "sonar-pro",
+        false,
+    ),
+    // AWS and Google Cloud credentials also come from their own tooling, so
+    // a missing key is not an error here and they are never picked from the
+    // environment alone.
+    KnownProvider {
+        key_optional: true,
+        ..hosted(
+            "bedrock",
+            "Claude on Amazon Bedrock",
+            &["AWS_BEARER_TOKEN_BEDROCK"],
+            "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            false,
+        )
+    },
+    KnownProvider {
+        key_optional: true,
+        ..hosted(
+            "vertex",
+            "Claude on Google Vertex AI",
+            &["GOOGLE_VERTEX_ACCESS_TOKEN"],
+            "claude-sonnet-4-5@20250929",
+            false,
+        )
+    },
     KnownProvider {
         listed: false,
         ..local("glyd", "Glyd", &["GLYD_API_KEY"], None)
@@ -502,6 +655,45 @@ pub fn complete_for_run(config: &mut Config) -> Option<String> {
 /// it. `None` for an unknown provider or one whose required key or endpoint
 /// is missing.
 pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
+    let first = adapter_from_config(config)?;
+    let extra = pool_keys(config);
+    if extra.is_empty() {
+        return Some(first);
+    }
+    let mut members = vec![first];
+    for key in extra {
+        let mut keyed = config.clone();
+        keyed.set_api_key(&config.llm_provider, key);
+        keyed.provider.api_key_env = None;
+        members.extend(adapter_from_config(&keyed));
+    }
+    Some(Arc::new(adapters::credential_pool::CredentialPool::new(
+        members,
+    )))
+}
+
+/// The further keys of a credential pool (`[provider] api_key_envs`), in
+/// order, without empty values or the key already in use.
+pub fn pool_keys(config: &Config) -> Vec<String> {
+    let first = known_provider(&config.llm_provider)
+        .map(|known| api_key(config, known.id, known.key_env))
+        .unwrap_or_else(|| config.get_api_key(&config.llm_provider).map(str::to_string));
+    let mut keys: Vec<String> = Vec::new();
+    for name in &config.provider.api_key_envs {
+        if let Some(key) = std::env::var(name)
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+        {
+            if Some(&key) != first.as_ref() && !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+/// The adapter for `config` with its one configured key.
+fn adapter_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapter>> {
     let adapter: Arc<dyn LlmProviderAdapter> = match config.llm_provider.as_str() {
         "azure-openai" => {
             let endpoint = config
@@ -682,24 +874,83 @@ pub fn provider_from_config(config: &Config) -> Option<Arc<dyn LlmProviderAdapte
                 tracing::warn!("llm_provider=openrouter but OPENROUTER_API_KEY is unset");
                 return None;
             };
-            Arc::new(configure_compatible(
-                OpenAiCompatibleAdapter::openrouter(key, model(config)),
-                config,
-                "OPENROUTER_BASE_URL",
-            ))
+            Arc::new(
+                configure_compatible(
+                    OpenAiCompatibleAdapter::openrouter(key, model(config)),
+                    config,
+                    "OPENROUTER_BASE_URL",
+                )
+                .with_extra_body(config.provider.openrouter.request_fields()),
+            )
         }
         "lmstudio" => {
             let key = api_key(config, "lmstudio", &["LMSTUDIO_API_KEY"]).unwrap_or_default();
             Arc::new(
                 configure_compatible(
-                    OpenAiCompatibleAdapter::new(LMSTUDIO_DEFAULT_URL, model(config))
-                        .with_id("lmstudio")
-                        .with_name("LM Studio"),
+                    OpenAiCompatibleAdapter::lmstudio(model(config)),
                     config,
                     "LMSTUDIO_BASE_URL",
                 )
                 .with_api_key(key),
             )
+        }
+        "bedrock" => {
+            let region = config
+                .provider
+                .region
+                .clone()
+                .or_else(|| std::env::var("AWS_REGION").ok())
+                .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+                .filter(|region| !region.is_empty())
+                .unwrap_or_else(|| "us-east-1".into());
+            let auth = match api_key(config, "bedrock", &["AWS_BEARER_TOKEN_BEDROCK"]) {
+                Some(key) => BedrockAuth::ApiKey(key),
+                None => BedrockAuth::SigV4(adapters::sigv4::AwsCredentials::from_env()?),
+            };
+            let mut adapter = AnthropicAdapter::bedrock(region, auth).with_model(model(config));
+            if let Some(url) = config.provider.base_url.clone() {
+                adapter = adapter.with_base_url(url);
+            }
+            Arc::new(adapter)
+        }
+        "vertex" => {
+            let env = |names: &[&str]| {
+                names
+                    .iter()
+                    .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+            };
+            let project = config.provider.project.clone().or_else(|| {
+                env(&[
+                    "ANTHROPIC_VERTEX_PROJECT_ID",
+                    "GOOGLE_CLOUD_PROJECT",
+                    "GCLOUD_PROJECT",
+                ])
+            })?;
+            let region = config
+                .provider
+                .region
+                .clone()
+                .or_else(|| env(&["CLOUD_ML_REGION", "GOOGLE_CLOUD_REGION"]))
+                .unwrap_or_else(|| "global".into());
+            let token = match api_key(config, "vertex", &["GOOGLE_VERTEX_ACCESS_TOKEN"]) {
+                Some(token) => VertexToken::fixed(token),
+                None => VertexToken::gcloud(),
+            };
+            let mut adapter =
+                AnthropicAdapter::vertex(project, region, token).with_model(model(config));
+            if let Some(url) = config.provider.base_url.clone() {
+                adapter = adapter.with_base_url(url);
+            }
+            Arc::new(adapter)
+        }
+        id if hosted_preset(id).is_some() => {
+            let preset = hosted_preset(id)?;
+            let key = api_key(config, id, preset.key_env)?;
+            Arc::new(configure_compatible(
+                OpenAiCompatibleAdapter::hosted(preset, key, model(config)),
+                config,
+                &format!("{}_BASE_URL", id.to_ascii_uppercase()),
+            ))
         }
         "llamacpp" => {
             let key = api_key(config, "llamacpp", &["LLAMACPP_API_KEY"]).unwrap_or_default();
@@ -843,6 +1094,109 @@ mod tests {
         assert!(adapter.capabilities().tool_calls);
 
         assert!(provider_from_config(&config("no-such-provider")).is_none());
+    }
+
+    #[test]
+    fn hosted_presets_bedrock_and_vertex_build_from_configuration() {
+        for preset in adapters::openai_compatible::HOSTED_PRESETS {
+            let mut hosted = config(preset.id);
+            hosted.set_api_key(preset.id, "key".into());
+            let adapter = provider_from_config(&hosted).expect(preset.id);
+            assert_eq!(adapter.id(), preset.id);
+            let known = known_provider(preset.id).expect("in the setup catalog");
+            assert_eq!(known.default_model, preset.default_model);
+            assert_eq!(known.key_env, preset.key_env);
+        }
+
+        let mut bedrock = config("bedrock");
+        bedrock.set_api_key("bedrock", "bedrock-api-key".into());
+        bedrock.provider.region = Some("eu-west-1".into());
+        let adapter = provider_from_config(&bedrock).expect("Bedrock API key");
+        assert_eq!(adapter.id(), "bedrock");
+        assert!(!adapter.capabilities().native_streaming);
+
+        let mut vertex = config("vertex");
+        vertex.set_api_key("vertex", "token".into());
+        vertex.provider.project = Some("project".into());
+        assert_eq!(
+            provider_from_config(&vertex).expect("project").id(),
+            "vertex"
+        );
+        if std::env::var_os("ANTHROPIC_VERTEX_PROJECT_ID").is_none()
+            && std::env::var_os("GOOGLE_CLOUD_PROJECT").is_none()
+            && std::env::var_os("GCLOUD_PROJECT").is_none()
+        {
+            vertex.provider.project = None;
+            assert!(
+                provider_from_config(&vertex).is_none(),
+                "a project is required"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_pool_wraps_the_adapter_and_skips_missing_and_repeated_keys() {
+        let mut pooled = config("openai");
+        pooled.set_api_key("openai", "first".into());
+        std::env::set_var("STARLINGS_TEST_POOL_KEY_A", "second");
+        std::env::set_var("STARLINGS_TEST_POOL_KEY_B", "first");
+        pooled.provider.api_key_envs = vec![
+            "STARLINGS_TEST_POOL_KEY_A".into(),
+            "STARLINGS_TEST_POOL_KEY_B".into(),
+            "STARLINGS_TEST_POOL_KEY_UNSET".into(),
+        ];
+        assert_eq!(pool_keys(&pooled), vec!["second".to_string()]);
+        let adapter = provider_from_config(&pooled).unwrap();
+        assert_eq!(adapter.id(), "openai");
+        // One attempt per key.
+        assert_eq!(adapter.max_provider_attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn fallbacks_are_chained_behind_the_primary_and_task_models_are_routed() {
+        let kernel = AgentKernelImpl::new().unwrap();
+        let mut primary = config("openai-compatible");
+        primary.provider.base_url = Some("http://127.0.0.1:9/v1".into());
+        primary.fallback = vec![
+            kernel::config::FallbackSettings {
+                provider: "llamacpp".into(),
+                model: Some("small".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+            },
+            kernel::config::FallbackSettings {
+                provider: "no-such-provider".into(),
+                model: None,
+                base_url: None,
+            },
+            kernel::config::FallbackSettings {
+                provider: "openai-compatible".into(),
+                model: Some("other".into()),
+                base_url: None,
+            },
+        ];
+        register_providers(&kernel, &primary);
+        use kernel::connector::AgentConnector;
+        let ids: Vec<String> = kernel
+            .connector
+            .list_providers()
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect();
+        assert!(ids.contains(&"fallback-1".to_string()), "{ids:?}");
+        assert!(!ids.contains(&"fallback-2".to_string()), "{ids:?}");
+        assert!(ids.contains(&"fallback-3".to_string()), "{ids:?}");
+
+        primary.models.compaction = Some("summarizer".into());
+        primary.models.subagent = Some("llamacpp:worker".into());
+        primary.models.flock_lead = Some("local:qwen3:8b".into());
+        register_task_models(&kernel, &primary);
+        assert_eq!(kernel.compaction_provider().as_deref(), Some("compaction"));
+        assert_eq!(kernel.subagent_provider().as_deref(), Some("subagent"));
+        assert_eq!(
+            split_model_spec("local:qwen3:8b"),
+            (Some("local"), "qwen3:8b")
+        );
+        assert_eq!(split_model_spec("qwen3:8b"), (None, "qwen3:8b"));
     }
 
     #[test]

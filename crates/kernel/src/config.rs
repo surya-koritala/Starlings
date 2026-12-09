@@ -1130,6 +1130,131 @@ pub struct ProviderSettings {
     /// it can take one. Unset keeps the provider's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<crate::connector::ReasoningEffort>,
+    /// A credential pool: environment variables holding further API keys
+    /// of this provider. The configured key comes first; a key that is rate
+    /// limited cools down and the next one serves the same request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub api_key_envs: Vec<String>,
+    /// Cloud region (`bedrock`: an AWS region; `vertex`: a Google Cloud
+    /// region or `global`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Google Cloud project (`vertex`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// OpenRouter routing (`[provider.openrouter]`): which upstream
+    /// providers may serve the model, in which order, and further models to
+    /// try when the configured one fails.
+    #[serde(skip_serializing_if = "OpenRouterRouting::is_empty")]
+    pub openrouter: OpenRouterRouting,
+}
+
+/// `[provider.openrouter]`: sent as OpenRouter's `provider` preferences and
+/// `models` list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterRouting {
+    /// Upstream providers to try first, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// Only these upstream providers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
+    /// Never these upstream providers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+    /// Let OpenRouter use providers beyond `order` when they fail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_fallbacks: Option<bool>,
+    /// `price`, `throughput` or `latency`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    /// `allow` or `deny`: whether providers that store prompts may serve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_collection: Option<String>,
+    /// Only providers that support every request parameter (tools, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_parameters: Option<bool>,
+    /// Models OpenRouter tries, in order, when the configured model fails.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+impl OpenRouterRouting {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The fields to add to each request body.
+    pub fn request_fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut fields = serde_json::Map::new();
+        let mut provider = serde_json::Map::new();
+        for (name, list) in [
+            ("order", &self.order),
+            ("only", &self.only),
+            ("ignore", &self.ignore),
+        ] {
+            if !list.is_empty() {
+                provider.insert(name.into(), serde_json::json!(list));
+            }
+        }
+        if let Some(value) = self.allow_fallbacks {
+            provider.insert("allow_fallbacks".into(), value.into());
+        }
+        if let Some(value) = &self.sort {
+            provider.insert("sort".into(), value.clone().into());
+        }
+        if let Some(value) = &self.data_collection {
+            provider.insert("data_collection".into(), value.clone().into());
+        }
+        if let Some(value) = self.require_parameters {
+            provider.insert("require_parameters".into(), value.into());
+        }
+        if !provider.is_empty() {
+            fields.insert("provider".into(), provider.into());
+        }
+        if !self.models.is_empty() {
+            fields.insert("models".into(), serde_json::json!(self.models));
+        }
+        fields
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if let Some(sort) = &self.sort {
+            if !["price", "throughput", "latency"].contains(&sort.as_str()) {
+                return Err("openrouter.sort must be price, throughput or latency".into());
+            }
+        }
+        if let Some(policy) = &self.data_collection {
+            if !["allow", "deny"].contains(&policy.as_str()) {
+                return Err("openrouter.data_collection must be allow or deny".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[[fallback]]`: a provider (and model) to use when the one before it in
+/// the chain fails with a rate limit, a server error, a timeout or a
+/// dropped connection. The first entry backs up `llm_provider`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackSettings {
+    /// Provider id, as in `llm_provider`.
+    pub provider: String,
+    /// Model; the provider's default when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Endpoint, for providers that take one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+fn valid_variable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
 fn default_true() -> bool {
@@ -1148,6 +1273,10 @@ impl Default for ProviderSettings {
             capabilities: crate::connector::CapabilityOverrides::default(),
             prompt_caching: true,
             reasoning_effort: None,
+            api_key_envs: Vec::new(),
+            region: None,
+            project: None,
+            openrouter: OpenRouterRouting::default(),
         }
     }
 }
@@ -1160,18 +1289,15 @@ impl ProviderSettings {
                 return Err("base_url must start with http:// or https://".into());
             }
         }
-        if let Some(name) = &self.api_key_env {
-            if name.is_empty()
-                || !name
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
-            {
+        for name in self.api_key_env.iter().chain(&self.api_key_envs) {
+            if !valid_variable_name(name) {
                 return Err(
-                    "api_key_env must name an environment variable (letters, digits, underscore)"
+                    "api_key_env and api_key_envs must name environment variables (letters, digits, underscore)"
                         .into(),
                 );
             }
         }
+        self.openrouter.validate()?;
         if !(1..=8).contains(&self.context_bytes_per_token) {
             return Err("context_bytes_per_token must be between 1 and 8".into());
         }
@@ -1344,6 +1470,11 @@ pub struct Config {
     /// `[models]`: additional models of the configured provider.
     #[serde(default)]
     pub models: ModelsSettings,
+    /// `[[fallback]]`: providers and models tried in order when the
+    /// configured one fails with a rate limit, a server error, a timeout or
+    /// a dropped connection. See `docs/PROVIDERS.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<FallbackSettings>,
     /// `[project_instructions]`: `AGENTS.md` / `CLAUDE.md` guidance in the
     /// system prompt.
     #[serde(default)]
@@ -1364,15 +1495,62 @@ pub struct ModelsSettings {
     /// and the syscall gate apply to it as to any model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auxiliary: Option<String>,
+    /// Model that writes compaction summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<String>,
+    /// Model sub-agents run on when their spawn names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    /// Model of a flock's lead (`starlings flock run`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flock_lead: Option<String>,
+    /// Model of a flock's followers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flock_follower: Option<String>,
 }
+
+/// The tasks a model can be set for in `[models]`. Each value is a model of
+/// the configured provider, or `PROVIDER:MODEL`.
+pub const MODEL_TASKS: &[&str] = &[
+    "auxiliary",
+    "compaction",
+    "subagent",
+    "flock_lead",
+    "flock_follower",
+];
 
 impl ModelsSettings {
     /// The auxiliary model, when one is named.
     pub fn auxiliary(&self) -> Option<&str> {
-        self.auxiliary
-            .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
+        self.task("auxiliary")
+    }
+
+    /// The model named for `task` (one of [`MODEL_TASKS`]), when one is.
+    pub fn task(&self, task: &str) -> Option<&str> {
+        match task {
+            "auxiliary" => self.auxiliary.as_deref(),
+            "compaction" => self.compaction.as_deref(),
+            "subagent" => self.subagent.as_deref(),
+            "flock_lead" => self.flock_lead.as_deref(),
+            "flock_follower" => self.flock_follower.as_deref(),
+            _ => None,
+        }
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    }
+
+    /// Name `model` for `task`; `None` clears it. False for an unknown task.
+    pub fn set_task(&mut self, task: &str, model: Option<String>) -> bool {
+        let slot = match task {
+            "auxiliary" => &mut self.auxiliary,
+            "compaction" => &mut self.compaction,
+            "subagent" => &mut self.subagent,
+            "flock_lead" => &mut self.flock_lead,
+            "flock_follower" => &mut self.flock_follower,
+            _ => return false,
+        };
+        *slot = model;
+        true
     }
 }
 
@@ -1742,6 +1920,7 @@ impl Default for Config {
             allow_workspace_hooks: false,
             orchestrator: OrchestratorSettings::default(),
             models: ModelsSettings::default(),
+            fallback: Vec::new(),
             project_instructions: ProjectInstructionSettings::default(),
         }
     }
@@ -2044,6 +2223,21 @@ impl Config {
         config
             .provider
             .validate()
+            .and_then(|()| {
+                config.fallback.iter().try_for_each(|entry| {
+                    if entry.provider.trim().is_empty() {
+                        return Err("each [[fallback]] needs a provider".to_string());
+                    }
+                    match &entry.base_url {
+                        Some(url)
+                            if !(url.starts_with("http://") || url.starts_with("https://")) =>
+                        {
+                            Err("[[fallback]] base_url must start with http:// or https://".into())
+                        }
+                        _ => Ok(()),
+                    }
+                })
+            })
             .map_err(|message| ConfigLoadError::Provider {
                 path: path.to_path_buf(),
                 message,

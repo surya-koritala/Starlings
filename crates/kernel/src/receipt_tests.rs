@@ -190,6 +190,7 @@ fn sample_receipt(sequence: u64, previous: Option<String>) -> RunReceipt {
         content: None,
         hooks: Vec::new(),
         project_instructions: Vec::new(),
+        provider_failovers: Vec::new(),
     }
 }
 

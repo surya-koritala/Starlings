@@ -216,6 +216,11 @@ impl LlmProviderAdapter for GeminiAdapter {
     fn provider_type(&self) -> ProviderType {
         ProviderType::Cloud
     }
+    fn sends_image_attachments(&self) -> bool {
+        // User images become `inlineData` parts; tool images follow the
+        // function responses of their turn.
+        true
+    }
     fn capabilities(&self) -> kernel::connector::ProviderCapabilities {
         kernel::connector::ProviderCapabilities {
             prompt_cancellation: true,
@@ -223,6 +228,10 @@ impl LlmProviderAdapter for GeminiAdapter {
             tool_calls: true,
             parallel_tool_calls: true,
             model_discovery: true,
+            // Every current Gemini model reads images; a listing or an
+            // operator override can still turn it off for one model.
+            vision: true,
+            context_window: Some(1_048_576),
             api_family: "gemini-generate-content-v1beta".into(),
             ..Default::default()
         }

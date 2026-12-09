@@ -29,7 +29,9 @@ detected decide.
 OPTIONS:
   --provider <ID>       anthropic, openai, openrouter, gemini, local (Ollama),
                         lmstudio, vllm, llamacpp, openai-compatible, groq,
-                        deepseek, huggingface, azure-openai, glyd
+                        deepseek, huggingface, azure-openai, mistral, xai,
+                        together, fireworks, cerebras, perplexity, bedrock,
+                        vertex, glyd
                         (default: STARLINGS_PROVIDER)
   --model <ID>          The model (default: STARLINGS_MODEL, else chosen from
                         the provider's list)

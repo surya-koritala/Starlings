@@ -23,16 +23,20 @@ plaintext tool shim is separate.
 
 | Provider | Text fixture | Native stream | Tools / parallel | Usage parsed | Cancel / timeout | Vision / audio | Model/API selection | Live evidence for this commit |
 |---|---:|---:|---:|---:|---:|---:|---|---|
-| Azure OpenAI | Yes | Yes, SSE | Yes / yes | Input, output, cached | Yes / yes | User images refused before I/O | Deployment + configured API version | **Not run** |
+| Azure OpenAI | Yes | Yes, SSE | Yes / yes | Input, output, cached | Yes / yes | Images as `image_url` data-URL parts when the deployment reports `vision` (set it with `[provider.capabilities] vision = true`) | Deployment + configured API version | **Not run** |
 | OpenAI | Yes | Yes, SSE | Yes / yes | Input, output, cached | Yes / yes | Images as `image_url` data-URL parts when the model reports `vision` | Configured model; OpenAI v1 family | **Not run** |
-| Anthropic | Yes | Yes, SSE | Yes / yes | Input, output, cache-read | Yes / yes | Images as base64 `image` blocks (in user messages and tool results) when the model reports `vision` | Configured model; Messages API family | **Not run** |
+| Anthropic | Yes | Yes, SSE | Yes / yes | Input, output, cache-read | Yes / yes | Images as base64 `image` blocks (in user messages and tool results) when the model reports `vision` | Configured model; Messages API family | **Live passed** (`claude-haiku-5-5`, 2026-12-08: a turn, a fallback chain whose primary was unreachable, and a key pool whose first key was rejected; `tests/src/provider_live.rs`, ignored by default) |
 | Groq | Yes | Yes, SSE | Yes / yes | Prompt, completion, cached when present | Yes / yes | User images refused before I/O | Configured model; OpenAI-compatible v1 | **Not run** |
 | DeepSeek | Yes | Yes, SSE | Yes / yes | Prompt, completion, cache-hit when present | Yes / yes | User images refused before I/O | Configured model; OpenAI-compatible v1 | **Not run** |
-| Gemini | Yes | Yes, SSE | Yes / yes | Prompt, candidate + thought, cached | Yes / yes | User images refused before I/O (no inline image parts yet) | Configured model; GenerateContent v1beta family | **Not run** |
+| Gemini | Yes | Yes, SSE | Yes / yes | Prompt, candidate + thought, cached | Yes / yes | Images as `inlineData` parts; a tool's images follow the function responses of its turn. `vision` is on by default | Configured model; GenerateContent v1beta family | **Not run** |
 | Hugging Face text generation (default) | Yes | No; bounded non-streaming fallback | No / no; explicit governed shim or reject | Estimated input/output bytes; not provider-reported | Yes / yes | User images refused before I/O | Configured legacy model endpoint | **Not run** |
 | Hugging Face chat router (opt-in) | Yes | Yes, SSE | Yes / yes; selected model/provider must support functions | Prompt, completion, cached when supplied | Yes / yes | Images as `image_url` data-URL parts when the model reports `vision` | Configured router endpoint and model:provider | **Not run** |
 | vLLM | Yes | Yes, SSE | Yes / yes | Prompt, completion, cached when present | Yes / yes | Images as `image_url` data-URL parts when the model reports `vision` | Configured model; OpenAI-compatible v1 | **Not run** |
-| Ollama | Yes | Yes, NDJSON | Yes / yes | Prompt/eval counts when present | Yes / yes | Vision flag from `/api/show`; images not translated: user images refused before I/O | Configured endpoint and model; `/api/tags` + `/api/show` discovery | **Not run** |
+| Ollama | Yes | Yes, NDJSON | Yes / yes | Prompt/eval counts when present | Yes / yes | Images as base64 in the message's `images` when `/api/show` (or an override) reports `vision` | Configured endpoint and model; `/api/tags` + `/api/show` discovery | **Not run** |
+| Mistral, xAI, Together, Fireworks, Cerebras (presets) | Yes | Yes, SSE | Yes / yes | Prompt, completion, cached when present | Yes / yes | Images as `image_url` parts when the model reports `vision` (listing, built-in hint or override) | Configured model; `GET {base}/models` discovery | **Not run** |
+| Perplexity (preset) | Yes | Yes, SSE | No: tools through the prompt tier | Prompt, completion | Yes / yes | Images as `image_url` parts for the Sonar models | Configured model; no model listing | **Not run** |
+| Claude on Amazon Bedrock | Yes | No: the whole reply as one delta | Yes / yes | Input, output, cache-read | Yes / yes | Images as base64 `image` blocks when the model reports `vision` | Model id in the `invoke` URL; SigV4 or a Bedrock API key | **Not run** |
+| Claude on Google Vertex AI | Yes | Yes, SSE (`streamRawPredict`) | Yes / yes | Input, output, cache-read | Yes / yes | Images as base64 `image` blocks when the model reports `vision` | Project, region and model in the URL; OAuth token | **Not run** |
 | OpenAI-compatible (generic), and the `glyd`, `openrouter`, `llamacpp` presets | Yes | Yes, SSE | Yes / yes, or a fallback tier per model | Prompt, completion, cached when present | Yes / yes | Images as `image_url` data-URL parts when the model reports `vision` (the listing or an override) | Configured endpoint and model; `GET {base}/models` discovery | **Not run** |
 | Candle/GGUF | Controlled decoder/drain fixtures; gated real-model test | Yes, token decode | No / no | Generated-token count; no input usage | Cooperative decode cancellation / wall timeout | User images refused before I/O | CPU, quantized Llama-family GGUF; Simple, ChatML, or Llama 3 template | **Not run** |
 
@@ -43,11 +47,15 @@ these, checked by a test over every adapter; see
 `StandardMessage` carries `attachments`, `sha256:<hex>` references to blobs in
 the kernel's attachment store (`image/png`, `image/jpeg`, `image/webp`,
 `image/gif`, at most 5 MiB each), and the connector fills in the bytes just
-before a request. The OpenAI, OpenAI-compatible, vLLM, Hugging Face chat-router
-and Anthropic adapters translate them, and only for a model whose capabilities
-report `vision`: from discovery (the OpenAI-compatible adapter and its presets,
-vLLM and Ollama read per-model capabilities from their listing) or
-`[provider.capabilities] vision = true`. Every adapter's default is `false`.
+before a request. The OpenAI, OpenAI-compatible (and every preset), vLLM,
+Hugging Face chat-router, Anthropic (also on Bedrock and Vertex), Azure OpenAI,
+Gemini and Ollama adapters translate them, and only for a model whose
+capabilities report `vision`: from discovery (the OpenAI-compatible adapter and
+its presets, vLLM and Ollama read per-model capabilities from their listing), a
+preset's built-in hint for a well-known model, or `[provider.capabilities]
+vision = true`. Gemini defaults to `true`; every other adapter's default is
+`false`. Groq, DeepSeek, the Hugging Face text-generation endpoint and Candle
+still refuse images.
 `tests/src/vision_attachments.rs` asserts each adapter's exact image part in the
 request body.
 
@@ -62,6 +70,11 @@ become notes. The prompt estimate charges each image a fixed 5,000 tokens
 (`vision::IMAGE_PROMPT_TOKENS`). Every other capability field defaults to
 false, so callers cannot infer support from a provider name. See
 [Capability-aware model routing](#capability-aware-model-routing).
+
+The live row is a smoke test, not the protected qualification below: one
+short turn per case on the build box, each answered in 0.82 to 0.87 s (2,641
+input and 4 output tokens). Every other provider, including Claude on Bedrock
+and Vertex, is fixture-only in this change.
 
 A green nightly run with an empty provider set retains a dated `not_run` plan
 and skips live contracts. It verifies fixture contracts only; it is not live
@@ -92,6 +105,130 @@ address and starting capabilities filled in; they link no vendor code.
 | `vllm` | `http://localhost:8000/v1` (`VLLM_BASE_URL`) | optional: `VLLM_API_KEY` | native tools, JSON-schema output | Unchanged adapter; now also discovers models and honours `base_url` |
 | `lmstudio` | `http://127.0.0.1:1234/v1` (`LMSTUDIO_BASE_URL`) | optional: `LMSTUDIO_API_KEY` | native tools, streaming | LM Studio's server |
 | `local` | `http://localhost:11434` (`base_url`, else the older `api_keys.local`) | none | native tools, JSON-schema output | Ollama. A configured `context_window` is sent as `num_ctx` |
+| `mistral` | `https://api.mistral.ai/v1` (`MISTRAL_BASE_URL`) | required: `MISTRAL_API_KEY` | native tools, JSON-schema output | Default model `mistral-medium-latest`; the listing's `capabilities` object gives tools and vision |
+| `xai` | `https://api.x.ai/v1` (`XAI_BASE_URL`) | required: `XAI_API_KEY` | native tools, JSON-schema output | Default `grok-4` (256K, vision) |
+| `together` | `https://api.together.xyz/v1` (`TOGETHER_BASE_URL`) | required: `TOGETHER_API_KEY` | native tools, JSON-schema output | Default `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
+| `fireworks` | `https://api.fireworks.ai/inference/v1` (`FIREWORKS_BASE_URL`) | required: `FIREWORKS_API_KEY` | native tools, JSON-schema output | Default `accounts/fireworks/models/llama-v3p3-70b-instruct` |
+| `cerebras` | `https://api.cerebras.ai/v1` (`CEREBRAS_BASE_URL`) | required: `CEREBRAS_API_KEY` | native tools, JSON-schema output | Default `gpt-oss-120b` |
+| `perplexity` | `https://api.perplexity.ai` (`PERPLEXITY_BASE_URL`) | required: `PERPLEXITY_API_KEY` or `PPLX_API_KEY` | prompt-tier tools, JSON-schema output | Default `sonar-pro`; Sonar answers with web search and has no model listing |
+| `bedrock` | `https://bedrock-runtime.<region>.amazonaws.com` | `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key), else `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`) signed with SigV4 | native tools, prompt caching, effort | Claude on Amazon Bedrock. Region from `[provider] region`, `AWS_REGION`, `AWS_DEFAULT_REGION`, else `us-east-1`. Default model `global.anthropic.claude-sonnet-4-5-20250929-v1:0`. Replies arrive whole (no event stream) |
+| `vertex` | `https://<region>-aiplatform.googleapis.com/v1` (`global`: `aiplatform.googleapis.com`) | `GOOGLE_VERTEX_ACCESS_TOKEN`, else `gcloud auth print-access-token` (reused for 45 minutes) | native tools, streaming, prompt caching, effort | Claude on Vertex AI. Project from `[provider] project`, `ANTHROPIC_VERTEX_PROJECT_ID` or `GOOGLE_CLOUD_PROJECT` (required); region from `[provider] region`, `CLOUD_ML_REGION`, else `global`. Default model `claude-sonnet-4-5@20250929` |
+
+Each hosted preset knows the context window and vision of its well-known
+models (`HOSTED_PRESETS` in `crates/adapters/src/openai_compatible.rs`), used
+when the provider's listing does not say; a listing value and
+`[provider.capabilities]` both win. `starlings setup` lists the providers it
+does not show first under "More", and `starlings setup --provider ID` selects
+any of them. `/cost` uses list prices for the default models of OpenAI, xAI,
+DeepSeek, Groq, Mistral and Perplexity and for Claude under its Anthropic,
+Bedrock (`us.anthropic.…-v1:0`) and Vertex (`…@date`) names; any other model
+shows no estimate unless a price is configured.
+
+### Fallback chains
+
+`[[fallback]]` entries are tried in order when the provider before them fails
+with a rate limit, a server error (5xx), a timeout or a dropped connection,
+after that provider's own retries. An entry names a provider (any
+`llm_provider` value, the configured one included, to fall back to another of
+its models), a model (the provider's default when omitted) and, for providers
+that take one, a `base_url`; its key comes from the usual places. A permanent
+error (a bad request, a rejected key, a content filter) is not retried on the
+same provider but still moves down the chain, and a reply that already
+started streaming is never sent again.
+
+```toml
+llm_provider = "anthropic"
+default_model = "claude-opus-5-5"
+
+[[fallback]]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+
+[[fallback]]
+provider = "openrouter"
+model = "anthropic/claude-sonnet-4.5"
+```
+
+Entries are registered as providers `fallback-1`, `fallback-2`, ...; the run
+receipt names the provider and model that answered (`provider_id`,
+`model_id`) and lists every provider passed over with its error
+(`provider_failovers`). A local primary still fails over to a cloud entry only
+with `[provider_routing.<id>] allow_local_to_cloud = true`, and a fallback is
+skipped when it lacks what the request needs (native tools, vision). Replay
+state another provider wrote (signed thinking blocks) is dropped for the
+fallback, as that provider would drop it. `starlings doctor` reports each entry
+and whether it can be set up.
+
+Measured on the build box (c7i.8xlarge) against local mock servers: moving
+past a 429, a 503 or a refused connection took 1 to 2 ms at the connector; past
+a provider that did not answer, the request's own deadline (300 ms in the
+test). A whole agent turn whose primary answered 503 was served by the
+fallback in 18 ms, receipt included: within one turn the connector makes one
+attempt per provider in the chain, and the executor's retry rounds wrap the
+whole chain. Per request, the OpenAI-compatible adapter adds about 60 to 180
+µs over a bare HTTP client sending the same body to the same local server
+(bare 444 to 584 µs, adapter 503 to 765 µs, connector 609 to 806 µs, means of
+200 requests in two runs; `adapter_overhead_per_request_is_measured`).
+
+### Credential pools
+
+Several keys of one provider are used as one provider. The configured key
+comes first; `[provider] api_key_envs` names variables that hold the others:
+
+```toml
+[provider]
+api_key_envs = ["OPENAI_API_KEY_2", "OPENAI_API_KEY_3"]
+```
+
+Requests go to the first key that is not cooling down, so a prompt cache tied
+to the account stays warm. A key that answers 429 cools down for the
+retry-after it gave (a minute without one) and the same request is sent at
+once with the next key; a key that is rejected (401), or whose account has no
+credit (402), cools down for an hour. When every key is cooling down the rate
+limit comes back with the shortest retry-after. All keys reach the same
+endpoint and model under the same provider id, so budgets, receipts and the
+gate see one provider. Keys are read from the environment only and never
+written to the configuration. `starlings doctor` reports how many are set.
+
+### Per-task models
+
+`[models]` sets a model for each kind of background or delegated work. A value
+is a model of the configured provider, or `PROVIDER:MODEL` for another one:
+
+```toml
+[models]
+auxiliary = "claude-haiku-5-5"        # memory and skill reviews, triage, budget-stop summaries
+compaction = "claude-haiku-5-5"       # context compaction summaries
+subagent = "groq:llama-3.3-70b-versatile"  # sub-agents whose spawn names no provider
+flock_lead = "anthropic:claude-opus-5-5"   # starlings flock run (flags still win)
+flock_follower = "local:qwen3:8b"
+```
+
+Each is registered under its task name (`auxiliary`, `compaction`, `subagent`)
+and goes through the same admission, budgets, receipts and gate as the main
+model; a model that cannot be set up leaves its task on the main model, with a
+warning. In a session, `/model --for TASK` shows a task's model and `/model
+--for TASK MODEL [--save]` changes it for agents started afterwards (`default`
+clears it); the flock roles are always written to the configuration, since
+they take effect in the next `starlings flock run`.
+
+### OpenRouter routing
+
+`[provider.openrouter]` is sent with every OpenRouter request as its `provider`
+preferences and `models` list:
+
+```toml
+[provider.openrouter]
+order = ["anthropic", "amazon-bedrock"]   # upstream providers to try first
+allow_fallbacks = false                   # only those
+sort = "throughput"                       # or price, latency
+data_collection = "deny"                  # skip providers that store prompts
+only = []                                 # also: ignore = [...], require_parameters = true
+models = ["openai/gpt-5"]                 # tried when the configured model fails
+```
+
+The answering model is the one OpenRouter reports, and it is what the receipt
+records.
 
 `[provider] base_url` takes precedence over the environment variable, which
 takes precedence over the default. It also replaces the address of the
