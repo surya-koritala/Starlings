@@ -708,6 +708,42 @@ pub const SQLITE_DATA_INVENTORY: &[StaticDataInventoryEntry] = &[
         "erase with tenant"
     ),
     sqlite_entry!(
+        "board_tasks",
+        "tenant",
+        "tenant_id",
+        "task board: task title, body, column, assignee, block reason, completion summary and metadata",
+        "until tenant erasure",
+        "not encrypted; owner-only database file permissions",
+        "erase with tenant"
+    ),
+    sqlite_entry!(
+        "board_links",
+        "tenant",
+        "tenant_id",
+        "task board: which task waits for which",
+        "until tenant erasure",
+        "not encrypted; owner-only database file permissions",
+        "erase with tenant"
+    ),
+    sqlite_entry!(
+        "board_events",
+        "tenant",
+        "tenant_id",
+        "task board: comments, heartbeats and the history of each task, with who made each change",
+        "until tenant erasure",
+        "not encrypted; owner-only database file permissions",
+        "erase with tenant"
+    ),
+    sqlite_entry!(
+        "board_attachments",
+        "tenant",
+        "tenant_id",
+        "task board: file name, type, size, origin and stored path of each attached file (the bytes are files under the data directory)",
+        "until tenant erasure",
+        "not encrypted; owner-only database file permissions",
+        "erase with tenant"
+    ),
+    sqlite_entry!(
         "deletion_receipts",
         "system",
         "none; receipts intentionally omit subject identifiers",
