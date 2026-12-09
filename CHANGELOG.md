@@ -29,6 +29,18 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
   kill); `/skills browse` and `/plugins` open pickers; the running
   background commands show above the input (`chat.process_dock`); Ctrl+T is
   push to talk (`chat.push_to_talk`), recording through `/voice`.
+- `[compaction]`: `threshold` (share of the context budget where automatic
+  compaction starts), `target_ratio` (share it brings the prompt down to),
+  `protect_last_n` (newest messages never compacted) and `micro_compact`
+  (shorten older tool results to a spill note first). The defaults keep the
+  earlier behaviour.
+- `starlings gateway proxy start|status|providers`: a local OpenAI-compatible
+  endpoint (`/v1/chat/completions`, `/v1/models`) over every provider the user
+  has signed in to or stored a key for (`[proxy]`; docs/GATEWAY.md).
+- `starlings peer add|list|remove|send`: a registry of peer gateways
+  (`peers.toml`, owner-only) and A2A messages to them (docs/PEERS.md).
+- A background `pty` command run on the host keeps its input open, so
+  `process_input` reaches it.
 - MCP client (`docs/MCP.md`): servers may ask the model for completions
   (sampling, per-server `sampling`, `sampling_provider`,
   `sampling_max_tokens`) and the user for values (elicitation, shown as

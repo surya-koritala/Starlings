@@ -46,6 +46,9 @@ pub mod extensions;
 pub mod first_run;
 /// `starlings gateway` (chat platforms) and `starlings jobs` (scheduled jobs).
 pub mod gateway_cmd;
+/// `starlings gateway proxy`: an OpenAI-compatible endpoint over the
+/// signed-in providers.
+pub mod gateway_proxy;
 /// `starlings hooks`: list, test and check the configured hooks.
 pub mod hooks_cmd;
 /// `starlings import`: skills, memory, instructions and MCP servers from other agents.
@@ -75,6 +78,8 @@ pub mod model_switch;
 pub mod models;
 /// Terminal front end for the orchestrator (`--orchestrate`).
 pub mod orchestrate;
+/// `starlings peer`: peer gateways and messages to them.
+pub mod peer_cmd;
 /// `/peripheral`: the trusted local operator surface for peripheral grants.
 pub mod peripheral;
 /// `SOUL.md` and named personalities (`/personality`).

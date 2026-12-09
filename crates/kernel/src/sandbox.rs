@@ -3439,8 +3439,13 @@ impl SandboxManagerImpl {
             None => state.workspace_dir.clone(),
         };
         if background {
-            let child = host::spawn(&working_dir, &program, &arguments)
-                .map_err(SandboxError::BoundaryViolation)?;
+            let child = host::spawn(
+                &working_dir,
+                &program,
+                &arguments,
+                Self::pty_option(parameters)?,
+            )
+            .map_err(SandboxError::BoundaryViolation)?;
             let process_id = table
                 .adopt(
                     child,

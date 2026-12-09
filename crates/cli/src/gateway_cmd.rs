@@ -25,6 +25,9 @@ Usage:
                                       pairing code (telegram, discord, slack, email)
   starlings gateway pair <PLATFORM>   Print a new one-time pairing code
   starlings gateway status            What is set up, paired and running
+  starlings gateway proxy start|status|providers
+                                      An OpenAI-compatible endpoint over your signed-in
+                                      providers (starlings gateway proxy --help)
 
 Each chat or channel is a conversation. Send `/pair <code>` to the bot to become its
 owner: only the owner and the users in allowed_users (gateway.toml) can talk to it,
@@ -167,6 +170,7 @@ pub async fn run_gateway(args: &[String]) -> i32 {
             )),
         },
         Some("status") => status().await,
+        Some("proxy") => crate::gateway_proxy::run(&args[1..]).await,
         Some("-h" | "--help" | "help") => {
             println!("{GATEWAY_USAGE}");
             0

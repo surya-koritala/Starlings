@@ -289,3 +289,56 @@ async fn protected_instruction_files_need_an_approval_even_in_open_mode() {
         Ok(None)
     );
 }
+
+/// A background `pty` command on the host keeps its standard input open, so
+/// `process_input` reaches it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_host_background_pty_command_reads_process_input() {
+    let kernel = AgentKernelImpl::new().unwrap();
+    crate::core_tools::pin_filesystem_sandbox(&kernel);
+    kernel.set_security_mode(SecurityMode::Open);
+    let workspace = temp_workspace("mode-pty");
+    let agent = kernel
+        .create_agent_full(agent_config(
+            "worker",
+            "standard",
+            &workspace,
+            IsolationLevel::Filesystem,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let started = call(
+        &kernel,
+        agent,
+        "run_command",
+        json!({"command": "sh", "args": ["-c", "read line; echo got:$line"],
+               "background": true, "pty": true}),
+    )
+    .await
+    .unwrap();
+    assert!(started.success, "{:?}", started.error);
+    let id = started.data["process_id"].as_str().unwrap().to_string();
+    let sent = call(
+        &kernel,
+        agent,
+        "process_input",
+        json!({"process_id": id, "input": "hello"}),
+    )
+    .await
+    .unwrap();
+    assert!(sent.success, "{:?}", sent.error);
+    let mut seen = String::new();
+    for _ in 0..100 {
+        let listed = call(&kernel, agent, "process_list", json!({"process_id": id}))
+            .await
+            .unwrap();
+        seen = listed.data.to_string();
+        if seen.contains("got:hello") {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the command never read its input: {seen}");
+}

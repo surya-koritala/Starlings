@@ -57,6 +57,7 @@ pub mod observability;
 pub mod operator_control;
 pub mod overlay;
 pub mod package;
+pub mod peers;
 pub mod permissions;
 pub mod policy;
 pub mod prerequisites;
@@ -1320,6 +1321,8 @@ pub struct AgentKernelImpl {
     /// Whether a budget stop asks the model for a final tool-free summary.
     summarize_on_budget_stop: bool,
     compaction_summary_max_tokens: u32,
+    /// `[compaction]` policy given to every executor.
+    compaction_policy: std::sync::RwLock<crate::config::CompactionSettings>,
     /// Provider-enforced completion allowance reserved with every prompt.
     max_output_tokens_per_request: u32,
     /// Finite timeout applied to every hosted or local provider attempt.
@@ -1832,6 +1835,8 @@ impl AgentKernelImpl {
                 tracing::warn!(%error, "the vault stays locked");
             }
         }
+        config.compaction.validate().map_err(KernelError::Policy)?;
+        kernel.set_compaction_policy(config.compaction);
         // In open mode the gate approves only while `[approvals]` resolves
         // to `off`; a `manual` or `smart` setting answers requests instead.
         kernel.syscall_gate.set_open_approvals(
@@ -2201,6 +2206,7 @@ impl AgentKernelImpl {
             max_malformed_tool_calls_per_turn: budgets.max_malformed_tool_calls,
             summarize_on_budget_stop: budgets.summarize_on_budget_stop,
             compaction_summary_max_tokens: budgets.compaction_summary_max_tokens,
+            compaction_policy: std::sync::RwLock::new(Default::default()),
             max_output_tokens_per_request: budgets.max_output_tokens_per_request,
             provider_request_timeout: (budgets.max_request_seconds > 0)
                 .then(|| std::time::Duration::from_secs(budgets.max_request_seconds)),
@@ -2653,6 +2659,22 @@ impl AgentKernelImpl {
         let mut skills = self.context_manager.skill_config();
         skills.open = open;
         self.context_manager.set_skill_config(skills);
+    }
+
+    /// Set the `[compaction]` policy of executors created from now on.
+    pub fn set_compaction_policy(&self, policy: crate::config::CompactionSettings) {
+        *self
+            .compaction_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// The `[compaction]` policy executors are given.
+    pub fn compaction_policy(&self) -> crate::config::CompactionSettings {
+        *self
+            .compaction_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The security mode the kernel runs in.
@@ -6520,6 +6542,7 @@ impl AgentKernelImpl {
         executor.set_max_malformed_tool_calls(self.max_malformed_tool_calls_per_turn);
         executor.set_budget_stop_summary(self.summarize_on_budget_stop);
         executor.set_compaction_summary(self.compaction_summary_max_tokens);
+        executor.set_compaction_policy(self.compaction_policy());
         executor.set_max_output_tokens_per_request(output_allowance);
         if let Some(timeout) = self.provider_request_timeout {
             executor.set_provider_request_timeout(timeout);

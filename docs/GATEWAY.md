@@ -150,6 +150,41 @@ An agent can ask for a job with the `schedule_job` tool. Creating a job
 always needs your approval of that exact call, in the chat or the
 interactive client; a headless run cannot create one.
 
+
+## A local model proxy
+
+`starlings gateway proxy start` serves an OpenAI-compatible endpoint on this
+machine over every provider you have signed in to (`starlings auth login`) or
+stored a key for, so other programs use your models through one address and
+one key. A request goes straight to the provider; it is not an agent turn.
+
+```bash
+starlings gateway proxy providers        # what it would serve
+starlings gateway proxy start            # http://127.0.0.1:7791/v1
+starlings gateway proxy status
+curl -s http://127.0.0.1:7791/v1/chat/completions \
+  -H "Authorization: Bearer $STARLINGS_PROXY_KEY" \
+  -d '{"model":"anthropic:claude-haiku-5-5","messages":[{"role":"user","content":"hi"}]}'
+```
+
+Routes: `GET /v1/models` (each provider's default model as
+`provider:model`), `POST /v1/chat/completions` (messages, tools and tool
+calls; `stream: true` sends the answer as one chunk), and `GET /health`
+without a key. A model without a known `provider:` prefix is a model of the
+configured provider. Live-tested on 2026-12-09 with claude-haiku-5-5
+(Anthropic): one completion through the proxy answered in 0.6 s. The key is `STARLINGS_PROXY_KEY`, else `[proxy] key`,
+else one generated on the first start (printed once, kept in
+`<data_dir>/proxy/key`).
+
+```toml
+[proxy]
+bind = "127.0.0.1:7791"
+key_env = "STARLINGS_PROXY_KEY"
+allow_remote = false     # true to listen on a non-loopback address (no TLS)
+providers = []           # empty: every signed-in provider
+max_body_bytes = 33554432
+```
+
 ## Profiles
 
 A profile is a separate configuration, data directory (database,

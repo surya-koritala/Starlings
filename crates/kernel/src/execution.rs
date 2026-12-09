@@ -87,6 +87,10 @@ const EMPTY_ANSWER_REMINDER: &str = "Your last reply was empty. If the work is n
 /// what was written.
 pub const MAX_OUTPUT_LIMIT_RECOVERIES: u32 = 3;
 
+/// Tool results up to this many bytes are left whole by micro-compaction;
+/// longer ones keep their first half of it.
+pub const MICRO_COMPACT_KEEP_BYTES: usize = 2_048;
+
 /// What the model is told when its reply was cut off with nothing usable in
 /// it (the limit was spent before any answer or tool call).
 fn cut_off_reminder(limit: u32) -> String {
@@ -984,6 +988,9 @@ pub struct AgentExecutor {
     last_prompt_tokens: std::sync::atomic::AtomicU32,
     /// How many of the newest exchanges a manual compaction keeps verbatim.
     manual_keep_exchanges: usize,
+    /// `[compaction]`: start threshold, target, protected tail and
+    /// micro-compaction of automatic compaction.
+    compaction_policy: crate::config::CompactionSettings,
     /// Maximum cumulative tool calls in one logical turn. Unlike the cgroup
     /// slot limit, this is not a concurrency control: it counts calls across
     /// response batches and LLM rounds, and is carried by checkpoints. 0 means
@@ -1170,6 +1177,7 @@ impl AgentExecutor {
             context_budget_tokens: 0,
             last_prompt_tokens: std::sync::atomic::AtomicU32::new(0),
             manual_keep_exchanges: 1,
+            compaction_policy: crate::config::CompactionSettings::default(),
             max_tool_calls_per_turn: 0,
             max_output_tokens_per_request: 0,
             output_window: None,
@@ -1501,6 +1509,22 @@ impl AgentExecutor {
         self.compaction_summary_max_tokens = max_tokens;
     }
 
+    /// Set when automatic compaction starts, how far it brings the prompt
+    /// down, the newest messages it never touches and micro-compaction
+    /// (`[compaction]`). The default keeps the earlier behaviour.
+    pub fn set_compaction_policy(&mut self, policy: crate::config::CompactionSettings) {
+        self.compaction_policy = policy;
+    }
+
+    /// `share` of `budget`, rounded down.
+    fn share_of(budget: u32, share: f32) -> u32 {
+        if share >= 1.0 {
+            budget
+        } else {
+            (f64::from(budget) * f64::from(share)) as u32
+        }
+    }
+
     /// Get a handle that queues user messages for a running turn. Every handle
     /// from one executor shares the same queue.
     pub fn steering_handle(&self) -> SteeringHandle {
@@ -1656,7 +1680,9 @@ impl AgentExecutor {
         let tool_tokens = self.accounted_tool_tokens(tools);
         let original_message_tokens = self.estimate_prompt_tokens(&self.messages);
         let original_tokens = original_message_tokens.saturating_add(tool_tokens);
-        if !manual && original_tokens <= budget {
+        let policy = self.compaction_policy;
+        let trigger = Self::share_of(budget, policy.threshold);
+        if !manual && original_tokens <= trigger {
             return Ok(None);
         }
         self.fire_hook(crate::hooks::HookEvent::PreCompact, None, || {
@@ -1687,6 +1713,37 @@ impl AgentExecutor {
         }
 
         let pinned = compaction::pinned_messages(&self.messages, !manual);
+        let protected =
+            self.protected_tail(&pinned, if manual { 0 } else { policy.protect_last_n });
+        if !manual && policy.micro_compact {
+            // Older tool results first: when shortening them is enough,
+            // nothing else is compacted.
+            if let Some(spill_key) = self
+                .micro_compact(&protected, original_tokens, budget)
+                .await?
+            {
+                let active_tokens = self
+                    .estimate_prompt_tokens(&self.messages)
+                    .saturating_add(tool_tokens);
+                if active_tokens <= trigger {
+                    let _ = self.context_manager.record_context_pressure(
+                        self.agent_id,
+                        active_tokens,
+                        budget,
+                        0,
+                        None,
+                    );
+                    self.emit(StreamEvent::ContextPressure {
+                        active_tokens,
+                        budget_tokens: budget,
+                        evicted_messages: 0,
+                        spill_key,
+                    })
+                    .await;
+                    return Ok(None);
+                }
+            }
+        }
         let mut pinned_tokens = self.pinned_tokens(&self.messages, &pinned);
         if pinned_tokens > message_budget && !manual {
             // The pinned state alone (usually the latest batch of tool
@@ -1750,9 +1807,33 @@ impl AgentExecutor {
             let reference_reserve = 36u32
                 .saturating_add(summary_reserve)
                 .min(message_budget.saturating_sub(pinned_tokens));
-            let mut remaining = message_budget
+            // `[compaction] target_ratio`: bring the prompt down to that
+            // share of the budget, not just under it.
+            let target_budget = Self::share_of(effective_budget, policy.target_ratio)
+                .saturating_sub(tool_tokens)
+                .min(message_budget);
+            let mut remaining = target_budget
                 .saturating_sub(pinned_tokens)
                 .saturating_sub(reference_reserve);
+            // `[compaction] protect_last_n`: the newest messages stay while
+            // they fit the whole budget.
+            let tail: u32 = (0..self.messages.len())
+                .filter(|index| protected[*index] && !keep[*index])
+                .map(|index| {
+                    self.estimate_prompt_tokens(std::slice::from_ref(&self.messages[index]))
+                })
+                .sum();
+            if tail > 0
+                && pinned_tokens
+                    .saturating_add(tail)
+                    .saturating_add(reference_reserve)
+                    <= message_budget
+            {
+                for (flag, protect) in keep.iter_mut().zip(&protected) {
+                    *flag |= *protect;
+                }
+                remaining = remaining.saturating_sub(tail);
+            }
             for index in (0..self.messages.len()).rev() {
                 if keep[index] {
                     continue;
@@ -1920,6 +2001,93 @@ impl AgentExecutor {
             .map(|(message, _)| message.clone())
             .collect();
         self.estimate_prompt_tokens(&pinned_messages)
+    }
+
+    /// The newest `count` messages, widened back so the first of them is
+    /// not a tool result cut from its call. Pinned messages are left out:
+    /// compaction keeps them anyway.
+    fn protected_tail(&self, pinned: &[bool], count: u32) -> Vec<bool> {
+        let mut protected = vec![false; self.messages.len()];
+        let count = count as usize;
+        if count == 0 {
+            return protected;
+        }
+        let mut start = self.messages.len().saturating_sub(count);
+        while start > 0 && self.messages[start].role == "tool" {
+            start -= 1;
+        }
+        for (index, flag) in protected.iter_mut().enumerate().skip(start) {
+            *flag = !pinned[index];
+        }
+        protected
+    }
+
+    /// Micro-compaction (`[compaction] micro_compact`): every tool result
+    /// that is not `protected` and is longer than
+    /// [`MICRO_COMPACT_KEEP_BYTES`] keeps its start and a note naming the
+    /// context spill that holds it in full. The spill is written before any
+    /// message changes. Returns its key, or `None` when nothing was long
+    /// enough.
+    async fn micro_compact(
+        &mut self,
+        protected: &[bool],
+        original_tokens: u32,
+        budget: u32,
+    ) -> Result<Option<String>, KernelError> {
+        let pinned = compaction::pinned_messages(&self.messages, true);
+        let cut: Vec<usize> = (0..self.messages.len())
+            .filter(|index| {
+                let message = &self.messages[*index];
+                !protected[*index]
+                    && !pinned[*index]
+                    && message.role == "tool"
+                    && message.content.len() > MICRO_COMPACT_KEEP_BYTES
+                    && !compaction::names_a_spill(message)
+            })
+            .collect();
+        if cut.is_empty() {
+            return Ok(None);
+        }
+        let originals: Vec<StandardMessage> = cut
+            .iter()
+            .map(|index| self.messages[*index].clone())
+            .collect();
+        let spill_json = serde_json::to_string(&originals).map_err(|error| {
+            KernelError::Policy(format!("context spill encoding failed: {error}"))
+        })?;
+        let digest = ring::digest::digest(&ring::digest::SHA256, spill_json.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let key = format!(
+            "context_spill:{}:{}",
+            self.conversation_id,
+            uuid::Uuid::new_v4()
+        );
+        if let Err(error) =
+            self.context_manager
+                .store_context_spill(self.agent_id, &key, &spill_json, &digest)
+        {
+            let message = format!("context spill persistence failed: {error}");
+            let _ = self.context_manager.record_context_pressure(
+                self.agent_id,
+                original_tokens,
+                budget,
+                0,
+                Some(&message),
+            );
+            return Err(KernelError::Context(error));
+        }
+        for index in cut {
+            let message = &mut self.messages[index];
+            let total = message.content.len();
+            let head =
+                compaction::head_within(&message.content, MICRO_COMPACT_KEEP_BYTES / 2).to_string();
+            let note = compaction::shortened_note(head.len(), total, &key, &digest[..16]);
+            message.content = head + &note;
+        }
+        Ok(Some(key))
     }
 
     /// Shorten pinned tool results so the pinned messages take at most
@@ -3165,7 +3333,7 @@ impl AgentExecutor {
             && self
                 .estimate_prompt_tokens(&self.messages)
                 .saturating_add(self.accounted_tool_tokens(tools))
-                > self.context_budget_tokens
+                > Self::share_of(self.context_budget_tokens, self.compaction_policy.threshold)
     }
 
     /// Record one provider response against the turn (tokens, telemetry, USD
@@ -6237,6 +6405,147 @@ mod tests {
             && message
                 .content
                 .contains("Result shortened to fit the context budget")));
+    }
+
+    fn history_executor(messages: usize) -> AgentExecutor {
+        let mut executor = AgentExecutor::new_unconfined(
+            uuid::Uuid::new_v4(),
+            Box::new(InfiniteToolSession { id: "x".into() }),
+            mock_broker(),
+            Arc::new(ToolRegistry::new()),
+            mock_context_manager(),
+            "ROOT".into(),
+        );
+        for index in 0..messages {
+            executor.messages.push(StandardMessage::user(format!(
+                "history-{index}-{}",
+                "x".repeat(200)
+            )));
+        }
+        executor
+    }
+
+    fn has_history(executor: &AgentExecutor, index: usize) -> bool {
+        let prefix = format!("history-{index}-");
+        executor
+            .messages
+            .iter()
+            .any(|message| message.content.starts_with(&prefix))
+    }
+
+    #[tokio::test]
+    async fn compaction_starts_at_the_threshold_and_stops_at_the_target() {
+        let mut executor = history_executor(20);
+        let total = executor.estimate_prompt_tokens(&executor.messages);
+        // Under the budget: the default policy does nothing.
+        executor.set_context_budget(total * 10 / 7);
+        executor.compact_to_token_budget(&[]).await.unwrap();
+        assert!(has_history(&executor, 0));
+
+        // Threshold 0.5: the same prompt is now over it, and target 0.25
+        // brings it well below the threshold.
+        executor.set_compaction_policy(crate::config::CompactionSettings {
+            threshold: 0.5,
+            target_ratio: 0.25,
+            ..Default::default()
+        });
+        executor.compact_to_token_budget(&[]).await.unwrap();
+        assert!(!has_history(&executor, 0));
+        assert!(has_history(&executor, 19));
+        let after = executor.estimate_prompt_tokens(&executor.messages);
+        assert!(after <= total * 10 / 7 / 3, "{after} of {total}");
+    }
+
+    #[tokio::test]
+    async fn the_newest_messages_are_protected_from_compaction() {
+        let mut executor = history_executor(20);
+        let total = executor.estimate_prompt_tokens(&executor.messages);
+        executor.set_context_budget(total * 2 / 3);
+        executor.set_compaction_policy(crate::config::CompactionSettings {
+            threshold: 0.5,
+            target_ratio: 0.05,
+            protect_last_n: 6,
+            ..Default::default()
+        });
+        executor.compact_to_token_budget(&[]).await.unwrap();
+        assert!(!has_history(&executor, 0));
+        assert!((14..20).all(|index| has_history(&executor, index)));
+    }
+
+    #[tokio::test]
+    async fn micro_compaction_shortens_old_tool_results_first() {
+        let mut executor = history_executor(2);
+        executor.messages.push(StandardMessage {
+            attachments: Vec::new(),
+            provider_metadata: None,
+            role: "assistant".into(),
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "old".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "big"}),
+                malformed: None,
+            }]),
+        });
+        executor
+            .messages
+            .push(StandardMessage::tool_result("old", "y".repeat(40_000)));
+        executor
+            .messages
+            .push(StandardMessage::user("next question"));
+        executor.messages.push(StandardMessage {
+            attachments: Vec::new(),
+            provider_metadata: None,
+            role: "assistant".into(),
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "new".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "small"}),
+                malformed: None,
+            }]),
+        });
+        executor
+            .messages
+            .push(StandardMessage::tool_result("new", "small result"));
+        let total = executor.estimate_prompt_tokens(&executor.messages);
+        executor.set_context_budget(total / 2);
+        executor.set_compaction_policy(crate::config::CompactionSettings {
+            micro_compact: true,
+            ..Default::default()
+        });
+        executor.compact_to_token_budget(&[]).await.unwrap();
+        // Nothing was paged out: both histories stay, the old result keeps
+        // its start and names the spill with the rest.
+        assert!(has_history(&executor, 0) && has_history(&executor, 1));
+        let old = executor
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("old"))
+            .unwrap();
+        assert!(old.content.len() < 4_000, "{}", old.content.len());
+        assert!(compaction::names_a_spill(old));
+        assert!(executor
+            .messages
+            .iter()
+            .any(|message| message.content == "small result"));
+    }
+
+    #[test]
+    fn compaction_settings_are_checked() {
+        use crate::config::CompactionSettings;
+        assert!(CompactionSettings::default().validate().is_ok());
+        for (threshold, target_ratio) in [(0.0, 0.0), (1.5, 1.0), (0.5, 0.8)] {
+            assert!(CompactionSettings {
+                threshold,
+                target_ratio,
+                ..Default::default()
+            }
+            .validate()
+            .is_err());
+        }
     }
 
     #[tokio::test]
