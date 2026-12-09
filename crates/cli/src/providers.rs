@@ -79,6 +79,22 @@ pub fn register_fallbacks(
     chain
 }
 
+/// `config` serving `[[fallback]]` entry `entry`: another provider keeps
+/// none of the configured one's settings.
+pub fn fallback_config(config: &Config, entry: &kernel::config::FallbackSettings) -> Config {
+    let mut fallback = config.clone();
+    if entry.provider != config.llm_provider {
+        fallback.provider = kernel::config::ProviderSettings::default();
+    }
+    fallback.llm_provider = entry.provider.clone();
+    fallback.default_model = entry.model.clone().unwrap_or_default();
+    if entry.base_url.is_some() {
+        fallback.provider.base_url = entry.base_url.clone();
+    }
+    crate::credentials::hydrate(&mut fallback);
+    fallback
+}
+
 /// Register the provider for one role of a flock (`id`, for example
 /// `flock-lead`): `provider` serving `model` at `base_url`, each defaulting to
 /// the configured one. Returns the provider id agents of that role run on:
@@ -239,8 +255,19 @@ pub fn register_task_models(kernel: &AgentKernelImpl, config: &Config) {
     register_auxiliary_model(kernel, config);
     kernel.set_compaction_provider(register_task_model(kernel, config, "compaction"));
     kernel.set_subagent_provider(register_task_model(kernel, config, "subagent"));
-    // Found by its id by the approval screen of `[approvals] mode = "smart"`.
-    let _ = register_task_model(kernel, config, "approval");
+    // The other tasks are looked up by name where they run; the approval
+    // screen and the orchestrator find theirs by id.
+    for task in [
+        "review", "title", "approval", "triage", "verifier", "mcp", "vision",
+    ] {
+        let provider = register_task_model(kernel, config, task);
+        match task {
+            "mcp" if provider.is_some() => kernel.set_default_sampling_provider(provider.clone()),
+            "vision" => kernel.connector.set_vision_provider(provider.clone()),
+            _ => {}
+        }
+        kernel.set_task_provider(task, provider);
+    }
 }
 
 /// A provider registered under another id, so a second model (or a second
@@ -868,8 +895,11 @@ fn extra_body(
 
 /// Whether `config` asks for the Responses API.
 fn wants_responses(config: &Config) -> bool {
-    config.provider.api.as_deref() == Some("responses")
-        || adapters::hosted_presets::RESPONSES_PRESETS.contains(&config.llm_provider.as_str())
+    match config.provider.api.as_deref() {
+        Some("responses") => true,
+        Some("chat") => false,
+        _ => adapters::hosted_presets::RESPONSES_PRESETS.contains(&config.llm_provider.as_str()),
+    }
 }
 
 /// `id` served through the Responses API at `base_url`.
@@ -1480,6 +1510,21 @@ mod tests {
         let adapter = provider_from_config(&openai).expect("responses");
         assert_eq!(adapter.id(), "openai");
         assert!(adapter.capabilities().api_family.contains("responses"));
+
+        // xAI uses the Responses API unless chat completions are asked for.
+        let mut xai = config("xai");
+        xai.set_api_key("xai", "key".into());
+        assert!(provider_from_config(&xai)
+            .unwrap()
+            .capabilities()
+            .api_family
+            .contains("responses"));
+        xai.provider.api = Some("chat".into());
+        assert!(!provider_from_config(&xai)
+            .unwrap()
+            .capabilities()
+            .api_family
+            .contains("responses"));
 
         let mut codex = config("openai-codex");
         assert!(provider_from_config(&codex).is_none(), "needs a sign-in");

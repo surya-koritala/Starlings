@@ -60,6 +60,38 @@ pub struct ReferenceAnswer {
 
 /// The preset to use: the named one, else `[moa] default_preset`, else the
 /// only one.
+/// Name of the preset `[models] moa_reference` makes when no preset is
+/// configured.
+pub const MODELS_PRESET: &str = "models";
+
+/// `config` with the `[models]` slots applied: `moa_reference` (models
+/// separated by commas) is a preset when there is none, and
+/// `moa_aggregator` aggregates for every preset that names no aggregator.
+pub fn with_model_slots(config: &Config) -> Config {
+    let mut config = config.clone();
+    if config.moa.presets.is_empty() {
+        if let Some(references) = config.models.task("moa_reference") {
+            config.moa.presets.insert(
+                MODELS_PRESET.into(),
+                MoaPreset {
+                    references: references
+                        .split(',')
+                        .map(|model| model.trim().to_string())
+                        .filter(|model| !model.is_empty())
+                        .collect(),
+                    ..MoaPreset::default()
+                },
+            );
+        }
+    }
+    if let Some(aggregator) = config.models.task("moa_aggregator").map(str::to_string) {
+        for preset in config.moa.presets.values_mut() {
+            preset.aggregator.get_or_insert_with(|| aggregator.clone());
+        }
+    }
+    config
+}
+
 pub fn preset<'a>(
     config: &'a Config,
     name: Option<&str>,
@@ -498,6 +530,7 @@ pub struct Gathered {
 /// aggregator, ask it; otherwise return the turn for the conversation's
 /// model.
 pub async fn run_in_conversation(config: &Config, name: Option<&str>, prompt: &str) -> Gathered {
+    let config = &with_model_slots(config);
     let (preset_name, preset) = match preset(config, name) {
         Ok(found) => found,
         Err(error) => {
@@ -634,7 +667,7 @@ pub fn edit_presets(
 /// `starlings moa ...`. Returns the exit status.
 pub async fn run(args: &[String]) -> i32 {
     let mut config = match Config::try_load() {
-        Ok(config) => config,
+        Ok(config) => with_model_slots(&config),
         Err(error) => return fail(error),
     };
     let json = args.iter().any(|argument| argument == "--json");
@@ -814,6 +847,21 @@ pub async fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_models_slots_make_a_preset_and_fill_in_the_aggregator() {
+        let mut config = Config::default();
+        config.models.moa_reference = Some("groq:llama, openai:gpt-5".into());
+        config.models.moa_aggregator = Some("anthropic:claude-opus-5-5".into());
+        let config = with_model_slots(&config);
+        let (name, preset) = preset(&config, None).unwrap();
+        assert_eq!(name, MODELS_PRESET);
+        assert_eq!(preset.references, ["groq:llama", "openai:gpt-5"]);
+        assert_eq!(
+            preset.aggregator.as_deref(),
+            Some("anthropic:claude-opus-5-5")
+        );
+    }
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

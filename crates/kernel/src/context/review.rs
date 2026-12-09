@@ -456,7 +456,7 @@ impl crate::AgentKernelImpl {
         self.budget_enforcer
             .check(agent)
             .map_err(|exceeded| exceeded.message())?;
-        let provider = match self.auxiliary_provider() {
+        let provider = match self.task_provider("review") {
             Some(provider) => provider,
             None => self
                 .agent_manager

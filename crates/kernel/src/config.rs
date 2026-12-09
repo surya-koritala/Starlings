@@ -1921,6 +1921,33 @@ pub struct ModelsSettings {
     /// Model of a flock's followers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flock_follower: Option<String>,
+    /// Model of the background memory and skill reviews.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    /// Model that titles conversations (`[sessions] auto_title`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Model of the orchestrator's triage (which mode a request runs in).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triage: Option<String>,
+    /// Model of the orchestrator's independent verifier, unless
+    /// `[orchestrator.verifier] provider` names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
+    /// Model that answers MCP servers' sampling requests, unless the server
+    /// or `[mcp] sampling_provider` names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<String>,
+    /// Model that describes images to a main model without vision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
+    /// Reference models of `/moa` when no preset is configured
+    /// (comma-separated).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moa_reference: Option<String>,
+    /// Aggregator of `/moa` presets that name none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moa_aggregator: Option<String>,
 }
 
 /// The tasks a model can be set for in `[models]`. Each value is a model of
@@ -1932,6 +1959,14 @@ pub const MODEL_TASKS: &[&str] = &[
     "subagent",
     "flock_lead",
     "flock_follower",
+    "review",
+    "title",
+    "triage",
+    "verifier",
+    "mcp",
+    "vision",
+    "moa_reference",
+    "moa_aggregator",
 ];
 
 impl ModelsSettings {
@@ -1949,6 +1984,14 @@ impl ModelsSettings {
             "subagent" => self.subagent.as_deref(),
             "flock_lead" => self.flock_lead.as_deref(),
             "flock_follower" => self.flock_follower.as_deref(),
+            "review" => self.review.as_deref(),
+            "title" => self.title.as_deref(),
+            "triage" => self.triage.as_deref(),
+            "verifier" => self.verifier.as_deref(),
+            "mcp" => self.mcp.as_deref(),
+            "vision" => self.vision.as_deref(),
+            "moa_reference" => self.moa_reference.as_deref(),
+            "moa_aggregator" => self.moa_aggregator.as_deref(),
             _ => None,
         }
         .map(str::trim)
@@ -1964,6 +2007,14 @@ impl ModelsSettings {
             "subagent" => &mut self.subagent,
             "flock_lead" => &mut self.flock_lead,
             "flock_follower" => &mut self.flock_follower,
+            "review" => &mut self.review,
+            "title" => &mut self.title,
+            "triage" => &mut self.triage,
+            "verifier" => &mut self.verifier,
+            "mcp" => &mut self.mcp,
+            "vision" => &mut self.vision,
+            "moa_reference" => &mut self.moa_reference,
+            "moa_aggregator" => &mut self.moa_aggregator,
             _ => return false,
         };
         *slot = model;
