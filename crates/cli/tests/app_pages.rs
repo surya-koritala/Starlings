@@ -345,6 +345,38 @@ async fn files_stay_under_their_root_and_respect_the_read_only_setting() {
         std::os::unix::fs::symlink("/etc", rig.data_dir.join("notes/link")).unwrap();
         let error = fails(&app, "files", json!({"root": "data", "path": "notes/link"})).await;
         assert!(error.contains("leaves its root"), "{error}");
+        // A link as the last part is never written through: neither a
+        // dangling one nor one to a file outside the root, by upload,
+        // create or edit.
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.txt");
+        std::os::unix::fs::symlink(&target, rig.data_dir.join("notes/dangling")).unwrap();
+        std::fs::write(outside.path().join("kept.txt"), "kept").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("kept.txt"),
+            rig.data_dir.join("notes/out"),
+        )
+        .unwrap();
+        for path in ["notes/dangling", "notes/out"] {
+            for body in [json!({"text": "x"}), json!({"base64": "/wD+"})] {
+                let mut args = json!({"root": "data", "path": path});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(body.as_object().unwrap().clone());
+                let error = fails(&app, "file_write", args).await;
+                assert!(error.contains("is a link"), "{path}: {error}");
+            }
+            let error = fails(&app, "file_mkdir", json!({"root": "data", "path": path})).await;
+            assert!(error.contains("is a link"), "{path}: {error}");
+        }
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("kept.txt")).unwrap(),
+            "kept"
+        );
+        for link in ["notes/link", "notes/dangling", "notes/out"] {
+            std::fs::remove_file(rig.data_dir.join(link)).unwrap();
+        }
     }
     assert!(
         fails(&app, "file_delete", json!({"root": "data", "path": ""}))

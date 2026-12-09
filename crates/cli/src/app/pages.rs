@@ -1028,6 +1028,14 @@ impl App {
             return Err("the path leaves its root".into());
         }
         let joined = root.join(relative);
+        // A write (`must_exist` false: upload, create, edit, new folder)
+        // never goes through a link as the last part: a dangling one would
+        // be followed out of the root.
+        if !must_exist
+            && std::fs::symlink_metadata(&joined).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err("the path is a link; open its target instead".into());
+        }
         let checked = if joined.exists() {
             joined.canonicalize().map_err(text)?
         } else if must_exist {
@@ -1120,7 +1128,7 @@ impl App {
             Some(encoded) => unbase64(&encoded)?,
             None => arg::<String>(args, "text")?.into_bytes(),
         };
-        std::fs::write(&path, &bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        write_no_follow(&path, &bytes).map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(json!({ "written": bytes.len() }))
     }
 
@@ -1384,6 +1392,40 @@ fn tail(path: &Path, limit: u64) -> Result<String, String> {
 }
 
 // ----- profiles ----------------------------------------------------------
+
+/// Write `bytes` to `path` (in a canonical directory) without following a
+/// link at its name: a new file beside it, then renamed over it, so a link
+/// put there after the check is replaced, never written through.
+fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let temporary = parent.join(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let permissions = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.permissions());
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
 
 fn profiles() -> Value {
     use kernel::config::{
