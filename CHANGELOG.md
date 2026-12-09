@@ -10,6 +10,17 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- HTTP API server: `starlings serve` (also inside `starlings gateway` with
+  `[api_server] enabled = true`, and `starlings-server` with
+  `STARLINGS_SERVER_API=1`) serves the OpenAI shapes, `/v1/chat/completions`
+  and `/v1/responses` with streaming, stored responses and
+  `previous_response_id`, `/v1/models`, plus `/v1/capabilities`, `/v1/skills`,
+  `/v1/toolsets`, a sessions REST API (`/api/sessions`: create, list, chat,
+  stream, fork, rename, delete, model, steer, interrupt, answer a question or
+  an approval) and a jobs API (`/api/jobs`, `/api/cron/fire`). A request is a
+  turn on the conversation hub with the agent's own tools; requests carry a
+  bearer key (`STARLINGS_API_KEY`, or one generated on first start). Every
+  behaviour is a key of `[api_server]` (`docs/API_SERVER.md`).
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup

@@ -73,6 +73,9 @@ USAGE:
                                      files and MCP servers, untrusted until you enable them
   starlings gateway [setup|pair|status]  Talk to the agent from Telegram, Discord, Slack or
                                      email (starlings gateway --help, docs/GATEWAY.md)
+  starlings serve [--bind ADDR]      HTTP API: OpenAI-compatible /v1/chat/completions,
+                                     /v1/responses, /v1/models; sessions and jobs
+                                     (starlings serve --help, docs/API_SERVER.md)
   starlings jobs add|list|remove|pause|resume|run-now
                                      Scheduled prompts, run by the gateway (starlings jobs --help)
   starlings profile list|create|use|delete
@@ -221,6 +224,10 @@ async fn run(argv: Vec<String>) {
         Some("setup" | "model") => std::process::exit(setup_cmd::run_setup(&argv).await),
         Some("doctor") => std::process::exit(setup_cmd::run_doctor(&argv).await),
         Some("profile") => std::process::exit(starlings_cli::profile_cmd::run(&argv[2..])),
+        Some("serve") => {
+            logging::init_logging_to_stderr();
+            std::process::exit(starlings_cli::serve_cmd::run(&argv[2..]).await)
+        }
         Some("jobs") => std::process::exit(starlings_cli::gateway_cmd::run_jobs(&argv[2..]).await),
         Some("gateway") => {
             logging::init_logging_to_stderr();

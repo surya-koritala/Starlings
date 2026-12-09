@@ -436,6 +436,49 @@ impl ConversationHub {
         self.info(&kernel, result.child_id)
     }
 
+    /// Give a thread a new title.
+    pub fn rename_thread(&self, thread: AgentId, title: &str) -> Result<(), ConversationError> {
+        let title: String = title.trim().chars().take(200).collect();
+        if title.is_empty() {
+            return Err(ConversationError::invalid("a title cannot be empty"));
+        }
+        let kernel = self.kernel()?;
+        let mut meta = self.meta(&kernel, thread)?.ok_or_else(|| {
+            ConversationError::not_found("no thread has been started on this agent")
+        })?;
+        meta.title = title;
+        self.write_meta(&kernel, thread, &meta)
+    }
+
+    /// Stop a thread's agent and take the thread out of the list. Its
+    /// stored conversation and receipts are kept.
+    pub async fn delete_thread(&self, thread: AgentId) -> Result<(), ConversationError> {
+        let kernel = self.kernel()?;
+        if self.meta(&kernel, thread)?.is_none() {
+            return Err(ConversationError::not_found(
+                "no thread has been started on this agent",
+            ));
+        }
+        if self
+            .inner
+            .threads
+            .get(&thread)
+            .and_then(|entry| entry.turn())
+            .is_some_and(|turn| !turn.is_completed())
+        {
+            return Err(ConversationError::conflict(
+                "a thread cannot be deleted while a turn is in progress",
+            ));
+        }
+        let _ = kernel.kill_agent(thread).await;
+        kernel
+            .context_manager
+            .kv_delete(thread, THREAD_META_KEY)
+            .map_err(kernel_error)?;
+        self.inner.threads.remove(&thread);
+        Ok(())
+    }
+
     fn thread_list(
         &self,
         caller: &ConversationCaller,

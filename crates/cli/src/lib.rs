@@ -10,6 +10,8 @@ use starlings_sdk::{ConnectionProfile, KernelClient, SdkError};
 
 /// `starlings acp`: an Agent Client Protocol agent over stdio.
 pub mod acp;
+/// The HTTP API server: OpenAI-compatible routes, sessions and jobs.
+pub mod api_server;
 /// The chat backend shared by the desktop app and the web dashboard.
 pub mod app;
 /// The full-screen chat, the interactive client on a terminal.
@@ -58,6 +60,8 @@ pub mod providers;
 pub mod questions;
 /// The interactive session's `/checkpoints`, `/rewind` and `/undo` commands.
 pub mod rewind;
+/// `starlings serve`: run the HTTP API server.
+pub mod serve_cmd;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;
