@@ -639,7 +639,7 @@ impl LlmProviderAdapter for AnthropicAdapter {
     }
 
     fn capabilities(&self) -> kernel::connector::ProviderCapabilities {
-        let direct = matches!(self.platform, Platform::Direct);
+        let lists = !matches!(self.platform, Platform::Vertex { .. });
         kernel::connector::ProviderCapabilities {
             native_streaming: true,
             tool_calls: true,
@@ -651,9 +651,9 @@ impl LlmProviderAdapter for AnthropicAdapter {
             // is configured with `reasoning_effort = "none"`.
             prompt_caching: true,
             reasoning_effort: ReasoningEffortParameter::Native,
-            // Vertex and Bedrock list models in their own consoles, not
-            // through this API.
-            model_discovery: direct,
+            // Bedrock lists its foundation models; Vertex lists models in
+            // its own console only.
+            model_discovery: lists,
             // Every Claude model's window is at least 200,000 tokens (most
             // current ones take 1,000,000); an operator can raise it with
             // `[provider.capabilities] context_window`. The kernel sizes each
@@ -664,6 +664,15 @@ impl LlmProviderAdapter for AnthropicAdapter {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ConnectorError> {
+        if let Platform::Bedrock { region, auth } = &self.platform {
+            let replaced = !self.base_url.contains(".amazonaws.com");
+            return crate::bedrock_converse::list_foundation_models(
+                region,
+                auth,
+                replaced.then_some(self.base_url.as_str()),
+            )
+            .await;
+        }
         if !matches!(self.platform, Platform::Direct) {
             return Err(ConnectorError::unsupported(
                 self.id.clone(),

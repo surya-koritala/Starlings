@@ -296,6 +296,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn openrouter_response_cache_and_coding_score_floor() {
+        let routing: crate::config::OpenRouterRouting = toml::from_str(
+            "response_cache = true\nresponse_cache_ttl = 300\nmin_coding_score = 0.65\n",
+        )
+        .unwrap();
+        assert_eq!(
+            routing.request_headers(),
+            vec![
+                ("X-OpenRouter-Cache".to_string(), "true".to_string()),
+                ("X-OpenRouter-Cache-TTL".to_string(), "300".to_string()),
+            ]
+        );
+        assert_eq!(
+            routing.request_fields()["plugins"],
+            serde_json::json!([{"id": "pareto-router", "min_coding_score": 0.65}])
+        );
+        assert!(crate::config::OpenRouterRouting::default()
+            .request_headers()
+            .is_empty());
+    }
+
+    #[test]
     fn subscription_sign_in_and_external_logins_are_off_by_default() {
         let auth = AuthSettings::default();
         assert!(!auth.subscription_sign_in);

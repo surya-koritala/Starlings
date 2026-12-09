@@ -1226,6 +1226,17 @@ pub struct OpenRouterRouting {
     /// Models OpenRouter tries, in order, when the configured model fails.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// Ask OpenRouter to answer an identical request from its response
+    /// cache (`X-OpenRouter-Cache`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_cache: Option<bool>,
+    /// Seconds a cached response is kept (1 to 86400).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_cache_ttl: Option<u32>,
+    /// Lowest coding score (0 to 1) of the model its code router picks
+    /// (`openrouter/pareto-code`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_coding_score: Option<serde_json::Number>,
 }
 
 impl OpenRouterRouting {
@@ -1264,7 +1275,25 @@ impl OpenRouterRouting {
         if !self.models.is_empty() {
             fields.insert("models".into(), serde_json::json!(self.models));
         }
+        if let Some(score) = &self.min_coding_score {
+            fields.insert(
+                "plugins".into(),
+                serde_json::json!([{"id": "pareto-router", "min_coding_score": score}]),
+            );
+        }
         fields
+    }
+
+    /// The headers to add to each request.
+    pub fn request_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::new();
+        if self.response_cache == Some(true) {
+            headers.push(("X-OpenRouter-Cache".into(), "true".into()));
+            if let Some(ttl) = self.response_cache_ttl {
+                headers.push(("X-OpenRouter-Cache-TTL".into(), ttl.to_string()));
+            }
+        }
+        headers
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -1277,6 +1306,20 @@ impl OpenRouterRouting {
             if !["allow", "deny"].contains(&policy.as_str()) {
                 return Err("openrouter.data_collection must be allow or deny".into());
             }
+        }
+        if self
+            .response_cache_ttl
+            .is_some_and(|ttl| !(1..=86_400).contains(&ttl))
+        {
+            return Err("openrouter.response_cache_ttl must be 1 to 86400 seconds".into());
+        }
+        if self
+            .min_coding_score
+            .as_ref()
+            .and_then(serde_json::Number::as_f64)
+            .is_some_and(|score| !(0.0..=1.0).contains(&score))
+        {
+            return Err("openrouter.min_coding_score must be 0 to 1".into());
         }
         Ok(())
     }
