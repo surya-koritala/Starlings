@@ -129,7 +129,6 @@ pub(crate) const MAX_REPLY_CALLS: usize = 16 * kernel::execution::MAX_TOOL_CALLS
 /// slowly and however long, is never cut.
 pub(crate) const PROVIDER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-
 pub(crate) fn http_status_error(
     provider: &str,
     status: reqwest::StatusCode,

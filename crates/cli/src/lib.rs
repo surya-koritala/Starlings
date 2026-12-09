@@ -100,10 +100,10 @@ pub mod run_flags;
 pub mod secret_store;
 /// `starlings security audit`: settings that weaken security, with fixes.
 pub mod security_cmd;
-/// `starlings serve`: run the HTTP API server.
-pub mod serve_cmd;
 /// `--open` / `--guarded` and the security mode line of `setup` and `doctor`.
 pub mod security_mode;
+/// `starlings serve`: run the HTTP API server.
+pub mod serve_cmd;
 /// Terminal front end of a conversation thread: the one runtime the
 /// `starlings` binary drives.
 pub mod session;

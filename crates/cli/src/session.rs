@@ -811,7 +811,7 @@ pub async fn run_turn(
 
 /// Whether `[approvals] mode` is `off` (`--yolo`, `[run] yolo`, `/yolo`).
 fn approvals_off(hub: &ConversationHub) -> bool {
-    hub.approvals().mode == kernel::approvals::ApprovalMode::Off
+    hub.approvals().mode() == kernel::approvals::ApprovalMode::Off
 }
 
 /// The answer a client gives `request` itself when `[approvals] mode` is
