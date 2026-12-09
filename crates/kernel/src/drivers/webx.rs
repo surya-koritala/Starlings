@@ -939,3 +939,6 @@ async fn session_summary(arguments: &Value, context: &DriverContext) -> Result<V
     result["summaries"] = json!(summaries);
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests;
