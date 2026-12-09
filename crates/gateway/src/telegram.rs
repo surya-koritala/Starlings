@@ -179,6 +179,24 @@ impl Platform for Telegram {
                         .await,
                     );
                 }
+                // Voice notes and audio files, transcribed by the gateway
+                // when `[voice] voice_messages` is on.
+                for (field, default_name) in [("voice", "voice.ogg"), ("audio", "audio.mp3")] {
+                    if let Some(file) = message.get(field) {
+                        let name = file["file_name"]
+                            .as_str()
+                            .unwrap_or(default_name)
+                            .to_string();
+                        attachments.extend(
+                            self.download(
+                                file["file_id"].as_str().unwrap_or_default(),
+                                name,
+                                file["file_size"].as_u64().unwrap_or(0),
+                            )
+                            .await,
+                        );
+                    }
+                }
                 let text = message["text"]
                     .as_str()
                     .or(message["caption"].as_str())
@@ -203,6 +221,41 @@ impl Platform for Telegram {
         }
         let message = self.call("sendMessage", body).await?;
         Ok(Sent(message["message_id"].to_string()))
+    }
+
+    async fn send_audio(&self, chat: &str, audio: &Attachment) -> Result<(), String> {
+        // Telegram shows OGG/Opus as a voice note; other formats as audio.
+        let voice_note = audio.name.ends_with(".ogg") || audio.name.ends_with(".opus");
+        let (method, field) = if voice_note {
+            ("sendVoice", "voice")
+        } else {
+            ("sendAudio", "audio")
+        };
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", chat.to_string())
+            .part(
+                field,
+                reqwest::multipart::Part::bytes(audio.bytes.clone()).file_name(audio.name.clone()),
+            );
+        let response = self
+            .http
+            .post(format!("{}/bot{}/{method}", self.base, self.token))
+            .multipart(form)
+            .timeout(std::time::Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|_| format!("{method}: request failed"))?;
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|_| format!("{method}: unreadable answer"))?;
+        if value["ok"].as_bool() != Some(true) {
+            return Err(format!(
+                "{method}: {}",
+                value["description"].as_str().unwrap_or("refused")
+            ));
+        }
+        Ok(())
     }
 
     async fn edit(
