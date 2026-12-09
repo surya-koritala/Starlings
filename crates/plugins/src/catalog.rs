@@ -247,7 +247,10 @@ pub fn registry_entry(server: &Value) -> Option<PluginEntry> {
     })
 }
 
-async fn mcp_registry(base: &str, on_page: &mut dyn FnMut(usize)) -> Result<Index, String> {
+async fn mcp_registry(
+    base: &str,
+    on_page: &mut (dyn FnMut(usize) + Send),
+) -> Result<Index, String> {
     let client = client()?;
     let mut index = Index {
         schema: 1,
@@ -305,7 +308,10 @@ fn urlencode(text: &str) -> String {
         .collect()
 }
 
-async fn github_topic(topic: &str, on_page: &mut dyn FnMut(usize)) -> Result<Index, String> {
+async fn github_topic(
+    topic: &str,
+    on_page: &mut (dyn FnMut(usize) + Send),
+) -> Result<Index, String> {
     let client = client()?;
     let mut index = Index {
         schema: 1,

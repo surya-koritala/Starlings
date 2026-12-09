@@ -1338,7 +1338,7 @@ fn a_compact_index_lists_names_with_short_triggers() {
     );
     assert_eq!(
         compact_trigger("Draft a clear email or message for a stated goal, audience and tone, and never send unapproved."),
-        "Draft a clear email or message for a stated goal…"
+        "Draft a clear email or message for…"
     );
     let rig = rig();
     rig.store.install_starter(TENANT).unwrap();

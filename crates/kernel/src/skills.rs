@@ -959,7 +959,7 @@ pub enum SkillIndex {
 }
 
 /// Words of a description a compact listing keeps.
-pub const COMPACT_TRIGGER_WORDS: usize = 10;
+pub const COMPACT_TRIGGER_WORDS: usize = 7;
 
 /// The first [`COMPACT_TRIGGER_WORDS`] words of `description`, on one line,
 /// with `…` when it was cut.
@@ -1011,7 +1011,7 @@ pub struct SkillConfig {
     #[serde(default = "default_stale_after_days")]
     pub stale_after_days: u32,
     /// How each skill is listed in the prompt: `compact` (the default: its
-    /// name and the first words of its description, about ten; the `skill`
+    /// name and the first seven words of its description; the `skill`
     /// tool returns the full description) or `full` (the whole one-line
     /// description).
     #[serde(default)]
