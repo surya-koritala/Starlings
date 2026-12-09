@@ -99,8 +99,8 @@ pub fn computer_checks(config: &Config) -> Vec<Check> {
         },
     ];
     if linux {
-        checks.push(program("Xvfb", "Xvfb (apt install xvfb)"));
-        checks.push(program("dbus-daemon", "dbus (apt install dbus)"));
+        checks.push(program("Xvfb", "the xvfb package"));
+        checks.push(program("dbus-daemon", "the dbus package"));
         let driver = HelperDisplayDriver::new(config.desktop.resolved_helper());
         checks.push(Check {
             name: "isolated session",

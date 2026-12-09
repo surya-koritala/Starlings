@@ -66,7 +66,7 @@ An unknown option or command is answered with the nearest known one.
 | `starlings skin list\|use\|set`, `starlings pets list\|use\|off` | The chat's colours and mascot (`[chat]`) |
 | `starlings secrets onepassword\|bitwarden\|status` | Check `op` / `bw`, test-read references and write them to `[secrets]`; values are never shown |
 | `starlings slack manifest` | The Slack app manifest the gateway needs ([GATEWAY.md](GATEWAY.md)) |
-| `starlings approvals suggest [--apply]` | Always-allow rules for calls approved again and again in saved conversations |
+| `starlings approvals suggest [--apply [--yes]]` | Always-allow rules for calls approved again and again in saved conversations: exact words only, except build and test subcommands (`cargo test *`, `npm run SCRIPT *`); never for `.git`, `.env` or `.starlings`; `--apply` asks for each rule |
 | `starlings computer-use install\|status\|doctor\|permissions` | Computer use ([COMPUTER_CONTROL.md](COMPUTER_CONTROL.md)) |
 | `starlings desktop [--app PATH]` | Open the desktop app (`[run] desktop_app`) |
 | `starlings browser status\|close-profile` | Stop browsers a crashed run left behind and remove their profiles |

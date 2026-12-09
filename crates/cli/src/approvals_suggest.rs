@@ -9,16 +9,12 @@ use serde_json::Value;
 
 const USAGE: &str = "\
 Usage:
-  starlings approvals suggest [--min N] [--days D] [--apply]
+  starlings approvals suggest [--min N] [--days D] [--apply [--yes]]
                      Rules for calls that needed approval and ran at least N times
-                     (default 3) in the last D days (default 30). --apply adds them to
-                     [approvals] always_allow; without it nothing changes.";
-
-/// Commands never suggested: a rule for them would allow too much.
-const NEVER: &[&str] = &[
-    "rm", "sudo", "su", "dd", "mkfs", "chmod", "chown", "curl", "wget", "sh", "bash", "zsh",
-    "eval", "kill", "pkill", "shutdown", "reboot",
-];
+                     (default 3) in the last D days (default 30). A rule covers exactly
+                     the words seen, except the subcommands of build and test tools
+                     (cargo test, npm run SCRIPT, go test, ...). --apply asks for each
+                     rule before adding it to [approvals] always_allow; --yes adds all.";
 
 /// One suggested rule and how many past calls it covers.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,40 +23,85 @@ pub struct Suggestion {
     pub calls: usize,
 }
 
-/// The rule a call would be covered by: `COMMAND SUBCOMMAND *` for
-/// commands, `DIRECTORY/*` for file tools; `None` for what is never
-/// suggested.
+/// The only commands a rule may widen past what was seen: the program, the
+/// words that must match (`?`: any word that is not an option or a path),
+/// then `*`. `npm run build` widens to `npm run build *`; every other call
+/// gets an exact rule for the words seen.
+const WIDENABLE: &[(&str, &[&str])] = &[
+    ("cargo", &["test"]),
+    ("cargo", &["check"]),
+    ("cargo", &["clippy"]),
+    ("cargo", &["fmt"]),
+    ("cargo", &["build"]),
+    ("go", &["test"]),
+    ("go", &["vet"]),
+    ("go", &["build"]),
+    ("npm", &["test"]),
+    ("npm", &["run", "?"]),
+    ("pnpm", &["test"]),
+    ("pnpm", &["run", "?"]),
+    ("yarn", &["test"]),
+    ("yarn", &["run", "?"]),
+];
+
+/// The rule a call would be covered by. A command gets an exact rule for
+/// the words seen, widened with `*` only for the subcommands in
+/// [`WIDENABLE`]; a file tool gets an exact path rule. `None` for calls a
+/// rule should not cover: non-text arguments, a literal `*` word, paths
+/// outside the workspace, and the protected workspace entries (`.git`,
+/// `.env`, `.starlings`, ...).
 pub fn rule_for(tool: &str, arguments: &Value) -> Option<AllowRule> {
     if let Some(command) = arguments.get("command").and_then(Value::as_str) {
-        let program = command.rsplit('/').next().unwrap_or(command);
-        if NEVER.contains(&program) || command.contains(char::is_whitespace) {
+        if command.is_empty() || command.contains(char::is_whitespace) {
             return None;
         }
-        let mut argv = vec![command.to_string()];
-        if let Some(first) = arguments
+        let mut words = vec![command.to_string()];
+        for argument in arguments
             .get("args")
             .and_then(Value::as_array)
-            .and_then(|args| args.first())
-            .and_then(Value::as_str)
-            .filter(|first| !first.starts_with('-') && !first.contains('/'))
+            .into_iter()
+            .flatten()
         {
-            argv.push(first.to_string());
+            words.push(argument.as_str()?.to_string());
         }
-        argv.push("*".into());
+        if words.iter().any(|word| word == "*") {
+            return None;
+        }
+        let widened = WIDENABLE.iter().find_map(|(program, fixed)| {
+            if *program != command || words.len() <= fixed.len() {
+                return None;
+            }
+            fixed
+                .iter()
+                .zip(&words[1..])
+                .all(|(fixed, word)| {
+                    (*fixed == "?" && !word.starts_with('-') && !word.contains('/'))
+                        || fixed == word
+                })
+                .then(|| {
+                    let mut argv = words[..=fixed.len()].to_vec();
+                    argv.push("*".into());
+                    argv
+                })
+        });
         return Some(AllowRule {
             tool: tool.into(),
-            argv,
+            argv: widened.unwrap_or(words),
             ..AllowRule::default()
         });
     }
     let path = arguments.get("path").and_then(Value::as_str)?;
-    let directory = std::path::Path::new(path).parent()?.to_string_lossy();
-    if directory.is_empty() || directory.starts_with(['/', '\\']) || directory.contains("..") {
+    let relative = std::path::Path::new(path);
+    if relative.is_absolute() || path.contains("..") || path.starts_with('\\') {
         return None;
     }
-    Some(AllowRule {
+    let protected = relative.components().any(|part| {
+        kernel::process_sandbox::PROTECTED_WORKSPACE_PATHS
+            .contains(&part.as_os_str().to_string_lossy().as_ref())
+    });
+    (!protected).then(|| AllowRule {
         tool: tool.into(),
-        path: Some(format!("{directory}/*")),
+        path: Some(path.trim_start_matches("./").to_string()),
         ..AllowRule::default()
     })
 }
@@ -113,6 +154,34 @@ pub fn suggest(
     found
 }
 
+/// The rules to add: all of them with `all`, else those answered `y`, one
+/// question per rule.
+pub fn choose(
+    found: Vec<Suggestion>,
+    all: bool,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn std::io::Write,
+) -> Vec<AllowRule> {
+    found
+        .into_iter()
+        .filter(|suggestion| {
+            if all {
+                return true;
+            }
+            let _ = write!(
+                out,
+                "Always allow {} ({} past calls)? [y/N] ",
+                suggestion.rule.describe(),
+                suggestion.calls
+            );
+            let _ = out.flush();
+            let mut answer = String::new();
+            input.read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
+        })
+        .map(|suggestion| suggestion.rule)
+        .collect()
+}
+
 fn number(args: &[String], name: &str, default: usize) -> Result<usize, String> {
     match args.iter().position(|argument| argument == name) {
         None => Ok(default),
@@ -154,16 +223,25 @@ async fn suggestions(args: &[String]) -> Result<Vec<String>, String> {
         .map(|suggestion| format!("  {:>4}x  {}", suggestion.calls, suggestion.rule.describe()))
         .collect();
     if !args.iter().any(|argument| argument == "--apply") {
-        lines.push("Add them with: starlings approvals suggest --apply".into());
+        lines.push(
+            "Add them with: starlings approvals suggest --apply (asks for each; --yes adds all)"
+                .into(),
+        );
         return Ok(lines);
     }
-    settings
-        .always_allow
-        .extend(found.into_iter().map(|suggestion| suggestion.rule));
+    let all = args.iter().any(|argument| argument == "--yes");
+    let stdin = std::io::stdin();
+    let chosen = choose(found, all, &mut stdin.lock(), &mut std::io::stderr());
+    if chosen.is_empty() {
+        lines.push("No rule was added.".into());
+        return Ok(lines);
+    }
+    let count = chosen.len();
+    settings.always_allow.extend(chosen);
     let path = kernel::config::config_file_path();
     crate::slash::settings::save_approvals(&path, &settings)?;
     lines.push(format!(
-        "Added to [approvals] always_allow in {}.",
+        "Added {count} rule(s) to [approvals] always_allow in {}.",
         path.display()
     ));
     Ok(lines)
@@ -215,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_approved_calls_become_rules_and_risky_or_refused_ones_do_not() {
+    fn repeated_approved_calls_become_rules_and_refused_ones_do_not() {
         let mut messages = Vec::new();
         for index in 0..3 {
             let id = format!("t{index}");
@@ -223,13 +301,6 @@ mod tests {
                 &id,
                 "run_command",
                 json!({"command": "cargo", "args": ["test", "-p", "x"]}),
-            ));
-            messages.push(result(&id, "ok"));
-            let id = format!("r{index}");
-            messages.push(call(
-                &id,
-                "run_command",
-                json!({"command": "rm", "args": ["-rf", "target"]}),
             ));
             messages.push(result(&id, "ok"));
             let id = format!("w{index}");
@@ -262,10 +333,9 @@ mod tests {
             described,
             vec![
                 ("run_command cargo test *".to_string(), 3),
-                ("write_file path docs/*".to_string(), 2)
+                ("write_file path docs/a.md".to_string(), 2)
             ]
         );
-
         let mut settings = ApprovalSettings::default();
         settings.always_allow.push(found[0].rule.clone());
         let again = suggest(&[messages], &needs, &settings, 2);
@@ -274,7 +344,70 @@ mod tests {
             1,
             "a call a rule already covers is not suggested again"
         );
-        assert!(rule_for("write_file", &json!({"path": "/etc/passwd"})).is_none());
-        assert!(rule_for("run_command", &json!({"command": "sudo"})).is_none());
+    }
+
+    #[test]
+    fn only_build_and_test_subcommands_are_widened_and_protected_paths_get_no_rule() {
+        let argv = |arguments: Value| rule_for("run_command", &arguments).map(|rule| rule.argv);
+        let words =
+            |list: &[&str]| Some(list.iter().map(|word| word.to_string()).collect::<Vec<_>>());
+        for exec in [
+            "python", "node", "npx", "env", "xargs", "find", "git", "ssh", "docker", "make", "tar",
+            "sh", "rm",
+        ] {
+            assert_eq!(
+                argv(json!({"command": exec, "args": ["run", "x"]})),
+                words(&[exec, "run", "x"]),
+                "{exec} is never widened"
+            );
+        }
+        assert_eq!(
+            argv(json!({"command": "cargo", "args": ["--version"]})),
+            words(&["cargo", "--version"])
+        );
+        assert_eq!(
+            argv(json!({"command": "npm", "args": ["run", "./x"]})),
+            words(&["npm", "run", "./x"])
+        );
+        assert_eq!(
+            argv(json!({"command": "npm", "args": ["run", "build", "--", "-w"]})),
+            words(&["npm", "run", "build", "*"])
+        );
+        assert_eq!(
+            argv(json!({"command": "ls", "args": ["*"]})),
+            None,
+            "a literal * would read as a wildcard"
+        );
+        for path in [
+            ".git/config",
+            ".env",
+            "src/.starlings/state",
+            "/etc/passwd",
+            "../x",
+        ] {
+            assert!(
+                rule_for("write_file", &json!({"path": path})).is_none(),
+                "{path}"
+            );
+        }
+        let all = vec![
+            Suggestion {
+                rule: rule_for("write_file", &json!({"path": "a.md"})).unwrap(),
+                calls: 3
+            };
+            2
+        ];
+        let mut shown = Vec::new();
+        assert_eq!(
+            choose(all.clone(), false, &mut "y\nn\n".as_bytes(), &mut shown).len(),
+            1
+        );
+        assert!(String::from_utf8(shown)
+            .unwrap()
+            .contains("Always allow write_file path a.md"));
+        assert_eq!(
+            choose(all, true, &mut "".as_bytes(), &mut Vec::new()).len(),
+            2
+        );
     }
 }
