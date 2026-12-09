@@ -6755,6 +6755,7 @@ version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "async-tungstenite",
  "base64 0.23.1",
  "cap-primitives",
  "cap-std",
@@ -6762,6 +6763,7 @@ dependencies = [
  "dashmap",
  "dirs 6.0.0",
  "futures-core",
+ "futures-util",
  "libc",
  "openraft",
  "opentelemetry",
@@ -6776,6 +6778,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustls",
+ "rustls-native-certs",
  "seccompiler",
  "semver",
  "serde",

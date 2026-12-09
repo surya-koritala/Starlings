@@ -60,6 +60,9 @@ opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
+async-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+rustls-native-certs = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler = { workspace = true }
