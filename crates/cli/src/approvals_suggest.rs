@@ -46,7 +46,7 @@ const WIDENABLE: &[(&str, &[&str])] = &[
 
 /// The rule a call would be covered by. A command gets an exact rule for
 /// the words seen, widened with `*` only for the subcommands in
-/// [`WIDENABLE`]; a file tool gets an exact path rule. `None` for calls a
+/// `WIDENABLE`; a file tool gets an exact path rule. `None` for calls a
 /// rule should not cover: non-text arguments, a literal `*` word, paths
 /// outside the workspace, and the protected workspace entries (`.git`,
 /// `.env`, `.starlings`, ...).
