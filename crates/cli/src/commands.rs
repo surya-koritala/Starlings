@@ -57,6 +57,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/status", "model, context, workspace and settings"),
     (
+        "/approvals [manual|smart|off]",
+        "who answers approval requests: you, a screening model, or nobody",
+    ),
+    (
         "/dry-run [on|off]",
         "judge changing tool calls instead of running them",
     ),
@@ -403,6 +407,24 @@ impl Chat {
                 Outcome::text(crate::memory_cmd::run(&self.kernel, self.thread, line).await)
             }
             "/mcp" => self.mcp().await,
+            "/approvals" => Outcome::text(match rest.as_slice() {
+                [] => {
+                    let settings = self.hub.approvals();
+                    format!(
+                        "Approvals: {} ({} permanent allow rule(s)). Use: /approvals manual|smart|off",
+                        settings.mode,
+                        settings.always_allow.len()
+                    )
+                }
+                [mode] => match mode.parse::<kernel::approvals::ApprovalMode>() {
+                    Ok(mode) => {
+                        self.hub.set_approval_mode(mode);
+                        format!("Approvals: {mode} from the next request on.")
+                    }
+                    Err(error) => error,
+                },
+                _ => "Use: /approvals [manual|smart|off]".into(),
+            }),
             "/dry-run" => {
                 self.dry_run = match rest.as_slice() {
                     [] => !self.dry_run,
