@@ -293,12 +293,16 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
     (
         "software-development",
         "legacy-code-characterization",
-        include_str!("../../optional-skills/software-development/legacy-code-characterization/SKILL.md"),
+        include_str!(
+            "../../optional-skills/software-development/legacy-code-characterization/SKILL.md"
+        ),
     ),
     (
         "software-development",
         "merge-conflict-resolution",
-        include_str!("../../optional-skills/software-development/merge-conflict-resolution/SKILL.md"),
+        include_str!(
+            "../../optional-skills/software-development/merge-conflict-resolution/SKILL.md"
+        ),
     ),
     (
         "software-development",
@@ -318,7 +322,9 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
     (
         "software-development",
         "typescript-project-setup",
-        include_str!("../../optional-skills/software-development/typescript-project-setup/SKILL.md"),
+        include_str!(
+            "../../optional-skills/software-development/typescript-project-setup/SKILL.md"
+        ),
     ),
     (
         "web-development",
@@ -405,7 +411,9 @@ mod tests {
             assert_eq!(bundle.manifest.name, name);
             assert!(names.insert(name), "{name} is in two categories");
             assert!(
-                !starter::STARTER_SKILLS.iter().any(|(starter, _)| *starter == name),
+                !starter::STARTER_SKILLS
+                    .iter()
+                    .any(|(starter, _)| *starter == name),
                 "{name} is also a starter skill"
             );
             assert!(
@@ -432,12 +440,18 @@ mod tests {
             crate::context::SqliteContextManager::in_memory().unwrap(),
         ));
         let (_, name, _) = OPTIONAL_SKILLS[0];
-        let record = store.install_shipped(crate::context::DEFAULT_TENANT, name).unwrap();
+        let record = store
+            .install_shipped(crate::context::DEFAULT_TENANT, name)
+            .unwrap();
         assert_eq!(record.source, SkillSource::Bundled);
         assert_eq!(record.trust, SkillTrust::Trusted);
         assert!(record.enabled);
         // Installing it again is a reset, not an error.
-        assert!(store.install_shipped(crate::context::DEFAULT_TENANT, name).is_ok());
-        assert!(store.install_shipped(crate::context::DEFAULT_TENANT, "no-such-skill").is_err());
+        assert!(store
+            .install_shipped(crate::context::DEFAULT_TENANT, name)
+            .is_ok());
+        assert!(store
+            .install_shipped(crate::context::DEFAULT_TENANT, "no-such-skill")
+            .is_err());
     }
 }

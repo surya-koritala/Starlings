@@ -358,7 +358,10 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir(root.join(".git")).unwrap();
         write(&root.join(".cursorrules"), "root cursor rules");
-        write(&root.join(".cursor/rules/ignored.mdc"), "ignored: a named file is present");
+        write(
+            &root.join(".cursor/rules/ignored.mdc"),
+            "ignored: a named file is present",
+        );
         write(&root.join("app/.cursor/rules/b-style.mdc"), "app style");
         write(&root.join("app/.cursor/rules/a-tests.md"), "app tests");
         write(&root.join("app/.cursor/rules/notes.txt"), "not a rule file");
@@ -368,19 +371,37 @@ mod tests {
         write(&root.join("app/.hidden/AGENTS.md"), "hidden");
         let working = root.join("app");
 
-        let paths: Vec<String> = discover(root, &working).into_iter().map(|s| s.path).collect();
+        let paths: Vec<String> = discover(root, &working)
+            .into_iter()
+            .map(|s| s.path)
+            .collect();
         assert_eq!(
             paths,
-            [".cursorrules", "app/.cursor/rules/a-tests.md", "app/.cursor/rules/b-style.mdc"]
+            [
+                ".cursorrules",
+                "app/.cursor/rules/a-tests.md",
+                "app/.cursor/rules/b-style.mdc"
+            ]
         );
-        assert_eq!(subdirectory_files(&working), ["api/AGENTS.md", "web/ui/CLAUDE.md"]);
+        assert_eq!(
+            subdirectory_files(&working),
+            ["api/AGENTS.md", "web/ui/CLAUDE.md"]
+        );
 
         let instructions = load(&working, 4096).unwrap();
         assert_eq!(instructions.files[0].path, SUBDIRECTORY_HINTS_PATH);
-        assert!(instructions.text.contains("- api/AGENTS.md\n- web/ui/CLAUDE.md"));
+        assert!(instructions
+            .text
+            .contains("- api/AGENTS.md\n- web/ui/CLAUDE.md"));
         assert!(instructions.text.contains("root cursor rules"));
         assert!(instructions.text.contains("app style"));
-        for absent in ["api agents", "ui claude", "dependency", "hidden", "ignored:"] {
+        for absent in [
+            "api agents",
+            "ui claude",
+            "dependency",
+            "hidden",
+            "ignored:",
+        ] {
             assert!(!instructions.text.contains(absent), "{absent}");
         }
         // Only a list is not worth a block when the switch is off.
