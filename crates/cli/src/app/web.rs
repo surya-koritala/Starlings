@@ -50,10 +50,14 @@ pub struct WebOptions {
     pub allowed_origins: Vec<String>,
     /// User name and password every request must carry (HTTP basic).
     pub basic: Option<(String, String)>,
-    /// Reverse proxies: requests from them may name any host.
+    /// Addresses of reverse proxies. An address alone proves nothing (any
+    /// local process shares a loopback proxy's address): a request counts
+    /// as the proxy's only when it also carries `proxy_secret`.
     pub trusted_proxies: Vec<IpAddr>,
-    /// The header a trusted proxy sets to the signed-in user; such a request
-    /// needs no token.
+    /// The secret a trusted proxy sends in [`PROXY_SECRET_HEADER`].
+    pub proxy_secret: Option<String>,
+    /// The header a trusted proxy sets to the signed-in user; with the
+    /// secret and the public host, such a request needs no token.
     pub proxy_user_header: Option<String>,
     /// The users that header may name; empty accepts any.
     pub proxy_users: Vec<String>,
@@ -80,17 +84,42 @@ impl WebOptions {
             .trusted_proxies
             .iter()
             .map(|address| {
-                address.parse().map_err(|_| {
+                let parsed: IpAddr = address.parse().map_err(|_| {
                     format!("[dashboard] trusted_proxies: '{address}' is not an IP address")
-                })
+                })?;
+                if parsed.is_unspecified() {
+                    return Err(format!(
+                        "[dashboard] trusted_proxies: '{address}' names no machine"
+                    ));
+                }
+                Ok(parsed)
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, String>>()?;
         self.proxy_user_header = settings
             .trusted_proxy_user_header
             .as_ref()
             .map(|header| header.trim().to_ascii_lowercase())
             .filter(|header| !header.is_empty());
         self.proxy_users = settings.trusted_proxy_users.clone();
+        if !self.trusted_proxies.is_empty() || self.proxy_user_header.is_some() {
+            let secret = std::env::var("STARLINGS_DASHBOARD_PROXY_SECRET")
+                .ok()
+                .filter(|secret| !secret.is_empty())
+                .or_else(|| crate::credentials::load("dashboard.proxy_secret").map(|(secret, _)| secret))
+                .ok_or("[dashboard] trusted_proxies needs a secret the proxy sends in X-Starlings-Proxy-Secret: set STARLINGS_DASHBOARD_PROXY_SECRET or store the credential dashboard.proxy_secret")?;
+            if secret.len() < MIN_PROXY_SECRET {
+                return Err(format!(
+                    "the dashboard proxy secret must be at least {MIN_PROXY_SECRET} characters"
+                ));
+            }
+            if self.proxy_user_header.is_some() && self.public_url.is_none() {
+                return Err("[dashboard] trusted_proxy_user_header needs public_url: a proxied sign-in is accepted only for that host".into());
+            }
+            if self.trusted_proxies.is_empty() {
+                return Err("[dashboard] trusted_proxy_user_header needs trusted_proxies".into());
+            }
+            self.proxy_secret = Some(secret);
+        }
         if let Some(user) = settings
             .basic_auth_user
             .clone()
@@ -106,6 +135,11 @@ impl WebOptions {
         Ok(self)
     }
 }
+
+/// The header in which a trusted proxy proves itself.
+pub const PROXY_SECRET_HEADER: &str = "x-starlings-proxy-secret";
+/// Shortest proxy secret accepted.
+pub const MIN_PROXY_SECRET: usize = 24;
 
 fn origin_of(url: &str) -> Option<(String, String)> {
     let (scheme, rest) = url.split_once("://")?;
@@ -342,10 +376,17 @@ async fn handle(
         .await;
     };
     let host = request.header("host").unwrap_or_default().to_string();
-    let from_proxy = options.trusted_proxies.contains(&peer);
+    // The proxy is its address and its secret together; never one alone.
+    let from_proxy = options.trusted_proxies.contains(&peer)
+        && options.proxy_secret.as_deref().is_some_and(|secret| {
+            request
+                .header(PROXY_SECRET_HEADER)
+                .is_some_and(|given| same_secret(given.trim(), secret))
+        });
     let public = options.public_url.as_deref().and_then(origin_of);
     let public_host = public.as_ref().is_some_and(|(_, public)| *public == host);
-    if !options.allow_remote && !from_proxy && !public_host && !loopback_host(&host) {
+    // The host allow-list holds for proxied requests too.
+    if !options.allow_remote && !public_host && !loopback_host(&host) {
         return error(
             &mut stream,
             "421 Misdirected Request",
@@ -405,6 +446,7 @@ async fn handle(
                 .is_some_and(|token| same_secret(token.trim(), &options.token));
             // A trusted proxy that signed the person in names them.
             let by_proxy = from_proxy
+                && public_host
                 && options
                     .proxy_user_header
                     .as_deref()
@@ -420,8 +462,7 @@ async fn handle(
             }
             if let Some(origin) = origin.as_deref() {
                 let own = origin == format!("http://{host}")
-                    || ((from_proxy || public_host) && origin == format!("https://{host}"))
-                    || public.as_ref().is_some_and(|(public, _)| public == origin);
+                    || (public_host && public.as_ref().is_some_and(|(public, _)| public == origin));
                 if !own && cors.is_empty() {
                     return error(&mut stream, "403 Forbidden", "cross-origin request").await;
                 }
@@ -554,21 +595,30 @@ mod tests {
         let settings = crate::app::settings::DashboardSettings {
             public_url: Some("https://agent.example.com/".into()),
             allowed_origins: vec!["tauri://localhost/".into()],
-            trusted_proxies: vec!["10.0.0.5".into()],
-            trusted_proxy_user_header: Some("X-Forwarded-User".into()),
             ..Default::default()
         };
         let options = WebOptions::default().with_settings(&settings).unwrap();
+        // Proxy trust without a secret is a configuration error.
+        let proxied = crate::app::settings::DashboardSettings {
+            trusted_proxies: vec!["10.0.0.5".into()],
+            trusted_proxy_user_header: Some("X-Forwarded-User".into()),
+            ..settings.clone()
+        };
+        if std::env::var_os("STARLINGS_DASHBOARD_PROXY_SECRET").is_none() {
+            let error = WebOptions::default().with_settings(&proxied).err().unwrap();
+            assert!(error.contains("secret"), "{error}");
+        }
+        let unspecified = crate::app::settings::DashboardSettings {
+            trusted_proxies: vec!["0.0.0.0".into()],
+            ..Default::default()
+        };
+        assert!(WebOptions::default().with_settings(&unspecified).is_err());
         assert_eq!(
             origin_of(options.public_url.as_deref().unwrap()).unwrap(),
             (
                 "https://agent.example.com".to_string(),
                 "agent.example.com".to_string()
             )
-        );
-        assert_eq!(
-            options.proxy_user_header.as_deref(),
-            Some("x-forwarded-user")
         );
         assert!(cors(&options, Some("tauri://localhost"))
             .contains("Access-Control-Allow-Origin: tauri://localhost"));

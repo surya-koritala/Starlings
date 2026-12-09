@@ -725,3 +725,162 @@ async fn first_token_overhead_against_the_bare_stream() {
         median(&mut overall)
     );
 }
+
+/// A dashboard behind a reverse proxy at this machine's loopback address.
+async fn proxied_web(rig: &Rig) -> (String, &'static str) {
+    const SECRET: &str = "proxy-secret-0123456789abcdefgh";
+    let app = app_for(rig).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(
+        listener,
+        app,
+        WebOptions {
+            token: "test-token-0123456789abcdef".into(),
+            public_url: Some("https://agent.example.com".into()),
+            trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+            proxy_secret: Some(SECRET.into()),
+            proxy_user_header: Some("x-forwarded-user".into()),
+            proxy_users: vec!["ada".into()],
+            ..WebOptions::default()
+        },
+    ));
+    (address, SECRET)
+}
+
+fn proxied(host: &str, headers: &[(&str, &str)]) -> String {
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    post("", host, None, &json!({"command": "bootstrap", "args": {}}))
+        .replace("Content-Type", &format!("{extra}Content-Type"))
+}
+
+#[tokio::test]
+async fn a_proxied_sign_in_needs_the_proxy_secret_and_the_public_host() {
+    let rig = Rig::new(|_| Reply::Text("ok".into())).await;
+    let (address, secret) = proxied_web(&rig).await;
+    let public = "agent.example.com";
+    let status = |head: String| head.lines().next().unwrap_or_default().to_string();
+
+    // A local process (or a rebinding page) at the proxy's own address,
+    // naming a user without the secret.
+    let (head, _) = http(&address, proxied(public, &[("X-Forwarded-User", "ada")])).await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "forged user header: {}",
+        status(head)
+    );
+    let (head, _) = http(&address, proxied(&address, &[("X-Forwarded-User", "ada")])).await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "forged user header on loopback: {}",
+        status(head)
+    );
+
+    let (head, _) = http(
+        &address,
+        proxied(
+            public,
+            &[
+                (
+                    "X-Starlings-Proxy-Secret",
+                    "wrong-secret-0123456789abcdefgh",
+                ),
+                ("X-Forwarded-User", "ada"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "wrong secret: {}",
+        status(head)
+    );
+
+    // A rebinding-style host is refused before anything else, with or
+    // without the secret.
+    for headers in [
+        vec![("X-Forwarded-User", "ada")],
+        vec![
+            ("X-Starlings-Proxy-Secret", secret),
+            ("X-Forwarded-User", "ada"),
+        ],
+    ] {
+        let (head, _) = http(&address, proxied("rebind.evil.example", &headers)).await;
+        assert!(
+            head.starts_with("HTTP/1.1 421"),
+            "foreign host: {}",
+            status(head)
+        );
+    }
+
+    // The right secret on a host that is not the public one signs nobody in.
+    let (head, _) = http(
+        &address,
+        proxied(
+            &address,
+            &[
+                ("X-Starlings-Proxy-Secret", secret),
+                ("X-Forwarded-User", "ada"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "secret with the wrong host: {}",
+        status(head)
+    );
+
+    // A user the proxy may not name, and a foreign origin.
+    let (head, _) = http(
+        &address,
+        proxied(
+            public,
+            &[
+                ("X-Starlings-Proxy-Secret", secret),
+                ("X-Forwarded-User", "mallory"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "unlisted user: {}",
+        status(head)
+    );
+    let (head, _) = http(
+        &address,
+        proxied(
+            public,
+            &[
+                ("X-Starlings-Proxy-Secret", secret),
+                ("X-Forwarded-User", "ada"),
+                ("Origin", "https://evil.example"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 403"),
+        "foreign origin: {}",
+        status(head)
+    );
+
+    let (head, body) = http(
+        &address,
+        proxied(
+            public,
+            &[
+                ("X-Starlings-Proxy-Secret", secret),
+                ("X-Forwarded-User", "ada"),
+                ("Origin", "https://agent.example.com"),
+            ],
+        ),
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{}", status(head));
+    assert!(body.contains("\"surface\":\"web\""), "{body}");
+}

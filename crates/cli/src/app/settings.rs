@@ -30,12 +30,15 @@ pub struct DashboardSettings {
     /// The password is the stored credential `dashboard.basic` or
     /// `STARLINGS_DASHBOARD_PASSWORD`.
     pub basic_auth_user: Option<String>,
-    /// Addresses of reverse proxies whose `X-Forwarded-*` headers are
-    /// believed.
+    /// Addresses of reverse proxies that sign people in. A request counts
+    /// as a proxy's only when it comes from one of these addresses and
+    /// carries the proxy secret (the stored credential
+    /// `dashboard.proxy_secret` or `STARLINGS_DASHBOARD_PROXY_SECRET`) in
+    /// `X-Starlings-Proxy-Secret`.
     pub trusted_proxies: Vec<String>,
     /// A header a trusted proxy sets to the signed-in user
-    /// (`X-Forwarded-User`); a request carrying it from a trusted proxy
-    /// needs no token.
+    /// (`X-Forwarded-User`); with the proxy secret and the `public_url`
+    /// host, a request carrying it needs no token.
     pub trusted_proxy_user_header: Option<String>,
     /// Users that header may name; empty accepts any.
     pub trusted_proxy_users: Vec<String>,
