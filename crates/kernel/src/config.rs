@@ -1606,6 +1606,10 @@ pub struct ProjectInstructionSettings {
     pub enabled: bool,
     /// Most bytes of file text placed in the prompt, across all files.
     pub max_bytes: usize,
+    /// Also list the instruction files found in directories below the
+    /// working directory, so the agent reads one before working there
+    /// (on by default).
+    pub subdirectory_hints: bool,
 }
 
 impl Default for ProjectInstructionSettings {
@@ -1613,6 +1617,7 @@ impl Default for ProjectInstructionSettings {
         Self {
             enabled: true,
             max_bytes: DEFAULT_PROJECT_INSTRUCTIONS_MAX_BYTES,
+            subdirectory_hints: true,
         }
     }
 }

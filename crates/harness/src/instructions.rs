@@ -1,4 +1,7 @@
-//! Project instruction files: `AGENTS.md`, with `CLAUDE.md` as the fallback.
+//! Project instruction files: `AGENTS.md`, with `CLAUDE.md` and then
+//! `.cursorrules` (or the files of `.cursor/rules/`) as fallbacks, and a
+//! list of the instruction files in directories below the working
+//! directory.
 //!
 //! Repositories carry guidance for coding agents in these files. They are
 //! read from the workspace root (the nearest enclosing directory with a
@@ -14,7 +17,43 @@ use kernel::execution::{ProjectInstructionSource, ProjectInstructions};
 
 /// File names read in each directory, in order of preference: the first one
 /// present is used and the others in that directory are ignored.
-pub const INSTRUCTION_FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+pub const INSTRUCTION_FILE_NAMES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", ".cursorrules"];
+
+/// A directory with none of [`INSTRUCTION_FILE_NAMES`] is read from this
+/// directory of rule files instead (`*.mdc` and `*.md`, in name order).
+pub const RULES_DIRECTORY: &str = ".cursor/rules";
+
+/// Most rule files read from one [`RULES_DIRECTORY`].
+pub const MAX_RULE_FILES: usize = 16;
+
+/// Path under which the list of instruction files below the working
+/// directory appears in the prompt.
+pub const SUBDIRECTORY_HINTS_PATH: &str = "instruction files in subdirectories";
+
+/// How far below the working directory instruction files are looked for.
+pub const HINT_DEPTH: usize = 4;
+/// Most instruction files listed.
+pub const MAX_HINTS: usize = 24;
+const MAX_HINT_DIRECTORIES: usize = 4000;
+const SKIPPED_DIRECTORIES: [&str; 9] = [
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "vendor",
+    "venv",
+    "__pycache__",
+    "site-packages",
+    "third_party",
+];
+
+static SUBDIRECTORY_HINTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether [`load`] lists the instruction files of subdirectories
+/// (`[project_instructions] subdirectory_hints`, on by default).
+pub fn set_subdirectory_hints(enabled: bool) {
+    SUBDIRECTORY_HINTS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Files larger than this are skipped rather than read.
 pub const MAX_INSTRUCTION_FILE_BYTES: u64 = 1024 * 1024;
@@ -54,6 +93,7 @@ pub fn discover(root: &Path, working_dir: &Path) -> Vec<ProjectInstructionSource
     };
     let mut sources = Vec::new();
     for directory in directories {
+        let mut named = false;
         for name in INSTRUCTION_FILE_NAMES {
             let path = directory.join(name);
             if !path.exists() {
@@ -63,10 +103,108 @@ pub fn discover(root: &Path, working_dir: &Path) -> Vec<ProjectInstructionSource
                 sources.push(source);
             }
             // The first name present wins, readable or not.
+            named = true;
             break;
+        }
+        if !named {
+            sources.extend(
+                rule_files(&directory)
+                    .iter()
+                    .filter_map(|path| read_source(&base, path)),
+            );
         }
     }
     sources
+}
+
+/// The rule files of `directory`'s [`RULES_DIRECTORY`], in name order.
+fn rule_files(directory: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(directory.join(RULES_DIRECTORY))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "mdc" || extension == "md")
+        })
+        .collect();
+    files.sort();
+    files.truncate(MAX_RULE_FILES);
+    files
+}
+
+/// The instruction files in directories below `working_dir` (not in it:
+/// that one is loaded), as paths relative to it, nearest first then by
+/// name. Hidden directories, dependency and build directories and links
+/// are not entered; the search is bounded in depth and size.
+pub fn subdirectory_files(working_dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut level = vec![working_dir.to_path_buf()];
+    let mut visited = 0usize;
+    for _ in 0..HINT_DEPTH {
+        let mut next = Vec::new();
+        for directory in &level {
+            let mut children: Vec<PathBuf> = std::fs::read_dir(directory)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    !name.starts_with('.') && !SKIPPED_DIRECTORIES.contains(&name.as_ref())
+                })
+                .map(|entry| entry.path())
+                .collect();
+            children.sort();
+            for child in children {
+                visited += 1;
+                if visited > MAX_HINT_DIRECTORIES {
+                    return found;
+                }
+                if let Some(name) = INSTRUCTION_FILE_NAMES
+                    .iter()
+                    .find(|name| child.join(name).is_file())
+                {
+                    let relative = child.join(name);
+                    let relative = relative.strip_prefix(working_dir).unwrap_or(&relative);
+                    found.push(
+                        relative
+                            .components()
+                            .map(|component| component.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                    );
+                    if found.len() == MAX_HINTS {
+                        return found;
+                    }
+                }
+                next.push(child);
+            }
+        }
+        level = next;
+    }
+    found
+}
+
+/// The prompt entry that lists `files`, or `None` when there are none.
+fn subdirectory_hint(files: &[String]) -> Option<ProjectInstructionSource> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "These directories below the working directory have their own instruction files. They are not loaded here; read the one for a directory before changing files in it.\n",
+    );
+    for file in files {
+        text.push_str("- ");
+        text.push_str(file);
+        text.push('\n');
+    }
+    Some(ProjectInstructionSource {
+        path: SUBDIRECTORY_HINTS_PATH.into(),
+        content: text.into_bytes(),
+    })
 }
 
 fn read_source(base: &Path, path: &Path) -> Option<ProjectInstructionSource> {
@@ -108,7 +246,14 @@ fn read_source(base: &Path, path: &Path) -> Option<ProjectInstructionSource> {
 /// `max_bytes` of file text; `None` when no instruction file was found.
 pub fn load(working_dir: &Path, max_bytes: usize) -> Option<ProjectInstructions> {
     let root = workspace_root(working_dir);
-    ProjectInstructions::from_sources(discover(&root, working_dir), max_bytes)
+    // The list goes first: the files themselves, nearest last, keep their
+    // order and are the last to be cut.
+    let mut sources = Vec::new();
+    if SUBDIRECTORY_HINTS.load(std::sync::atomic::Ordering::Relaxed) {
+        sources.extend(subdirectory_hint(&subdirectory_files(working_dir)));
+    }
+    sources.extend(discover(&root, working_dir));
+    ProjectInstructions::from_sources(sources, max_bytes)
 }
 
 /// One line per loaded file for a terminal: path, size, digest prefix and
@@ -205,6 +350,44 @@ mod tests {
         let sources = discover(dir.path(), other.path());
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].path, "CLAUDE.md");
+    }
+
+    #[test]
+    fn cursor_rules_are_the_fallback_and_subdirectory_files_are_listed_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        write(&root.join(".cursorrules"), "root cursor rules");
+        write(&root.join(".cursor/rules/ignored.mdc"), "ignored: a named file is present");
+        write(&root.join("app/.cursor/rules/b-style.mdc"), "app style");
+        write(&root.join("app/.cursor/rules/a-tests.md"), "app tests");
+        write(&root.join("app/.cursor/rules/notes.txt"), "not a rule file");
+        write(&root.join("app/api/AGENTS.md"), "api agents");
+        write(&root.join("app/web/ui/CLAUDE.md"), "ui claude");
+        write(&root.join("app/node_modules/pkg/AGENTS.md"), "dependency");
+        write(&root.join("app/.hidden/AGENTS.md"), "hidden");
+        let working = root.join("app");
+
+        let paths: Vec<String> = discover(root, &working).into_iter().map(|s| s.path).collect();
+        assert_eq!(
+            paths,
+            [".cursorrules", "app/.cursor/rules/a-tests.md", "app/.cursor/rules/b-style.mdc"]
+        );
+        assert_eq!(subdirectory_files(&working), ["api/AGENTS.md", "web/ui/CLAUDE.md"]);
+
+        let instructions = load(&working, 4096).unwrap();
+        assert_eq!(instructions.files[0].path, SUBDIRECTORY_HINTS_PATH);
+        assert!(instructions.text.contains("- api/AGENTS.md\n- web/ui/CLAUDE.md"));
+        assert!(instructions.text.contains("root cursor rules"));
+        assert!(instructions.text.contains("app style"));
+        for absent in ["api agents", "ui claude", "dependency", "hidden", "ignored:"] {
+            assert!(!instructions.text.contains(absent), "{absent}");
+        }
+        // Only a list is not worth a block when the switch is off.
+        let bare = tempfile::tempdir().unwrap();
+        write(&bare.path().join("sub/AGENTS.md"), "sub");
+        assert!(load(bare.path(), 1024).is_some());
+        assert!(subdirectory_hint(&[]).is_none());
     }
 
     #[cfg(unix)]

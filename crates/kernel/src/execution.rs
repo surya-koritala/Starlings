@@ -2282,6 +2282,11 @@ impl AgentExecutor {
         // prefix stays the same and provider prompt caches keep hitting.
         let settings = self.context_manager.memory_config();
         let first_turn = !self.messages.iter().any(|message| message.role == "user");
+        let recall_query = if settings.query_rewrite {
+            crate::context::rewrite_query(user_message, &self.messages)
+        } else {
+            user_message.to_string()
+        };
         if first_turn {
             if let Ok(Some(block)) = self
                 .context_manager
@@ -2294,7 +2299,7 @@ impl AgentExecutor {
             && settings.prompt_max_entries > 0
             && settings.prompt_token_budget > 0
         {
-            let mut query = crate::context::MemoryQuery::new(user_message);
+            let mut query = crate::context::MemoryQuery::new(recall_query.as_str());
             query.limit = settings.prompt_max_entries;
             // A pinned skill carries the entries it was written from: they
             // are not given a second time.
@@ -2319,6 +2324,16 @@ impl AgentExecutor {
                     self.messages.push(StandardMessage::system(block));
                 }
             }
+        }
+
+        // An external memory provider is asked on every turn; its answer is
+        // a new delimited block, so the prefix before it stays unchanged.
+        if let Some(block) = self
+            .context_manager
+            .external_memory_block(&self.conversation_id, &recall_query)
+            .await
+        {
+            self.messages.push(StandardMessage::system(block));
         }
 
         // List the agent's enabled skills by name and description only; the

@@ -5065,7 +5065,7 @@ impl ToolRegistry {
             resource_type: ResourceType::Memory,
             operation: "conversation_search".into(),
             security: ToolSecurity::constant(SecurityAction::Read, "conversations:tenant"),
-            parameters_schema: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"conversation":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}),
+            parameters_schema: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"conversation":{"type":"string"},"offset":{"type":"integer","minimum":0},"summarize":{"type":"boolean"}},"additionalProperties":false}),
         })
         .expect("built-in session_search declaration must be valid");
         // Confirming an entry makes it trusted, so it is the one memory

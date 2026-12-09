@@ -23,6 +23,7 @@ mod branching;
 mod clone_store;
 #[path = "context/consolidation.rs"]
 pub mod consolidation;
+mod external_memory;
 #[path = "context/fact_bytes.rs"]
 mod fact_bytes;
 #[path = "context/fact_index.rs"]
@@ -34,6 +35,10 @@ mod run_receipts;
 mod scheduled_jobs;
 mod session_search;
 pub use approval_rules::ApprovalRuleRecord;
+pub use external_memory::{
+    render_external_block, rewrite_query, ExternalMemory, EXTERNAL_MEMORY_HEADER,
+    EXTERNAL_PREFETCH_TIMEOUT,
+};
 #[path = "context/shared_spills.rs"]
 mod shared_spills;
 pub use branching::{
@@ -52,7 +57,10 @@ pub use memory_store::{
     MemoryTrust, MemoryTurnContext, NewMemory, MEMORY_PROJECT_KV_KEY, MEMORY_SNAPSHOT_HEADER,
 };
 pub use scheduled_jobs::{ScheduledJob, MAX_JOB_OUTPUT_BYTES};
-pub use session_search::{ConversationHit, MAX_SESSION_HITS, MAX_SESSION_READ_BYTES};
+pub use session_search::{
+    summarize_conversation, ConversationHit, MAX_SESSION_HITS, MAX_SESSION_READ_BYTES,
+    MAX_SESSION_SUMMARY_CHARS,
+};
 
 /// A message in the agent's conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1170,6 +1178,8 @@ pub struct SqliteContextManager {
     memory_config: RwLock<MemoryConfig>,
     /// Skill settings (`[skills]`); see [`crate::skills`].
     skill_config: RwLock<crate::skills::SkillConfig>,
+    /// A memory service beside the built-in store; see [`ExternalMemory`].
+    external_memory: RwLock<Option<Arc<dyn ExternalMemory>>>,
     memory_turn_contexts:
         Mutex<std::collections::HashMap<AgentId, memory_store::MemoryTurnContext>>,
     #[cfg(test)]
@@ -1419,6 +1429,7 @@ impl SqliteContextManager {
             fact_cache: Mutex::new(fact_index::FactCache::default()),
             memory_config: RwLock::new(MemoryConfig::default()),
             skill_config: RwLock::new(crate::skills::SkillConfig::default()),
+            external_memory: RwLock::new(None),
             memory_turn_contexts: Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             fail_next_agent_save: AtomicBool::new(false),
@@ -1500,6 +1511,7 @@ impl SqliteContextManager {
             fact_cache: Mutex::new(fact_index::FactCache::default()),
             memory_config: RwLock::new(MemoryConfig::default()),
             skill_config: RwLock::new(crate::skills::SkillConfig::default()),
+            external_memory: RwLock::new(None),
             memory_turn_contexts: Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             fail_next_agent_save: AtomicBool::new(false),
@@ -10311,6 +10323,7 @@ mod tests {
             fact_cache: Mutex::new(fact_index::FactCache::default()),
             memory_config: RwLock::new(MemoryConfig::default()),
             skill_config: RwLock::new(crate::skills::SkillConfig::default()),
+            external_memory: RwLock::new(None),
             memory_turn_contexts: Mutex::new(std::collections::HashMap::new()),
             fail_next_agent_save: AtomicBool::new(false),
             fail_agent_status_update_after: AtomicUsize::new(0),
