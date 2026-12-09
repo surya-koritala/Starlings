@@ -193,7 +193,25 @@ impl ConversationHub {
             }),
         };
         kernel.set_conversation_host(Arc::new(hub.clone()));
+        kernel
+            .mcp()
+            .set_elicitation_handler(Arc::new(crate::elicit::HubElicitation(hub.clone())));
         hub
+    }
+
+    /// Every turn that is running now.
+    pub(crate) fn running_turns(&self) -> Vec<Arc<Turn>> {
+        self.inner
+            .threads
+            .iter()
+            .filter_map(|entry| entry.value().turn())
+            .filter(|turn| turn.is_running())
+            .collect()
+    }
+
+    /// How long a `user_question` waits.
+    pub(crate) fn question_timeout(&self) -> Duration {
+        self.inner.config.question_timeout
     }
 
     /// Stop every turn and drop the per-thread state, including each

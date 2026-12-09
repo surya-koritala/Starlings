@@ -21,6 +21,7 @@
 //! and a server request stays pending until it is answered, times out or the
 //! turn is interrupted.
 
+mod elicit;
 mod hub;
 mod journal;
 mod local;
