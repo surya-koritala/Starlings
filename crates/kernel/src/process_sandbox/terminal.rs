@@ -386,7 +386,7 @@ pub(crate) fn open_pty() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &raw mut size as _,
+            std::ptr::addr_of_mut!(size),
         )
     };
     if opened != 0 {
