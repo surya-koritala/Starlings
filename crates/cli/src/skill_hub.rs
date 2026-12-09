@@ -36,12 +36,20 @@ pub const HUB_USAGE: &str = "skills hub (see docs/SKILLS.md):\n\
   starlings skill tap list|add SOURCE|remove SOURCE\n\
   starlings skill bundle list|show NAME|install NAME\n\
   starlings skill curate [--dry-run]\n\
+  starlings skill curator [status] | pause | resume | pin NAME | unpin NAME | archive NAME\n\
+  starlings skill list-modified                installed skills that differ from their source\n\
+  starlings skill snapshot [--to FILE] | import FILE    every installed skill, to keep or move\n\
+  starlings skill config [KEY [VALUE...]]      show or set [skills] keys (no VALUE unsets)\n\
+  starlings skill opt-out|opt-in NAME|--all     keep a shipped skill off (or the whole starter set)\n\
+  starlings skill repair-official              shipped skills missing or changed back to shipped text\n\
+  starlings skill inspect NAME                 everything about one skill, with an audit\n\
+  starlings skill pending | approve NAME | reject NAME   drafts agents wrote\n\
   SOURCE is `builtin`, an index URL, a git repository or a directory.\n\
   Hub commands take [--data-dir DIR] [--skill-tenant TENANT_ID] like the others.";
 
 /// The hub's keys of `[skills]` in the configuration file (the kernel
 /// reads the others).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HubSettings {
     /// Where skills are looked for, in order.
@@ -59,17 +67,26 @@ pub struct HubSettings {
     pub project_dirs: Vec<String>,
     /// Offer every enabled skill as a slash command (`/NAME`).
     pub slash_commands: bool,
+    /// Shipped skills the user opted out of: kept disabled, and left alone
+    /// by `skill repair-official`.
+    pub opt_out: Vec<String>,
 }
 
 impl Default for HubSettings {
     fn default() -> Self {
         Self {
-            sources: vec![BUILTIN_SOURCE.to_string(), index::DEFAULT_INDEX.to_string()],
+            sources: vec![
+                BUILTIN_SOURCE.to_string(),
+                index::DEFAULT_INDEX.to_string(),
+                "clawhub".to_string(),
+                "skills.sh".to_string(),
+            ],
             audit: ScanMode::Warn,
             external_dirs: Vec::new(),
             project_discovery: true,
             project_dirs: vec![".agents/skills".into(), ".claude/skills".into()],
             slash_commands: true,
+            opt_out: Vec::new(),
         }
     }
 }
@@ -128,6 +145,42 @@ pub fn builtin_index() -> Index {
             .collect(),
         skills,
     }
+}
+
+/// The directory under `root` (at most five levels down) holding the
+/// `SKILL.md` of skill `name`: named so in its front matter, or so named
+/// itself.
+pub fn find_skill_dir(root: &Path, name: &str) -> Option<PathBuf> {
+    let mut queue = vec![(root.to_path_buf(), 0usize)];
+    let mut by_directory = None;
+    while let Some((directory, depth)) = queue.pop() {
+        let skill_md = directory.join(kernel::skills::SKILL_MD);
+        if skill_md.is_file() {
+            if let Ok(bundle) = SkillBundle::from_dir(&directory) {
+                if bundle.manifest.name == name {
+                    return Some(directory);
+                }
+            }
+            if directory.file_name().is_some_and(|file| file == name) {
+                by_directory = Some(directory.clone());
+            }
+        }
+        if depth < 5 {
+            for entry in std::fs::read_dir(&directory)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let file_name = entry.file_name();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && !file_name.to_string_lossy().starts_with('.')
+                {
+                    queue.push((entry.path(), depth + 1));
+                }
+            }
+        }
+    }
+    by_directory
 }
 
 /// Where an installed skill came from, for `update` and `diff`.
@@ -234,6 +287,16 @@ impl Hub {
     /// The indexes of `sources` (the configured ones when `None`), and what
     /// could not be read.
     pub async fn indexes(&self, only: Option<&str>) -> (Vec<LoadedIndex>, Vec<String>) {
+        self.indexes_searching(only, None).await
+    }
+
+    /// [`indexes`](Self::indexes), with the search-only catalogs (ClawHub,
+    /// skills.sh) asked for `query`.
+    pub async fn indexes_searching(
+        &self,
+        only: Option<&str>,
+        query: Option<&str>,
+    ) -> (Vec<LoadedIndex>, Vec<String>) {
         let sources: Vec<String> = match only {
             Some(source) => vec![source.to_string()],
             None => self.settings.sources.clone(),
@@ -243,6 +306,18 @@ impl Hub {
         for location in sources {
             if location == BUILTIN_SOURCE {
                 loaded.push(LoadedIndex::built_in(BUILTIN_SOURCE, builtin_index()));
+                continue;
+            }
+            if let Some(catalog) = plugins::catalog::Catalog::parse(&location)
+                .filter(plugins::catalog::Catalog::search_only)
+            {
+                let Some(query) = query.filter(|query| !query.trim().is_empty()) else {
+                    continue;
+                };
+                match catalog.search(query).await {
+                    Ok(index) => loaded.push(LoadedIndex::built_in(&location, index)),
+                    Err(error) => problems.push(format!("source {location}: {error}")),
+                }
                 continue;
             }
             match index::load(&location).await {
@@ -256,7 +331,7 @@ impl Hub {
     /// Skills matching `query` (all of them for an empty query), best
     /// first; `category` narrows.
     pub async fn search(&self, query: &str, category: Option<&str>, only: Option<&str>) -> Value {
-        let (indexes, problems) = self.indexes(only).await;
+        let (indexes, problems) = self.indexes_searching(only, Some(query)).await;
         let installed: Vec<String> = self
             .store
             .list(&self.tenant)
@@ -377,11 +452,43 @@ impl Hub {
         scope: SkillScope,
         forced: bool,
     ) -> Result<Value, String> {
-        let (indexes, problems) = self.indexes(only).await;
+        let (indexes, problems) = self.indexes_searching(only, Some(name)).await;
         for loaded in &indexes {
             let Some(entry) = loaded.index.skills.iter().find(|skill| skill.name == name) else {
                 continue;
             };
+            if let Some(slug) = entry.source.strip_prefix("clawhub:") {
+                let base = match plugins::catalog::Catalog::parse(&loaded.location) {
+                    Some(plugins::catalog::Catalog::ClawHub(base)) => base,
+                    _ => plugins::catalog::CLAWHUB.to_string(),
+                };
+                let skill_md = plugins::catalog::clawhub_skill(&base, slug).await?;
+                let directory = tempfile::tempdir().map_err(text)?;
+                std::fs::write(directory.path().join(kernel::skills::SKILL_MD), skill_md)
+                    .map_err(text)?;
+                let bundle = SkillBundle::from_dir(directory.path()).map_err(text)?;
+                return self.install_bundle(
+                    &bundle,
+                    scope,
+                    Some((entry.source.clone(), Some(loaded.location.clone()))),
+                    forced,
+                );
+            }
+            if let Some((url, wanted)) = entry.source.split_once("#?") {
+                let fetched = source::fetch_directory(&Location::Git {
+                    url: url.to_string(),
+                    subdir: None,
+                })?;
+                let directory = find_skill_dir(&fetched.directory, wanted)
+                    .ok_or_else(|| format!("{url} holds no skill named '{wanted}'"))?;
+                let bundle = SkillBundle::from_dir(&directory).map_err(text)?;
+                return self.install_bundle(
+                    &bundle,
+                    scope,
+                    Some((entry.source.clone(), Some(loaded.location.clone()))),
+                    forced,
+                );
+            }
             if loaded.location == BUILTIN_SOURCE {
                 let record = self
                     .store
@@ -940,7 +1047,71 @@ async fn run_command(command: &str, arguments: &Arguments) -> Result<Value, Stri
         }
     };
     let only = arguments.source.as_deref();
+    let words: Vec<&str> = arguments.positional.iter().map(String::as_str).collect();
     match command {
+        "list-modified" => open(arguments)?.hub.list_modified(),
+        "snapshot" => {
+            let snapshot = open(arguments)?.hub.snapshot()?;
+            match &arguments.to {
+                Some(file) => {
+                    std::fs::write(file, serde_json::to_string_pretty(&snapshot).map_err(text)?)
+                        .map_err(|error| format!("{file}: {error}"))?;
+                    Ok(
+                        json!({"snapshot": file, "skills": snapshot["skills"].as_array().map_or(0, Vec::len)}),
+                    )
+                }
+                None => Ok(snapshot),
+            }
+        }
+        "import" => {
+            let file = one("a snapshot file")?;
+            let snapshot: Value = serde_json::from_str(
+                &std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?,
+            )
+            .map_err(|error| format!("{file}: {error}"))?;
+            open(arguments)?
+                .hub
+                .import_snapshot(&snapshot, arguments.force)
+        }
+        "opt-in" | "opt-out" => {
+            let opt_in = command == "opt-in";
+            if arguments.all {
+                set_skills_key("starter", Some(toml_edit::value(opt_in)))?;
+                return Ok(
+                    json!({"starter": opt_in, "note": "the starter library is installed at start-up only when this is true"}),
+                );
+            }
+            open(arguments)?
+                .hub
+                .set_opted(one("a shipped skill name, or --all")?, opt_in)
+        }
+        "repair-official" => open(arguments)?.hub.repair_official(),
+        "inspect" => open(arguments)?.hub.inspect(one("a skill name")?),
+        "pending" => open(arguments)?.hub.pending(),
+        "approve" | "reject" => open(arguments)?
+            .hub
+            .decide(one("a skill name")?, command == "approve"),
+        "curator" => open(arguments)?.hub.curator(&words),
+        "config" => match words.split_first() {
+            None => {
+                let table = plugins::config_table("skills")?;
+                let kernel_config = kernel::skills::SkillConfig::default();
+                Ok(json!({
+                    "set": table,
+                    "defaults": {"kernel": kernel_config, "hub": HubSettings::default()},
+                }))
+            }
+            Some((key, [])) if arguments.all => Err(format!("unknown option for {key}")),
+            Some((key, [])) => {
+                set_skills_key(key, None)?;
+                Ok(json!({"unset": key}))
+            }
+            Some((key, values)) => {
+                let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+                set_skills_key(key, Some(typed_value(&values)))?;
+                Ok(json!({"set": key, "value": values}))
+            }
+        },
         "search" => {
             let local = open(arguments)?;
             Ok(local
@@ -1093,6 +1264,18 @@ pub async fn run_cli(arguments: &[String]) -> Option<i32> {
             | "tap"
             | "sources"
             | "bundle"
+            | "list-modified"
+            | "snapshot"
+            | "import"
+            | "config"
+            | "opt-in"
+            | "opt-out"
+            | "repair-official"
+            | "inspect"
+            | "pending"
+            | "approve"
+            | "reject"
+            | "curator"
     );
     let parsed = match parse(rest) {
         Ok(parsed) => parsed,
@@ -1140,7 +1323,17 @@ pub async fn chat_command(
     let (action, words) = rest.split_first()?;
     if !matches!(
         *action,
-        "search" | "browse" | "install" | "audit" | "bundle" | "update" | "diff"
+        "search"
+            | "browse"
+            | "install"
+            | "audit"
+            | "bundle"
+            | "update"
+            | "diff"
+            | "inspect"
+            | "pending"
+            | "approve"
+            | "reject"
     ) {
         return None;
     }
@@ -1317,7 +1510,37 @@ async fn chat_text(hub: &Hub, action: &str, words: &[&str]) -> String {
                 .collect::<Vec<_>>()
                 .join("\n"))
         }
-        _ => Err("Use: /skills search QUERY | browse [CATEGORY] | install NAME | audit [NAME] | update [NAME] | diff NAME | bundle [install NAME]".to_string()),
+        ("inspect", [name]) => hub.inspect(name).map(|value| {
+            format!(
+                "{} {} ({}, {}, {})\n{}\nTools: {}\nAudit: {}\n\n{}",
+                value["name"].as_str().unwrap_or_default(),
+                value["version"].as_str().unwrap_or_default(),
+                value["trust"].as_str().unwrap_or_default(),
+                if value["enabled"] == true { "enabled" } else { "disabled" },
+                value["scope"].as_str().unwrap_or_default(),
+                value["description"].as_str().unwrap_or_default(),
+                value["tools"].as_array().map(|tools| tools.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                value["audit"]["verdict"].as_str().unwrap_or_default(),
+                value["body"].as_str().unwrap_or_default()
+            )
+        }),
+        ("pending", []) => hub.pending().map(|value| {
+            let lines: Vec<String> = value["pending"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|skill| format!("{:<28} {}", skill["name"].as_str().unwrap_or_default(), skill["description"].as_str().unwrap_or_default()))
+                .collect();
+            if lines.is_empty() {
+                "No drafts are waiting.".to_string()
+            } else {
+                format!("{}\n/skills approve NAME enables one; /skills reject NAME removes it.", lines.join("\n"))
+            }
+        }),
+        (decision @ ("approve" | "reject"), [name]) => hub
+            .decide(name, decision == "approve")
+            .map(|_| format!("{name}: {}.", if decision == "approve" { "enabled (still unverified)" } else { "removed" })),
+        _ => Err("Use: /skills search QUERY | browse [CATEGORY] | install NAME | audit [NAME] | update [NAME] | diff NAME | bundle [install NAME] | inspect NAME | pending | approve NAME | reject NAME".to_string()),
     };
     result.unwrap_or_else(|error| error)
 }
@@ -1389,6 +1612,427 @@ pub fn learn_prompt(what: &str) -> String {
         "Write a reusable skill from {subject}. If it names files, directories or URLs, read them first. Then call `skill_propose` (find it with `tool_search` if it is not offered) with a lower-case hyphenated name, a one-line description of the class of task, and a body with a `## Procedure` of numbered steps and a `## Pitfalls` list where each rule carries its reason. Describe the class of task, not this project: no machine paths, no dates, no story of what happened. Then tell me the name; the draft stays off until I enable it with `/skill enable NAME`."
     )
 }
+
+/// The shipped text of skill `name`, if it ships with this release.
+fn shipped_text(name: &str) -> Option<&'static str> {
+    library::optional_skill(name)
+        .map(|(_, text)| text)
+        .or_else(|| {
+            starter::STARTER_SKILLS
+                .iter()
+                .find(|(skill, _)| *skill == name)
+                .map(|(_, text)| *text)
+        })
+}
+
+/// Set `[skills] key` in the configuration file to `value` (`None`
+/// removes it), keeping its comments, and check the result still loads.
+pub fn set_skills_key(key: &str, value: Option<toml_edit::Item>) -> Result<(), String> {
+    let path = kernel::config::config_file_path();
+    let current = match std::fs::read_to_string(&path) {
+        Ok(current) => current,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let mut document: toml_edit::DocumentMut = current
+        .parse()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let table = document
+        .entry("skills")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or("[skills] is not a table")?;
+    match value {
+        Some(value) => {
+            table.insert(key, value);
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+    let check: toml::Table = toml::from_str(&document.to_string()).map_err(text)?;
+    let section = toml::Value::Table(match check.get("skills") {
+        Some(toml::Value::Table(table)) => table.clone(),
+        _ => toml::Table::new(),
+    });
+    section
+        .clone()
+        .try_into::<HubSettings>()
+        .map_err(|error| format!("invalid [skills]: {error}"))?;
+    section
+        .try_into::<kernel::skills::SkillConfig>()
+        .map_err(|error| format!("invalid [skills]: {error}"))?
+        .validate()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(text)?;
+    }
+    std::fs::write(&path, document.to_string())
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// A value typed from the command line: a boolean, an integer, a list
+/// (several words or comma-separated) or a string.
+fn typed_value(values: &[String]) -> toml_edit::Item {
+    match values {
+        [one] if one == "true" || one == "false" => toml_edit::value(one == "true"),
+        [one] if one.parse::<i64>().is_ok() => {
+            toml_edit::value(one.parse::<i64>().unwrap_or_default())
+        }
+        [one] if !one.contains(',') => toml_edit::value(one.as_str()),
+        many => toml_edit::value(
+            many.iter()
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .collect::<toml_edit::Array>(),
+        ),
+    }
+}
+
+impl Hub {
+    /// Installed skills whose text differs from where they came from: the
+    /// shipped text for skills that ship with Starlings, the source
+    /// directory for skills installed from one on this machine.
+    pub fn list_modified(&self) -> Result<Value, String> {
+        let origins = self.origins();
+        let mut modified = Vec::new();
+        for record in self.store.list(&self.tenant).map_err(text)? {
+            let current = self.store.bundle(&self.tenant, &record).map_err(text)?;
+            let against = if record.source == SkillSource::Bundled {
+                shipped_text(&record.name)
+                    .and_then(|text| SkillBundle::from_parts(text, None, Vec::new()).ok())
+                    .map(|bundle| ("shipped text".to_string(), bundle))
+            } else {
+                origins
+                    .get(&record.name)
+                    .filter(|origin| Path::new(&origin.source).is_dir())
+                    .and_then(|origin| {
+                        SkillBundle::from_dir(&origin.source)
+                            .ok()
+                            .map(|bundle| (origin.source.clone(), bundle))
+                    })
+            };
+            if let Some((against, bundle)) = against {
+                if bundle.content_digest() != current.content_digest() {
+                    modified.push(json!({"name": record.name, "against": against, "version": record.version.to_string()}));
+                }
+            }
+        }
+        Ok(json!({"modified": modified}))
+    }
+
+    /// Every installed skill with its text and files, to keep or to carry
+    /// to another machine (`skill import`).
+    pub fn snapshot(&self) -> Result<Value, String> {
+        let mut skills = Vec::new();
+        for record in self.store.list(&self.tenant).map_err(text)? {
+            let bundle = self.store.bundle(&self.tenant, &record).map_err(text)?;
+            use base64::Engine;
+            skills.push(json!({
+                "name": record.name,
+                "scope": record.scope.label(),
+                "enabled": record.enabled,
+                "source": record.source,
+                "shipped": record.source == SkillSource::Bundled,
+                "skill_md": bundle.skill_md,
+                "files": bundle.files.iter().map(|file| json!({"path": file.path, "base64": base64::engine::general_purpose::STANDARD.encode(&file.bytes)})).collect::<Vec<_>>(),
+            }));
+        }
+        Ok(json!({"format": SNAPSHOT_FORMAT, "skills": skills}))
+    }
+
+    /// Install the skills of a snapshot: shipped ones from this release,
+    /// the others audited and unsigned like any local skill, each enabled
+    /// as it was.
+    pub fn import_snapshot(&self, snapshot: &Value, forced: bool) -> Result<Value, String> {
+        if snapshot.get("format").and_then(Value::as_str) != Some(SNAPSHOT_FORMAT) {
+            return Err(format!("not a {SNAPSHOT_FORMAT} snapshot"));
+        }
+        let mut results = Vec::new();
+        for skill in snapshot
+            .get("skills")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = skill["name"].as_str().unwrap_or_default().to_string();
+            let scope = SkillScope::parse(skill["scope"].as_str().unwrap_or("global"))
+                .unwrap_or(SkillScope::Global);
+            let installed = if skill["shipped"] == true && shipped_text(&name).is_some() {
+                self.store
+                    .install_shipped(&self.tenant, &name)
+                    .map(|record| record_line(&record))
+                    .map_err(text)
+            } else {
+                use base64::Engine;
+                let files: Vec<kernel::skills::SkillFile> = skill["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|file| {
+                        Some(kernel::skills::SkillFile {
+                            path: file["path"].as_str()?.to_string(),
+                            bytes: base64::engine::general_purpose::STANDARD
+                                .decode(file["base64"].as_str()?)
+                                .ok()?,
+                        })
+                    })
+                    .collect();
+                SkillBundle::from_parts(skill["skill_md"].as_str().unwrap_or_default(), None, files)
+                    .map_err(text)
+                    .and_then(|bundle| self.install_bundle(&bundle, scope.clone(), None, forced))
+            };
+            let enabled = skill["enabled"].as_bool().unwrap_or(true);
+            let installed = installed.and_then(|value| {
+                self.store
+                    .set_enabled(&self.tenant, "system", Some(&scope), &name, enabled)
+                    .map_err(text)?;
+                Ok(value)
+            });
+            results.push(match installed {
+                Ok(_) => json!({"name": name, "imported": true, "enabled": enabled}),
+                Err(error) => json!({"name": name, "imported": false, "error": error}),
+            });
+        }
+        Ok(json!({"skills": results}))
+    }
+
+    /// Opt shipped skill `name` out (disabled, kept, left alone by
+    /// `repair-official`) or back in (installed if missing, enabled).
+    pub fn set_opted(&self, name: &str, opt_in: bool) -> Result<Value, String> {
+        if shipped_text(name).is_none() {
+            return Err(format!("'{name}' does not ship with Starlings"));
+        }
+        let mut opt_out = self.settings.opt_out.clone();
+        opt_out.retain(|existing| existing != name);
+        let record = if opt_in {
+            if self.store.get(&self.tenant, None, name).is_err() {
+                self.store
+                    .install_shipped(&self.tenant, name)
+                    .map_err(text)?;
+            }
+            self.store
+                .set_enabled(&self.tenant, "user", None, name, true)
+                .map_err(text)?
+        } else {
+            opt_out.push(name.to_string());
+            self.store
+                .set_enabled(&self.tenant, "user", None, name, false)
+                .map_err(text)?
+        };
+        set_skills_key(
+            "opt_out",
+            Some(toml_edit::value(
+                opt_out
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<toml_edit::Array>(),
+            )),
+        )?;
+        Ok(json!({"name": name, "enabled": record.enabled, "opt_out": opt_out}))
+    }
+
+    /// Put every shipped skill that is missing (starter skills) or whose
+    /// text was changed back to the shipped text, except the ones opted out.
+    pub fn repair_official(&self) -> Result<Value, String> {
+        let records = self.store.list(&self.tenant).map_err(text)?;
+        let mut repaired = Vec::new();
+        let mut names: Vec<&str> = starter::STARTER_SKILLS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        names.extend(
+            records
+                .iter()
+                .filter(|record| record.source == SkillSource::Bundled)
+                .map(|record| record.name.as_str()),
+        );
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            if self.settings.opt_out.iter().any(|opted| opted == name) {
+                continue;
+            }
+            let Some(shipped) = shipped_text(name)
+                .and_then(|text| SkillBundle::from_parts(text, None, Vec::new()).ok())
+            else {
+                continue;
+            };
+            let reason = match records.iter().find(|record| record.name == name) {
+                None => "missing",
+                Some(record) if record.source != SkillSource::Bundled => continue,
+                Some(record) => match self.store.bundle(&self.tenant, record) {
+                    Ok(current) if current.content_digest() == shipped.content_digest() => continue,
+                    _ => "modified",
+                },
+            };
+            self.store
+                .install_shipped(&self.tenant, name)
+                .map_err(text)?;
+            repaired.push(json!({"name": name, "was": reason}));
+        }
+        Ok(json!({"repaired": repaired}))
+    }
+
+    /// One skill in full: its record, front matter, declared tools, files,
+    /// where it came from and an audit of its text.
+    pub fn inspect(&self, name: &str) -> Result<Value, String> {
+        let record = self.store.get(&self.tenant, None, name).map_err(text)?;
+        let bundle = self.store.bundle(&self.tenant, &record).map_err(text)?;
+        let mut value = record_line(&record);
+        value["license"] = json!(record.license);
+        value["tools"] = json!(record.effective_tools());
+        value["files"] = json!(bundle
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>());
+        value["origin"] = json!(self.origins().get(name));
+        value["pinned"] = json!(record.pinned);
+        value["lifecycle"] = json!(record.lifecycle);
+        value["use_count"] = json!(record.use_count);
+        value["audit"] = report_json(&audit_bundle(&bundle));
+        value["body"] = json!(bundle.body);
+        Ok(value)
+    }
+
+    /// Skills agents drafted that wait for the user (disabled, not archived).
+    pub fn pending(&self) -> Result<Value, String> {
+        let pending: Vec<Value> = self
+            .store
+            .list(&self.tenant)
+            .map_err(text)?
+            .iter()
+            .filter(|record| {
+                record.source == SkillSource::AgentAuthored
+                    && !record.enabled
+                    && record.lifecycle != kernel::skills::SkillLifecycle::Archived
+            })
+            .map(|record| {
+                let mut line = record_line(record);
+                line["proposed_by"] = json!(record.proposed_by);
+                line
+            })
+            .collect();
+        Ok(json!({"pending": pending}))
+    }
+
+    /// Approve (enable) or reject (remove) a skill an agent drafted.
+    pub fn decide(&self, name: &str, approve: bool) -> Result<Value, String> {
+        let record = self.store.get(&self.tenant, None, name).map_err(text)?;
+        if record.source != SkillSource::AgentAuthored || record.enabled {
+            return Err(format!(
+                "'{name}' is not a draft an agent wrote waiting for review"
+            ));
+        }
+        let scope = record.scope.clone();
+        if approve {
+            let record = self
+                .store
+                .set_enabled(&self.tenant, "user", Some(&scope), name, true)
+                .map_err(text)?;
+            Ok(
+                json!({"name": name, "approved": true, "enabled": record.enabled, "trust": record.trust}),
+            )
+        } else {
+            self.store
+                .remove(&self.tenant, "user", Some(&scope), name)
+                .map_err(text)?;
+            Ok(json!({"name": name, "rejected": true}))
+        }
+    }
+
+    /// `curator pause|resume|pin|unpin|archive|status`.
+    pub fn curator(&self, words: &[&str]) -> Result<Value, String> {
+        match words {
+            [] | ["status"] => {
+                let config = self.store.config();
+                let records = self.store.list(&self.tenant).map_err(text)?;
+                Ok(json!({
+                    "curator": if config.curator { "running" } else { "paused" },
+                    "stale_after_days": config.stale_after_days,
+                    "archive_after_days": config.archive_after_days,
+                    "pinned": records.iter().filter(|record| record.pinned).map(|record| record.name.clone()).collect::<Vec<_>>(),
+                    "archived": records.iter().filter(|record| record.lifecycle == kernel::skills::SkillLifecycle::Archived).map(|record| record.name.clone()).collect::<Vec<_>>(),
+                }))
+            }
+            [action @ ("pause" | "resume")] => {
+                set_skills_key("curator", Some(toml_edit::value(*action == "resume")))?;
+                Ok(json!({"curator": if *action == "resume" { "running" } else { "paused" }, "note": "applies from the next start; `skill curate` still runs it on request"}))
+            }
+            [action @ ("pin" | "unpin"), name] => {
+                let record = self.store.set_pinned(&self.tenant, "user", name, *action == "pin").map_err(text)?;
+                Ok(json!({"name": record.name, "pinned": record.pinned}))
+            }
+            ["archive", name] => {
+                let record = self.store.archive(&self.tenant, "user", name).map_err(text)?;
+                Ok(json!({"name": record.name, "archived": true, "note": "`skill enable NAME` brings it back"}))
+            }
+            _ => Err("usage: skill curator [status] | pause | resume | pin NAME | unpin NAME | archive NAME".into()),
+        }
+    }
+
+    /// Pairs of self-written skills that say nearly the same thing, for a
+    /// model to merge (`/curator consolidate`).
+    pub fn consolidation_candidates(&self) -> Result<Vec<(String, String, f64)>, String> {
+        let records: Vec<SkillRecord> = self
+            .store
+            .list(&self.tenant)
+            .map_err(text)?
+            .into_iter()
+            .filter(|record| {
+                record.source == SkillSource::AgentAuthored
+                    && record.lifecycle != kernel::skills::SkillLifecycle::Archived
+            })
+            .collect();
+        let words: Vec<(String, std::collections::BTreeSet<String>)> = records
+            .iter()
+            .filter_map(|record| {
+                let bundle = self.store.bundle(&self.tenant, record).ok()?;
+                Some((
+                    record.name.clone(),
+                    word_set(&format!("{} {}", record.description, bundle.body)),
+                ))
+            })
+            .collect();
+        let mut pairs = Vec::new();
+        for (index, (left, left_words)) in words.iter().enumerate() {
+            for (right, right_words) in &words[index + 1..] {
+                let similarity = jaccard(left_words, right_words);
+                if similarity >= 0.45 {
+                    pairs.push((left.clone(), right.clone(), similarity));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+        Ok(pairs)
+    }
+}
+
+/// The turn `/curator consolidate` starts: the model merges each pair with
+/// `skill_manage`, through the gate, keeping one skill per pair.
+pub fn consolidation_prompt(pairs: &[(String, String, f64)]) -> Option<String> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = pairs
+        .iter()
+        .take(8)
+        .map(|(left, right, similarity)| {
+            format!(
+                "- `{left}` and `{right}` ({:.0}% shared words)",
+                similarity * 100.0
+            )
+        })
+        .collect();
+    Some(format!(
+        "Consolidate skills you wrote that overlap:\n{}\nFor each pair: read both with the `skill` tool, write one better skill that keeps every rule and its reason (`skill_manage` with action `edit` on the more used one), then delete the other (`skill_manage` with action `delete`). Change nothing else. Report what you merged.",
+        list.join("\n")
+    ))
+}
+
+/// Format name of a skill snapshot.
+pub const SNAPSHOT_FORMAT: &str = "starlings-skills-snapshot/1";
 
 #[cfg(test)]
 mod tests {

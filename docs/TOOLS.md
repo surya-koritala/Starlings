@@ -166,6 +166,7 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `set_theme` | Change how the app window looks: colour mode (light, dark, system), accent colour and density | write | CAP_FILE_WRITE | none | no | no |
 | `show_tip` | Show a one-sentence tip bubble in the app window, pointing at a part of it (a selector from gui_tour targets) or centred | write | CAP_FILE_WRITE | none | no | no |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
+| `skill_manage` | Manage the skills you wrote: create a draft (disabled until the user enables it), or edit, patch or delete one you wrote | write | CAP_FILE_WRITE | none | no | no |
 | `skill_propose` | Draft a skill from a procedure that worked | write | CAP_FILE_WRITE | none | no | no |
 | `skill_read` | Read one bundled reference file of a skill | read | none | none | yes | no |
 | `spawn_agent` | Delegate one self-contained task to a sub-agent and get its result | ipc | none | none | yes | no |
@@ -460,6 +461,9 @@ stores a disabled, untrusted proposal and is offered only with
 `[skills] offer_propose = true`. Loading a skill grants nothing and, for an
 untrusted skill, narrows the rest of the turn to read-only tools plus the
 tools the skill declared. See `docs/SKILLS.md`.
+`skill_manage { action, name, description?, body?, old?, new? }` creates a
+draft, or edits, patches or deletes a skill the same agent wrote; anything
+else is refused, and an edited skill stays untrusted (see `docs/SKILLS.md`).
 
 ## Earlier conversations
 

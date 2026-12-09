@@ -9,11 +9,31 @@
 use super::*;
 
 /// `(category, name, SKILL.md)` of every optional skill, by category.
-pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
+pub const OPTIONAL_SKILLS: [(&str, &str, &str); 141] = [
+    (
+        "autonomous-ai-agents",
+        "agent-checkpoint-resume",
+        include_str!("../../optional-skills/autonomous-ai-agents/agent-checkpoint-resume/SKILL.md"),
+    ),
     (
         "autonomous-ai-agents",
         "agent-eval-design",
         include_str!("../../optional-skills/autonomous-ai-agents/agent-eval-design/SKILL.md"),
+    ),
+    (
+        "autonomous-ai-agents",
+        "agent-guardrails",
+        include_str!("../../optional-skills/autonomous-ai-agents/agent-guardrails/SKILL.md"),
+    ),
+    (
+        "autonomous-ai-agents",
+        "agent-tool-design",
+        include_str!("../../optional-skills/autonomous-ai-agents/agent-tool-design/SKILL.md"),
+    ),
+    (
+        "autonomous-ai-agents",
+        "agent-trace-review",
+        include_str!("../../optional-skills/autonomous-ai-agents/agent-trace-review/SKILL.md"),
     ),
     (
         "autonomous-ai-agents",
@@ -27,8 +47,18 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
     ),
     (
         "blockchain",
+        "onchain-data-query",
+        include_str!("../../optional-skills/blockchain/onchain-data-query/SKILL.md"),
+    ),
+    (
+        "blockchain",
         "smart-contract-review",
         include_str!("../../optional-skills/blockchain/smart-contract-review/SKILL.md"),
+    ),
+    (
+        "blockchain",
+        "wallet-transaction-review",
+        include_str!("../../optional-skills/blockchain/wallet-transaction-review/SKILL.md"),
     ),
     (
         "communication",
@@ -42,8 +72,58 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
     ),
     (
         "creative",
+        "branching-story-map",
+        include_str!("../../optional-skills/creative/branching-story-map/SKILL.md"),
+    ),
+    (
+        "creative",
+        "character-profile",
+        include_str!("../../optional-skills/creative/character-profile/SKILL.md"),
+    ),
+    (
+        "creative",
+        "comic-script",
+        include_str!("../../optional-skills/creative/comic-script/SKILL.md"),
+    ),
+    (
+        "creative",
+        "creative-critique",
+        include_str!("../../optional-skills/creative/creative-critique/SKILL.md"),
+    ),
+    (
+        "creative",
+        "design-brief",
+        include_str!("../../optional-skills/creative/design-brief/SKILL.md"),
+    ),
+    (
+        "creative",
+        "dialogue-polish",
+        include_str!("../../optional-skills/creative/dialogue-polish/SKILL.md"),
+    ),
+    (
+        "creative",
         "edit-prose",
         include_str!("../../optional-skills/creative/edit-prose/SKILL.md"),
+    ),
+    (
+        "creative",
+        "flash-fiction",
+        include_str!("../../optional-skills/creative/flash-fiction/SKILL.md"),
+    ),
+    (
+        "creative",
+        "image-prompt-craft",
+        include_str!("../../optional-skills/creative/image-prompt-craft/SKILL.md"),
+    ),
+    (
+        "creative",
+        "manuscript-copyedit",
+        include_str!("../../optional-skills/creative/manuscript-copyedit/SKILL.md"),
+    ),
+    (
+        "creative",
+        "mood-board-brief",
+        include_str!("../../optional-skills/creative/mood-board-brief/SKILL.md"),
     ),
     (
         "creative",
@@ -52,8 +132,58 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
     ),
     (
         "creative",
+        "picture-book-text",
+        include_str!("../../optional-skills/creative/picture-book-text/SKILL.md"),
+    ),
+    (
+        "creative",
+        "podcast-episode-outline",
+        include_str!("../../optional-skills/creative/podcast-episode-outline/SKILL.md"),
+    ),
+    (
+        "creative",
+        "product-description-copy",
+        include_str!("../../optional-skills/creative/product-description-copy/SKILL.md"),
+    ),
+    (
+        "creative",
+        "quest-narrative-design",
+        include_str!("../../optional-skills/creative/quest-narrative-design/SKILL.md"),
+    ),
+    (
+        "creative",
+        "screenplay-format",
+        include_str!("../../optional-skills/creative/screenplay-format/SKILL.md"),
+    ),
+    (
+        "creative",
+        "song-structure-sketch",
+        include_str!("../../optional-skills/creative/song-structure-sketch/SKILL.md"),
+    ),
+    (
+        "creative",
+        "speech-draft",
+        include_str!("../../optional-skills/creative/speech-draft/SKILL.md"),
+    ),
+    (
+        "creative",
         "story-outline",
         include_str!("../../optional-skills/creative/story-outline/SKILL.md"),
+    ),
+    (
+        "creative",
+        "storyboard-shots",
+        include_str!("../../optional-skills/creative/storyboard-shots/SKILL.md"),
+    ),
+    (
+        "creative",
+        "video-script",
+        include_str!("../../optional-skills/creative/video-script/SKILL.md"),
+    ),
+    (
+        "creative",
+        "worldbuilding-bible",
+        include_str!("../../optional-skills/creative/worldbuilding-bible/SKILL.md"),
     ),
     (
         "data-science",
@@ -131,14 +261,64 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
         include_str!("../../optional-skills/devops/terraform-change-review/SKILL.md"),
     ),
     (
+        "email",
+        "mailbox-rules-design",
+        include_str!("../../optional-skills/email/mailbox-rules-design/SKILL.md"),
+    ),
+    (
+        "email",
+        "newsletter-draft",
+        include_str!("../../optional-skills/email/newsletter-draft/SKILL.md"),
+    ),
+    (
+        "finance",
+        "bill-check",
+        include_str!("../../optional-skills/finance/bill-check/SKILL.md"),
+    ),
+    (
         "finance",
         "budget-from-statements",
         include_str!("../../optional-skills/finance/budget-from-statements/SKILL.md"),
     ),
     (
         "finance",
+        "expense-report",
+        include_str!("../../optional-skills/finance/expense-report/SKILL.md"),
+    ),
+    (
+        "finance",
+        "fund-fact-sheet-reading",
+        include_str!("../../optional-skills/finance/fund-fact-sheet-reading/SKILL.md"),
+    ),
+    (
+        "finance",
         "invoice-from-timesheet",
         include_str!("../../optional-skills/finance/invoice-from-timesheet/SKILL.md"),
+    ),
+    (
+        "finance",
+        "loan-comparison",
+        include_str!("../../optional-skills/finance/loan-comparison/SKILL.md"),
+    ),
+    (
+        "finance",
+        "savings-plan",
+        include_str!("../../optional-skills/finance/savings-plan/SKILL.md"),
+    ),
+    (
+        "finance",
+        "subscription-audit",
+        include_str!("../../optional-skills/finance/subscription-audit/SKILL.md"),
+    ),
+    (
+        "finance",
+        "tax-document-checklist",
+        include_str!("../../optional-skills/finance/tax-document-checklist/SKILL.md"),
+    ),
+    (
+        "gaming",
+        "game-balance-review",
+        include_str!("../../optional-skills/gaming/game-balance-review/SKILL.md"),
     ),
     (
         "gaming",
@@ -151,6 +331,11 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
         include_str!("../../optional-skills/health/habit-tracker/SKILL.md"),
     ),
     (
+        "health",
+        "health-appointment-prep",
+        include_str!("../../optional-skills/health/health-appointment-prep/SKILL.md"),
+    ),
+    (
         "mcp",
         "mcp-server-authoring",
         include_str!("../../optional-skills/mcp/mcp-server-authoring/SKILL.md"),
@@ -159,6 +344,11 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
         "mcp",
         "mcp-server-debugging",
         include_str!("../../optional-skills/mcp/mcp-server-debugging/SKILL.md"),
+    ),
+    (
+        "mcp",
+        "mcp-tool-schema-review",
+        include_str!("../../optional-skills/mcp/mcp-tool-schema-review/SKILL.md"),
     ),
     (
         "media",
@@ -182,13 +372,88 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
     ),
     (
         "mlops",
+        "batch-inference-job",
+        include_str!("../../optional-skills/mlops/batch-inference-job/SKILL.md"),
+    ),
+    (
+        "mlops",
         "dataset-card",
         include_str!("../../optional-skills/mlops/dataset-card/SKILL.md"),
     ),
     (
         "mlops",
+        "dataset-versioning",
+        include_str!("../../optional-skills/mlops/dataset-versioning/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "embedding-index-build",
+        include_str!("../../optional-skills/mlops/embedding-index-build/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "experiment-tracking",
+        include_str!("../../optional-skills/mlops/experiment-tracking/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "fine-tune-data-prep",
+        include_str!("../../optional-skills/mlops/fine-tune-data-prep/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "gpu-job-triage",
+        include_str!("../../optional-skills/mlops/gpu-job-triage/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "inference-cost-estimate",
+        include_str!("../../optional-skills/mlops/inference-cost-estimate/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "llm-eval-harness",
+        include_str!("../../optional-skills/mlops/llm-eval-harness/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "lora-training-run",
+        include_str!("../../optional-skills/mlops/lora-training-run/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "model-ab-rollout",
+        include_str!("../../optional-skills/mlops/model-ab-rollout/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "model-card",
+        include_str!("../../optional-skills/mlops/model-card/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "model-drift-monitoring",
+        include_str!("../../optional-skills/mlops/model-drift-monitoring/SKILL.md"),
+    ),
+    (
+        "mlops",
         "model-evaluation-harness",
         include_str!("../../optional-skills/mlops/model-evaluation-harness/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "model-serving-rollout",
+        include_str!("../../optional-skills/mlops/model-serving-rollout/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "prompt-regression-tests",
+        include_str!("../../optional-skills/mlops/prompt-regression-tests/SKILL.md"),
+    ),
+    (
+        "mlops",
+        "quantization-check",
+        include_str!("../../optional-skills/mlops/quantization-check/SKILL.md"),
     ),
     (
         "mlops",
@@ -211,6 +476,36 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
         include_str!("../../optional-skills/payments/payment-integration-checklist/SKILL.md"),
     ),
     (
+        "payments",
+        "payment-reconciliation",
+        include_str!("../../optional-skills/payments/payment-reconciliation/SKILL.md"),
+    ),
+    (
+        "productivity",
+        "calendar-time-blocking",
+        include_str!("../../optional-skills/productivity/calendar-time-blocking/SKILL.md"),
+    ),
+    (
+        "productivity",
+        "decision-record",
+        include_str!("../../optional-skills/productivity/decision-record/SKILL.md"),
+    ),
+    (
+        "productivity",
+        "goal-setting-okrs",
+        include_str!("../../optional-skills/productivity/goal-setting-okrs/SKILL.md"),
+    ),
+    (
+        "productivity",
+        "handoff-document",
+        include_str!("../../optional-skills/productivity/handoff-document/SKILL.md"),
+    ),
+    (
+        "productivity",
+        "meeting-agenda",
+        include_str!("../../optional-skills/productivity/meeting-agenda/SKILL.md"),
+    ),
+    (
         "productivity",
         "project-status-report",
         include_str!("../../optional-skills/productivity/project-status-report/SKILL.md"),
@@ -222,13 +517,53 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
     ),
     (
         "productivity",
+        "standard-operating-procedure",
+        include_str!("../../optional-skills/productivity/standard-operating-procedure/SKILL.md"),
+    ),
+    (
+        "productivity",
+        "task-prioritization",
+        include_str!("../../optional-skills/productivity/task-prioritization/SKILL.md"),
+    ),
+    (
+        "productivity",
         "weekly-review",
         include_str!("../../optional-skills/productivity/weekly-review/SKILL.md"),
     ),
     (
         "research",
+        "citation-check",
+        include_str!("../../optional-skills/research/citation-check/SKILL.md"),
+    ),
+    (
+        "research",
         "competitive-analysis",
         include_str!("../../optional-skills/research/competitive-analysis/SKILL.md"),
+    ),
+    (
+        "research",
+        "competitive-landscape-map",
+        include_str!("../../optional-skills/research/competitive-landscape-map/SKILL.md"),
+    ),
+    (
+        "research",
+        "data-source-audit",
+        include_str!("../../optional-skills/research/data-source-audit/SKILL.md"),
+    ),
+    (
+        "research",
+        "expert-question-list",
+        include_str!("../../optional-skills/research/expert-question-list/SKILL.md"),
+    ),
+    (
+        "research",
+        "interview-synthesis",
+        include_str!("../../optional-skills/research/interview-synthesis/SKILL.md"),
+    ),
+    (
+        "research",
+        "literature-map",
+        include_str!("../../optional-skills/research/literature-map/SKILL.md"),
     ),
     (
         "research",
@@ -241,9 +576,39 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
         include_str!("../../optional-skills/research/paper-summary/SKILL.md"),
     ),
     (
+        "research",
+        "patent-search",
+        include_str!("../../optional-skills/research/patent-search/SKILL.md"),
+    ),
+    (
+        "research",
+        "result-replication",
+        include_str!("../../optional-skills/research/result-replication/SKILL.md"),
+    ),
+    (
+        "research",
+        "survey-design",
+        include_str!("../../optional-skills/research/survey-design/SKILL.md"),
+    ),
+    (
+        "research",
+        "systematic-review-protocol",
+        include_str!("../../optional-skills/research/systematic-review-protocol/SKILL.md"),
+    ),
+    (
+        "security",
+        "access-review",
+        include_str!("../../optional-skills/security/access-review/SKILL.md"),
+    ),
+    (
         "security",
         "dependency-vulnerability-audit",
         include_str!("../../optional-skills/security/dependency-vulnerability-audit/SKILL.md"),
+    ),
+    (
+        "security",
+        "phishing-message-analysis",
+        include_str!("../../optional-skills/security/phishing-message-analysis/SKILL.md"),
     ),
     (
         "security",
@@ -284,6 +649,11 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
         "software-development",
         "database-migration",
         include_str!("../../optional-skills/software-development/database-migration/SKILL.md"),
+    ),
+    (
+        "software-development",
+        "feature-flag-rollout",
+        include_str!("../../optional-skills/software-development/feature-flag-rollout/SKILL.md"),
     ),
     (
         "software-development",
@@ -333,8 +703,18 @@ pub const OPTIONAL_SKILLS: [(&str, &str, &str); 65] = [
     ),
     (
         "web-development",
+        "responsive-layout-fix",
+        include_str!("../../optional-skills/web-development/responsive-layout-fix/SKILL.md"),
+    ),
+    (
+        "web-development",
         "rest-api-client",
         include_str!("../../optional-skills/web-development/rest-api-client/SKILL.md"),
+    ),
+    (
+        "web-development",
+        "seo-technical-audit",
+        include_str!("../../optional-skills/web-development/seo-technical-audit/SKILL.md"),
     ),
     (
         "web-development",
@@ -393,6 +773,7 @@ impl SkillStore {
             action: "skill-shipped",
             probation: None,
             provenance: None,
+            replaces_own: false,
         })
     }
 }

@@ -1065,7 +1065,11 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | Key | Type | Default |
 |---|---|---|
 | `skills.archive_after_days` | integer | `30` |
+| `skills.curator` | boolean | `true` |
 | `skills.enabled` | boolean | `true` |
+| `skills.index` | one of compact, full | `"compact"` |
+| `skills.inline_shell` | boolean | `true` |
+| `skills.offer_manage` | boolean | `true` |
 | `skills.offer_propose` | boolean | `false` |
 | `skills.prompt_max_skills` | integer | `64` |
 | `skills.prompt_token_budget` | integer | `2048` |
@@ -1073,6 +1077,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `skills.review_tool_calls` | integer | `10` |
 | `skills.stale_after_days` | integer | `14` |
 | `skills.starter` | boolean | `true` |
+| `skills.template_vars` | boolean | `true` |
 
 ## `[storage_encryption]`
 

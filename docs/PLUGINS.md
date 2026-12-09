@@ -12,6 +12,9 @@ A plugin is a program that runs beside Starlings and adds one or more of:
 | `memory` | An external memory provider ([MEMORY.md](MEMORY.md#external-memory-providers)) | `[external_memory] provider = "plugin:<name>"` |
 | `voice` | Text to speech and/or speech to text ([VOICE.md](VOICE.md#voice-plugins)) | `[voice.tts] provider = "plugin:<name>"`, `[voice.stt] provider = "plugin:<name>"` |
 | `skills` | Skills in the plugin's `skills/` directory | enabling the plugin |
+| `pages` | Pages of the web dashboard (`[[pages]]`), served sandboxed under `/plugins/<name>/<page>` | enabling the plugin |
+| `context` | A context engine: writes compaction summaries and may rewrite each model call's messages | `[context] engine = "plugin:<name>"` |
+| `delegation` | A backend sub-agents run on | `[delegation] backend = "plugin:<name>"` |
 
 The program speaks JSON-RPC 2.0 on its standard input and output, one
 message per line: MCP for tools, plus a few methods under `starlings/` for
@@ -41,7 +44,22 @@ starlings plugin validate DIR          # check a plugin directory and scan it
 starlings plugin adopt NAME            # accept files edited in place
 starlings plugin new NAME [--dir DIR]  # write a starter plugin
 starlings plugin index list|add SOURCE|remove SOURCE
+starlings plugin browse [INDEX] [--kind KIND] [--page N] [--limit N]
+starlings plugin check-updates [NAME]   # update --check
+starlings plugin doctor [NAME]          # programs, files, grants, the sandbox
+starlings plugin capabilities [NAME]    # what each plugin adds and was granted
+starlings plugin config NAME [KEY VALUE...] [--unset KEY]   # [plugins.NAME]
+starlings plugin pack NAME|DIR [--out FILE]   # one .splugin.json; install takes it
+starlings plugin export [--out FILE]
+starlings plugin import FILE [--enable] [--yes] [--grant-env NAME]...
+starlings plugin idle-tasks [list] | run [PLUGIN/]TASK | due
 ```
+
+`search` shows the best 50 matches (`--limit N`) and how many there are.
+`import` grants each plugin exactly as `install` would (its request, the
+security mode and your own `--grant-env`, `--grant-path` and
+`[plugins.NAME]`); a grant written in the file can only narrow that, and
+imported plugins start disabled unless `--enable` is given.
 
 `install NAME` looks the name up in the configured indexes; a directory or a
 git URL installs directly. Every install is scanned first (see
@@ -146,6 +164,36 @@ readonly_paths = ["/srv/maps"]
 # trust_read_only_hints = true
 ```
 
+### More sections
+
+```toml
+[[pages]]                   # a dashboard page: an HTML file of the plugin
+name = "board"
+title = "Task board"
+file = "pages/board.html"
+
+[context_engine]            # [context] engine = "plugin:NAME" selects it
+compact = true              # write compaction summaries
+assemble = false            # rewrite the messages of each model call
+
+[delegation]                # [delegation] backend = "plugin:NAME" selects it
+models = ["helper-1"]       # same methods as [provider]
+
+[[idle_tasks]]              # periodic work, run by the gateway
+name = "refresh-cache"
+every_minutes = 60
+```
+
+A page is served with a sandboxing content security policy: it runs in an
+opaque origin with no access to the dashboard's token or storage and no
+network; `/plugins` lists the pages of enabled plugins. A context engine's
+summary replaces the model-written one (the lossless spill is kept, and the
+kernel still decides when to compact and what stays pinned); its assembled
+messages are what one model call sends, never what is stored. Sub-agents on
+a delegation backend still send every tool call through this kernel's gate.
+The gateway runs due idle tasks once a minute and `[plugins] auto_update`
+on its period.
+
 ## Protocol
 
 Requests the program answers, besides MCP's `initialize`, `ping`,
@@ -163,6 +211,10 @@ Requests the program answers, besides MCP's `initialize`, `ping`,
 | `starlings/memory/sync` | `session`, `user`, `assistant`, `user_id` | `{}` |
 | `starlings/voice/speak` | `text`, `voice`, `model`, `format`, `speed_percent` | `audio` (base64), `format` |
 | `starlings/voice/transcribe` | `audio` (base64), `file_name`, `mime`, `model`, `language`, `prompt` | `text`; optionally `language`, `duration` (seconds), `segments` (`start`, `end`, `text`) |
+| `starlings/memory/reset` | `{}` | `{}` (`starlings memory reset`) |
+| `starlings/context/compact` | `conversation`, `transcript`, `focus`, `max_tokens` | `{"text": ...}` or `{"text": null}` to leave it to the model |
+| `starlings/context/assemble` | `conversation`, `messages` | `{"messages": [...]}` or `{"messages": null}` |
+| `starlings/idle/run` | `name` | `{"text": ...}` |
 
 The kernel sends these only to plugins, never on behalf of an agent: an
 agent reaches a plugin only through its tools and the gate (an agent's
@@ -190,7 +242,29 @@ An index lists plugins and skills. It is a JSON or TOML document:
 ```
 
 A `source` is a git URL (`URL#SUBDIR`) or a path relative to the index (or,
-for an index served over HTTP, to its `repository`). An index location in
+for an index served over HTTP, to its `repository`).
+
+Catalog sources read public listings as indexes:
+
+| Location | What it lists | Installs |
+|---|---|---|
+| `builtin` | The bundled plugins `disk-cleanup` and `security-guidance` | from the binary |
+| `mcp-registry[:URL]` | The official MCP server registry: every server with a streamable HTTP endpoint (`url`) or an npm (`npx`) or PyPI (`uvx`) package | a manifest written at install, then the usual scan and grant (the package host is part of the request) |
+| `github-topic:TOPIC` | Public repositories with that topic (the search API's first 1,000) | a repository with a `plugin.toml` |
+| `clawhub[:URL]`, `skills.sh[:URL]` | Public skill registries (skills hub sources, searched live) | the skill's text, audited like any skill |
+
+A listing is fetched once and kept for `[plugins] catalog_cache_hours`
+(default 24) in the user cache directory (`STARLINGS_CATALOG_CACHE`
+overrides it). Nobody waits for it: a session, the gateway and the dashboard
+start a refresh in the background when the copy is old (a detached
+`starlings plugin catalog-refresh LOCATION`, which also refreshes it on
+request). Until the first fetch ends, a search answers from the other
+indexes at once with the line `registry still loading (N%)`; after that an
+old copy answers while a new one is fetched. Measured on 2026-12-09: the MCP registry listed 87,263
+servers (their latest versions), of which 81,235 are runnable this way and
+listed by `starlings plugin browse mcp-registry` (the first fetch took about
+40 seconds, a search from the cache under a second); a ClawHub search
+returned up to 50 of its more than 39,500 skills. An index location in
 `[plugins] indexes` or `[skills] sources` is a URL of such a document, a git
 repository or a directory; a repository or directory without `index.json` or
 `index.toml` is read from its layout (`plugin.toml`, `plugins/*/plugin.toml`,
@@ -201,9 +275,11 @@ repository or a directory; a repository or directory without `index.json` or
 [plugins]
 enabled = true          # load installed plugins
 # dir = "/srv/starlings/plugins"   # default ~/.starlings/plugins (per profile); also STARLINGS_PLUGINS_DIR
-indexes = ["https://raw.githubusercontent.com/surya-koritala/Starlings/main/index.json"]
+indexes = ["https://raw.githubusercontent.com/surya-koritala/Starlings/main/index.json", "builtin", "mcp-registry"]
 scan = "warn"           # warn, block or off
-auto_update = false     # fetch every plugin again when a session starts
+auto_update = false     # fetch every plugin again when a session or the gateway starts
+auto_update_hours = 24  # at most this often (the gateway also on this period)
+catalog_cache_hours = 24
 ```
 
 ## Scan
@@ -228,8 +304,45 @@ program), `no-force-push` (hooks), `echo-model` (provider), `loopback-chat`
 listed in the repository's `index.json`, so `starlings plugin search` finds
 them and `starlings plugin install word-count` installs one.
 
+Bundled with the binary (index `builtin`): `disk-cleanup` (`/disk-usage`
+and `/disk-cleanup`, a skill that measures and removes only regenerable data,
+each removal through the gate and its approvals) and `security-guidance`
+(hooks that refuse piping downloads into a shell, world-writable modes,
+writes to block devices and force pushes, and note disabled TLS checks,
+credentials and unsafe deserialization in written files; `/security-review`
+and its skill).
+
 `starlings-plugin-example` (built from `crates/plugins`) is one program that
 answers every kind; the tests start it in the process sandbox.
+
+## Remote configuration
+
+A team can keep shared settings on a server:
+
+```toml
+[config_backend]
+url = "https://config.example/starlings.toml"
+bearer_token_env = "STARLINGS_CONFIG_TOKEN"   # optional
+refresh_hours = 1                              # 0: every start
+```
+
+`starlings config pull` fetches the document into `remote-config.toml`
+beside the configuration file (only when it is valid configuration; the old
+copy is kept otherwise), and sessions and the gateway refresh it when it is
+older than `refresh_hours`. The local file always wins: the remote document
+only fills in keys the local file leaves unset, and it cannot name another
+backend. The address must be `https://` (or `http://` to exactly
+`localhost`, `127.0.0.1` or `[::1]`), may not carry a user name or password,
+and redirects are not followed.
+
+Until you trust it, a remote document can only set the model, budgets,
+memory, orchestrator, model and display settings, the time zone and skill
+curation: everything that could run a program, reach an address or raise a
+privilege (hooks, MCP servers, the security and approval modes, the
+permission profile, plugins, providers and their addresses, run and sandbox
+settings, paths, skill sources and directories) is held, and `config pull`
+lists it. `starlings config trust-remote` trusts the fetched document as it
+is; a changed document is held again until trusted.
 
 ## Limits
 

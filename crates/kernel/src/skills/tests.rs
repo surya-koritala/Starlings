@@ -555,6 +555,7 @@ fn the_prompt_listing_is_bounded_and_separates_untrusted_skills() {
         use_count: 0,
         last_used_at: None,
         lifecycle: Default::default(),
+        pinned: false,
     };
     let config = SkillConfig::default();
     let mut disabled = record("hidden", SkillTrust::Trusted, "never listed");
@@ -1069,4 +1070,300 @@ fn the_starter_library_installs_once_trusted_and_respects_a_disabled_skill() {
         .remove(TENANT, "system", None, "code-review")
         .unwrap();
     assert_eq!(rig.store.install_starter(TENANT).unwrap(), 0);
+}
+
+#[test]
+fn skill_manage_changes_only_the_agents_own_skills_and_never_widens_them() {
+    let rig = rig();
+    let other = agent(&rig);
+    let owner = agent(&rig);
+    let call = |agent, parameters: serde_json::Value| rig.store.tool_manage(agent, &parameters);
+    let created = call(
+        owner,
+        serde_json::json!({"action": "create", "name": "tidy-notes", "description": "Tidy notes.", "body": "1. Sort the notes.\n"}),
+    )
+    .unwrap();
+    assert_eq!(created["enabled"], false);
+    // The user enables it; the agent's edit keeps it enabled and untrusted.
+    rig.store
+        .set_enabled(TENANT, "system", None, "tidy-notes", true)
+        .unwrap();
+    let edited = call(
+        owner,
+        serde_json::json!({"action": "edit", "name": "tidy-notes", "body": "1. Sort the notes by date.\n2. Merge duplicates.\n"}),
+    )
+    .unwrap();
+    assert_eq!(
+        edited["enabled"], false,
+        "an edited draft waits for the user again"
+    );
+    let record = rig.store.get(TENANT, None, "tidy-notes").unwrap();
+    assert_eq!(record.trust, SkillTrust::Untrusted);
+    assert_eq!(record.version.to_string(), "0.1.1");
+    assert!(record.effective_tools().is_empty(), "an edit adds no tools");
+    let patched = call(
+        owner,
+        serde_json::json!({"action": "patch", "name": "tidy-notes", "old": "by date", "new": "by topic"}),
+    )
+    .unwrap();
+    assert_eq!(patched["version"], "0.1.2");
+    let bundle = rig
+        .store
+        .bundle(TENANT, &rig.store.get(TENANT, None, "tidy-notes").unwrap())
+        .unwrap();
+    assert!(bundle.body.contains("by topic"));
+    assert!(call(
+        owner,
+        serde_json::json!({"action": "patch", "name": "tidy-notes", "old": "absent", "new": "x"})
+    )
+    .is_err());
+    // Another agent's skill, a trusted skill and a starter skill are refused.
+    assert!(call(
+        other,
+        serde_json::json!({"action": "delete", "name": "tidy-notes"})
+    )
+    .is_err());
+    rig.store.install_starter(TENANT).unwrap();
+    assert!(call(
+        owner,
+        serde_json::json!({"action": "delete", "name": "write-tests"})
+    )
+    .is_err());
+    rig.store
+        .set_user_trust(TENANT, "system", None, "tidy-notes", true)
+        .unwrap();
+    assert!(call(
+        owner,
+        serde_json::json!({"action": "delete", "name": "tidy-notes"})
+    )
+    .is_err());
+    rig.store
+        .set_user_trust(TENANT, "system", None, "tidy-notes", false)
+        .unwrap();
+    assert_eq!(
+        call(
+            owner,
+            serde_json::json!({"action": "delete", "name": "tidy-notes"})
+        )
+        .unwrap()["deleted"],
+        "tidy-notes"
+    );
+    assert!(rig.store.get(TENANT, None, "tidy-notes").is_err());
+}
+
+#[test]
+fn the_curator_skips_pinned_skills_and_archives_on_request() {
+    let rig = rig();
+    let agent = agent(&rig);
+    rig.store
+        .write_self_written(
+            agent,
+            &SelfWrittenSkill {
+                name: "release-notes-draft".into(),
+                description: "Draft release notes from merged changes.".into(),
+                body: "1. List merged changes.\n2. Group them.\n".into(),
+                tools: Vec::new(),
+            },
+            &SkillWritingContext::default(),
+        )
+        .unwrap();
+    let pinned = rig
+        .store
+        .set_pinned(TENANT, "user", "release-notes-draft", true)
+        .unwrap();
+    assert!(pinned.pinned);
+    let later = Utc::now() + chrono::Duration::days(365);
+    assert_eq!(rig.store.curate(TENANT, later).unwrap(), (0, 0, 0));
+    rig.store
+        .set_pinned(TENANT, "user", "release-notes-draft", false)
+        .unwrap();
+    assert_eq!(
+        rig.store.curate(TENANT, later).unwrap().1,
+        1,
+        "archived by disuse once unpinned"
+    );
+    rig.store
+        .set_enabled(TENANT, "user", None, "release-notes-draft", true)
+        .unwrap();
+    let archived = rig
+        .store
+        .archive(TENANT, "user", "release-notes-draft")
+        .unwrap();
+    assert!(!archived.enabled);
+    assert_eq!(archived.lifecycle, SkillLifecycle::Archived);
+}
+
+#[test]
+fn template_variables_expand_and_inline_commands_wait_for_the_executor() {
+    let (text, commands) = take_inline_commands(
+        "Branch: !`git branch --show-current`\nStatus: !`git status --short`\nNot a command: `ls`\nBroken !`unterminated",
+    );
+    assert_eq!(
+        commands,
+        [
+            (
+                "git".to_string(),
+                vec!["branch".to_string(), "--show-current".to_string()]
+            ),
+            (
+                "git".to_string(),
+                vec!["status".to_string(), "--short".to_string()]
+            ),
+        ]
+    );
+    assert!(text.contains("Branch: [[inline command 0]]") && text.contains("Not a command: `ls`"));
+    assert!(text.ends_with("Broken !`unterminated"));
+    let many = "!`a` ".repeat(MAX_INLINE_COMMANDS + 2);
+    assert_eq!(take_inline_commands(&many).1.len(), MAX_INLINE_COMMANDS);
+    let expanded = expand_template_vars(
+        "{{skill_name}} on {{os}}/{{arch}} in {{workspace}} at {{date}}",
+        "demo",
+        Some(Path::new("/work/app")),
+        None,
+    );
+    assert!(
+        expanded.starts_with(&format!(
+            "demo on {}/{} in /work/app at 2",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )),
+        "{expanded}"
+    );
+
+    // Only a trusted skill asks the executor to run commands.
+    let rig = rig();
+    let skill_md = "---\nname: repo-status\ndescription: Report the repository state.\n---\n\n1. Current branch: !`git branch --show-current`\n2. Skill {{skill_name}}.\n";
+    let bundle = SkillBundle::from_parts(skill_md, None, Vec::new()).unwrap();
+    rig.store
+        .install_unsigned(TENANT, "system", &bundle, SkillScope::Global)
+        .unwrap();
+    let agent = agent(&rig);
+    let untrusted = rig.store.tool_load(agent, "repo-status", None).unwrap();
+    assert!(untrusted.get(INLINE_COMMANDS_FIELD).is_none());
+    assert!(untrusted["body"]
+        .as_str()
+        .unwrap()
+        .contains("!`git branch --show-current`"));
+    assert!(untrusted["body"]
+        .as_str()
+        .unwrap()
+        .contains("Skill repo-status."));
+    rig.store
+        .set_user_trust(TENANT, "system", None, "repo-status", true)
+        .unwrap();
+    let trusted = rig.store.tool_load(agent, "repo-status", None).unwrap();
+    assert_eq!(trusted[INLINE_COMMANDS_FIELD][0][0], "git");
+    assert!(trusted["body"]
+        .as_str()
+        .unwrap()
+        .contains("[[inline command 0]]"));
+}
+
+/// The parts of a first request whose size a skill index changes, written
+/// as JSON to `STARLINGS_PROMPT_PARTS` for an outside token count. Run with
+/// `cargo test -p starlings-kernel --lib prompt_parts -- --ignored`.
+#[test]
+#[ignore]
+fn prompt_parts() {
+    let rig = rig();
+    rig.store.install_starter(TENANT).unwrap();
+    let records = rig.store.list(TENANT).unwrap();
+    const EARLIER_STARTERS: [&str; 30] = [
+        "write-tests",
+        "fix-failing-test",
+        "debug-issue",
+        "refactor-safely",
+        "code-review",
+        "changelog-entry",
+        "release-notes",
+        "write-docs",
+        "commit-hygiene",
+        "git-branch-workflow",
+        "shell-safety",
+        "dependency-update",
+        "performance-investigation",
+        "research-with-citations",
+        "explore-codebase",
+        "implement-feature",
+        "ci-failure",
+        "security-review",
+        "pull-request-description",
+        "write-script",
+        "analyze-tabular-data",
+        "compare-options",
+        "draft-email",
+        "fact-check",
+        "meeting-notes",
+        "organize-files",
+        "plan-a-task",
+        "recurring-task",
+        "summarize-document",
+        "write-a-skill",
+    ];
+    let earlier: Vec<SkillRecord> = records
+        .iter()
+        .filter(|record| EARLIER_STARTERS.contains(&record.name.as_str()))
+        .cloned()
+        .collect();
+    let full = SkillConfig {
+        index: SkillIndex::Full,
+        ..SkillConfig::default()
+    };
+    let compact = SkillConfig::default();
+    let registry = crate::tools::ToolRegistry::with_default_toolset();
+    let tools: Vec<serde_json::Value> = registry
+        .definitions()
+        .iter()
+        .filter(|tool| crate::tools::CORE_TOOL_NAMES.contains(&tool.name.as_str()))
+        .map(|tool| serde_json::json!({"name": tool.name, "description": tool.description, "input_schema": tool.parameters}))
+        .collect();
+    let parts = serde_json::json!({
+        "system_prompt": crate::execution::DEFAULT_SYSTEM_PROMPT,
+        "tools": tools,
+        "index_30_full": render_skill_block(&earlier, &full),
+        "index_44_full": render_skill_block(&records, &full),
+        "index_44_compact": render_skill_block(&records, &compact),
+    });
+    if let Some(path) = std::env::var_os("STARLINGS_PROMPT_PARTS") {
+        std::fs::write(path, serde_json::to_string_pretty(&parts).unwrap()).unwrap();
+    }
+    assert_eq!(earlier.len(), 30);
+}
+
+#[test]
+fn a_compact_index_lists_names_with_short_triggers() {
+    assert_eq!(
+        compact_trigger("Draft a clear email."),
+        "Draft a clear email."
+    );
+    assert_eq!(
+        compact_trigger("Draft a clear email or message for a stated goal, audience and tone, and never send unapproved."),
+        "Draft a clear email or message for…"
+    );
+    let rig = rig();
+    rig.store.install_starter(TENANT).unwrap();
+    let records = rig.store.list(TENANT).unwrap();
+    let full = render_skill_block(
+        &records,
+        &SkillConfig {
+            index: SkillIndex::Full,
+            ..SkillConfig::default()
+        },
+    )
+    .unwrap();
+    let compact = render_skill_block(&records, &SkillConfig::default()).unwrap();
+    assert!(
+        compact.len() * 10 < full.len() * 7,
+        "compact {} vs full {}",
+        compact.len(),
+        full.len()
+    );
+    assert_eq!(
+        compact
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count(),
+        records.len(),
+        "every skill is still listed"
+    );
 }

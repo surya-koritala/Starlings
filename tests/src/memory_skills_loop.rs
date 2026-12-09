@@ -332,7 +332,10 @@ async fn memory_and_skills_add_a_fixed_block_once_and_keep_the_prefix_stable() {
     );
     assert!(memory_bytes > 0 && skill_bytes > 0);
     assert!(memory_bytes <= 1024 * 4, "within prompt_token_budget");
-    assert!(skill_bytes <= 1024 * 4 + 64, "within the skill budget");
+    assert!(
+        skill_bytes <= SkillConfig::default().prompt_token_budget as usize * 4 + 64,
+        "within the skill budget"
+    );
     for window in system.windows(2) {
         assert_eq!(
             window[0], window[1],

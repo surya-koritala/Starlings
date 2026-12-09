@@ -199,6 +199,15 @@ pub fn new_token() -> String {
 
 /// Serve until the listener fails.
 pub async fn serve(listener: TcpListener, app: Arc<App>, options: WebOptions) {
+    // Keep slow plugin catalogs fresh in the background while the
+    // dashboard runs.
+    tokio::spawn(async {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            crate::plugin_cmd::warm_catalogs();
+        }
+    });
     let options = Arc::new(options);
     // A configuration that does not check signs nobody in.
     let oidc = options.oidc.as_ref().and_then(|oidc| {
@@ -304,6 +313,14 @@ async fn respond(
     body: &[u8],
 ) -> std::io::Result<()> {
     respond_with(stream, status, content_type, cache, "", body).await
+}
+
+/// A plugin page runs in a sandbox: an opaque origin with no access to the
+/// dashboard's storage or token, and no network.
+const PLUGIN_PAGE_HEADERS: &str = "Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:\r\n";
+
+fn is_plugin_page(path: &str) -> bool {
+    path == "/plugins" || path.starts_with("/plugins/")
 }
 
 /// `extra` is whole header lines, each ending in CRLF.
@@ -569,7 +586,13 @@ async fn handle(
             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
             stream_call(stream, app, command, args, &cors).await
         }
-        ("GET", "/" | "/index.html") if oidc.is_some() && public_host && !signed_in() => {
+        // The dashboard and its plugin pages sit behind the same sign-in.
+        ("GET", path)
+            if (path == "/" || path == "/index.html" || is_plugin_page(path))
+                && oidc.is_some()
+                && public_host
+                && !signed_in() =>
+        {
             let location = oidc.map(oidc::Oidc::to_login).unwrap_or_default();
             respond_with(
                 &mut stream,
@@ -580,6 +603,28 @@ async fn handle(
                 b"",
             )
             .await
+        }
+        ("GET", path) if is_plugin_page(path) => {
+            let page = match path.trim_start_matches("/plugins").trim_matches('/') {
+                "" => Some(crate::extensions::plugin_pages_index().into_bytes()),
+                rest => rest
+                    .split_once('/')
+                    .and_then(|(plugin, page)| crate::extensions::plugin_page(plugin, page)),
+            };
+            match page {
+                Some(body) => {
+                    respond_with(
+                        &mut stream,
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "no-store",
+                        PLUGIN_PAGE_HEADERS,
+                        &body,
+                    )
+                    .await
+                }
+                None => error(&mut stream, "404 Not Found", "no such plugin page").await,
+            }
         }
         ("GET", path) => {
             let name = path.trim_start_matches('/');

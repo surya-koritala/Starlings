@@ -35,6 +35,10 @@ pub fn prepare(config: &mut Config) -> Vec<String> {
         let mut again = loaded.clone();
         return again.apply(config);
     }
+    // `[plugins] auto_update`: fetched in the background, loaded next start.
+    let _ = crate::plugin_cmd::spawn_auto_update();
+    // Slow catalog listings are fetched in the background, never waited on.
+    crate::plugin_cmd::warm_catalogs();
     let mut loaded = Loaded::from_config_file();
     loaded.apply(config);
     let problems = loaded.problems.clone();
@@ -89,6 +93,8 @@ pub fn install(
             |name| channel(kernel, name),
         ));
     }
+    notes.extend(install_context_engine(kernel));
+    notes.extend(install_delegation(kernel, config));
     match MemorySettings::load().and_then(|settings| {
         plugins::memory::build(&settings, &config.data_dir, |plugin| {
             channel(kernel, plugin)
@@ -119,6 +125,74 @@ pub fn install(
         Err(error) => notes.push(error),
     }
     notes
+}
+
+/// The plugin a `plugin:<name>` value of `[table] key` names.
+fn selected_plugin(table: &str, key: &str) -> Result<Option<String>, String> {
+    let table = plugins::config_table(table)?;
+    Ok(table
+        .get(key)
+        .and_then(|value| value.as_str())
+        .and_then(|value| value.strip_prefix(plugins::PLUGIN_PREFIX))
+        .map(str::to_string))
+}
+
+fn loaded_manifest(name: &str) -> Result<&'static plugins::PluginManifest, String> {
+    loaded()
+        .and_then(|loaded| loaded.plugin(name))
+        .ok_or_else(|| format!("plugin '{name}' is not installed and enabled"))
+}
+
+/// `[context] engine = "plugin:<name>"`: that plugin writes compaction
+/// summaries and, if it says so, assembles each model call.
+fn install_context_engine(kernel: &Arc<AgentKernelImpl>) -> Option<String> {
+    let name = match selected_plugin("context", "engine") {
+        Ok(Some(name)) => name,
+        Ok(None) => return None,
+        Err(error) => return Some(error),
+    };
+    let engine = loaded_manifest(&name).and_then(|manifest| {
+        plugins::context::PluginContextEngine::new(manifest, channel(kernel, &name)?)
+    });
+    Some(match engine {
+        Ok(engine) => {
+            kernel
+                .context_manager
+                .set_context_engine(Some(Arc::new(engine)));
+            format!("Context engine: plugin {name}")
+        }
+        Err(error) => format!("context engine plugin:{name} is off: {error}"),
+    })
+}
+
+/// `[delegation] backend = "plugin:<name>"`: sub-agents that name no
+/// provider run on that plugin's backend. Their tool calls still come back
+/// through this kernel's gate.
+fn install_delegation(kernel: &Arc<AgentKernelImpl>, config: &Config) -> Option<String> {
+    let name = match selected_plugin("delegation", "backend") {
+        Ok(Some(name)) => name,
+        Ok(None) => return None,
+        Err(error) => return Some(error),
+    };
+    let registered = loaded_manifest(&name).and_then(|manifest| {
+        if manifest.delegation.is_none() {
+            return Err(format!("plugin '{name}' has no [delegation] backend"));
+        }
+        let id = plugins::provider::provider_id(&name);
+        if config.llm_provider != id {
+            let provider =
+                plugins::provider::PluginProvider::new(manifest, "", channel(kernel, &name)?)?;
+            kernel
+                .register_provider(Arc::new(provider))
+                .map_err(|error| error.to_string())?;
+        }
+        kernel.set_subagent_provider(Some(id));
+        Ok(())
+    });
+    Some(match registered {
+        Ok(()) => format!("Sub-agents run on plugin {name}"),
+        Err(error) => format!("delegation backend plugin:{name} is off: {error}"),
+    })
 }
 
 /// Install the skills enabled plugins ship in their `skills/` directories.
@@ -184,6 +258,102 @@ fn turn(prompt: String) -> Outcome {
         lines: Vec::new(),
         effect: Effect::Turn(prompt),
     }
+}
+
+/// Every `period`: run the plugins' idle tasks that are due and start an
+/// automatic update when one is due. The gateway runs this for its whole
+/// life.
+pub async fn plugin_timer(kernel: Arc<AgentKernelImpl>, period: std::time::Duration) {
+    let mut ticker = tokio::time::interval(period);
+    loop {
+        ticker.tick().await;
+        let _ = crate::plugin_cmd::spawn_auto_update();
+        crate::plugin_cmd::warm_catalogs();
+        let (Some(loaded), Ok(settings)) = (loaded(), plugins::PluginSettings::load()) else {
+            continue;
+        };
+        let root = settings.store().root().to_path_buf();
+        let runs = plugins::idle::last_runs(&root);
+        let due = plugins::idle::due(
+            loaded.plugins.iter().map(|(manifest, _)| manifest),
+            &runs,
+            chrono::Utc::now(),
+        );
+        for (plugin, task) in due {
+            let said = match channel(&kernel, &plugin) {
+                Ok(channel) => plugins::idle::run(&root, &plugin, &task, channel.as_ref()).await,
+                Err(error) => Err(error),
+            };
+            match said {
+                Ok(text) => tracing::info!(plugin, task, "idle task: {text}"),
+                Err(error) => tracing::warn!(plugin, task, %error, "idle task failed"),
+            }
+        }
+    }
+}
+
+/// The installed, enabled plugins and their directories.
+fn enabled_plugins(
+    settings: &plugins::PluginSettings,
+) -> Vec<(plugins::PluginManifest, std::path::PathBuf)> {
+    settings
+        .store()
+        .enabled(&settings.grants, plugins::grant::load_security_mode())
+        .0
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The dashboard's page listing the pages enabled plugins add.
+pub fn plugin_pages_index() -> String {
+    plugins::PluginSettings::load()
+        .map(|settings| pages_index(&settings))
+        .unwrap_or_else(|error| html_escape(&error))
+}
+
+fn pages_index(settings: &plugins::PluginSettings) -> String {
+    let mut items = String::new();
+    for (manifest, _) in enabled_plugins(settings) {
+        for page in &manifest.pages {
+            items.push_str(&format!(
+                "<li><a href=\"/plugins/{}/{}\">{}</a> <small>({})</small></li>",
+                html_escape(&manifest.name),
+                html_escape(&page.name),
+                html_escape(&page.title),
+                html_escape(&manifest.name)
+            ));
+        }
+    }
+    if items.is_empty() {
+        items.push_str("<li>No enabled plugin adds a page. <code>starlings plugin search --kind pages</code></li>");
+    }
+    format!("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Plugin pages</title></head><body><h1>Plugin pages</h1><ul>{items}</ul></body></html>")
+}
+
+/// The HTML of page `page` of enabled plugin `plugin`, read from inside the
+/// plugin's directory only.
+pub fn plugin_page(plugin: &str, page: &str) -> Option<Vec<u8>> {
+    page_in(&plugins::PluginSettings::load().ok()?, plugin, page)
+}
+
+fn page_in(settings: &plugins::PluginSettings, plugin: &str, page: &str) -> Option<Vec<u8>> {
+    let (manifest, directory) = enabled_plugins(settings)
+        .into_iter()
+        .find(|(manifest, _)| manifest.name == plugin)?;
+    let spec = manifest.pages.iter().find(|spec| spec.name == page)?;
+    let root = std::fs::canonicalize(&directory).ok()?;
+    let file = std::fs::canonicalize(directory.join(&spec.file)).ok()?;
+    if !file.starts_with(&root) {
+        return None;
+    }
+    std::fs::read(file)
+        .ok()
+        .filter(|bytes| bytes.len() <= 4 * 1024 * 1024)
 }
 
 /// The lines of `/plugins`.
@@ -419,5 +589,56 @@ mod safe_mode_tests {
             install(&kernel, &config, None),
             vec!["Safe mode: no plugins, external memory, persona or skill directories"]
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_pages_are_listed_and_served_from_inside_the_plugin_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("board");
+        std::fs::create_dir_all(source.join("pages")).unwrap();
+        std::fs::write(
+            source.join("plugin.toml"),
+            "name = \"board\"\nversion = \"1.0.0\"\n[[pages]]\nname = \"tasks\"\ntitle = \"Task <board>\"\nfile = \"pages/tasks.html\"\n[[pages]]\nname = \"gone\"\ntitle = \"Missing\"\nfile = \"pages/none.html\"\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("pages/tasks.html"), "<h1>Tasks</h1>").unwrap();
+        std::fs::write(temp.path().join("secret.html"), "secret").unwrap();
+        let settings = plugins::PluginSettings {
+            dir: Some(temp.path().join("installed")),
+            ..Default::default()
+        };
+        let store = settings.store();
+        store
+            .install(
+                &plugins::source::Location::Path(source),
+                true,
+                plugins::scan::ScanMode::Off,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            store.manifest("board").unwrap().kinds,
+            [plugins::PluginKind::Pages]
+        );
+        let index = pages_index(&settings);
+        assert!(index.contains("href=\"/plugins/board/tasks\""), "{index}");
+        assert!(
+            index.contains("Task &lt;board&gt;"),
+            "titles are escaped: {index}"
+        );
+        assert_eq!(
+            page_in(&settings, "board", "tasks").unwrap(),
+            b"<h1>Tasks</h1>"
+        );
+        assert_eq!(page_in(&settings, "board", "gone"), None);
+        assert_eq!(page_in(&settings, "board", "other"), None);
+        assert_eq!(page_in(&settings, "nobody", "tasks"), None);
+        store.set_enabled("board", false).unwrap();
+        assert_eq!(page_in(&settings, "board", "tasks"), None);
     }
 }

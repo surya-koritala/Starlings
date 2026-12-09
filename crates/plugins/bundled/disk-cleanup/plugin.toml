@@ -1,0 +1,18 @@
+name = "disk-cleanup"
+version = "1.0.0"
+description = "Find what takes space in a workspace or a cache directory and remove it, each removal with your approval"
+license = "Apache-2.0"
+
+# No program: the commands are prompts, and the agent works with its own
+# tools, so every listing and every removal goes through the syscall gate
+# and its approvals.
+
+[[commands]]
+name = "disk-usage"
+description = "Report what takes space under a directory, read-only"
+prompt = "Use the disk-cleanup skill in report-only mode for {args} (the workspace when empty): list the largest directories and files, build outputs, dependency folders and caches with their sizes. Change nothing."
+
+[[commands]]
+name = "disk-cleanup"
+description = "Free space under a directory; each removal is approved first"
+prompt = "Use the disk-cleanup skill for {args} (the workspace when empty). Propose what to remove, grouped and with sizes, and remove only what I approve."

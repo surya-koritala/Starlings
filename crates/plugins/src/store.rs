@@ -262,6 +262,18 @@ impl PluginStore {
         scan_mode: ScanMode,
         forced: bool,
     ) -> Result<Installed, String> {
+        if let Location::Path(file) = location {
+            if file.is_file() && file.to_string_lossy().ends_with(crate::pack::PACK_SUFFIX) {
+                let text = std::fs::read_to_string(file)
+                    .map_err(|error| format!("{}: {error}", file.display()))?;
+                let (_keep, root) = crate::pack::unpack(&text)?;
+                let label = std::fs::canonicalize(file)
+                    .unwrap_or_else(|_| file.clone())
+                    .display()
+                    .to_string();
+                return self.install_directory(&root, &label, None, enabled, scan_mode, forced);
+            }
+        }
         let fetched = source::fetch_directory(location)?;
         if !fetched.directory.join(MANIFEST_FILE).is_file() {
             let inside: Vec<String> = crate::index::Index::from_layout(&fetched.directory)

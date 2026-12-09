@@ -1226,12 +1226,21 @@ pub async fn review(chat: &mut Chat, instructions: &str) -> Outcome {
     }
 }
 
-/// `/curator [status|run]`.
+/// `/curator [status|run|pause|resume|pin NAME|unpin NAME|archive NAME|consolidate]`.
 pub fn curator(chat: &mut Chat, words: &[&str]) -> Outcome {
     let config = chat.kernel.context_manager.skill_config();
+    let hub = || -> Result<crate::skill_hub::Hub, String> {
+        Ok(crate::skill_hub::Hub {
+            store: kernel::skills::SkillStore::from_store(chat.kernel.context_manager.clone()),
+            tenant: kernel::context::DEFAULT_TENANT.to_string(),
+            settings: crate::skill_hub::HubSettings::load()?,
+            data_dir: chat.config.data_dir.clone(),
+        })
+    };
     match words {
         [] | ["status"] => text(format!(
-            "Skills the agent wrote go stale after {} day(s) without use and are archived after {}; using one makes it active again. Skills you installed or trusted are never touched. /curator run does the upkeep now.",
+            "The curator is {}. Skills the agent wrote go stale after {} day(s) without use and are archived after {}; using one makes it active again. Skills you installed, trusted or pinned are never touched. /curator run does the upkeep now; pause, resume, pin NAME, unpin NAME, archive NAME and consolidate are the other actions.",
+            if config.curator { "running" } else { "paused" },
             config.stale_after_days, config.archive_after_days
         )),
         ["run"] => match chat.kernel.maintain_skills() {
@@ -1240,7 +1249,20 @@ pub fn curator(chat: &mut Chat, words: &[&str]) -> Outcome {
             )),
             Err(error) => text(format!("/curator: {error}")),
         },
-        _ => text("Use: /curator [status|run]"),
+        ["consolidate"] => match hub().and_then(|hub| hub.consolidation_candidates()) {
+            Ok(pairs) => match crate::skill_hub::consolidation_prompt(&pairs) {
+                Some(prompt) => Outcome {
+                    lines: vec![format!("{} overlapping pair(s); the model merges them with skill_manage.", pairs.len())],
+                    effect: Effect::Turn(prompt),
+                },
+                None => text("No skills the agent wrote overlap enough to merge."),
+            },
+            Err(error) => text(format!("/curator: {error}")),
+        },
+        _ => match hub().and_then(|hub| hub.curator(words)) {
+            Ok(value) => text(value.to_string()),
+            Err(error) => text(format!("/curator: {error}")),
+        },
     }
 }
 

@@ -1,0 +1,27 @@
+name = "security-guidance"
+version = "1.0.0"
+description = "Hooks that refuse dangerous commands and flag risky edits, plus a security review command"
+license = "Apache-2.0"
+
+[[hooks]]
+event = "pre_tool_use"
+tool = "run_command"
+command = ["python3", "{plugin_dir}/guard.py"]
+timeout_ms = 3000
+
+[[hooks]]
+event = "post_tool_use"
+tool = "write_file"
+command = ["python3", "{plugin_dir}/guard.py"]
+timeout_ms = 3000
+
+[[hooks]]
+event = "post_tool_use"
+tool = "edit_file"
+command = ["python3", "{plugin_dir}/guard.py"]
+timeout_ms = 3000
+
+[[commands]]
+name = "security-review"
+description = "Review the current changes for security problems"
+prompt = "Use the secure-change-review skill on {args} (the uncommitted changes when empty) and report findings by severity with file and line."

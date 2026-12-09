@@ -186,6 +186,159 @@ pub fn lint_self_written(
 }
 
 impl SkillStore {
+    /// The `skill_manage` tool: `create` drafts a skill (as `skill_propose`);
+    /// `edit`, `patch` and `delete` change or remove a skill this agent
+    /// wrote. A skill someone installed, trusted or that another agent
+    /// wrote is refused; an edit keeps the skill untrusted and its declared
+    /// tools, so it can never widen a right. A draft the user enabled goes
+    /// back to waiting for the user after an edit (`skill pending`); a
+    /// skill on probation from a review stays enabled, as a review's patch
+    /// does.
+    pub fn tool_manage(
+        &self,
+        agent: AgentId,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, SkillError> {
+        if !self.config().enabled {
+            return Err(refused("skills are switched off"));
+        }
+        let field = |key: &str| {
+            parameters
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        let action = field("action").ok_or_else(|| refused("`action` is required"))?;
+        let name = field("name").ok_or_else(|| refused("`name` is required"))?;
+        if action == "create" {
+            let description = field("description")
+                .ok_or_else(|| refused("`description` is required to create a skill"))?;
+            let body =
+                field("body").ok_or_else(|| refused("`body` is required to create a skill"))?;
+            return self.tool_propose(agent, &name, &description, &body);
+        }
+        let tenant = self.agent_tenant(agent)?;
+        let record = self
+            .list(&tenant)?
+            .into_iter()
+            .find(|record| {
+                record.name == name
+                    && record.proposed_by == Some(agent)
+                    && record.source == SkillSource::AgentAuthored
+                    && record.trust != SkillTrust::Trusted
+            })
+            .ok_or_else(|| {
+                refused(format!(
+                    "`{name}` is not a skill this agent wrote (skills others wrote, installed or trusted cannot be changed)"
+                ))
+            })?;
+        let scope = record.scope.clone();
+        if action == "delete" {
+            self.remove(&tenant, "agent", Some(&scope), &name)?;
+            return Ok(serde_json::json!({"deleted": name}));
+        }
+        let bundle = self.bundle(&tenant, &record)?;
+        let body = match action.as_str() {
+            "edit" => field("body").ok_or_else(|| refused("`body` is required to edit"))?,
+            "patch" => {
+                let (old, new) = (
+                    field("old").ok_or_else(|| refused("`old` is required to patch"))?,
+                    field("new").unwrap_or_default(),
+                );
+                if old.is_empty() || bundle.body.matches(old.as_str()).count() != 1 {
+                    return Err(refused(
+                        "the text to replace must occur exactly once in the skill",
+                    ));
+                }
+                bundle.body.replacen(old.as_str(), &new, 1)
+            }
+            other => {
+                return Err(refused(format!(
+                    "unknown action `{other}`: create, edit, patch or delete"
+                )))
+            }
+        };
+        let description = field("description").unwrap_or_else(|| record.description.clone());
+        if body.trim().is_empty() || body.len() > MAX_PROPOSED_BODY_BYTES {
+            return Err(refused(format!(
+                "the body must be 1 to {MAX_PROPOSED_BODY_BYTES} bytes"
+            )));
+        }
+        let mut version = record.version.clone();
+        version.patch += 1;
+        version.pre = semver::Prerelease::EMPTY;
+        let skill = SelfWrittenSkill {
+            name: name.clone(),
+            description: description.trim().to_string(),
+            body,
+            tools: record.effective_tools(),
+        };
+        let bundle = self_written_bundle(&skill, version)?;
+        let updated = self.install(InstallInput {
+            tenant: &tenant,
+            actor: "agent",
+            bundle: &bundle,
+            scope,
+            signer: SkillSigner::Unsigned,
+            claimed_signer: None,
+            trust: SkillTrust::Untrusted,
+            source: SkillSource::AgentAuthored,
+            enabled: record.enabled && record.probation.is_some(),
+            proposed_by: Some(agent),
+            archive: None,
+            action: "skill-manage",
+            probation: record.probation.clone(),
+            provenance: record.provenance.clone(),
+            replaces_own: true,
+        })?;
+        Ok(serde_json::json!({
+            "updated": updated.name,
+            "version": updated.version.to_string(),
+            "enabled": updated.enabled,
+            "trust": "untrusted",
+        }))
+    }
+
+    /// Pin skill `name` (keep it out of curation by disuse, and make it
+    /// active again), or unpin it.
+    pub fn set_pinned(
+        &self,
+        tenant: &str,
+        actor: &str,
+        name: &str,
+        pinned: bool,
+    ) -> Result<SkillRecord, SkillError> {
+        self.update(tenant, actor, None, name, "skill-curator-pin", |record| {
+            record.pinned = pinned;
+            if pinned && record.lifecycle != SkillLifecycle::Active {
+                record.lifecycle = SkillLifecycle::Active;
+                record.enabled = true;
+            }
+        })
+    }
+
+    /// Archive skill `name` now: disabled and kept, like an archive by
+    /// disuse; `skill enable` brings it back.
+    pub fn archive(
+        &self,
+        tenant: &str,
+        actor: &str,
+        name: &str,
+    ) -> Result<SkillRecord, SkillError> {
+        self.update(
+            tenant,
+            actor,
+            None,
+            name,
+            "skill-curator-archive",
+            |record| {
+                record.lifecycle = SkillLifecycle::Archived;
+                record.enabled = false;
+                record.pinned = false;
+            },
+        )
+    }
+
     /// Store a skill a review wrote: global scope of `agent`'s tenant,
     /// `AgentAuthored`, unsigned, untrusted, enabled and on probation. It is
     /// refused when it breaks a writing rule or its name is already taken in
@@ -313,6 +466,7 @@ impl SkillStore {
                 previous_version,
                 previous_digest,
             }),
+            replaces_own: false,
         })
     }
 
@@ -357,6 +511,7 @@ impl SkillStore {
         for record in self.list(tenant)? {
             if !record.self_written()
                 || record.trust == SkillTrust::Trusted
+                || record.pinned
                 || record.lifecycle == SkillLifecycle::Archived
             {
                 continue;
@@ -436,6 +591,7 @@ impl SkillStore {
             action: "skill-import",
             probation: None,
             provenance: None,
+            replaces_own: false,
         })
     }
 }

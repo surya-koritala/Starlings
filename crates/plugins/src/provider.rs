@@ -43,7 +43,13 @@ impl PluginProvider {
         let spec = manifest
             .provider
             .clone()
-            .ok_or_else(|| format!("plugin '{}' is not a model provider", manifest.name))?;
+            .or_else(|| manifest.delegation.clone())
+            .ok_or_else(|| {
+                format!(
+                    "plugin '{}' is neither a model provider nor a delegation backend",
+                    manifest.name
+                )
+            })?;
         let model = if model.is_empty() {
             spec.models.first().cloned().unwrap_or_default()
         } else {
@@ -341,5 +347,33 @@ mod tests {
         assert!(!bare.usage.provider_reported);
         let manifest = PluginManifest::parse("name = \"t\"\nversion = \"1.0.0\"\n").unwrap();
         assert!(PluginProvider::new(&manifest, "", Arc::new(LocalChannel::default())).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_delegation_backend_serves_sub_agents_with_the_provider_methods() {
+        let manifest = PluginManifest::parse(
+            "name = \"helper\"\nversion = \"1.0.0\"\n[run]\ncommand = \"x\"\n[delegation]\nmodels = [\"echo-1\"]\n",
+        )
+        .unwrap();
+        assert!(manifest.kinds.contains(&crate::PluginKind::Delegation));
+        assert!(manifest.provider.is_none());
+        let backend =
+            PluginProvider::new(&manifest, "", Arc::new(LocalChannel::default())).unwrap();
+        assert_eq!(backend.id(), "plugin:helper");
+        let reply = backend
+            .create_session()
+            .await
+            .unwrap()
+            .send(vec![StandardMessage::user("sub-task")])
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "echo: sub-task");
+        assert!(
+            PluginManifest::parse(
+                "name = \"helper\"\nversion = \"1.0.0\"\n[delegation]\nmodels = [\"m\"]\n"
+            )
+            .is_err(),
+            "a backend needs a program"
+        );
     }
 }

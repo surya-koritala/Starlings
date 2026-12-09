@@ -276,6 +276,12 @@ pub async fn dispatch(argv: &mut Vec<String>) -> Option<i32> {
         }
         "browser" => crate::computer_cmd::run_browser(&rest),
         "computer-use" => crate::computer_cmd::run_computer_use(&rest),
+        "config" if rest.first().map(String::as_str) == Some("pull") => {
+            crate::remote_config::pull_command(false).await
+        }
+        "config" if rest.first().map(String::as_str) == Some("trust-remote") => {
+            crate::remote_config::pull_command(true).await
+        }
         "config" => crate::config_cmd::run(&rest),
         "desktop" | "gui" => crate::computer_cmd::run_desktop(&rest),
         "sessions" => crate::sessions_cmd::run(&rest).await,

@@ -86,6 +86,8 @@ pub mod mcp;
 pub mod mcp_chat;
 /// `/memory`: list, show, forget and pin memory entries.
 pub mod memory_cmd;
+/// `starlings memory setup|status|off|reset`: the external memory provider.
+pub mod memory_provider_cmd;
 /// Mixtures of agents: `/moa` and `starlings moa`.
 pub mod moa;
 /// `/model` in the interactive session.
@@ -117,6 +119,8 @@ pub mod profile_identity;
 pub mod providers;
 /// Rendering and answering `ask_user` questions in the interactive session.
 pub mod questions;
+/// `[config_backend]`: configuration fetched from a server (`starlings config pull`).
+pub mod remote_config;
 /// `starlings logs`, `dump`, `status`, `prompt-size` and `debug`.
 pub mod report_cmd;
 /// The interactive session's `/checkpoints`, `/rewind` and `/undo` commands.

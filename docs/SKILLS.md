@@ -278,7 +278,7 @@ flock's skills keep their verified-pass rules below.
 
 ## The starter library
 
-Starlings ships 30 skills of its own, installed at start-up into the global
+Starlings ships 44 skills of its own, installed at start-up into the global
 scope of the local tenant (`[skills] starter = true`, the default): writing
 tests, fixing a failing test, debugging, refactoring, code review,
 changelog entries, release notes, documentation, commit hygiene, branch
@@ -287,7 +287,11 @@ research with citations, exploring a codebase, implementing a feature, CI
 failures, security review, pull-request descriptions, small scripts,
 analysing a table of data, comparing options, drafting an email, checking
 facts, meeting notes, organising files, planning a task, setting up a
-recurring task, summarising a document and writing a skill.
+recurring task, summarising a document, writing a skill, macOS Shortcuts
+and Notes, a short story, titles and taglines, a poem to a brief, triaging
+an email export, a follow-up sequence, a knowledge note, planning the week
+and the day, prioritising a task list, comparing sources, a social post
+thread and breaking a goal into delegated subtasks.
 They are trusted (the binary vouches for them, like in-tree kernel modules),
 declare the tools they use, follow the writing rules above, and point to
 each repository's own convention files. A newer release upgrades them; a
@@ -297,11 +301,11 @@ next start, so disable instead). The text is in
 
 ## The optional library
 
-A further 65 skills ship in the binary but are not installed until asked
-for, in 21 categories: software development, DevOps, data science, MLOps,
+A further 141 skills ship in the binary but are not installed until asked
+for, in 22 categories: software development, DevOps, data science, MLOps,
 web development, security, research, media, creative work, productivity,
-note-taking, communication, social media, finance, payments, blockchain,
-health, gaming, smart home, MCP and autonomous agents. They are the
+note-taking, communication, email, social media, finance, payments,
+blockchain, health, gaming, smart home, MCP and autonomous agents. They are the
 `builtin` source of the hub below: `starlings skill browse devops` lists a
 category, `starlings skill install NAME` installs one (trusted, like the
 starter library), and `starlings skill bundle install devops` installs a
@@ -311,8 +315,13 @@ its shipped text. The text is in `crates/kernel/optional-skills/`.
 ## The skills hub
 
 The hub finds skills in **sources**, in order: `builtin` (the libraries
-above), index documents, git repositories and directories (the index format
-is in [PLUGINS.md](PLUGINS.md#indexes)).
+above), index documents (the default is the repository's `index.json`,
+which lists every shipped skill), git repositories, directories, and the
+public registries `clawhub` and `skills.sh`, which are searched live (the
+index format is in [PLUGINS.md](PLUGINS.md#indexes)). A ClawHub skill is
+installed from its `SKILL.md` text; a skills.sh result is found by name in
+its GitHub repository. Both are audited and installed unsigned and
+untrusted like any outside skill.
 
 ```bash
 starlings skill search QUERY [--source SOURCE]
@@ -326,6 +335,17 @@ starlings skill publish SKILL_DIR --to INDEX_DIR
 starlings skill tap list|add SOURCE|remove SOURCE
 starlings skill bundle list|show NAME|install NAME
 starlings skill curate [--dry-run]
+starlings skill curator [status] | pause | resume | pin NAME | unpin NAME | archive NAME
+starlings skill list-modified               # installed skills that differ from their source
+starlings skill snapshot [--to FILE]        # every installed skill, text and files
+starlings skill import FILE                 # a snapshot, shipped ones from this release
+starlings skill config [KEY [VALUE...]]     # show or set [skills] keys; no VALUE unsets
+starlings skill opt-out NAME|--all          # keep a shipped skill (or the starter set) off
+starlings skill opt-in NAME|--all
+starlings skill repair-official             # shipped skills missing or changed: shipped text again
+starlings skill inspect NAME                # record, tools, files, origin, audit and body
+starlings skill pending                     # drafts agents wrote, waiting for you
+starlings skill approve NAME | reject NAME
 ```
 
 Every skill that does not ship with Starlings is **audited before it is
@@ -346,7 +366,44 @@ do the same on the running session's store, `/NAME [TEXT]` runs an enabled
 skill as a turn (`[skills] slash_commands = false` turns that off), and
 `/learn [WHAT]` asks the agent to write a skill from this conversation, a
 directory or a URL with `skill_propose`; the draft stays off until
-`/skill enable NAME`.
+`/skill enable NAME`. `/skills inspect NAME`, `/skills pending` and
+`/skills approve|reject NAME` review drafts in the chat.
+
+`/curator` shows the curator; `/curator pause|resume|pin NAME|unpin
+NAME|archive NAME` are the same as `skill curator`, and `/curator
+consolidate` finds skills the agent wrote that overlap (more than about
+half their words shared) and starts a turn in which the model merges each
+pair with `skill_manage`: edit the more used one to keep every rule, delete
+the other. A pinned skill is never staled or archived by disuse; a paused
+curator (`[skills] curator = false`) does not run at start-up.
+
+## Skills an agent manages
+
+`skill_manage { action, name, description?, body?, old?, new? }` lets an
+agent `create` a draft (as `skill_propose`: disabled until the user enables
+it), and `edit`, `patch` (replace text that occurs once) or `delete` a skill
+**it** wrote. A skill someone installed, trusted, shipped, or that another
+agent wrote is refused. An edit keeps the skill untrusted, its declared
+tools and whether it is enabled, so it never widens a right. It is offered
+next to the skill tools (`[skills] offer_manage = true`, the default).
+
+## Template variables and inline commands
+
+When a skill is read, `{{date}}`, `{{os}}`, `{{arch}}`, `{{workspace}}`,
+`{{skill_name}}` and `{{skill_dir}}` are replaced (`[skills] template_vars`,
+on by default). In a **trusted** skill, `` !`command args` `` is run when the
+skill is read (`[skills] inline_shell`, on by default), at most eight per
+skill: each is an ordinary `run_command` call of the agent, through the
+gate, its hooks and its approvals, with no shell; its output (or the gate's
+refusal) replaces the command in the text. An untrusted skill's commands
+stay text.
+
+## Preloading with `--skills`
+
+`starlings -s NAME,NAME` (or `[run] skills`) puts the text of those skills
+in the system prompt from the first turn, delimited and marked trusted or
+unverified, with no tool call needed; a name that is not installed and
+enabled is reported in the prompt instead.
 
 Skills kept in directories are picked up when a session starts:
 `[skills] external_dirs` are installed into the global scope, and with
@@ -404,6 +461,25 @@ commands accept `--data-dir DIR` and `--skill-tenant TENANT_ID`. `pack` always
 signs; there is no unsigned archive. A worked example is in
 `examples/skills/changelog-entry/`.
 
+## The skill index in the prompt
+
+Each request lists the enabled skills. With `[skills] index = "compact"`
+(the default) a skill is listed by name and the first seven words of its
+description; the `skill` tool returns the full description with the
+procedure. Measured with Anthropic's token counter on 2026-12-09 (Claude
+Haiku 5.5, default system prompt and core tools = 3,637 tokens):
+
+| Starter skills and listing | Index tokens | First request |
+|---|---:|---:|
+| 30, full descriptions | 1,218 | 4,855 |
+| 44, full descriptions | 1,757 | 5,394 |
+| 44, compact (default) | 1,088 | 4,725 |
+
+The index never changes between the turns of a conversation and sits before
+the conversation's last user turn, which carries a prompt-cache breakpoint:
+on providers with prompt caching it is written to the cache with the first
+request and read from it (at the cache price) on every later one.
+
 ## Configuration
 
 ```toml
@@ -412,6 +488,11 @@ enabled = true                # list skills and offer the skill tools
 # restrict_to_declared = true # unset: untrusted skills only
 prompt_token_budget = 2048
 prompt_max_skills = 64
+index = "compact"             # name + first seven words; "full": whole description
+offer_manage = true           # offer skill_manage
+template_vars = true          # {{date}}, {{os}}, {{workspace}}, ...
+inline_shell = true           # !`command` in trusted skills, through the gate
+curator = true                # disuse curation at start-up
 offer_propose = false
 review_tool_calls = 10        # 0 turns self-written skills off
 stale_after_days = 14
@@ -424,6 +505,7 @@ external_dirs = []            # directories of skills installed at start-up
 project_discovery = true      # a workspace's own skill directories
 project_dirs = [".agents/skills", ".claude/skills"]
 slash_commands = true         # /NAME runs an enabled skill
+opt_out = []                  # shipped skills kept off (skill opt-out)
 ```
 
 ## Storage

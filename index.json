@@ -111,6 +111,35 @@
       "tags": [
         "example"
       ]
+    },
+    {
+      "name": "disk-cleanup",
+      "version": "1.0.0",
+      "description": "Find what takes space in a workspace or a cache directory and remove it, each removal with your approval",
+      "kinds": [
+        "commands",
+        "skills"
+      ],
+      "source": "crates/plugins/bundled/disk-cleanup",
+      "license": "Apache-2.0",
+      "tags": [
+        "bundled"
+      ]
+    },
+    {
+      "name": "security-guidance",
+      "version": "1.0.0",
+      "description": "Hooks that refuse dangerous commands and flag risky edits, plus a security review command",
+      "kinds": [
+        "commands",
+        "hooks",
+        "skills"
+      ],
+      "source": "crates/plugins/bundled/security-guidance",
+      "license": "Apache-2.0",
+      "tags": [
+        "bundled"
+      ]
     }
   ],
   "skills": [
@@ -123,7 +152,2182 @@
       "tags": [
         "example"
       ]
+    },
+    {
+      "name": "analyze-tabular-data",
+      "version": "1.0.0",
+      "description": "Load a CSV or spreadsheet export, profile it, and answer a question with a small checked script.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/analyze-tabular-data",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "changelog-entry",
+      "version": "1.0.0",
+      "description": "Add a user-facing changelog entry for a change, in the format the changelog already uses.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/changelog-entry",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "ci-failure",
+      "version": "1.0.0",
+      "description": "Diagnose a failing CI job from its logs, reproduce it locally, and fix the cause, not the symptom.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/ci-failure",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "code-review",
+      "version": "1.0.0",
+      "description": "Review a diff for correctness, risk, tests and conventions, and report findings by severity.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/code-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "commit-hygiene",
+      "version": "1.0.0",
+      "description": "Make small, reviewable commits with messages in the project's convention, free of secrets and junk.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/commit-hygiene",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "compare-options",
+      "version": "1.0.0",
+      "description": "Compare options in a decision table of stated criteria and sourced facts, then recommend one.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/compare-options",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "compare-sources",
+      "version": "1.0.0",
+      "description": "Compare what several sources say on one question, rate their reliability and show where they differ.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/compare-sources",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "day-plan",
+      "version": "1.0.0",
+      "description": "Plan one day into time blocks from meetings, priorities and energy levels.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/day-plan",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "debug-issue",
+      "version": "1.0.0",
+      "description": "Debug a problem from its symptom to a confirmed cause, then fix it and add a regression test.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/debug-issue",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "dependency-update",
+      "version": "1.0.0",
+      "description": "Upgrade a dependency by reading its changelog, updating the lockfile, fixing breakage and testing.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/dependency-update",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "draft-email",
+      "version": "1.0.0",
+      "description": "Draft a clear email or message for a stated goal, audience and tone, and never send unapproved.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/draft-email",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "email-export-triage",
+      "version": "1.0.0",
+      "description": "Triage an exported mailbox file into reply-now, delegate, read-later and archive lists.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/email-export-triage",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "explore-codebase",
+      "version": "1.0.0",
+      "description": "Map an unfamiliar repository's layout, build and test commands, conventions and where features live.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/explore-codebase",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "fact-check",
+      "version": "1.0.0",
+      "description": "Check a claim against primary sources and report a verdict with citations and confidence.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/fact-check",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "fix-failing-test",
+      "version": "1.0.0",
+      "description": "Reproduce a failing test, find the root cause, and fix the code or the test with a stated reason.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/fix-failing-test",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "follow-up-sequence",
+      "version": "1.0.0",
+      "description": "Write a short sequence of follow-up emails with timing, for the user to approve and send.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/follow-up-sequence",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "git-branch-workflow",
+      "version": "1.0.0",
+      "description": "Create a branch, sync it with the main branch the project's way, and resolve conflicts safely.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/git-branch-workflow",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "goal-to-delegated-subtasks",
+      "version": "1.0.0",
+      "description": "Break a large goal into independent subtasks, delegate them to agents and merge checked results.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/goal-to-delegated-subtasks",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "implement-feature",
+      "version": "1.0.0",
+      "description": "Implement a feature end to end, from done criteria and a plan to tests, code, docs and checks.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/implement-feature",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "knowledge-note",
+      "version": "1.0.0",
+      "description": "Turn rough notes on a topic into a structured, linkable knowledge note with sources.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/knowledge-note",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "macos-notes-tidy",
+      "version": "1.0.0",
+      "description": "Organize a cluttered set of desktop notes or folders into a clear structure, with approval first.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/macos-notes-tidy",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "macos-shortcuts-run",
+      "version": "1.0.0",
+      "description": "Run or build a macOS Shortcut or AppleScript for a desktop task, with approval before each run.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/macos-shortcuts-run",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "meeting-notes",
+      "version": "1.0.0",
+      "description": "Turn a transcript or rough notes into decisions, action items with owners, and open questions.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/meeting-notes",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "organize-files",
+      "version": "1.0.0",
+      "description": "Tidy a directory safely with an inventory, an approved layout, a dry run and an undo list.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/organize-files",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "performance-investigation",
+      "version": "1.0.0",
+      "description": "Fix a performance problem by measuring first, changing one thing at a time, and reporting numbers.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/performance-investigation",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "plan-a-task",
+      "version": "1.0.0",
+      "description": "Break a goal into ordered, checkable steps, confirm the scope, and track progress to the end.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/plan-a-task",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "poem-to-brief",
+      "version": "1.0.0",
+      "description": "Write a short poem or song lyric to a brief covering occasion, form, tone and length.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/poem-to-brief",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "prioritize-task-list",
+      "version": "1.0.0",
+      "description": "Rank a long task list by impact, urgency and effort, and propose what to drop or delegate.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/prioritize-task-list",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "pull-request-description",
+      "version": "1.0.0",
+      "description": "Write a pull request description that says what changed, why, how it was tested, and its risks.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/pull-request-description",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "recurring-task",
+      "version": "1.0.0",
+      "description": "Set up a prompt that runs on a schedule, with a clear deliverable and a way to stop it.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/recurring-task",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "refactor-safely",
+      "version": "1.0.0",
+      "description": "Restructure code without changing its behaviour, in small steps checked by tests after each one.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/refactor-safely",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "release-notes",
+      "version": "1.0.0",
+      "description": "Draft release notes for users from the changes merged since the last release.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/release-notes",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "research-with-citations",
+      "version": "1.0.0",
+      "description": "Answer a question from primary sources, citing a URL for every claim and marking what is uncertain.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/research-with-citations",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "security-review",
+      "version": "1.0.0",
+      "description": "Check a change for common security flaws such as injection, secrets, authorization and unsafe input.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/security-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "shell-safety",
+      "version": "1.0.0",
+      "description": "Run shell commands safely, with quoting, strict mode, dry runs, exit-code checks and confirmation.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/shell-safety",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "short-story-draft",
+      "version": "1.0.0",
+      "description": "Write a short story draft to a brief covering length, genre, point of view and audience.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/short-story-draft",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "social-post-thread",
+      "version": "1.0.0",
+      "description": "Draft a social media post or thread for a named platform and audience, and post only after approval.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/social-post-thread",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "summarize-document",
+      "version": "1.0.0",
+      "description": "Summarise a long file or web page faithfully, with clear structure and quoted key facts.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/summarize-document",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "title-and-tagline-ideas",
+      "version": "1.0.0",
+      "description": "Brainstorm and shortlist titles or taglines for a piece of work, event or product.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/title-and-tagline-ideas",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "week-ahead-plan",
+      "version": "1.0.0",
+      "description": "Plan the coming week from commitments, open tasks and goals into a realistic schedule.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/week-ahead-plan",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "write-a-skill",
+      "version": "1.0.0",
+      "description": "Turn a procedure that worked into a reusable skill with steps, pitfalls and reasons.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/write-a-skill",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "write-docs",
+      "version": "1.0.0",
+      "description": "Write or update docs such as a README, guide or API reference so they match the current code.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/write-docs",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "write-script",
+      "version": "1.0.0",
+      "description": "Write a small re-runnable automation script with validated input, clear errors and a dry-run flag.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/write-script",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "write-tests",
+      "version": "1.0.0",
+      "description": "Add or extend automated tests for a change, matching the project's existing test style.",
+      "category": "starter",
+      "source": "crates/kernel/starter-skills/write-tests",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "agent-checkpoint-resume",
+      "version": "1.0.0",
+      "description": "Make a long-running agent task resumable with checkpoints, progress files and idempotent steps.",
+      "category": "autonomous-ai-agents",
+      "source": "crates/kernel/optional-skills/autonomous-ai-agents/agent-checkpoint-resume",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "agent-eval-design",
+      "version": "1.0.0",
+      "description": "Design an evaluation for an agent with realistic tasks, checkable outcomes and repeated trials.",
+      "category": "autonomous-ai-agents",
+      "source": "crates/kernel/optional-skills/autonomous-ai-agents/agent-eval-design",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "agent-guardrails",
+      "version": "1.0.0",
+      "description": "Add guardrails to an AI agent: permissions, approvals, limits, input checks and audit logging.",
+      "category": "autonomous-ai-agents",
+      "source": "crates/kernel/optional-skills/autonomous-ai-agents/agent-guardrails",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "agent-tool-design",
+      "version": "1.0.0",
+      "description": "Design tools for an AI agent with clear names, tight schemas, useful errors and safe defaults.",
+      "category": "autonomous-ai-agents",
+      "source": "crates/kernel/optional-skills/autonomous-ai-agents/agent-tool-design",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "agent-trace-review",
+      "version": "1.0.0",
+      "description": "Review an AI agent's run traces to find failure patterns and turn them into fixes and tests.",
+      "category": "autonomous-ai-agents",
+      "source": "crates/kernel/optional-skills/autonomous-ai-agents/agent-trace-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "delegate-to-subagents",
+      "version": "1.0.0",
+      "description": "Split work across subagents with self-contained briefs, clear ownership and verified results.",
+      "category": "autonomous-ai-agents",
+      "source": "crates/kernel/optional-skills/autonomous-ai-agents/delegate-to-subagents",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "prompt-writing",
+      "version": "1.0.0",
+      "description": "Write a prompt for a model with the goal, context, constraints, output format and test cases.",
+      "category": "autonomous-ai-agents",
+      "source": "crates/kernel/optional-skills/autonomous-ai-agents/prompt-writing",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "onchain-data-query",
+      "version": "1.0.0",
+      "description": "Answer a question from public blockchain data with reproducible queries and checked numbers.",
+      "category": "blockchain",
+      "source": "crates/kernel/optional-skills/blockchain/onchain-data-query",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "smart-contract-review",
+      "version": "1.0.0",
+      "description": "Review smart contract source for common vulnerability classes and report findings by severity.",
+      "category": "blockchain",
+      "source": "crates/kernel/optional-skills/blockchain/smart-contract-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "wallet-transaction-review",
+      "version": "1.0.0",
+      "description": "Review a blockchain transaction before signing: recipient, amount, approvals, calls and risks.",
+      "category": "blockchain",
+      "source": "crates/kernel/optional-skills/blockchain/wallet-transaction-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "difficult-message",
+      "version": "1.0.0",
+      "description": "Draft a hard message, such as bad news, a refusal or criticism, that is clear, fair and brief.",
+      "category": "communication",
+      "source": "crates/kernel/optional-skills/communication/difficult-message",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "inbox-triage",
+      "version": "1.0.0",
+      "description": "Sort a batch of messages into act, reply, wait, read and archive, and draft replies for approval.",
+      "category": "communication",
+      "source": "crates/kernel/optional-skills/communication/inbox-triage",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "branching-story-map",
+      "version": "1.0.0",
+      "description": "Map an interactive or branching story with nodes, choices, state and endings.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/branching-story-map",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "character-profile",
+      "version": "1.0.0",
+      "description": "Create a character profile with goals, flaws, history, voice and arc for fiction or games.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/character-profile",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "comic-script",
+      "version": "1.0.0",
+      "description": "Write a comic or strip script with page and panel breakdowns, dialogue and art notes.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/comic-script",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "creative-critique",
+      "version": "1.0.0",
+      "description": "Give structured, honest feedback on a piece of creative work against the creator's goals.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/creative-critique",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "design-brief",
+      "version": "1.0.0",
+      "description": "Write a design brief for a visual project covering goal, audience, constraints and deliverables.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/design-brief",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "dialogue-polish",
+      "version": "1.0.0",
+      "description": "Revise fictional dialogue so each character sounds distinct and scenes carry subtext.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/dialogue-polish",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "edit-prose",
+      "version": "1.0.0",
+      "description": "Edit a text for clarity, structure and correctness while keeping the author's voice and meaning.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/edit-prose",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "flash-fiction",
+      "version": "1.0.0",
+      "description": "Write a very short story under a strict word limit, with one moment of change.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/flash-fiction",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "image-prompt-craft",
+      "version": "1.0.0",
+      "description": "Write and refine prompts for an image generation model from a visual idea or brief.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/image-prompt-craft",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "manuscript-copyedit",
+      "version": "1.0.0",
+      "description": "Copyedit a manuscript for consistency, grammar and style, with a style sheet and tracked changes.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/manuscript-copyedit",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "mood-board-brief",
+      "version": "1.0.0",
+      "description": "Assemble a written mood board of colours, type, imagery and references for a creative direction.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/mood-board-brief",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "naming-brainstorm",
+      "version": "1.0.0",
+      "description": "Generate and screen name candidates against stated criteria, with basic conflict checks.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/naming-brainstorm",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "picture-book-text",
+      "version": "1.0.0",
+      "description": "Write picture book text with page breaks and illustration notes for a stated age group.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/picture-book-text",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "podcast-episode-outline",
+      "version": "1.0.0",
+      "description": "Outline a podcast episode with segments, questions, timing and an intro and outro script.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/podcast-episode-outline",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "product-description-copy",
+      "version": "1.0.0",
+      "description": "Write accurate product description copy from specifications for a stated sales channel.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/product-description-copy",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "quest-narrative-design",
+      "version": "1.0.0",
+      "description": "Design a game quest or narrative beat with goals, characters, choices and player rewards.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/quest-narrative-design",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "screenplay-format",
+      "version": "1.0.0",
+      "description": "Write or convert a scene into standard screenplay format with headings, action and dialogue.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/screenplay-format",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "song-structure-sketch",
+      "version": "1.0.0",
+      "description": "Sketch a song's structure, chord progression and lyric outline for a stated genre and mood.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/song-structure-sketch",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "speech-draft",
+      "version": "1.0.0",
+      "description": "Write a speech or toast for an occasion, timed for delivery and written for the ear.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/speech-draft",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "story-outline",
+      "version": "1.0.0",
+      "description": "Develop a story outline from a premise, with characters, stakes, turning points and scene list.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/story-outline",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "storyboard-shots",
+      "version": "1.0.0",
+      "description": "Turn a script or concept into a shot-by-shot storyboard list with framing, motion and timing.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/storyboard-shots",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "video-script",
+      "version": "1.0.0",
+      "description": "Write a short video script with scenes, voiceover, on-screen text and timing for a stated platform.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/video-script",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "worldbuilding-bible",
+      "version": "1.0.0",
+      "description": "Build a consistent reference document for a fictional world: places, history, rules and cultures.",
+      "category": "creative",
+      "source": "crates/kernel/optional-skills/creative/worldbuilding-bible",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "ab-test-analysis",
+      "version": "1.0.0",
+      "description": "Analyze an experiment's results with validity checks, effect sizes and intervals.",
+      "category": "data-science",
+      "source": "crates/kernel/optional-skills/data-science/ab-test-analysis",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "chart-from-data",
+      "version": "1.0.0",
+      "description": "Produce an honest, readable chart from a data file with a script that can be rerun.",
+      "category": "data-science",
+      "source": "crates/kernel/optional-skills/data-science/chart-from-data",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "data-cleaning",
+      "version": "1.0.0",
+      "description": "Clean a dataset with a scripted, logged set of fixes that leaves the raw file untouched.",
+      "category": "data-science",
+      "source": "crates/kernel/optional-skills/data-science/data-cleaning",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "exploratory-data-analysis",
+      "version": "1.0.0",
+      "description": "Profile a dataset's structure, quality and relationships, and report findings with evidence.",
+      "category": "data-science",
+      "source": "crates/kernel/optional-skills/data-science/exploratory-data-analysis",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "notebook-to-script",
+      "version": "1.0.0",
+      "description": "Convert a notebook into a tested, parameterized script that reproduces the notebook's results.",
+      "category": "data-science",
+      "source": "crates/kernel/optional-skills/data-science/notebook-to-script",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "backup-restore-drill",
+      "version": "1.0.0",
+      "description": "Prove a backup works by restoring it to a scratch target, verifying the data and timing the drill.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/backup-restore-drill",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "ci-pipeline-authoring",
+      "version": "1.0.0",
+      "description": "Write or change a CI pipeline that is fast, reproducible, least-privilege and testable locally.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/ci-pipeline-authoring",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "docker-compose-stack",
+      "version": "1.0.0",
+      "description": "Define a multi-service local stack with health checks, volumes and secrets kept out of the file.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/docker-compose-stack",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "dockerfile-authoring",
+      "version": "1.0.0",
+      "description": "Write a small, cache-friendly, non-root container image definition and verify it builds and runs.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/dockerfile-authoring",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "incident-postmortem",
+      "version": "1.0.0",
+      "description": "Write a blameless incident postmortem with a sourced timeline, causes and owned follow-up actions.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/incident-postmortem",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "kubernetes-debugging",
+      "version": "1.0.0",
+      "description": "Diagnose a failing Kubernetes workload from pod status, events and logs before changing anything.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/kubernetes-debugging",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "linux-server-triage",
+      "version": "1.0.0",
+      "description": "Triage a slow or failing Linux server with read-only checks of load, memory, disk and services.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/linux-server-triage",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "log-analysis",
+      "version": "1.0.0",
+      "description": "Find the cause of a problem in large logs by narrowing by time, counting patterns and correlating.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/log-analysis",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "systemd-service",
+      "version": "1.0.0",
+      "description": "Write a systemd unit that starts reliably, restarts sanely, runs unprivileged and logs to journal.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/systemd-service",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "terraform-change-review",
+      "version": "1.0.0",
+      "description": "Review an infrastructure-as-code change from its plan for destruction, drift, cost and exposure.",
+      "category": "devops",
+      "source": "crates/kernel/optional-skills/devops/terraform-change-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "mailbox-rules-design",
+      "version": "1.0.0",
+      "description": "Design filter rules and folders for a mailbox from its traffic, tested before being applied.",
+      "category": "email",
+      "source": "crates/kernel/optional-skills/email/mailbox-rules-design",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "newsletter-draft",
+      "version": "1.0.0",
+      "description": "Draft an email newsletter issue with sections, links and a subject line, sent only after approval.",
+      "category": "email",
+      "source": "crates/kernel/optional-skills/email/newsletter-draft",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "bill-check",
+      "version": "1.0.0",
+      "description": "Check a received invoice or bill against the order, contract and earlier bills before payment.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/bill-check",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "budget-from-statements",
+      "version": "1.0.0",
+      "description": "Build a categorized spending summary and budget draft from exported account statements.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/budget-from-statements",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "expense-report",
+      "version": "1.0.0",
+      "description": "Compile receipts into an expense report that follows a stated reimbursement policy.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/expense-report",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "fund-fact-sheet-reading",
+      "version": "1.0.0",
+      "description": "Explain a fund fact sheet or key information document in plain words. Not financial advice.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/fund-fact-sheet-reading",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "invoice-from-timesheet",
+      "version": "1.0.0",
+      "description": "Prepare a draft invoice from a timesheet with checked totals, for the user to review and send.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/invoice-from-timesheet",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "loan-comparison",
+      "version": "1.0.0",
+      "description": "Compare loan offers on total cost, payments, fees and terms in a side-by-side table.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/loan-comparison",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "savings-plan",
+      "version": "1.0.0",
+      "description": "Turn a savings goal, timeline and budget into a monthly plan with milestones. Not financial advice.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/savings-plan",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "subscription-audit",
+      "version": "1.0.0",
+      "description": "Find recurring subscriptions in statements and list costs, renewal dates and cancel candidates.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/subscription-audit",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "tax-document-checklist",
+      "version": "1.0.0",
+      "description": "Build a checklist of documents to gather before a tax return, from the user's situation.",
+      "category": "finance",
+      "source": "crates/kernel/optional-skills/finance/tax-document-checklist",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "game-balance-review",
+      "version": "1.0.0",
+      "description": "Review game balance from rules, numbers and play data, and propose small, testable changes.",
+      "category": "gaming",
+      "source": "crates/kernel/optional-skills/gaming/game-balance-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "tabletop-session-prep",
+      "version": "1.0.0",
+      "description": "Prepare a tabletop role-playing session with a recap, scenes, characters, secrets and backups.",
+      "category": "gaming",
+      "source": "crates/kernel/optional-skills/gaming/tabletop-session-prep",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "habit-tracker",
+      "version": "1.0.0",
+      "description": "Set up and maintain a simple habit log with clear definitions, check-ins and plain summaries.",
+      "category": "health",
+      "source": "crates/kernel/optional-skills/health/habit-tracker",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "health-appointment-prep",
+      "version": "1.0.0",
+      "description": "Prepare notes and questions for a health appointment; organising help only, not medical advice.",
+      "category": "health",
+      "source": "crates/kernel/optional-skills/health/health-appointment-prep",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "mcp-server-authoring",
+      "version": "1.0.0",
+      "description": "Build a Model Context Protocol server with well-described tools, validated inputs and tests.",
+      "category": "mcp",
+      "source": "crates/kernel/optional-skills/mcp/mcp-server-authoring",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "mcp-server-debugging",
+      "version": "1.0.0",
+      "description": "Diagnose a Model Context Protocol server that fails to start, connect, list tools or answer.",
+      "category": "mcp",
+      "source": "crates/kernel/optional-skills/mcp/mcp-server-debugging",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "mcp-tool-schema-review",
+      "version": "1.0.0",
+      "description": "Review an MCP server's tool, resource and prompt definitions for clarity, safety and correctness.",
+      "category": "mcp",
+      "source": "crates/kernel/optional-skills/mcp/mcp-tool-schema-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "ffmpeg-recipes",
+      "version": "1.0.0",
+      "description": "Convert, trim, resize and extract audio or video with ffmpeg, verifying inputs and outputs.",
+      "category": "media",
+      "source": "crates/kernel/optional-skills/media/ffmpeg-recipes",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "image-batch-processing",
+      "version": "1.0.0",
+      "description": "Resize, convert or rename a batch of images through a script, with a sample run and originals kept.",
+      "category": "media",
+      "source": "crates/kernel/optional-skills/media/image-batch-processing",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "podcast-show-notes",
+      "version": "1.0.0",
+      "description": "Write show notes from an episode transcript with a summary, timestamps, links and quotes.",
+      "category": "media",
+      "source": "crates/kernel/optional-skills/media/podcast-show-notes",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "subtitle-timing",
+      "version": "1.0.0",
+      "description": "Fix subtitle timing by offset or drift, and check reading speed, overlaps and format validity.",
+      "category": "media",
+      "source": "crates/kernel/optional-skills/media/subtitle-timing",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "batch-inference-job",
+      "version": "1.0.0",
+      "description": "Run a large offline inference job that is resumable, checked for quality and within budget.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/batch-inference-job",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "dataset-card",
+      "version": "1.0.0",
+      "description": "Write a dataset card covering origin, contents, splits, licence, limits and intended use.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/dataset-card",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "dataset-versioning",
+      "version": "1.0.0",
+      "description": "Version datasets so each model and result points to an exact, retrievable data snapshot.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/dataset-versioning",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "embedding-index-build",
+      "version": "1.0.0",
+      "description": "Build and validate a vector index for semantic search or retrieval-augmented generation.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/embedding-index-build",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "experiment-tracking",
+      "version": "1.0.0",
+      "description": "Set up experiment tracking so every run's config, code, data, metrics and artifacts are recorded.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/experiment-tracking",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "fine-tune-data-prep",
+      "version": "1.0.0",
+      "description": "Prepare a clean, deduplicated, correctly formatted dataset for supervised fine-tuning.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/fine-tune-data-prep",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "gpu-job-triage",
+      "version": "1.0.0",
+      "description": "Diagnose a GPU job that crashes, runs out of memory, hangs or runs far slower than expected.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/gpu-job-triage",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "inference-cost-estimate",
+      "version": "1.0.0",
+      "description": "Estimate the cost of serving a model from measured throughput, traffic and price inputs.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/inference-cost-estimate",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "llm-eval-harness",
+      "version": "1.0.0",
+      "description": "Evaluate a language-model application with test cases, graders and a comparable score per change.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/llm-eval-harness",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "lora-training-run",
+      "version": "1.0.0",
+      "description": "Plan, launch and check a low-rank adapter (LoRA) fine-tuning run on a pretrained model.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/lora-training-run",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "model-ab-rollout",
+      "version": "1.0.0",
+      "description": "Run an online A/B comparison of two model versions with a preset metric, sample size and stop rule.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/model-ab-rollout",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "model-card",
+      "version": "1.0.0",
+      "description": "Write a model card covering purpose, training data, evaluation, limits, risks and intended use.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/model-card",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "model-drift-monitoring",
+      "version": "1.0.0",
+      "description": "Monitor a deployed model for input drift, output drift and quality decline, with useful alerts.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/model-drift-monitoring",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "model-evaluation-harness",
+      "version": "1.0.0",
+      "description": "Build a repeatable evaluation harness with fixed data, pinned settings, baselines and saved outputs.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/model-evaluation-harness",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "model-serving-rollout",
+      "version": "1.0.0",
+      "description": "Roll a new model version into serving in stages with health checks and a ready rollback.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/model-serving-rollout",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "prompt-regression-tests",
+      "version": "1.0.0",
+      "description": "Guard prompts against regressions with fixed test cases run on every prompt or model change.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/prompt-regression-tests",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "quantization-check",
+      "version": "1.0.0",
+      "description": "Check a quantized model keeps acceptable quality, speed and memory versus its full-precision source.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/quantization-check",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "training-run-triage",
+      "version": "1.0.0",
+      "description": "Diagnose a failed, diverging or stalled training run from its logs, config and metrics.",
+      "category": "mlops",
+      "source": "crates/kernel/optional-skills/mlops/training-run-triage",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "daily-journal",
+      "version": "1.0.0",
+      "description": "Keep a dated journal entry with a consistent template, appended to and never overwritten.",
+      "category": "note-taking",
+      "source": "crates/kernel/optional-skills/note-taking/daily-journal",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "linked-notes",
+      "version": "1.0.0",
+      "description": "Capture knowledge as small single-idea notes that link to each other and to an index.",
+      "category": "note-taking",
+      "source": "crates/kernel/optional-skills/note-taking/linked-notes",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "payment-integration-checklist",
+      "version": "1.0.0",
+      "description": "Check a payment integration for idempotency, webhook handling, secrets, errors and test coverage.",
+      "category": "payments",
+      "source": "crates/kernel/optional-skills/payments/payment-integration-checklist",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "payment-reconciliation",
+      "version": "1.0.0",
+      "description": "Reconcile payment processor records with orders and bank deposits, and explain every difference.",
+      "category": "payments",
+      "source": "crates/kernel/optional-skills/payments/payment-reconciliation",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "calendar-time-blocking",
+      "version": "1.0.0",
+      "description": "Plan a week as time blocks that fit priorities, meetings, energy and buffers.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/calendar-time-blocking",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "decision-record",
+      "version": "1.0.0",
+      "description": "Write a decision record with context, options, the choice, its reasons and review triggers.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/decision-record",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "goal-setting-okrs",
+      "version": "1.0.0",
+      "description": "Draft objectives and measurable key results for a team or person, with baselines and owners.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/goal-setting-okrs",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "handoff-document",
+      "version": "1.0.0",
+      "description": "Write a handoff document so another person can take over a piece of work without losing context.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/handoff-document",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "meeting-agenda",
+      "version": "1.0.0",
+      "description": "Prepare a meeting agenda with a goal, timed items, owners, pre-reads and expected decisions.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/meeting-agenda",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "project-status-report",
+      "version": "1.0.0",
+      "description": "Write a status report from the project's records with progress, risks, decisions and next steps.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/project-status-report",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "spreadsheet-formulas",
+      "version": "1.0.0",
+      "description": "Write spreadsheet formulas and verify them on known examples, references and edge cases.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/spreadsheet-formulas",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "standard-operating-procedure",
+      "version": "1.0.0",
+      "description": "Write a standard operating procedure for a repeated process, tested by someone who follows it.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/standard-operating-procedure",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "task-prioritization",
+      "version": "1.0.0",
+      "description": "Prioritise a backlog or to-do list by value, effort, urgency and dependencies into a clear order.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/task-prioritization",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "weekly-review",
+      "version": "1.0.0",
+      "description": "Review the past week's work and commitments, then set a short prioritized plan for the next one.",
+      "category": "productivity",
+      "source": "crates/kernel/optional-skills/productivity/weekly-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "citation-check",
+      "version": "1.0.0",
+      "description": "Verify that every citation in a document exists, is correct, and supports the claim it is cited for.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/citation-check",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "competitive-analysis",
+      "version": "1.0.0",
+      "description": "Compare competing products on facts from public primary sources, with dated citations.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/competitive-analysis",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "competitive-landscape-map",
+      "version": "1.0.0",
+      "description": "Map the players in a market by segment and positioning, with sourced facts and clear gaps.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/competitive-landscape-map",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "data-source-audit",
+      "version": "1.0.0",
+      "description": "Audit a data source for provenance, coverage, quality, licence and fitness for a stated use.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/data-source-audit",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "expert-question-list",
+      "version": "1.0.0",
+      "description": "Prepare a focused question list for an expert interview, ordered and tied to decisions.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/expert-question-list",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "interview-synthesis",
+      "version": "1.0.0",
+      "description": "Synthesise interview notes or transcripts into evidence-backed themes and findings.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/interview-synthesis",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "literature-map",
+      "version": "1.0.0",
+      "description": "Map a research field into themes, key papers, methods and open questions with linked sources.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/literature-map",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "literature-review",
+      "version": "1.0.0",
+      "description": "Survey the published work on a question with a documented search and a themed synthesis.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/literature-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "paper-summary",
+      "version": "1.0.0",
+      "description": "Summarize a research paper's question, method, results and limits, with claims tied to sections.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/paper-summary",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "patent-search",
+      "version": "1.0.0",
+      "description": "Search patent literature for prior art or related inventions and report findings with citations.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/patent-search",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "result-replication",
+      "version": "1.0.0",
+      "description": "Attempt to reproduce a published result from its paper, code and data, and report differences.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/result-replication",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "survey-design",
+      "version": "1.0.0",
+      "description": "Design a questionnaire with clear questions, unbiased wording, a sample plan and an analysis plan.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/survey-design",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "systematic-review-protocol",
+      "version": "1.0.0",
+      "description": "Draft a systematic review protocol with question, search strategy, criteria and bias assessment.",
+      "category": "research",
+      "source": "crates/kernel/optional-skills/research/systematic-review-protocol",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "access-review",
+      "version": "1.0.0",
+      "description": "Review who has access to systems and data, find excess or stale access, and plan removals.",
+      "category": "security",
+      "source": "crates/kernel/optional-skills/security/access-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "dependency-vulnerability-audit",
+      "version": "1.0.0",
+      "description": "Audit third-party dependencies for known vulnerabilities, judge real exposure, plan safe upgrades.",
+      "category": "security",
+      "source": "crates/kernel/optional-skills/security/dependency-vulnerability-audit",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "phishing-message-analysis",
+      "version": "1.0.0",
+      "description": "Analyse a suspicious email or message for phishing safely, and recommend a response.",
+      "category": "security",
+      "source": "crates/kernel/optional-skills/security/phishing-message-analysis",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "secret-leak-response",
+      "version": "1.0.0",
+      "description": "Respond to a leaked credential by revoking it first, then scoping exposure and preventing repeats.",
+      "category": "security",
+      "source": "crates/kernel/optional-skills/security/secret-leak-response",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "server-hardening-checklist",
+      "version": "1.0.0",
+      "description": "Check a Linux server against a hardening baseline read-only and report gaps with exact remedies.",
+      "category": "security",
+      "source": "crates/kernel/optional-skills/security/server-hardening-checklist",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "threat-model",
+      "version": "1.0.0",
+      "description": "Build a threat model of a system from its data flows, trust boundaries, threats and mitigations.",
+      "category": "security",
+      "source": "crates/kernel/optional-skills/security/threat-model",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "home-automation-rule",
+      "version": "1.0.0",
+      "description": "Design a home automation rule with trigger, conditions, actions and safe failure, then test it.",
+      "category": "smart-home",
+      "source": "crates/kernel/optional-skills/smart-home/home-automation-rule",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "content-calendar",
+      "version": "1.0.0",
+      "description": "Plan a dated content calendar from goals, themes and capacity, with owners and statuses.",
+      "category": "social-media",
+      "source": "crates/kernel/optional-skills/social-media/content-calendar",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "thread-from-article",
+      "version": "1.0.0",
+      "description": "Turn an article into a short post thread that keeps its facts, order and attribution intact.",
+      "category": "social-media",
+      "source": "crates/kernel/optional-skills/social-media/thread-from-article",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "api-design-review",
+      "version": "1.0.0",
+      "description": "Review an HTTP or library API design for consistency, compatibility, errors and misuse resistance.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/api-design-review",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "database-migration",
+      "version": "1.0.0",
+      "description": "Write and rehearse a schema migration that is reversible, lock-aware and safe for running code.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/database-migration",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "feature-flag-rollout",
+      "version": "1.0.0",
+      "description": "Ship a change behind a feature flag with staged exposure, monitoring and planned removal.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/feature-flag-rollout",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "git-bisect-regression",
+      "version": "1.0.0",
+      "description": "Find the commit that introduced a regression with git bisect and a reliable pass or fail test.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/git-bisect-regression",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "legacy-code-characterization",
+      "version": "1.0.0",
+      "description": "Pin down what untested legacy code does today with characterization tests before changing it.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/legacy-code-characterization",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "merge-conflict-resolution",
+      "version": "1.0.0",
+      "description": "Resolve merge or rebase conflicts by understanding both sides, then verify the build and tests.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/merge-conflict-resolution",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "python-project-setup",
+      "version": "1.0.0",
+      "description": "Set up a Python project with pinned dependencies, an isolated environment, tests and linting.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/python-project-setup",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "regex-crafting",
+      "version": "1.0.0",
+      "description": "Build a regular expression from examples, test it on matching and non-matching cases, document it.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/regex-crafting",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "sql-query-tuning",
+      "version": "1.0.0",
+      "description": "Speed up a slow SQL query from its measured execution plan, verifying results stay the same.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/sql-query-tuning",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "typescript-project-setup",
+      "version": "1.0.0",
+      "description": "Set up a TypeScript project with strict compiler settings, a lock file, tests and linting.",
+      "category": "software-development",
+      "source": "crates/kernel/optional-skills/software-development/typescript-project-setup",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "accessibility-audit",
+      "version": "1.0.0",
+      "description": "Audit a web page or component for accessibility barriers against WCAG and report fixes by severity.",
+      "category": "web-development",
+      "source": "crates/kernel/optional-skills/web-development/accessibility-audit",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "responsive-layout-fix",
+      "version": "1.0.0",
+      "description": "Find and fix layout breaks across screen sizes in a web page, tested at real breakpoints.",
+      "category": "web-development",
+      "source": "crates/kernel/optional-skills/web-development/responsive-layout-fix",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "rest-api-client",
+      "version": "1.0.0",
+      "description": "Build a client for an HTTP API with timeouts, retries, pagination, typed errors and mocked tests.",
+      "category": "web-development",
+      "source": "crates/kernel/optional-skills/web-development/rest-api-client",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "seo-technical-audit",
+      "version": "1.0.0",
+      "description": "Audit a website's technical search-engine readiness: crawling, indexing, metadata and structure.",
+      "category": "web-development",
+      "source": "crates/kernel/optional-skills/web-development/seo-technical-audit",
+      "tags": [
+        "shipped"
+      ]
+    },
+    {
+      "name": "web-performance-audit",
+      "version": "1.0.0",
+      "description": "Measure a web page's loading and responsiveness, find the largest costs and rank fixes by gain.",
+      "category": "web-development",
+      "source": "crates/kernel/optional-skills/web-development/web-performance-audit",
+      "tags": [
+        "shipped"
+      ]
     }
   ],
-  "bundles": []
+  "bundles": [
+    {
+      "name": "autonomous-ai-agents",
+      "description": "Every published skill in the autonomous-ai-agents category",
+      "skills": [
+        "agent-checkpoint-resume",
+        "agent-eval-design",
+        "agent-guardrails",
+        "agent-tool-design",
+        "agent-trace-review",
+        "delegate-to-subagents",
+        "prompt-writing"
+      ]
+    },
+    {
+      "name": "blockchain",
+      "description": "Every published skill in the blockchain category",
+      "skills": [
+        "onchain-data-query",
+        "smart-contract-review",
+        "wallet-transaction-review"
+      ]
+    },
+    {
+      "name": "communication",
+      "description": "Every published skill in the communication category",
+      "skills": [
+        "difficult-message",
+        "inbox-triage"
+      ]
+    },
+    {
+      "name": "creative",
+      "description": "Every published skill in the creative category",
+      "skills": [
+        "branching-story-map",
+        "character-profile",
+        "comic-script",
+        "creative-critique",
+        "design-brief",
+        "dialogue-polish",
+        "edit-prose",
+        "flash-fiction",
+        "image-prompt-craft",
+        "manuscript-copyedit",
+        "mood-board-brief",
+        "naming-brainstorm",
+        "picture-book-text",
+        "podcast-episode-outline",
+        "product-description-copy",
+        "quest-narrative-design",
+        "screenplay-format",
+        "song-structure-sketch",
+        "speech-draft",
+        "story-outline",
+        "storyboard-shots",
+        "video-script",
+        "worldbuilding-bible"
+      ]
+    },
+    {
+      "name": "data-science",
+      "description": "Every published skill in the data-science category",
+      "skills": [
+        "ab-test-analysis",
+        "chart-from-data",
+        "data-cleaning",
+        "exploratory-data-analysis",
+        "notebook-to-script"
+      ]
+    },
+    {
+      "name": "devops",
+      "description": "Every published skill in the devops category",
+      "skills": [
+        "backup-restore-drill",
+        "ci-pipeline-authoring",
+        "docker-compose-stack",
+        "dockerfile-authoring",
+        "incident-postmortem",
+        "kubernetes-debugging",
+        "linux-server-triage",
+        "log-analysis",
+        "systemd-service",
+        "terraform-change-review"
+      ]
+    },
+    {
+      "name": "email",
+      "description": "Every published skill in the email category",
+      "skills": [
+        "mailbox-rules-design",
+        "newsletter-draft"
+      ]
+    },
+    {
+      "name": "finance",
+      "description": "Every published skill in the finance category",
+      "skills": [
+        "bill-check",
+        "budget-from-statements",
+        "expense-report",
+        "fund-fact-sheet-reading",
+        "invoice-from-timesheet",
+        "loan-comparison",
+        "savings-plan",
+        "subscription-audit",
+        "tax-document-checklist"
+      ]
+    },
+    {
+      "name": "gaming",
+      "description": "Every published skill in the gaming category",
+      "skills": [
+        "game-balance-review",
+        "tabletop-session-prep"
+      ]
+    },
+    {
+      "name": "health",
+      "description": "Every published skill in the health category",
+      "skills": [
+        "habit-tracker",
+        "health-appointment-prep"
+      ]
+    },
+    {
+      "name": "mcp",
+      "description": "Every published skill in the mcp category",
+      "skills": [
+        "mcp-server-authoring",
+        "mcp-server-debugging",
+        "mcp-tool-schema-review"
+      ]
+    },
+    {
+      "name": "media",
+      "description": "Every published skill in the media category",
+      "skills": [
+        "ffmpeg-recipes",
+        "image-batch-processing",
+        "podcast-show-notes",
+        "subtitle-timing"
+      ]
+    },
+    {
+      "name": "mlops",
+      "description": "Every published skill in the mlops category",
+      "skills": [
+        "batch-inference-job",
+        "dataset-card",
+        "dataset-versioning",
+        "embedding-index-build",
+        "experiment-tracking",
+        "fine-tune-data-prep",
+        "gpu-job-triage",
+        "inference-cost-estimate",
+        "llm-eval-harness",
+        "lora-training-run",
+        "model-ab-rollout",
+        "model-card",
+        "model-drift-monitoring",
+        "model-evaluation-harness",
+        "model-serving-rollout",
+        "prompt-regression-tests",
+        "quantization-check",
+        "training-run-triage"
+      ]
+    },
+    {
+      "name": "note-taking",
+      "description": "Every published skill in the note-taking category",
+      "skills": [
+        "daily-journal",
+        "linked-notes"
+      ]
+    },
+    {
+      "name": "payments",
+      "description": "Every published skill in the payments category",
+      "skills": [
+        "payment-integration-checklist",
+        "payment-reconciliation"
+      ]
+    },
+    {
+      "name": "productivity",
+      "description": "Every published skill in the productivity category",
+      "skills": [
+        "calendar-time-blocking",
+        "decision-record",
+        "goal-setting-okrs",
+        "handoff-document",
+        "meeting-agenda",
+        "project-status-report",
+        "spreadsheet-formulas",
+        "standard-operating-procedure",
+        "task-prioritization",
+        "weekly-review"
+      ]
+    },
+    {
+      "name": "research",
+      "description": "Every published skill in the research category",
+      "skills": [
+        "citation-check",
+        "competitive-analysis",
+        "competitive-landscape-map",
+        "data-source-audit",
+        "expert-question-list",
+        "interview-synthesis",
+        "literature-map",
+        "literature-review",
+        "paper-summary",
+        "patent-search",
+        "result-replication",
+        "survey-design",
+        "systematic-review-protocol"
+      ]
+    },
+    {
+      "name": "security",
+      "description": "Every published skill in the security category",
+      "skills": [
+        "access-review",
+        "dependency-vulnerability-audit",
+        "phishing-message-analysis",
+        "secret-leak-response",
+        "server-hardening-checklist",
+        "threat-model"
+      ]
+    },
+    {
+      "name": "smart-home",
+      "description": "Every published skill in the smart-home category",
+      "skills": [
+        "home-automation-rule"
+      ]
+    },
+    {
+      "name": "social-media",
+      "description": "Every published skill in the social-media category",
+      "skills": [
+        "content-calendar",
+        "thread-from-article"
+      ]
+    },
+    {
+      "name": "software-development",
+      "description": "Every published skill in the software-development category",
+      "skills": [
+        "changelog-entry",
+        "api-design-review",
+        "database-migration",
+        "feature-flag-rollout",
+        "git-bisect-regression",
+        "legacy-code-characterization",
+        "merge-conflict-resolution",
+        "python-project-setup",
+        "regex-crafting",
+        "sql-query-tuning",
+        "typescript-project-setup"
+      ]
+    },
+    {
+      "name": "starter",
+      "description": "Every published skill in the starter category",
+      "skills": [
+        "analyze-tabular-data",
+        "changelog-entry",
+        "ci-failure",
+        "code-review",
+        "commit-hygiene",
+        "compare-options",
+        "compare-sources",
+        "day-plan",
+        "debug-issue",
+        "dependency-update",
+        "draft-email",
+        "email-export-triage",
+        "explore-codebase",
+        "fact-check",
+        "fix-failing-test",
+        "follow-up-sequence",
+        "git-branch-workflow",
+        "goal-to-delegated-subtasks",
+        "implement-feature",
+        "knowledge-note",
+        "macos-notes-tidy",
+        "macos-shortcuts-run",
+        "meeting-notes",
+        "organize-files",
+        "performance-investigation",
+        "plan-a-task",
+        "poem-to-brief",
+        "prioritize-task-list",
+        "pull-request-description",
+        "recurring-task",
+        "refactor-safely",
+        "release-notes",
+        "research-with-citations",
+        "security-review",
+        "shell-safety",
+        "short-story-draft",
+        "social-post-thread",
+        "summarize-document",
+        "title-and-tagline-ideas",
+        "week-ahead-plan",
+        "write-a-skill",
+        "write-docs",
+        "write-script",
+        "write-tests"
+      ]
+    },
+    {
+      "name": "web-development",
+      "description": "Every published skill in the web-development category",
+      "skills": [
+        "accessibility-audit",
+        "responsive-layout-fix",
+        "rest-api-client",
+        "seo-technical-audit",
+        "web-performance-audit"
+      ]
+    }
+  ]
 }

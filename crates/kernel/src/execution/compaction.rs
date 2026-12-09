@@ -601,76 +601,89 @@ impl AgentExecutor {
         let prompt_digest = sha256(&format!("{instruction}\n\n{transcript}"));
         report.prompt_digest = Some(prompt_digest.clone());
 
-        // The call is charged and admitted exactly like a turn's model call.
-        let budget_call = match &self.budget_enforcer {
-            Some(budget) => Some(
-                budget
-                    .begin_call(self.agent_id)
-                    .await
-                    .map_err(|exceeded| format!("summary not requested: {}", exceeded.message()))?,
-            ),
-            None => None,
-        };
-        let saved_messages = std::mem::replace(
-            &mut self.messages,
-            vec![
-                StandardMessage::system(&instruction),
-                StandardMessage::user(&transcript),
-            ],
-        );
-        let saved_shape = self.turn_shape.take();
-        // A summary is short: bound the call's output (reasoning included)
-        // so a model that keeps thinking costs at most twice the summary
-        // allowance instead of the agent's full per-request ceiling. A
-        // session that cannot enforce a ceiling keeps the agent's setting.
-        let saved_output_cap = self.max_output_tokens_per_request;
-        let summary_output_cap = summary_output_cap(max_tokens);
-        if saved_output_cap > 0 {
-            self.max_output_tokens_per_request = saved_output_cap.min(summary_output_cap);
-        } else if self.session.enforces_max_output_tokens() {
-            self.max_output_tokens_per_request = summary_output_cap;
-        }
-        self.suppress_token_events = true;
-        // A model configured for compaction writes the summary, through the
-        // same admission and accounting.
-        let primary = self
-            .compaction_session
-            .take()
-            .map(|session| std::mem::replace(&mut self.session, session));
-        self.auxiliary_call = true;
-        let call = self.observed_send(&[]).await;
-        self.auxiliary_call = false;
-        if let Some(primary) = primary {
-            self.compaction_session = Some(std::mem::replace(&mut self.session, primary));
-        }
-        self.suppress_token_events = false;
-        self.max_output_tokens_per_request = saved_output_cap;
-        self.turn_shape = saved_shape;
-        self.messages = saved_messages;
-        let call = call.map_err(|error| format!("summary call failed: {error}"))?;
-        report.provider_id = Some(call.provider_id.clone());
-        report.model_id = Some(call.model_id.clone());
-        report.input_tokens = u64::from(call.usage.input_tokens);
-        report.output_tokens = u64::from(call.usage.output_tokens);
-        let response = match turn {
-            Some(turn) => self.account_provider_call(call, turn),
-            None => {
-                let mut scratch = TurnState {
-                    user_message: String::new(),
-                    tool_calls_made: 0,
-                    total_tokens: 0,
-                    usage: UsageTelemetry::default(),
-                    started: std::time::Instant::now(),
-                    loop_guard: Default::default(),
-                    malformed_in_a_row: 0,
-                    repeated_failure: None,
-                };
-                self.account_provider_call(call, &mut scratch)
+        let engine = crate::context::engine_summary(
+            self.context_manager.context_engine(),
+            &self.conversation_id,
+            &transcript,
+            focus,
+            max_tokens,
+        )
+        .await;
+        let output = if let Some((engine, text)) = engine {
+            report.provider_id = Some(format!("context-engine:{engine}"));
+            report.model_id = Some(engine);
+            text
+        } else {
+            // The call is charged and admitted exactly like a turn's model call.
+            let budget_call = match &self.budget_enforcer {
+                Some(budget) => {
+                    Some(budget.begin_call(self.agent_id).await.map_err(|exceeded| {
+                        format!("summary not requested: {}", exceeded.message())
+                    })?)
+                }
+                None => None,
+            };
+            let saved_messages = std::mem::replace(
+                &mut self.messages,
+                vec![
+                    StandardMessage::system(&instruction),
+                    StandardMessage::user(&transcript),
+                ],
+            );
+            let saved_shape = self.turn_shape.take();
+            // A summary is short: bound the call's output (reasoning included)
+            // so a model that keeps thinking costs at most twice the summary
+            // allowance instead of the agent's full per-request ceiling. A
+            // session that cannot enforce a ceiling keeps the agent's setting.
+            let saved_output_cap = self.max_output_tokens_per_request;
+            let summary_output_cap = summary_output_cap(max_tokens);
+            if saved_output_cap > 0 {
+                self.max_output_tokens_per_request = saved_output_cap.min(summary_output_cap);
+            } else if self.session.enforces_max_output_tokens() {
+                self.max_output_tokens_per_request = summary_output_cap;
             }
-        };
-        drop(budget_call);
+            self.suppress_token_events = true;
+            // A model configured for compaction writes the summary, through the
+            // same admission and accounting.
+            let primary = self
+                .compaction_session
+                .take()
+                .map(|session| std::mem::replace(&mut self.session, session));
+            self.auxiliary_call = true;
+            let call = self.observed_send(&[]).await;
+            self.auxiliary_call = false;
+            if let Some(primary) = primary {
+                self.compaction_session = Some(std::mem::replace(&mut self.session, primary));
+            }
+            self.suppress_token_events = false;
+            self.max_output_tokens_per_request = saved_output_cap;
+            self.turn_shape = saved_shape;
+            self.messages = saved_messages;
+            let call = call.map_err(|error| format!("summary call failed: {error}"))?;
+            report.provider_id = Some(call.provider_id.clone());
+            report.model_id = Some(call.model_id.clone());
+            report.input_tokens = u64::from(call.usage.input_tokens);
+            report.output_tokens = u64::from(call.usage.output_tokens);
+            let response = match turn {
+                Some(turn) => self.account_provider_call(call, turn),
+                None => {
+                    let mut scratch = TurnState {
+                        user_message: String::new(),
+                        tool_calls_made: 0,
+                        total_tokens: 0,
+                        usage: UsageTelemetry::default(),
+                        started: std::time::Instant::now(),
+                        loop_guard: Default::default(),
+                        malformed_in_a_row: 0,
+                        repeated_failure: None,
+                    };
+                    self.account_provider_call(call, &mut scratch)
+                }
+            };
+            drop(budget_call);
 
-        let output = response.content;
+            response.content
+        };
         let mut body = clean_summary(&output);
         if body.is_empty() {
             return Err("the model returned an empty summary".into());

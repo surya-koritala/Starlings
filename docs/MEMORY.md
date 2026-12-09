@@ -318,6 +318,14 @@ timeout_secs = 6
 | `file` | exchanges in a local JSON-lines file, recalled by shared words | appended to the file |
 | `plugin:NAME` | `starlings/memory/prefetch` ([PLUGINS.md](PLUGINS.md)) | `starlings/memory/sync` |
 
+`starlings memory setup PROVIDER [--base-url URL] [--api-key-env NAME]
+[--user-id ID] [--workspace NAME] [--path FILE]` writes `[external_memory]`
+and checks it; `starlings memory status` shows the provider, whether its key
+variable is set and the time of one recall round trip; `starlings memory
+off` stops using it (its settings stay); `starlings memory reset --yes`
+forgets what a `file` or plugin provider holds (a hosted service's memories
+are deleted in that service).
+
 The hosted providers are tested against local HTTP mocks of their APIs, not
 against the live services. An `http` service may answer with a list or with
 `results`, `memories`, `edges`, `data` or `items`, whose entries are strings

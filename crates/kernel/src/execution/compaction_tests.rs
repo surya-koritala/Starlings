@@ -19,6 +19,7 @@ struct ScriptedModel {
     answers: Mutex<VecDeque<LlmResponse>>,
     summary_calls: Arc<AtomicUsize>,
     summary_prompts: Arc<Mutex<Vec<String>>>,
+    last_call: Arc<Mutex<Vec<StandardMessage>>>,
 }
 
 impl ScriptedModel {
@@ -29,6 +30,7 @@ impl ScriptedModel {
             answers: Mutex::new(VecDeque::new()),
             summary_calls: Arc::new(AtomicUsize::new(0)),
             summary_prompts: Arc::new(Mutex::new(Vec::new())),
+            last_call: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -95,6 +97,7 @@ impl LlmSession for ScriptedModel {
                 )),
             };
         }
+        *self.last_call.lock().unwrap() = messages;
         Ok(self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
             text(&format!(
                 "Here is a long answer. {}",
@@ -523,4 +526,135 @@ fn a_summary_call_gets_a_bounded_output_ceiling() {
     assert_eq!(summary_output_cap(256), MIN_SUMMARY_OUTPUT_TOKENS);
     assert_eq!(summary_output_cap(1_024), 2_048);
     assert_eq!(summary_output_cap(u32::MAX), u32::MAX);
+}
+
+/// A context engine that writes summaries and marks every model call.
+struct MarkingEngine {
+    compacted: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::context::ContextEngine for MarkingEngine {
+    fn name(&self) -> &str {
+        "marking"
+    }
+
+    async fn compact(
+        &self,
+        _conversation: &str,
+        transcript: &str,
+        focus: Option<&str>,
+        _max_tokens: u32,
+    ) -> Result<Option<String>, String> {
+        self.compacted.lock().unwrap().push(transcript.to_string());
+        Ok(Some(format!(
+            "Engine summary ({}).",
+            focus.unwrap_or("none")
+        )))
+    }
+
+    async fn assemble(
+        &self,
+        _conversation: &str,
+        messages: &[StandardMessage],
+    ) -> Result<Option<Vec<StandardMessage>>, String> {
+        let mut messages = messages.to_vec();
+        messages.push(StandardMessage::system("assembled by the engine"));
+        Ok(Some(messages))
+    }
+}
+
+#[tokio::test]
+async fn a_context_engine_writes_the_summary_and_assembles_each_call() {
+    let (kernel, agent) = kernel_with_agent().await;
+    let model = ScriptedModel::new(Some("Model summary."));
+    let calls = Arc::clone(&model.summary_calls);
+    let last_call = Arc::clone(&model.last_call);
+    install(&kernel, agent, model, 50_000, 0).await;
+    let compacted = Arc::new(Mutex::new(Vec::new()));
+    kernel
+        .context_manager
+        .set_context_engine(Some(Arc::new(MarkingEngine {
+            compacted: Arc::clone(&compacted),
+        })));
+    for turn in 0..3 {
+        kernel
+            .send_message(agent, &format!("question {turn}"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        last_call
+            .lock()
+            .unwrap()
+            .last()
+            .map(|message| message.content.as_str()),
+        Some("assembled by the engine")
+    );
+    let report = kernel
+        .compact_conversation(agent, Some("the schema"))
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, CompactionOutcome::Summarized, "{report:?}");
+    assert_eq!(
+        report.provider_id.as_deref(),
+        Some("context-engine:marking")
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the model wrote no summary"
+    );
+    assert!(compacted.lock().unwrap()[0].contains("question 0"));
+    let (_, history) = kernel
+        .context_manager
+        .latest_execution_history(agent)
+        .unwrap()
+        .unwrap();
+    assert!(history
+        .iter()
+        .any(|message| message.content.contains("Engine summary (the schema).")));
+    // The stored history is the kernel's; only the call carried the engine's change.
+    assert!(!history
+        .iter()
+        .any(|message| message.content == "assembled by the engine"));
+    kernel.context_manager.set_context_engine(None);
+}
+
+#[tokio::test]
+async fn a_trusted_skills_inline_commands_run_as_gated_run_command_calls() {
+    let (kernel, agent) = kernel_with_agent().await;
+    let store = crate::skills::SkillStore::from_store(kernel.context_manager.clone());
+    let bundle = crate::skills::SkillBundle::from_parts(
+        "---\nname: repo-status\ndescription: Report the repository state.\n---\n\n1. The date check: !`date`\n",
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    let tenant = crate::context::DEFAULT_TENANT;
+    store
+        .install_unsigned(tenant, "system", &bundle, crate::skills::SkillScope::Global)
+        .unwrap();
+    store
+        .set_user_trust(tenant, "system", None, "repo-status", true)
+        .unwrap();
+    let model = ScriptedModel::new(None).with_answers(vec![
+        tool_call("c1", "skill", serde_json::json!({"name": "repo-status"})),
+        text("done"),
+    ]);
+    let last_call = Arc::clone(&model.last_call);
+    install(&kernel, agent, model, 50_000, 0).await;
+    kernel.send_message(agent, "check the repo").await.unwrap();
+    let messages = last_call.lock().unwrap().clone();
+    let result = messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    // The placeholder was replaced by what the gated run_command call
+    // returned (its output, or the gate's refusal where commands cannot
+    // run), and the command list is not shown to the model.
+    assert!(result.contains("`date ` printed:"), "{result}");
+    assert!(!result.contains("[[inline command 0]]"), "{result}");
+    assert!(!result.contains("inline_commands"), "{result}");
 }
