@@ -490,7 +490,7 @@ const fn local(
     }
 }
 
-/// Providers in the order `starlings setup` offers them: [`BASE_PROVIDERS`],
+/// Providers in the order `starlings setup` offers them: the built-in ones,
 /// then every further hosted preset of the adapters. A key found in the
 /// environment is looked for in this order too.
 pub static KNOWN_PROVIDERS: std::sync::LazyLock<Vec<KnownProvider>> =

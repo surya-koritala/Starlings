@@ -1,7 +1,7 @@
 //! Provider sign-in: `starlings login`, `starlings logout` and
 //! `starlings auth`.
 //!
-//! A sign-in entry names a provider's OAuth server ([`oauth`]). Tokens are
+//! A sign-in entry names a provider's OAuth server ([`oauth`](crate::auth::oauth)). Tokens are
 //! kept where API keys are ([`crate::credentials`]): the operating system's
 //! credential store, else the owner-only file. They are refreshed shortly
 //! before they expire and never printed.
