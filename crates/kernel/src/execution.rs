@@ -22,6 +22,10 @@ pub use compaction::{
 /// [`AgentExecutor::set_max_steps`].
 pub const DEFAULT_MAX_STEPS: u32 = 10;
 
+/// The system prompt an agent starts with when nothing sets its own: what it
+/// does, plus the habits that save model rounds and make answers usable.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a capable assistant working in the user's workspace. Use the tools to look things up, change files and run commands. When several reads, searches or commands do not depend on each other, request them together in one reply. Check your work (for example, run the tests) before you answer. When you name a file, give its path relative to the workspace. Keep the final answer short.";
+
 /// Default number of malformed tool calls answered with an explanatory tool
 /// result in one turn before the turn ends with an error. Override with
 /// [`AgentExecutor::set_max_malformed_tool_calls`].
@@ -2244,11 +2248,23 @@ impl AgentExecutor {
         {
             let mut query = crate::context::MemoryQuery::new(user_message);
             query.limit = settings.prompt_max_entries;
-            if let Ok(hits) = self
+            // A pinned skill carries the entries it was written from: they
+            // are not given a second time.
+            let cited = match crate::skills::SkillStore::from_store(self.context_manager.clone())
+                .pinned(self.agent_id)
+            {
+                Some(Ok((record, _))) => record
+                    .provenance
+                    .map(|provenance| provenance.kb_entries)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if let Ok(mut hits) = self
                 .context_manager
                 .recall_memory(self.agent_id, &query)
                 .await
             {
+                hits.retain(|hit| !cited.contains(&hit.fact.id));
                 if let Some(block) =
                     crate::context::render_memory_block(&hits, settings.prompt_token_budget)
                 {
@@ -5915,6 +5931,7 @@ content: "I'll read it.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"pa
         assert!(!systems
             .iter()
             .any(|text| text.contains("helpful AI assistant")));
+        assert!(!systems.contains(&DEFAULT_SYSTEM_PROMPT));
     }
 
     #[tokio::test]

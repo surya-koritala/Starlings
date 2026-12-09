@@ -7,13 +7,13 @@ use kernel::skills::{
     render_skill_md, ProbationState, SkillCheck, SkillDeclaration, SkillManifest, SkillProvenance,
     SkillRecord,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::evidence::{one_line, Evidence};
 use super::route::{slug, Family};
 use super::{Flock, FlockError};
-use crate::docs::CheckStatus;
-use crate::port::{ChildSpec, TurnOutcome, TurnShape};
+use crate::docs::{CheckKind, CheckStatus};
+use crate::port::{ChildSpec, ToolOutcome, TurnOutcome};
 use crate::prompts;
 use crate::structured::parse_reply;
 use crate::verify::{IndependentVerifier, Verifier, VerifyRequest};
@@ -24,6 +24,9 @@ pub(super) struct LeadInput<'a> {
     pub task: &'a str,
     /// Failing and deviating runs to refine from (empty for a first skill).
     pub runs: &'a [Evidence],
+    /// Why the current skill's done-checks were not accepted on this task's
+    /// workspace.
+    pub problems: &'a [String],
     /// The family's current skill, when there is one.
     pub previous: Option<&'a SkillRecord>,
 }
@@ -103,13 +106,109 @@ fn program_missing(evidence: &str) -> bool {
         || (evidence.contains("could not be run") && evidence.contains("no such file"))
 }
 
-fn render_runs(runs: &[Evidence]) -> String {
-    if runs.is_empty() {
+/// Most steps a skill may have.
+const MAX_STEPS: usize = 15;
+/// Most pitfalls a skill may list.
+const MAX_PITFALLS: usize = 10;
+/// Longest step or pitfall, in characters.
+const MAX_ITEM_CHARS: usize = 600;
+/// Longest skill text (steps, pitfalls, done-checks and sources), in
+/// characters: every follower carries it into every turn.
+const MAX_SKILL_CHARS: usize = 8_000;
+
+/// Why a skill's steps or pitfalls are too many or too long to be written.
+fn oversized(steps: &[&str], pitfalls: &[&str]) -> Result<(), String> {
+    if steps.len() > MAX_STEPS || pitfalls.len() > MAX_PITFALLS {
+        return Err(format!(
+            "the skill has {} steps and {} pitfalls; at most {MAX_STEPS} steps and {MAX_PITFALLS} pitfalls: merge the ones that belong together",
+            steps.len(),
+            pitfalls.len()
+        ));
+    }
+    match steps
+        .iter()
+        .chain(pitfalls)
+        .find(|item| item.chars().count() > MAX_ITEM_CHARS)
+    {
+        Some(item) => Err(format!(
+            "a step or pitfall is {} characters long, more than {MAX_ITEM_CHARS}: `{}`; split or shorten it",
+            item.chars().count(),
+            one_line(item, 80)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `step` without the number or bullet a model writes before it ("1.",
+/// "2)", "Step 3:", "-"): the skill numbers its steps itself.
+fn unnumbered(step: &str) -> &str {
+    let spaced = |rest: &&str| rest.is_empty() || rest.starts_with(char::is_whitespace);
+    let mut text = step.trim();
+    loop {
+        let rest = text
+            .strip_prefix(['-', '*', '•'])
+            .filter(spaced)
+            .unwrap_or(text)
+            .trim_start();
+        let number = rest
+            .strip_prefix("Step ")
+            .or_else(|| rest.strip_prefix("step "))
+            .unwrap_or(rest);
+        let digits = number.len()
+            - number
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len();
+        let rest = number[digits..]
+            .strip_prefix(['.', ')', ':'])
+            .filter(|after| digits > 0 && spaced(after))
+            .map_or(rest, str::trim_start);
+        if rest.len() == text.len() {
+            return text;
+        }
+        text = rest;
+    }
+}
+
+fn render_runs(runs: &[Evidence], problems: &[String]) -> String {
+    if runs.is_empty() && problems.is_empty() {
         return "_none_\n".into();
     }
     runs.iter()
         .map(|run| format!("- run {}: {}\n", run.id, run.summary()))
+        .chain(problems.iter().map(|problem| {
+            format!("- the current skill's done-checks, tried on this task's workspace before any work: {problem}\n")
+        }))
         .collect()
+}
+
+/// What a skill version's done-checks did on task workspaces before any
+/// work. A version is accepted once they behaved the same on two different
+/// workspaces: a check that holds on one task's files and fails on
+/// another's names something of one task, not of the family.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(super) struct CheckProfile {
+    /// The version's digest.
+    pub digest: String,
+    /// Checks every task of the family starts with failing.
+    pub fails_before: BTreeSet<String>,
+    /// Whether each check held on the first workspace; checks that could not
+    /// be run there are left out.
+    pub held: BTreeMap<String, bool>,
+    /// The workspaces they were tried on.
+    pub workspaces: Vec<String>,
+}
+
+fn profile_key(family: &str) -> String {
+    format!("flock:check-profile:{family}")
+}
+
+/// What trying done-checks on a workspace before any work found.
+#[derive(Default)]
+struct DryRun {
+    /// Why checks are refused.
+    refused: Vec<String>,
+    /// Whether each check that could be run held.
+    held: BTreeMap<String, bool>,
 }
 
 /// Where a cited source came from, according to what the lead really did.
@@ -234,14 +333,21 @@ impl Flock {
         let conversation = self.port.conversation_id(lead).await?;
         self.port.enter_research(lead, &conversation)?;
 
-        let runs = render_runs(input.runs);
+        let runs = render_runs(input.runs, input.problems);
         let skill_text = self.current_skill_text(family, input.previous);
         let knowledge = self.family_knowledge(family, input.task).await?;
+        let git = self.port.workspace_is_git_repository(self.root);
+        let repository = if git {
+            "The workspace is a git repository: `git_status` and `git_diff` work in it."
+        } else {
+            "The workspace is not a git repository: git commands and the git tools do not work in it, so no step may use them; to see what a task changed, read the files."
+        };
         let page = prompts::fill(
             prompts::FLOCK_RESEARCH,
             &[
                 ("family", &family.name),
                 ("task", input.task),
+                ("git", repository),
                 ("kb", &knowledge),
                 ("runs", &runs),
                 ("skill", &skill_text),
@@ -293,12 +399,14 @@ impl Flock {
             .tool_names()
             .into_iter()
             .filter(|name| self.port.tool_is_read_only(name) == Some(false))
+            .filter(|name| git || !name.starts_with("git_"))
             .collect();
         let page = prompts::fill(
             prompts::FLOCK_SKILL,
             &[
                 ("family", &family.name),
                 ("task", input.task),
+                ("git", repository),
                 ("kb", &knowledge),
                 ("runs", &runs),
                 ("skill", &skill_text),
@@ -308,11 +416,15 @@ impl Flock {
         let mut message = page;
         let mut errors: Vec<String> = Vec::new();
         for _ in 0..2 {
-            let outcome = self
-                .waiter
-                .retry(|| self.port.turn_shaped(lead, &message, TurnShape::no_tools()))
-                .await?;
-            let written = match parse_reply::<SkillReply>(&outcome.content) {
+            // The same tools as the research turn: a conversation whose tool
+            // list changes loses its prompt cache and its replayed reasoning.
+            let content = self
+                .drive(lead, &message)
+                .await?
+                .last()
+                .map(|turn| turn.content.clone())
+                .unwrap_or_default();
+            let written = match parse_reply::<SkillReply>(&content) {
                 Ok(reply) => self.write_skill(lead, input, reply, &tools).await,
                 Err(error) => Err(FlockError::Model {
                     what: "the lead's skill",
@@ -363,9 +475,22 @@ impl Flock {
             }
             None => slug(&family.name),
         };
-        if reply.steps.iter().all(|step| step.trim().is_empty()) {
+        let steps: Vec<&str> = reply
+            .steps
+            .iter()
+            .map(|step| unnumbered(step))
+            .filter(|step| !step.is_empty())
+            .collect();
+        let pitfalls: Vec<&str> = reply
+            .pitfalls
+            .iter()
+            .map(|pitfall| unnumbered(pitfall))
+            .filter(|pitfall| !pitfall.is_empty())
+            .collect();
+        if steps.is_empty() {
             return Err(invalid("the skill has no steps".into()));
         }
+        oversized(&steps, &pitfalls).map_err(invalid)?;
         let mut done_checks = BTreeMap::new();
         let mut reasons = BTreeMap::new();
         let mut failing_before = BTreeSet::new();
@@ -397,11 +522,11 @@ impl Flock {
             }
             done_checks.insert(id, check);
         }
-        let refused = self
+        let tried = self
             .dry_run_checks(family, input.task, &done_checks, &failing_before)
             .await?;
-        if !refused.is_empty() {
-            return Err(invalid(refused.join("; ")));
+        if !tried.refused.is_empty() {
+            return Err(invalid(tried.refused.join("; ")));
         }
         let mut declared: Vec<String> = reply
             .tools
@@ -430,18 +555,16 @@ impl Flock {
         let version = input
             .previous
             .map_or(1, |previous| previous.version.major + 1);
-        let numbered: String = reply
-            .steps
+        let numbered: String = steps
             .iter()
-            .filter(|step| !step.trim().is_empty())
             .enumerate()
-            .map(|(index, step)| format!("{}. {}\n", index + 1, one_line(step, 1000)))
+            .map(|(index, step)| format!("{}. {}\n", index + 1, one_line(step, MAX_ITEM_CHARS)))
             .collect();
         let mut body = format!("# {name}\n\n## Steps\n\n{numbered}");
-        if !reply.pitfalls.is_empty() {
+        if !pitfalls.is_empty() {
             body.push_str("\n## Pitfalls\n\n");
-            for pitfall in &reply.pitfalls {
-                body.push_str(&format!("- {}\n", one_line(pitfall, 1000)));
+            for pitfall in &pitfalls {
+                body.push_str(&format!("- {}\n", one_line(pitfall, MAX_ITEM_CHARS)));
             }
         }
         body.push_str("\n## Done when\n\n");
@@ -468,6 +591,12 @@ impl Flock {
         }
         if !cited.is_empty() {
             body.push_str(&format!("\n## Sources\n\n{cited}"));
+        }
+        let length = body.chars().count();
+        if length > MAX_SKILL_CHARS {
+            return Err(invalid(format!(
+                "the skill is {length} characters long, more than the {MAX_SKILL_CHARS} a follower carries into every turn: merge or shorten steps and pitfalls, and cite only the entries the steps rest on"
+            )));
         }
         let manifest = SkillManifest {
             name: name.clone(),
@@ -506,32 +635,112 @@ impl Flock {
             .map_err(|error| invalid(error.message))?;
         self.port
             .kv_put(self.root, &skill_body_key(&family.name), &body)?;
+        let profile = CheckProfile {
+            digest: skill.digest.clone(),
+            fails_before: failing_before,
+            held: tried.held,
+            workspaces: self.fingerprint().await.into_iter().collect(),
+        };
+        self.save_profile(&family.name, &profile)?;
         Ok(skill)
     }
 
-    /// Run each command done-check once on the task's workspace as it is,
-    /// the way the verifier runs it after a follower: a follower that takes
-    /// no turn is started on a private copy of the workspace, its run is
-    /// approved by configuration for these checks alone, and its verifier
-    /// runs them contained on a copy of that. The lead stays read-only.
-    /// Returns why checks are refused: the program is not there, or the
-    /// check fails there although the lead did not say that every task of
-    /// the family starts with it failing. Nothing is refused when the flock
-    /// may not run check commands.
+    fn save_profile(&self, family: &str, profile: &CheckProfile) -> Result<(), FlockError> {
+        let text = serde_json::to_string(profile)
+            .map_err(|error| FlockError::Invalid(error.to_string()))?;
+        Ok(self.port.kv_put(self.root, &profile_key(family), &text)?)
+    }
+
+    /// The root workspace's file list, as a digest: what tells one task's
+    /// workspace from another's. `None` when it cannot be listed.
+    async fn fingerprint(&self) -> Option<String> {
+        let listing = serde_json::json!({"path": ".", "pattern": "*", "max_results": 2000});
+        let Ok(ToolOutcome::Success(found)) = self.port.call_tool(self.root, "glob", listing).await
+        else {
+            return None;
+        };
+        let mut paths: Vec<&str> = found
+            .get("files")?
+            .as_array()?
+            .iter()
+            .filter_map(|file| file.get("path")?.as_str())
+            .collect();
+        paths.sort_unstable();
+        Some(crate::digest(paths.join("\n").as_bytes()))
+    }
+
+    /// Accept `skill` on this task's workspace: until its done-checks have
+    /// been tried on two different task workspaces, they are tried here
+    /// before any work, exactly as when the lead wrote them, and must behave
+    /// as on the first workspace. Returns why they are not accepted.
+    pub(super) async fn accept(
+        &self,
+        family: &Family,
+        skill: &SkillRecord,
+        task: &str,
+    ) -> Result<Vec<String>, FlockError> {
+        let Some(mut profile) = self
+            .port
+            .kv_get(self.root, &profile_key(&family.name))?
+            .and_then(|text| serde_json::from_str::<CheckProfile>(&text).ok())
+            .filter(|profile| profile.digest == skill.digest && profile.workspaces.len() < 2)
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(workspace) = self.fingerprint().await else {
+            return Ok(Vec::new());
+        };
+        if profile.workspaces.contains(&workspace) {
+            return Ok(Vec::new());
+        }
+        let tried = self
+            .dry_run_checks(family, task, &skill.done_checks(), &profile.fails_before)
+            .await?;
+        let mut problems = tried.refused;
+        for (id, held) in &tried.held {
+            match profile.held.get(id) {
+                Some(first) if first != held => problems.push(format!(
+                    "done-check {id} {} here but {} on the first task's workspace, so it names something of one task, not of the family; check a path or command that every task of the family has",
+                    if *held { "holds" } else { "fails" },
+                    if *first { "held" } else { "failed" },
+                )),
+                _ => {}
+            }
+        }
+        if problems.is_empty() {
+            profile.workspaces.push(workspace);
+            self.save_profile(&family.name, &profile)?;
+        }
+        Ok(problems)
+    }
+
+    /// Try the file done-checks, and the command ones where the flock may run
+    /// them, once on the task's workspace as it is, the way the verifier runs
+    /// them after a follower: a follower that takes no turn is started on a
+    /// private copy of the workspace, its run is approved by configuration
+    /// for these checks alone, and its verifier runs them on a copy of that
+    /// (commands contained). The lead stays read-only. A command check is
+    /// refused when its program is not there, or when it fails there although
+    /// the lead did not say that every task of the family starts with it
+    /// failing. Whether each check held is returned too.
     async fn dry_run_checks(
         &self,
         family: &Family,
         task: &str,
         checks: &BTreeMap<String, SkillCheck>,
         failing_before: &BTreeSet<String>,
-    ) -> Result<Vec<String>, FlockError> {
+    ) -> Result<DryRun, FlockError> {
+        let commands =
+            self.config.run_check_commands && self.config.harness.verifier.allow_commands;
         let mut done = super::follow::contract_of(checks.clone());
-        done.checks.retain(|check| check.runs_command());
-        if done.checks.is_empty()
-            || !self.config.run_check_commands
-            || !self.config.harness.verifier.allow_commands
-        {
-            return Ok(Vec::new());
+        done.checks.retain(|check| {
+            matches!(
+                check.kind,
+                CheckKind::FileExists | CheckKind::FileAbsent | CheckKind::FileContains
+            ) || (commands && check.runs_command())
+        });
+        if done.checks.is_empty() {
+            return Ok(DryRun::default());
         }
         let budget = self.config.harness.child_budget;
         let runner = self
@@ -558,28 +767,36 @@ impl Flock {
         let run = self.verify_checks(runner, task, &done).await;
         self.port.retire(runner).await;
         let run = run?;
-        Ok(run
-            .results
-            .iter()
-            .filter_map(|result| {
-                let id = &result.id;
-                let evidence = one_line(&result.evidence, 300);
-                if program_missing(&result.evidence) {
-                    return Some(format!(
-                        "done-check {id} cannot run where the verifier runs it ({evidence}): its program is not installed there. Use the command this project runs its own tests with, as its files define it"
-                    ));
-                }
+        let mut tried = DryRun::default();
+        for (result, check) in run.results.iter().zip(&done.checks) {
+            let id = &result.id;
+            let evidence = one_line(&result.evidence, 300);
+            if matches!(result.status, CheckStatus::Passed | CheckStatus::Failed) {
+                tried
+                    .held
+                    .insert(id.clone(), result.status == CheckStatus::Passed);
+            }
+            if !check.runs_command() {
+                continue;
+            }
+            let refused = if program_missing(&result.evidence) {
+                format!(
+                    "done-check {id} cannot run where the verifier runs it ({evidence}): its program is not installed there. Use the command this project runs its own tests with, as its files define it"
+                )
+            } else {
                 match result.status {
-                    CheckStatus::Failed if !failing_before.contains(id) => Some(format!(
+                    CheckStatus::Failed if !failing_before.contains(id) => format!(
                         "done-check {id} fails on the task's workspace before any work ({evidence}). A check must run on every task of the family, so it cannot name what one task adds; if every task of the family starts with it failing (the family fixes failing tests), keep it and add \"fails_before\": true"
-                    )),
+                    ),
                     CheckStatus::NotVerified if result.evidence.contains("does not say what to run") => {
-                        Some(format!("done-check {id} names no command to run"))
+                        format!("done-check {id} names no command to run")
                     }
-                    _ => None,
+                    _ => continue,
                 }
-            })
-            .collect())
+            };
+            tried.refused.push(refused);
+        }
+        Ok(tried)
     }
 
     /// Approve `runner`'s run for `done` alone and have its verifier run it.
@@ -614,5 +831,36 @@ impl Flock {
             answer: None,
         };
         Ok(IndependentVerifier.verify(&request).await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_loses_the_number_the_model_wrote_before_it() {
+        for (written, step) in [
+            ("1. Read the guide", "Read the guide"),
+            ("1. 1. Read the guide", "Read the guide"),
+            ("12) Run the tests", "Run the tests"),
+            ("Step 3: Add the row", "Add the row"),
+            ("- 2. Write it", "Write it"),
+            ("--dry-run is required", "--dry-run is required"),
+            ("Step back and look", "Step back and look"),
+            ("3.5 is the version to use", "3.5 is the version to use"),
+            ("2 files change", "2 files change"),
+        ] {
+            assert_eq!(unnumbered(written), step, "{written}");
+        }
+    }
+
+    #[test]
+    fn a_skill_too_long_for_its_followers_is_sent_back() {
+        let long = "x".repeat(MAX_ITEM_CHARS + 1);
+        assert!(oversized(&["a"; MAX_STEPS], &["b"; MAX_PITFALLS]).is_ok());
+        assert!(oversized(&["a"; MAX_STEPS + 1], &[]).is_err());
+        assert!(oversized(&["a"], &["b"; MAX_PITFALLS + 1]).is_err());
+        assert!(oversized(&[long.as_str()], &[]).is_err());
     }
 }

@@ -345,6 +345,10 @@ impl Check {
 /// the contract was written.
 pub const ABSENT_BASELINE: &str = "absent";
 
+/// Id of the research step that reads the project's contributor and
+/// convention documents. Every step is given what it found.
+pub const CONVENTIONS_STEP: &str = "read-conventions";
+
 /// `done.md`: what "done" means, as checks.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DoneContract {

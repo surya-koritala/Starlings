@@ -32,6 +32,13 @@ struct Behaviour {
     answer: Mutex<Option<Value>>,
     /// The lead's done-checks when it is asked to repair its skill.
     repaired: Mutex<Option<Value>>,
+    /// When set, only followers whose task names one of these deviate, and
+    /// they pass; the others follow the skill and fail.
+    deviating: Mutex<Vec<&'static str>>,
+    /// When set, the skill cites only the entries whose line holds this.
+    cites: Mutex<Option<&'static str>>,
+    /// Followers write with `apply_patch`, its operations sent as JSON text.
+    patch_as_text: AtomicBool,
 }
 
 impl Behaviour {
@@ -48,6 +55,9 @@ impl Behaviour {
             }])),
             answer: Mutex::new(None),
             repaired: Mutex::new(None),
+            deviating: Mutex::new(Vec::new()),
+            cites: Mutex::new(None),
+            patch_as_text: AtomicBool::new(false),
         })
     }
 }
@@ -72,6 +82,15 @@ fn run_ids(prompt: &str) -> Vec<String> {
 }
 
 fn skill_reply(behaviour: &Behaviour, call: &Call, checks: Value) -> Reply {
+    let sources: Vec<String> = match *behaviour.cites.lock().unwrap() {
+        Some(text) => call
+            .prompt
+            .lines()
+            .filter(|line| line.contains(text))
+            .flat_map(entry_ids)
+            .collect(),
+        None => entry_ids(&call.prompt),
+    };
     json_reply(json!({
         "skill": SKILL,
         "description": "Write a greeting note into greeting.txt",
@@ -79,7 +98,7 @@ fn skill_reply(behaviour: &Behaviour, call: &Call, checks: Value) -> Reply {
         "pitfalls": ["Write nothing else"],
         "tools": *behaviour.tools.lock().unwrap(),
         "done_checks": checks,
-        "sources": entry_ids(&call.prompt),
+        "sources": sources,
     }))
 }
 
@@ -107,13 +126,30 @@ fn script(behaviour: Arc<Behaviour>) -> impl Fn(&Call) -> Reply + Send + Sync + 
             let checks = behaviour.repaired.lock().unwrap().clone().unwrap();
             skill_reply(&behaviour, call, checks)
         }
-        ("flock-follow", 0) => Reply::After(
-            behaviour.delay,
-            Box::new(Reply::Tool(
-                "write_file",
-                json!({"path": "greeting.txt", "content": *behaviour.content.lock().unwrap()}),
-            )),
-        ),
+        ("flock-follow", 0) => {
+            let deviating = behaviour.deviating.lock().unwrap().clone();
+            let content = if deviating.is_empty()
+                || deviating.iter().any(|name| call.prompt.contains(name))
+            {
+                behaviour.content.lock().unwrap().clone()
+            } else {
+                "goodbye".to_string()
+            };
+            let write = if behaviour.patch_as_text.load(Ordering::SeqCst) {
+                let operations =
+                    json!([{"op": "create", "path": "greeting.txt", "content": content}]);
+                Reply::Tool(
+                    "apply_patch",
+                    json!({"path": ".", "operations": operations.to_string()}),
+                )
+            } else {
+                Reply::Tool(
+                    "write_file",
+                    json!({"path": "greeting.txt", "content": content}),
+                )
+            };
+            Reply::After(behaviour.delay, Box::new(write))
+        }
         ("flock-follow", 1) if behaviour.extra.lock().unwrap().is_some() => {
             let (tool, arguments) = behaviour.extra.lock().unwrap().clone().unwrap();
             Reply::Tool(tool, arguments)
@@ -121,7 +157,14 @@ fn script(behaviour: Arc<Behaviour>) -> impl Fn(&Call) -> Reply + Send + Sync + 
         ("flock-follow", _) => {
             let mut reply = json!({
                 "status": "done", "summary": "wrote the greeting",
-                "deviations": if behaviour.deviate.load(Ordering::SeqCst) {
+                "deviations": if behaviour.deviate.load(Ordering::SeqCst)
+                    || behaviour
+                        .deviating
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|name| call.prompt.contains(name))
+                {
                     json!([{"step": "1", "what": "skipped the guide", "why": "it was known"}])
                 } else {
                     json!([])
@@ -769,6 +812,43 @@ async fn without_refinement_failing_runs_keep_the_first_version() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deviating_runs_that_pass_more_often_trigger_a_refinement() {
     let setup = setup(Duration::ZERO).await;
+    // alice and carol adapt the skill and pass; bob follows it and fails.
+    *setup.behaviour.deviating.lock().unwrap() = vec!["alice", "carol"];
+    let report = setup
+        .run(
+            config(5),
+            &[
+                "Write a greeting note for alice",
+                "Write a greeting note for bob",
+                "Write a greeting note for carol",
+            ],
+            Some("greetings"),
+        )
+        .await;
+    let passed: Vec<bool> = report.runs.iter().map(|run| run.passed).collect();
+    assert_eq!(
+        passed.iter().filter(|passed| **passed).count(),
+        2,
+        "{report:?}"
+    );
+    let reason = report
+        .events
+        .iter()
+        .find_map(|event| match event {
+            FlockEvent::Refined { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("a refinement");
+    assert!(reason.contains("deviated"), "{reason}");
+    assert!(reason.contains("(0%)"), "{reason}");
+    assert_eq!(setup.skill().version.to_string(), "2.0.0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skill_whose_runs_all_pass_is_kept_however_often_they_deviate() {
+    let setup = setup(Duration::ZERO).await;
+    // A follower that reports every adaptation as a deviation: no run
+    // counts as having followed the skill, and every run passes.
     setup.behaviour.deviate.store(true, Ordering::SeqCst);
     let rules = ScoreRules {
         min_runs: 2,
@@ -780,6 +860,7 @@ async fn deviating_runs_that_pass_more_often_trigger_a_refinement() {
             &[
                 "Write a greeting note for alice",
                 "Write a greeting note for bob",
+                "Write a greeting note for carol",
             ],
             Some("greetings"),
         )
@@ -788,16 +869,12 @@ async fn deviating_runs_that_pass_more_often_trigger_a_refinement() {
         .runs
         .iter()
         .all(|run| run.passed && !run.deviations.is_empty()));
-    let reason = report
-        .events
-        .iter()
-        .find_map(|event| match event {
-            FlockEvent::Refined { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("a refinement");
-    assert!(reason.contains("deviated"), "{reason}");
-    assert_eq!(setup.skill().version.to_string(), "2.0.0");
+    assert_eq!(
+        events(&report),
+        ["opened greetings", "written 1.0.0"],
+        "{report:?}"
+    );
+    assert_eq!(setup.skill().version.to_string(), "1.0.0");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -933,6 +1010,8 @@ async fn an_answer_check_passes_only_when_every_cited_path_holds_its_quote() {
     for sources in [
         json!([{"path": "guide.md", "quote": "start with hello"}]),
         json!(["./guide.md"]),
+        // Two passages joined in one quote are each looked for.
+        json!([{"path": "guide.md", "quote": "Greetings live in greeting.txt; start with hello"}]),
         json!([{"path": "guide.md", "quote": "start with goodbye"}]),
         json!(["missing.md"]),
         json!([]),
@@ -961,6 +1040,7 @@ async fn an_answer_check_passes_only_when_every_cited_path_holds_its_quote() {
         [
             CheckStatus::Passed,
             CheckStatus::Passed,
+            CheckStatus::Passed,
             CheckStatus::Failed,
             CheckStatus::Failed,
             CheckStatus::Failed
@@ -968,11 +1048,11 @@ async fn an_answer_check_passes_only_when_every_cited_path_holds_its_quote() {
         "{seen:?}"
     );
     assert!(
-        seen[2].1.contains("does not contain the cited value"),
+        seen[3].1.contains("does not contain the cited value"),
         "{seen:?}"
     );
-    assert!(seen[3].1.contains("missing.md does not exist"), "{seen:?}");
-    assert!(seen[4].1.contains("cites no workspace path"), "{seen:?}");
+    assert!(seen[4].1.contains("missing.md does not exist"), "{seen:?}");
+    assert!(seen[5].1.contains("cites no workspace path"), "{seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1063,4 +1143,203 @@ async fn command_checks_are_run_on_the_workspace_before_the_skill_is_accepted() 
     );
     assert!(!asked.contains("done-check fixed"), "{asked}");
     assert_eq!(checks, ["fixed", "guide"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_holds_on_one_tasks_workspace_only_is_not_accepted() {
+    let setup = setup(Duration::ZERO).await;
+    // The first task's project lists its additions in registry.txt.
+    std::fs::write(setup.rig.workspace.join("registry.txt"), "alice\n").unwrap();
+    *setup.behaviour.checks.lock().unwrap() = json!([
+        {"id": "registry", "kind": "file_exists", "path": "registry.txt",
+         "why": "every addition is listed in registry.txt"},
+    ]);
+    let first = setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(events(&first), ["opened greetings", "written 1.0.0"]);
+    assert!(first.runs[0].passed, "{first:?}");
+
+    // The next task comes from another project, which has no registry.txt.
+    std::fs::remove_file(setup.rig.workspace.join("registry.txt")).unwrap();
+    std::fs::write(setup.rig.workspace.join("other.md"), "another project\n").unwrap();
+    *setup.behaviour.checks.lock().unwrap() = json!([
+        {"id": "greeting", "kind": "file_contains", "path": "greeting.txt", "pattern": "hello",
+         "why": "the guide puts every greeting in greeting.txt"},
+    ]);
+    let second = setup
+        .run(
+            config(5),
+            &["Write a greeting note for bob"],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(
+        events(&second),
+        ["refined 1.0.0", "written 2.0.0"],
+        "{second:?}"
+    );
+    // The lead learns why, and the followers run the version that holds.
+    let research = setup.lead.transcripts_for("flock-research");
+    let asked = research.last().unwrap();
+    assert!(
+        asked.contains("done-check registry fails here but held on the first task's workspace"),
+        "{asked}"
+    );
+    assert_eq!(second.runs[0].version, "2.0.0");
+    assert!(second.runs[0].passed, "{second:?}");
+    assert_eq!(
+        setup.skill().done_checks().into_keys().collect::<Vec<_>>(),
+        ["greeting"]
+    );
+
+    // Once tried on two workspaces, the version is not tried again.
+    std::fs::write(setup.rig.workspace.join("third.md"), "a third project\n").unwrap();
+    let researched = setup.lead.count("flock-research");
+    let third = setup
+        .run(
+            config(5),
+            &["Write a greeting note for carol"],
+            Some("greetings"),
+        )
+        .await;
+    assert!(events(&third).is_empty(), "{third:?}");
+    assert_eq!(setup.lead.count("flock-research"), researched);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followers_are_not_given_again_the_memories_their_skill_cites() {
+    let setup = setup(Duration::ZERO).await;
+    // The skill cites the first finding only.
+    *setup.behaviour.cites.lock().unwrap() = Some("start with hello");
+    let report = setup
+        .run(
+            config(5),
+            &[
+                "Write a greeting note for alice",
+                "Write a greeting note for bob",
+            ],
+            Some("greetings"),
+        )
+        .await;
+    assert_eq!(report.runs.len(), 2);
+    let cited = setup
+        .skill()
+        .provenance
+        .expect("the skill's provenance")
+        .kb_entries;
+    assert_eq!(cited.len(), 1);
+    let followers: Vec<String> = setup
+        .lead
+        .transcripts_for("flock-follow")
+        .into_iter()
+        .chain(setup.follower.transcripts_for("flock-follow"))
+        .collect();
+    assert!(!followers.is_empty());
+    for transcript in followers {
+        let memories: Vec<&str> = transcript
+            .lines()
+            .filter(|line| line.contains("| confidence "))
+            .collect();
+        // The entry the skill cites is not in the memory block (the
+        // knowledge base's findings are read by the flock, not added to
+        // every prompt, so the one it does not cite is not either).
+        assert!(
+            memories
+                .iter()
+                .all(|line| !line.contains("Greetings go in greeting.txt")),
+            "{transcript}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_patch_whose_operations_come_as_json_text_is_applied() {
+    let setup = setup(Duration::ZERO).await;
+    *setup.behaviour.tools.lock().unwrap() = vec!["apply_patch"];
+    setup.behaviour.patch_as_text.store(true, Ordering::SeqCst);
+    let report = setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    let run = &report.runs[0];
+    assert!(run.denials.is_empty(), "{run:?}");
+    assert!(run.passed, "{run:?}");
+    assert_eq!(run.files_changed, ["greeting.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lead_is_told_whether_the_workspace_is_a_git_repository() {
+    // The lead runs no commands off Linux. Followers work in private copies,
+    // whose commands run in this host's process sandbox wherever its backend
+    // passes its self-test, so whether they are offered git depends on that,
+    // not on the OS name.
+    let linux = cfg!(target_os = "linux");
+    let isolation = if linux {
+        kernel::IsolationLevel::Process
+    } else {
+        kernel::IsolationLevel::Filesystem
+    };
+    let setup = setup_with(isolation, Duration::ZERO).await;
+    // The first task of a family runs on the lead's model, the rest on the
+    // followers'.
+    let offers_git = |phase: &str| {
+        setup
+            .lead
+            .tools_for(phase)
+            .into_iter()
+            .chain(setup.follower.tools_for(phase))
+            .any(|offered| offered.iter().any(|tool| tool.starts_with("git_")))
+    };
+    setup
+        .run(
+            config(5),
+            &["Write a greeting note for alice"],
+            Some("greetings"),
+        )
+        .await;
+    let research = setup.lead.transcripts_for("flock-research");
+    assert!(
+        research[0].contains("The workspace is not a git repository"),
+        "{}",
+        research[0]
+    );
+    let skill = setup.lead.transcripts_for("flock-skill");
+    let listed = skill[0]
+        .lines()
+        .find(|line| line.starts_with("Tools that change state"))
+        .unwrap();
+    assert!(!listed.contains("git_commit"), "{listed}");
+    // No git tool is offered to the lead or its followers there.
+    assert!(!offers_git("flock-research") && !offers_git("flock-follow"));
+
+    // In a repository the lead is told so, and the git tools are offered.
+    std::fs::create_dir(setup.rig.workspace.join(".git")).unwrap();
+    std::fs::write(
+        setup.rig.workspace.join(".git/HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    assert!(setup.rig.port.workspace_is_git_repository(setup.rig.agent));
+    setup
+        .run(config(5), &["Write a short note for dave"], Some("notes"))
+        .await;
+    let research = setup.lead.transcripts_for("flock-research");
+    assert!(
+        research
+            .last()
+            .unwrap()
+            .contains("The workspace is a git repository"),
+        "{research:?}"
+    );
+    // Git is offered to followers exactly where their private copies run
+    // commands.
+    assert_eq!(offers_git("flock-follow"), verifier_commands_run());
 }

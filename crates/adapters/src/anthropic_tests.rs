@@ -256,4 +256,49 @@ mod tests {
             serde_json::json!({"type": "ephemeral"})
         );
     }
+
+    /// A system message added after the conversation began (a turn's
+    /// memory block) stays in place on the user's side, so the system prompt
+    /// of every later request is the one the conversation started with.
+    #[tokio::test]
+    async fn a_later_system_message_stays_in_place_and_the_system_prompt_stays() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            })))
+            .mount(&server)
+            .await;
+        let adapter = AnthropicAdapter::new("k".into()).with_base_url(server.uri());
+        let session = adapter.create_session().await.unwrap();
+        session
+            .send_with_options(
+                vec![
+                    StandardMessage::system("stable system prompt"),
+                    StandardMessage::user("first"),
+                    StandardMessage::assistant("answer"),
+                    StandardMessage::system("Relevant memories: the tests use pytest"),
+                    StandardMessage::user("second"),
+                ],
+                &[],
+                LlmRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(
+            body["system"],
+            serde_json::json!([{"type": "text", "text": "stable system prompt"}])
+        );
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4, "{body}");
+        assert_eq!(messages[2]["role"], "user");
+        let note = messages[2]["content"][0]["text"].as_str().unwrap();
+        assert!(note.contains("the tests use pytest"), "{note}");
+        assert_eq!(messages[3]["content"], "second");
+    }
 }

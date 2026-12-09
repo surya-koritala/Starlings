@@ -88,7 +88,7 @@ impl Phase {
                 | (DefineDone, Plan)
                 | (Plan, Research)
                 | (Research, Report | AskUser)
-                | (Report, AwaitApproval | Execute | Verify)
+                | (Report, AwaitApproval | Execute | Verify | DefineDone)
                 | (AwaitApproval, Execute | DefineDone | Plan | Final)
                 | (Execute, Verify | AskUser | AwaitApproval)
                 | (Verify, Final | Plan | AwaitApproval)
@@ -699,6 +699,10 @@ pub struct OrchestratorState {
     /// Whether any plan of this request was approved.
     #[serde(default)]
     pub ever_approved: bool,
+    /// Whether a plan of this request was revised, before approval, for what
+    /// research found the project's own conventions require.
+    #[serde(default)]
+    pub revised_from_research: bool,
     /// The latest verification.
     #[serde(default)]
     pub verification: Option<VerificationSummary>,
@@ -739,6 +743,7 @@ impl Default for OrchestratorState {
             repair_rounds: 0,
             pending_repair: Vec::new(),
             ever_approved: false,
+            revised_from_research: false,
             verification: None,
             verifier_problems: Vec::new(),
             changed_files: Vec::new(),

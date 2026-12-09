@@ -27,7 +27,11 @@ fn steps() -> serde_json::Value {
 }
 
 fn script(call: &Call) -> Reply {
-    if let Some(reply) = main_phase(call, "full", steps()) {
+    script_in("full", call)
+}
+
+fn script_in(mode: &str, call: &Call) -> Reply {
+    if let Some(reply) = main_phase(call, mode, steps()) {
         return reply;
     }
     match (call.phase.as_str(), call.round()) {
@@ -128,7 +132,9 @@ async fn replies_are_schema_constrained_when_the_model_reports_it() {
         .kernel
         .list_receipts(rig.agent, &kernel::receipt::ReceiptRange::default())
         .unwrap();
-    assert_eq!(receipts.len(), 5, "one signed receipt per structured turn");
+    // Triage runs on a helper of its own; the other four phases are the
+    // main agent's.
+    assert_eq!(receipts.len(), 4, "one signed receipt per structured turn");
     let key = rig.kernel.receipt_public_key().unwrap();
     for entry in receipts {
         let bytes = rig.kernel.export_receipt(&entry.receipt_id).unwrap();
@@ -158,6 +164,47 @@ async fn replies_fall_back_to_fenced_json_when_the_model_does_not() {
         .all(Option::is_none));
     // The prompt still asks for the fenced object.
     assert!(rig.recorder.prompt_for("plan").unwrap().contains("```json"));
+}
+
+#[tokio::test]
+async fn every_conversation_only_grows_its_prefix() {
+    for mode in ["full", "light"] {
+        let script = move |call: &Call| match (call.phase.as_str(), call.round()) {
+            ("understand", _) => crate::common::understand(json!([
+                {"id": "q1", "question": "Which file holds the notes?", "changes_plan": true},
+            ])),
+            // Looking it up takes a tool.
+            ("resolve", 0) => Reply::Tool("read_file", json!({"path": "README.md"})),
+            ("resolve", _) => json_reply(json!({"resolutions": [
+                {"id": "q1", "resolved": true, "answer": "notes.txt", "source": "README.md"},
+            ]})),
+            ("step s1", 0) if mode == "full" => {
+                Reply::Tool("ask_parent", json!({"question": "Short or long wording?"}))
+            }
+            ("answer-child", _) => json_reply(json!({"can_answer": true, "answer": "short"})),
+            _ => script_in(mode, call),
+        };
+        let rig = Rig::new(script).await;
+        std::fs::write(rig.workspace.join("README.md"), "Notes go in notes.txt.\n").unwrap();
+        let config = HarnessConfig {
+            auto_approve: harness::AutoApprove::Always,
+            ..HarnessConfig::default()
+        };
+        let (mut orchestrator, _events) = rig.orchestrator(config).await;
+        let outcome = orchestrator.handle_request("add a note").await.unwrap();
+        assert!(matches!(outcome, Outcome::Finished { .. }), "{outcome:?}");
+        assert!(rig.recorder.count("resolve") >= 2, "{mode}");
+        if mode == "full" {
+            assert_eq!(rig.recorder.count("answer-child"), 1);
+        }
+        // Each agent's system prompt and tools stay what they were for the
+        // whole conversation, and every request extends the one before.
+        assert_eq!(
+            rig.recorder.prefix_changes(),
+            Vec::<String>::new(),
+            "{mode}"
+        );
+    }
 }
 
 // ─── Rate limits ─────────────────────────────────────────────────────────────

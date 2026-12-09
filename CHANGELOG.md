@@ -28,6 +28,33 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 - Profiles: `--profile NAME`, `STARLINGS_PROFILE` and `starlings profile
   list|create|use|delete` select a separate configuration, data directory and
   stored keys.
+- Orchestrator: research always reads the project's contributor and
+  convention documents (`CONTRIBUTING*`, `HACKING*`, `docs/conventions*`,
+  `AGENTS.md` and similar), and when what they require is missing from the
+  plan (or excluded by `will_not_do`) the plan is revised before approval,
+  with no one asked. Every agent keeps one system prompt and tool list for
+  its whole conversation (triage and look-ups run on helper agents; the
+  Anthropic adapter keeps a later system message in place), so the prompt
+  cache and replayed reasoning survive phase changes. A read-only step that
+  only checks the finished work is given the files the run changed and no
+  longer fails a run the verifier verified.
+- Flock: a skill whose runs all pass is no longer refined because its
+  followers report deviations; a new skill's done-checks must behave the same
+  on a second task workspace before it is accepted; followers are not given
+  again the memories their skill cites, and skills are capped at 8,000
+  characters; `answer_cites` matches each passage of a joined quote; refined
+  skills no longer number their steps twice; the lead is told whether the
+  workspace is a git repository.
+- Tools: an array or object argument sent as JSON text is read as such
+  (`apply_patch` `operations`, `run_command` `args`).
+- Fewer tokens per request: tool definitions no longer carry their
+  security declaration (the gate enforces it), and the agent messaging and
+  delegation tools are loaded with `tool_search` instead of being offered by
+  default (tool definitions 4,181 -> 2,650 tokens per request). The default
+  system prompt now asks for independent calls in one reply, a check before
+  answering, workspace-relative file paths and short answers. On 30 small
+  coding and research tasks with Claude Haiku 5.5: 90% -> 100% passed,
+  tokens per task 52k -> 40k, cost per passed task down 25%.
 - One-line installers and a preview channel: `curl -fsSL .../scripts/install.sh | sh`
   (Linux, macOS; POSIX `sh`) and `irm .../scripts/install.ps1 | iex` (Windows)
   pick the archive for the platform from the newest release on the `stable` or
