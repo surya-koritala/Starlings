@@ -1813,6 +1813,7 @@ impl AgentKernelImpl {
             .resource_broker
             .drivers()
             .configure(config.driver_settings());
+        crate::vision::configure(config.media.vision.limits());
         crate::toolsets::apply(
             &config.agent.toolsets,
             &config.toolsets,
