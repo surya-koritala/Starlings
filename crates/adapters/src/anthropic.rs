@@ -74,7 +74,7 @@ impl VertexToken {
         )
     }
 
-    async fn get(&self, provider: &str) -> Result<String, ConnectorError> {
+    pub(crate) async fn get(&self, provider: &str) -> Result<String, ConnectorError> {
         if let Some(token) = &self.fixed {
             return Ok(token.clone());
         }
@@ -125,6 +125,49 @@ pub struct AnthropicAdapter {
     model: String,
     platform: Platform,
     thinking: Option<ThinkingMode>,
+    extras: Extras,
+}
+
+/// Request settings beyond the Messages body.
+#[derive(Clone, Default)]
+struct Extras {
+    /// The key is an OAuth access token, sent as a bearer token.
+    bearer: bool,
+    /// `speed` value (`fast`) for models that have a fast mode.
+    speed: Option<String>,
+    /// Bedrock guardrail id and version.
+    guardrail: Option<(String, String)>,
+    /// Headers added to every request.
+    headers: Vec<(String, String)>,
+}
+
+/// Beta that lets an OAuth access token call the Messages API.
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+/// Beta of the `speed` request field.
+const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
+
+/// The Anthropic stream event inside a Bedrock `chunk` message.
+fn bedrock_chunk(
+    message: &crate::aws_eventstream::Message,
+) -> Result<Option<serde_json::Value>, ConnectorError> {
+    use base64::Engine as _;
+    if message.header(":event-type") != Some("chunk") {
+        return Ok(None);
+    }
+    let invalid = |detail: &str| ConnectorError::ProtocolError(format!("Bedrock chunk: {detail}"));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&message.payload).map_err(|_| invalid("not JSON"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(
+            envelope["bytes"]
+                .as_str()
+                .ok_or_else(|| invalid("no bytes"))?,
+        )
+        .map_err(|_| invalid("bytes are not base64"))?;
+    let event: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("event is not JSON"))?;
+    // `ping` and the invocation metrics carry nothing for the reply.
+    Ok((event["type"] != "ping").then_some(event))
 }
 
 impl AnthropicAdapter {
@@ -137,7 +180,33 @@ impl AnthropicAdapter {
             model: "claude-3-5-sonnet-20241022".to_string(),
             platform: Platform::Direct,
             thinking: None,
+            extras: Extras::default(),
         }
+    }
+
+    /// Treat the key as an OAuth access token: it is sent as a bearer
+    /// token with the beta that admits one.
+    pub fn with_bearer_token(mut self) -> Self {
+        self.extras.bearer = true;
+        self
+    }
+
+    /// Ask for a speed (`fast`) on models that have a fast mode.
+    pub fn with_speed(mut self, speed: Option<String>) -> Self {
+        self.extras.speed = speed.filter(|speed| !speed.is_empty());
+        self
+    }
+
+    /// Apply a Bedrock guardrail to every request.
+    pub fn with_guardrail(mut self, id: impl Into<String>, version: impl Into<String>) -> Self {
+        self.extras.guardrail = Some((id.into(), version.into()));
+        self
+    }
+
+    /// Headers added to every request.
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.extras.headers = headers;
+        self
     }
 
     /// Claude on Google Vertex AI in `project` and `region` (or `global`).
@@ -205,6 +274,7 @@ struct AnthropicSession {
     model: String,
     platform: Platform,
     thinking: Option<ThinkingMode>,
+    extras: Extras,
 }
 
 impl AnthropicSession {
@@ -215,16 +285,47 @@ impl AnthropicSession {
         body: &serde_json::Value,
     ) -> Result<reqwest::RequestBuilder, ConnectorError> {
         let base = self.base_url.trim_end_matches('/');
-        let beta = protocol::beta_header(body);
+        let mut body = std::borrow::Cow::Borrowed(body);
+        let mut betas: Vec<&str> = protocol::beta_header(&body).into_iter().collect();
+        if let Some(speed) = &self.extras.speed {
+            body.to_mut()["speed"] = speed.as_str().into();
+            betas.push(FAST_MODE_BETA);
+        }
+        if self.extras.bearer && matches!(self.platform, Platform::Direct) {
+            betas.push(OAUTH_BETA);
+        }
+        let beta = (!betas.is_empty()).then(|| betas.join(","));
+        let body: &serde_json::Value = &body;
         let stream = body["stream"] == true;
+        let request = self.post_platform(base, body, beta, stream).await?;
+        Ok(self
+            .extras
+            .headers
+            .iter()
+            .fold(request, |request, (name, value)| {
+                request.header(name, value)
+            }))
+    }
+
+    async fn post_platform(
+        &self,
+        base: &str,
+        body: &serde_json::Value,
+        beta: Option<String>,
+        stream: bool,
+    ) -> Result<reqwest::RequestBuilder, ConnectorError> {
         match &self.platform {
             Platform::Direct => {
                 let request = self
                     .client
                     .post(format!("{base}/messages"))
-                    .header("x-api-key", &self.api_key)
                     .header("anthropic-version", "2023-06-01")
                     .json(body);
+                let request = if self.extras.bearer {
+                    request.bearer_auth(&self.api_key)
+                } else {
+                    request.header("x-api-key", &self.api_key)
+                };
                 Ok(match beta {
                     Some(beta) => request.header("anthropic-beta", beta),
                     None => request,
@@ -264,19 +365,37 @@ impl AnthropicSession {
                 }
                 body["anthropic_version"] = "bedrock-2023-05-31".into();
                 if let Some(beta) = beta {
-                    body["anthropic_beta"] = serde_json::json!([beta]);
+                    body["anthropic_beta"] = serde_json::json!(beta.split(',').collect::<Vec<_>>());
                 }
                 let payload = serde_json::to_vec(&body)
                     .map_err(|error| ConnectorError::ProtocolError(error.to_string()))?;
                 let path = format!(
-                    "/model/{}/invoke",
-                    crate::sigv4::encode_segment(&self.model)
+                    "/model/{}/{}",
+                    crate::sigv4::encode_segment(&self.model),
+                    if stream {
+                        "invoke-with-response-stream"
+                    } else {
+                        "invoke"
+                    }
                 );
                 let request = self
                     .client
                     .post(format!("{base}{path}"))
                     .header("content-type", "application/json")
-                    .header("accept", "application/json");
+                    .header(
+                        "accept",
+                        if stream {
+                            "application/vnd.amazon.eventstream"
+                        } else {
+                            "application/json"
+                        },
+                    );
+                let request = match &self.extras.guardrail {
+                    Some((id, version)) => request
+                        .header("x-amzn-bedrock-guardrailidentifier", id)
+                        .header("x-amzn-bedrock-guardrailversion", version),
+                    None => request,
+                };
                 let request = match auth {
                     BedrockAuth::ApiKey(key) => request.bearer_auth(key),
                     BedrockAuth::SigV4(credentials) => {
@@ -316,26 +435,6 @@ impl AnthropicSession {
         cancellation: &tokio_util::sync::CancellationToken,
         events: Option<ProviderEventSink>,
     ) -> Result<LlmResponse, ConnectorError> {
-        if matches!(self.platform, Platform::Bedrock { .. }) {
-            // Bedrock streams in AWS's binary event-stream framing; this
-            // adapter asks for the whole reply and passes it on as one delta.
-            let response = crate::streaming::controlled_provider_future(
-                &self.provider_id,
-                options,
-                cancellation,
-                self.send_with_options(messages, tools, options),
-            )
-            .await?;
-            if let Some(events) = events {
-                if !response.content.is_empty() {
-                    events
-                        .emit(ProviderStreamEvent::TextDelta(response.content.clone()))
-                        .await;
-                }
-                events.finish().await;
-            }
-            return Ok(response);
-        }
         let body = protocol::request(
             &messages,
             tools,
@@ -347,6 +446,19 @@ impl AnthropicSession {
         )?;
         let request = self.post(&body).await?;
         let state = protocol::AnthropicStream::new(self.provider_id.clone(), self.model.clone());
+        if matches!(self.platform, Platform::Bedrock { .. }) {
+            // Bedrock streams the same events in AWS's event-stream framing.
+            return crate::aws_eventstream::send_controlled(
+                &self.provider_id,
+                request,
+                state,
+                options,
+                cancellation,
+                events,
+                bedrock_chunk,
+            )
+            .await;
+        }
         crate::streaming::send_native_sse_controlled(
             &self.provider_id,
             request,
@@ -389,12 +501,9 @@ impl LlmSession for AnthropicSession {
             self.thinking,
             false,
         )?;
-        if body["max_tokens"].as_u64() > Some(protocol::UNARY_MAX_TOKENS)
-            && !matches!(self.platform, Platform::Bedrock { .. })
-        {
+        if body["max_tokens"].as_u64() > Some(protocol::UNARY_MAX_TOKENS) {
             // A reply this long must stream; the caller still gets one
-            // complete response. Bedrock is not streamed by this adapter
-            // (`stream` calls back here), so its replies stay unary.
+            // complete response.
             return self
                 .stream(
                     messages,
@@ -531,9 +640,8 @@ impl LlmProviderAdapter for AnthropicAdapter {
 
     fn capabilities(&self) -> kernel::connector::ProviderCapabilities {
         let direct = matches!(self.platform, Platform::Direct);
-        let bedrock = matches!(self.platform, Platform::Bedrock { .. });
         kernel::connector::ProviderCapabilities {
-            native_streaming: !bedrock,
+            native_streaming: true,
             tool_calls: true,
             parallel_tool_calls: true,
             prompt_cancellation: true,
@@ -575,15 +683,8 @@ impl LlmProviderAdapter for AnthropicAdapter {
         // Listing is for operators; opening a session does not wait on it.
         // The documented output maximum of a known model id lets the kernel
         // size the default output allowance for it.
-        // Bedrock replies are never streamed here, so a request to it asks
-        // for no more than a unary reply can carry.
-        let unary_only = matches!(self.platform, Platform::Bedrock { .. });
         let mut capabilities = self.capabilities();
-        capabilities.max_output_tokens =
-            protocol::documented_max_output(model_id).map(|max| match unary_only {
-                true => max.min(protocol::UNARY_MAX_TOKENS as u32),
-                false => max,
-            });
+        capabilities.max_output_tokens = protocol::documented_max_output(model_id);
         ModelInfo::new(model_id, capabilities, ModelSource::Default)
     }
 
@@ -601,6 +702,7 @@ impl LlmProviderAdapter for AnthropicAdapter {
             model: self.model.clone(),
             platform: self.platform.clone(),
             thinking: self.thinking,
+            extras: self.extras.clone(),
         }))
     }
 
