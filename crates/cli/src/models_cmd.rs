@@ -13,6 +13,7 @@ use std::path::Path;
 
 use kernel::config::Config;
 use starlings_cli::models;
+use starlings_i18n::t;
 
 const USAGE: &str = "\
 Usage:
@@ -36,14 +37,20 @@ pub async fn run(args: &[String]) -> i32 {
     let mut index = 2;
     while index < args.len() {
         match args[index].as_str() {
-            "--json" => json = true,
+            "--json" => {
+                json = true;
+                starlings_i18n::use_english();
+            }
             "--refresh" => refresh = true,
             "--config" => {
                 index += 1;
                 match args.get(index) {
                     Some(path) => config_path = Some(path),
                     None => {
-                        eprintln!("starlings models: --config needs a file\n\n{USAGE}");
+                        eprintln!(
+                            "starlings models: {}\n\n{USAGE}",
+                            t!("--config needs a file")
+                        );
                         return 2;
                     }
                 }
@@ -53,7 +60,10 @@ pub async fn run(args: &[String]) -> i32 {
                 return 0;
             }
             other => {
-                eprintln!("starlings models: unrecognized argument '{other}'\n\n{USAGE}");
+                eprintln!(
+                    "starlings models: {}\n\n{USAGE}",
+                    t!("unrecognized argument '{argument}'", argument = other)
+                );
                 return 2;
             }
         }
@@ -76,9 +86,14 @@ pub async fn run(args: &[String]) -> i32 {
     let settings = &config.model_catalog;
     if settings.enabled && (refresh || starlings_cli::catalog::is_stale(settings)) {
         match starlings_cli::catalog::refresh(settings).await {
-            Ok(count) if refresh => eprintln!("Model catalog: {count} models."),
+            Ok(count) if refresh => {
+                eprintln!("{}", t!("Model catalog: {count} models.", count = count))
+            }
             Ok(_) => {}
-            Err(error) => eprintln!("starlings models: the model catalog was not updated: {error}"),
+            Err(error) => eprintln!(
+                "starlings models: {}",
+                t!("the model catalog was not updated: {error}", error = error)
+            ),
         }
     }
     starlings_cli::catalog::install(&config);

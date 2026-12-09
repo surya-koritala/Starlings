@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use kernel::context::{FactCategory, MemoryListFilter, MemoryScope, MemorySource, NewMemory};
 use kernel::skills::{SkillBundle, SkillStore};
 use serde_json::Value;
+use starlings_i18n::t;
 
 const USAGE: &str = "\
 Usage:
@@ -377,8 +378,9 @@ pub fn plan(source: Source, home: &Path, project: &Path) -> Plan {
     plan.memory = memory_files;
     for name in ["AGENTS.md", "CLAUDE.md"] {
         if project.join(name).is_file() {
-            plan.skipped.push(format!(
-                "{name} in the project: Starlings reads it at every session start"
+            plan.skipped.push(t!(
+                "{name} in the project: Starlings reads it at every session start",
+                name = name
             ));
         }
     }
@@ -503,18 +505,20 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--home" => home = iterator.next().map(PathBuf::from),
             "--project" => project = iterator.next().map(PathBuf::from),
             name if source.is_none() && !name.starts_with('-') => {
-                source = Some(Source::parse(name).ok_or_else(|| format!("unknown agent `{name}`"))?)
+                source = Some(
+                    Source::parse(name).ok_or_else(|| t!("unknown agent `{name}`", name = name))?,
+                )
             }
-            other => return Err(format!("unexpected argument `{other}`")),
+            other => return Err(t!("unexpected argument `{argument}`", argument = other)),
         }
     }
     Ok(Options {
-        source: source.ok_or("name the agent to import from")?,
+        source: source.ok_or(t!("name the agent to import from"))?,
         dry_run,
         secrets,
         sessions,
-        home: home.ok_or("no home directory")?,
-        project: project.ok_or("no current directory")?,
+        home: home.ok_or(t!("no home directory"))?,
+        project: project.ok_or(t!("no current directory"))?,
     })
 }
 
@@ -572,12 +576,13 @@ pub async fn run(arguments: &[String]) -> i32 {
 async fn import(options: &Options) -> Result<Vec<String>, String> {
     let plan = plan(options.source, &options.home, &options.project);
     let label = options.source.label();
-    let mut lines = vec![format!(
-        "Importing from {label}{}:",
-        if options.dry_run { " (dry run)" } else { "" }
-    )];
+    let mut lines = vec![if options.dry_run {
+        t!("Importing from {label} (dry run):", label = label)
+    } else {
+        t!("Importing from {label}:", label = label)
+    }];
     if plan.skills.is_empty() && plan.memory.is_empty() && plan.mcp.is_empty() {
-        lines.push("  nothing found to import".into());
+        lines.push(format!("  {}", t!("nothing found to import")));
     }
     if options.dry_run {
         for skill in &plan.skills {
@@ -585,11 +590,15 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
         }
         for file in &plan.memory {
             let text = std::fs::read_to_string(&file.path).unwrap_or_default();
+            let count = entries(&text).len();
             lines.push(format!(
-                "  memory  {} -> {} {} entries",
+                "  memory  {} -> {}",
                 display(&file.path, &options.home),
-                entries(&text).len(),
-                if file.profile { "profile" } else { "project" }
+                if file.profile {
+                    t!("{count} profile entries", count = count)
+                } else {
+                    t!("{count} project entries", count = count)
+                }
             ));
         }
         for server in &plan.mcp {
@@ -602,7 +611,10 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
         );
         if options.secrets {
             for (provider, variable, _) in secrets(options.source, &options.home) {
-                lines.push(format!("  key     {variable} (for {provider})"));
+                lines.push(format!(
+                    "  key     {variable} ({})",
+                    t!("for {provider}", provider = provider)
+                ));
             }
         }
         return Ok(lines);
@@ -610,9 +622,10 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
 
     let config = kernel::config::Config::try_load().map_err(|error| error.to_string())?;
     let kernel = kernel::AgentKernelImpl::from_config(&config).map_err(|error| {
-        format!(
-            "cannot open the data directory {} (is a Starlings process using it?): {error}",
-            config.data_dir.display()
+        t!(
+            "cannot open the data directory {path} (is a Starlings process using it?): {error}",
+            path = config.data_dir.display(),
+            error = error
         )
     })?;
     let tenant = kernel::context::DEFAULT_TENANT;
@@ -623,14 +636,21 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
         match SkillBundle::from_dir(directory)
             .and_then(|bundle| store.install_imported(tenant, &bundle))
         {
-            Ok(record) if record.enabled => {
-                lines.push(format!("  skill   {} (enabled, untrusted)", record.name))
-            }
-            Ok(record) => lines.push(format!(
-                "  skill   {} (disabled; `starlings skill enable {}`)",
-                record.name, record.name
+            Ok(record) if record.enabled => lines.push(format!(
+                "  skill   {}",
+                t!("{name} (enabled, untrusted)", name = record.name)
             )),
-            Err(error) => lines.push(format!("  skill   {shown}: not imported: {error}")),
+            Ok(record) => lines.push(format!(
+                "  skill   {}",
+                t!(
+                    "{name} (disabled; `starlings skill enable {name}`)",
+                    name = record.name
+                )
+            )),
+            Err(error) => lines.push(format!(
+                "  skill   {}",
+                t!("{path}: not imported: {error}", path = shown, error = error)
+            )),
         }
     }
 
@@ -688,8 +708,20 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
                 written += 1;
             }
             lines.push(format!(
-                "  memory  {shown}: {written} unverified {} entries (`/memory pin ID` to trust one)",
-                if file.profile { "profile" } else { "project" }
+                "  memory  {}",
+                if file.profile {
+                    t!(
+                        "{path}: {count} unverified profile entries (`/memory pin ID` to trust one)",
+                        path = shown,
+                        count = written
+                    )
+                } else {
+                    t!(
+                        "{path}: {count} unverified project entries (`/memory pin ID` to trust one)",
+                        path = shown,
+                        count = written
+                    )
+                }
             ));
         }
     }
@@ -698,15 +730,18 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
         let directory = kernel::config::config_file_path()
             .parent()
             .map(|parent| parent.join("imports"))
-            .ok_or("no configuration directory")?;
+            .ok_or(t!("no configuration directory"))?;
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let path = directory.join(format!("{label}-mcp.toml"));
         std::fs::write(&path, mcp_toml(options.source, &plan.mcp))
             .map_err(|error| error.to_string())?;
         lines.push(format!(
-            "  mcp     {} servers written to {} (not active: review them and copy into config.toml)",
-            plan.mcp.len(),
-            path.display()
+            "  mcp     {}",
+            t!(
+                "{count} servers written to {path} (not active: review them and copy into config.toml)",
+                count = plan.mcp.len(),
+                path = path.display()
+            )
         ));
     }
     lines.extend(
@@ -718,9 +753,22 @@ async fn import(options: &Options) -> Result<Vec<String>, String> {
         for (provider, variable, key) in secrets(options.source, &options.home) {
             match crate::credentials::store(provider, &key) {
                 Ok(location) => lines.push(format!(
-                    "  key     {variable} kept for {provider} in {location}"
+                    "  key     {}",
+                    t!(
+                        "{variable} kept for {provider} in {location}",
+                        variable = variable,
+                        provider = provider,
+                        location = location
+                    )
                 )),
-                Err(error) => lines.push(format!("  key     {variable} was not kept: {error}")),
+                Err(error) => lines.push(format!(
+                    "  key     {}",
+                    t!(
+                        "{variable} was not kept: {error}",
+                        variable = variable,
+                        error = error
+                    )
+                )),
             }
         }
     }
@@ -732,10 +780,14 @@ async fn import_sessions(options: &Options) -> Result<Vec<String>, String> {
     let label = options.source.label();
     if !matches!(options.source, Source::ClaudeCode | Source::Codex) {
         return Ok(vec![format!(
-            "  skipped conversations: {label} has no transcript files this can read"
+            "  skipped {}",
+            t!(
+                "conversations: {label} has no transcript files this can read",
+                label = label
+            )
         )]);
     }
-    let mut lines = vec!["  conversations:".to_string()];
+    let mut lines = vec![format!("  {}", t!("conversations:"))];
     let files = crate::sessions_cmd::transcript_files(label, &options.home)?;
     let store = if options.dry_run {
         None
@@ -770,12 +822,15 @@ async fn import_sessions(options: &Options) -> Result<Vec<String>, String> {
                     )
                     .await?;
                 lines.push(format!(
-                    "    {}  {} messages  {title}",
+                    "    {}  {}  {title}",
                     &thread.to_string()[..8],
-                    messages.len()
+                    t!("{count} messages", count = messages.len())
                 ));
             }
-            None => lines.push(format!("    {} messages  {title}", messages.len())),
+            None => lines.push(format!(
+                "    {}  {title}",
+                t!("{count} messages", count = messages.len())
+            )),
         }
     }
     Ok(lines)
@@ -868,20 +923,26 @@ pub fn found_agents(home: &Path, project: &Path) -> Vec<String> {
             continue;
         }
         lines.push(format!(
-            "{:<12} {} skill(s), {} memory file(s), {} MCP server(s), {keys} key(s), {conversations} conversation(s)",
+            "{:<12} {}",
             source.label(),
-            plan.skills.len(),
-            plan.memory.len(),
-            plan.mcp.len()
+            t!(
+                "{skills} skill(s), {memory} memory file(s), {mcp} MCP server(s), {keys} key(s), {conversations} conversation(s)",
+                skills = plan.skills.len(),
+                memory = plan.memory.len(),
+                mcp = plan.mcp.len(),
+                keys = keys,
+                conversations = conversations
+            )
         ));
     }
     if lines.is_empty() {
         lines.push(
-            "No other agent's files were found (claude-code, codex, openclaw, cursor).".into(),
+            t!("No other agent's files were found (claude-code, codex, openclaw, cursor).").into(),
         );
     } else {
         lines.push(
-            "Import one with: starlings import <AGENT> [--dry-run] [--secrets] [--sessions]".into(),
+            t!("Import one with: starlings import <AGENT> [--dry-run] [--secrets] [--sessions]")
+                .into(),
         );
     }
     lines

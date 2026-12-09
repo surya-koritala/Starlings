@@ -127,6 +127,14 @@ pub fn set_language(code: Option<&str>) {
         .unwrap_or_else(|poison| poison.into_inner()) = detect();
 }
 
+/// Speak English from now on, whatever the settings say: machine-readable
+/// output (`--json`) is never translated.
+pub fn use_english() {
+    *chosen()
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner()) = 0;
+}
+
 /// The language in use.
 pub fn language() -> &'static str {
     LANGUAGES[*chosen().read().unwrap_or_else(|poison| poison.into_inner())].0

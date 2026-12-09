@@ -11,6 +11,7 @@ use kernel::config::Config;
 use kernel::hooks::{HookContext, HookEvent, HookPower, HookSpec};
 use kernel::AgentKernelImpl;
 use serde_json::{json, Value};
+use starlings_i18n::t;
 
 /// Usage of `starlings hooks`.
 pub const USAGE: &str = "Usage: starlings hooks [--config PATH] [--json] COMMAND
@@ -52,7 +53,7 @@ fn power(event: HookEvent) -> &'static str {
 pub fn list_lines(config: &Config) -> Vec<String> {
     if config.hooks.is_empty() {
         return vec![
-            "No hooks. Add a [[hooks]] table to the configuration (docs/HOOKS.md); `starlings hooks events` lists the events.".into(),
+            t!("No hooks. Add a [[hooks]] table to the configuration (docs/HOOKS.md); `starlings hooks events` lists the events.").into(),
         ];
     }
     let mut lines: Vec<String> = config
@@ -64,7 +65,11 @@ pub fn list_lines(config: &Config) -> Vec<String> {
                 "{:<20} {:<22} {:<10} {}{}",
                 name(spec, index),
                 spec.event.as_str(),
-                if waits(spec) { "waits" } else { "background" },
+                if waits(spec) {
+                    t!("waits")
+                } else {
+                    t!("background")
+                },
                 spec.tool
                     .as_ref()
                     .map(|tool| format!("[{tool}] "))
@@ -74,7 +79,7 @@ pub fn list_lines(config: &Config) -> Vec<String> {
         })
         .collect();
     if config.allow_workspace_hooks {
-        lines.push("Workspace hooks (.starlings/hooks.toml) are also honoured.".into());
+        lines.push(t!("Workspace hooks (.starlings/hooks.toml) are also honoured.").into());
     }
     lines
 }
@@ -124,15 +129,19 @@ async fn test(config: &Config, args: &[String], as_json: bool) -> Result<i32, St
     let tool = take_option(&mut args, "--tool")?;
     let payload = take_option(&mut args, "--payload")?;
     let [event] = args.as_slice() else {
-        return Err("`test` takes one EVENT".into());
+        return Err(t!("`test` takes one EVENT").into());
     };
-    let event = HookEvent::parse(event)
-        .ok_or_else(|| format!("unknown event `{event}`; see `starlings hooks events`"))?;
+    let event = HookEvent::parse(event).ok_or_else(|| {
+        t!(
+            "unknown event `{event}`; see `starlings hooks events`",
+            event = event
+        )
+    })?;
     let mut details = match payload {
         Some(text) => serde_json::from_str::<Value>(&text)
             .ok()
             .filter(Value::is_object)
-            .ok_or("--payload must be one JSON object")?,
+            .ok_or(t!("--payload must be one JSON object"))?,
         None => json!({ "test": true }),
     };
     if let (Some(tool), Some(object)) = (&tool, details.as_object_mut()) {
@@ -140,7 +149,7 @@ async fn test(config: &Config, args: &[String], as_json: bool) -> Result<i32, St
     }
     let (kernel, _scratch) = scratch_kernel(config)?;
     let Some(hooks) = kernel.tool_registry.hook_manager() else {
-        println!("No hooks are configured.");
+        println!("{}", t!("No hooks are configured."));
         return Ok(0);
     };
     let context = HookContext {
@@ -160,18 +169,30 @@ async fn test(config: &Config, args: &[String], as_json: bool) -> Result<i32, St
             .collect();
         println!("{}", json!({ "event": event.as_str(), "runs": runs }));
     } else if runs.is_empty() {
-        println!("No hook is configured for {}.", event.as_str());
+        println!(
+            "{}",
+            t!("No hook is configured for {event}.", event = event.as_str())
+        );
     } else {
         for (run, reply) in &runs {
             match (&run.detail, reply) {
-                (Some(problem), _) => {
-                    println!("{}: failed in {} ms: {problem}", run.hook, run.duration_ms)
-                }
-                (None, reply) => println!(
-                    "{}: ok in {} ms, replied {}",
+                (Some(problem), _) => println!(
+                    "{}: {}",
                     run.hook,
-                    run.duration_ms,
-                    reply.clone().unwrap_or(Value::Null)
+                    t!(
+                        "failed in {ms} ms: {problem}",
+                        ms = run.duration_ms,
+                        problem = problem
+                    )
+                ),
+                (None, reply) => println!(
+                    "{}: {}",
+                    run.hook,
+                    t!(
+                        "ok in {ms} ms, replied {reply}",
+                        ms = run.duration_ms,
+                        reply = reply.clone().unwrap_or(Value::Null)
+                    )
                 ),
             }
         }
@@ -192,8 +213,10 @@ pub fn problems(config: &Config) -> Vec<String> {
         .count();
     if commands > 0 || config.allow_workspace_hooks {
         if let Some(reason) = sandbox_problem(config) {
-            problems.push(format!(
-                "{commands} command hook(s) cannot run: {reason}. A pre_tool_use hook that cannot run denies its calls; `url` hooks are not affected."
+            problems.push(t!(
+                "{commands} command hook(s) cannot run: {reason}. A pre_tool_use hook that cannot run denies its calls; `url` hooks are not affected.",
+                commands = commands,
+                reason = reason
             ));
         }
     }
@@ -209,7 +232,7 @@ fn sandbox_problem(config: &Config) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn sandbox_problem(_config: &Config) -> Option<String> {
-    Some("command hooks run only in the Linux process sandbox".into())
+    Some(t!("command hooks run only in the Linux process sandbox").into())
 }
 
 fn take_option(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, String> {
@@ -217,7 +240,7 @@ fn take_option(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, Str
         return Ok(None);
     };
     if at + 1 >= args.len() {
-        return Err(format!("{flag} needs a value"));
+        return Err(t!("{flag} needs a value", flag = flag));
     }
     args.remove(at);
     Ok(Some(args.remove(at)))
@@ -236,6 +259,7 @@ pub async fn run(argv: &[String]) -> i32 {
     let as_json = match args.iter().position(|arg| arg == "--json") {
         Some(at) => {
             args.remove(at);
+            starlings_i18n::use_english();
             true
         }
         None => false,
@@ -254,7 +278,7 @@ pub async fn run(argv: &[String]) -> i32 {
                     "{:<24} {:<9} {:<20} {}",
                     event.as_str(),
                     event.family(),
-                    power(event),
+                    starlings_i18n::tr(power(event)),
                     event.summary()
                 );
             }
@@ -295,16 +319,25 @@ pub async fn run(argv: &[String]) -> i32 {
                     json!({ "hooks": config.hooks.len(), "problems": problems })
                 );
             } else if problems.is_empty() {
-                println!("{} hook(s) configured; all can run.", config.hooks.len());
+                println!(
+                    "{}",
+                    t!(
+                        "{count} hook(s) configured; all can run.",
+                        count = config.hooks.len()
+                    )
+                );
             } else {
                 for problem in &problems {
-                    println!("problem: {problem}");
+                    println!("{}", t!("problem: {problem}", problem = problem));
                 }
             }
             i32::from(!problems.is_empty())
         }
         other => {
-            eprintln!("starlings hooks: unknown command `{other}`\n\n{USAGE}");
+            eprintln!(
+                "starlings hooks: {}\n\n{USAGE}",
+                t!("unknown command `{command}`", command = other)
+            );
             2
         }
     }

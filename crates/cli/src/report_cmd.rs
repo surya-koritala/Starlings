@@ -481,6 +481,9 @@ pub async fn status(args: &[String]) -> i32 {
         },
     ));
     let checks = if flag("--deep") {
+        if flag("--json") {
+            starlings_i18n::use_english();
+        }
         crate::doctor::run(&config_file_path(), false).await
     } else {
         Vec::new()
