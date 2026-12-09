@@ -106,6 +106,20 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `grep` | Search file contents under `path` ("." = workspace) with a regular expression | read | none | none | yes | yes |
 | `http_get` | Make an HTTP GET request to a URL | net | CAP_NET_ACCESS | none | yes | no |
 | `ipc_stat` | Inspect your local mailbox depth and capacity | ipc | none | none | yes | no |
+| `kanban_attach` | Attach a file to a task: a file of your workspace (`path`) or inline bytes (`content_base64` with `filename`) | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_attach_url` | Attach a file to a task by http(s) URL: it is downloaded once and the task keeps the copy | net | CAP_NET_ACCESS | none | no | no |
+| `kanban_attachments` | List a task's attached files: id, file name, type, size, where it came from and the stored path | read | none | none | yes | no |
+| `kanban_block` | Stop work on a task you cannot finish and say why | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_comment` | Add a comment to a task: notes that should outlive this conversation (questions, partial findings, reasons) | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_complete` | Mark a task done with a short summary of what was done; tasks that waited only for it become ready | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_create` | Create a task on the shared task board | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_heartbeat` | Say you are working on a task | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_link` | Make one task wait for another: `child_id` stays in `todo` until `parent_id` is done | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_list` | List tasks of the shared task board: id, title, column, assignee, priority, and whether a running task has gone stale | read | none | none | yes | no |
+| `kanban_request_changes` | Reviewer's verdict on a task in `review`: send it back to the queue with the changes that are required | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_request_review` | Hand a finished, self-checked task to a reviewer: it moves to `review` | write | CAP_FILE_WRITE | none | no | no |
+| `kanban_show` | Read one task of the shared task board in full: body, column, assignee, the tasks it waits for and that wait for it, comments, recent history and attachments | read | none | none | yes | no |
+| `kanban_unblock` | Return a blocked task to the queue: `ready` when everything it waits for is done, else `todo` | write | CAP_FILE_WRITE | none | no | no |
 | `kv_directory_stat` | Access your agent-owned persistent data using kv_dir_stat | read | none | none | yes | no |
 | `kv_get` | Read a value from your key-value store | read | none | none | yes | no |
 | `kv_list` | Access your agent-owned persistent data using kv_list | read | none | none | yes | no |
@@ -128,14 +142,17 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `search_files` | Search for files matching a pattern recursively in a directory | exec | CAP_EXEC | none | no | no |
 | `send_agent_message` | Send a JSON message to another agent by its agent id | ipc | none | none | no | no |
 | `session_search` | Search your earlier conversations with this user by words; pass `conversation` (an id from the results) to read one | read | none | none | yes | no |
+| `session_summary` | Summarise earlier conversations with this user: the ones matching `query`, or the one named by `conversation` (an id from session_search) | read | none | none | yes | no |
 | `skill` | Read a skill (a reusable procedure) by name | read | none | none | yes | no |
 | `skill_propose` | Draft a skill from a procedure that worked | write | CAP_FILE_WRITE | none | no | no |
 | `skill_read` | Read one bundled reference file of a skill | read | none | none | yes | no |
 | `spawn_agent` | Delegate one self-contained task to a sub-agent and get its result | ipc | none | none | yes | no |
 | `stat_path` | Read bounded file or directory metadata inside your workspace | read | none | none | yes | no |
+| `text_to_speech` | Turn text into speech and save the audio file | net | CAP_NET_ACCESS | none | no | no |
 | `todo_read` | Read your todo list | read | none | none | yes | yes |
 | `todo_write` | Replace your todo list (your working plan) | write | CAP_FILE_WRITE | none | yes | yes |
 | `tool_search` | Load more tools by `names` or keyword `query` (neither: list them); call them from your next step | read | none | none | yes | yes |
+| `transcribe_audio` | Transcribe an audio file of the workspace (speech to text) | net | CAP_NET_ACCESS | none | no | no |
 | `ui_act` | Act on the element with the given ref: press (its default action), set_value (replace its text; needs value), select, focus, expand or scroll | desktop | CAP_EXEC | none | no | no |
 | `ui_apps` | List the application windows you may control: window id, application, title, focus and size | desktop | CAP_EXEC | none | yes | no |
 | `ui_click_at` | Last resort: click at window-relative pixel coordinates in the focused window | desktop | CAP_EXEC | none | no | no |
@@ -146,10 +163,12 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `ui_screenshot` | Save a PNG of a window, or of one element given its ref, into the workspace | desktop | CAP_EXEC | none | yes | no |
 | `ui_tree` | Read one window as an accessibility outline: one line per element with its role, name, value, state and a ref such as [ref=u12] | desktop | CAP_EXEC | none | yes | no |
 | `ui_type_text` | Last resort: type text with the keyboard into whatever has focus in the focused window | desktop | CAP_EXEC | none | no | no |
+| `web_extract` | Read one or more web pages as Markdown | net | CAP_NET_ACCESS | none | no | no |
 | `web_fetch` | Fetch a URL | net | CAP_NET_ACCESS | none | yes | yes |
 | `web_search` | Search the web | net | CAP_NET_ACCESS | none | yes | yes |
 | `write_file` | Write content to a file at the given path | write | CAP_FILE_WRITE | none | no | yes |
 | `write_file_bytes` | Atomically replace a workspace file with bounded base64-encoded bytes | write | CAP_FILE_WRITE | none | no | no |
+| `x_search` | Search posts on X | net | CAP_NET_ACCESS | none | no | no |
 <!-- END GENERATED TOOL TABLE -->
 
 ## Result shapes

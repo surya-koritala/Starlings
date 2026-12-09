@@ -554,12 +554,12 @@ release = "v0.9"
 tracking_issue = 128
 qualification_issue = 127
 kernel_modules = ["editing", "file_checkpoints", "function_calling", "indexer", "modules"]
-source_paths = ["crates/kernel/src", "docs/SECONDARY_CAPABILITIES.md"]
+source_paths = ["crates/kernel/src", "docs/SECONDARY_CAPABILITIES.md", "crates/kernel/src/drivers/sound.rs", "docs/VOICE.md"]
 public_entry_points = []
 runtime_call_paths = []
-test_evidence = ["tests/src/edge_cases.rs", "tests/src/module_props.rs"]
+test_evidence = ["tests/src/edge_cases.rs", "tests/src/module_props.rs", "crates/kernel/src/drivers/sound/tests.rs", "crates/cli/src/voice_cmd.rs"]
 platforms = ["linux", "macos", "windows"]
-limitations = ["The per-module disposition explicitly retains editing/function-calling on the governed live path and defers the in-memory agent hub/marketplace, indexer, shell, direct GitHub/database/MCP-client, vision/voice, Wasm modules, and linux_compat from the v1 public runtime until their stated security contracts are met. The unwired planning and learning modules were removed (#338). Marketplace ratings/download counters are never consulted by the signed package registry. The Wasm module system sits behind the off-by-default kernel/wasm feature: it is absent from every default build and is compiled and exercised only by the all-features CI job, so no shipped binary links wasmtime or Cranelift."]
+limitations = ["The per-module disposition explicitly retains editing/function-calling on the governed live path and defers the in-memory agent hub/marketplace, indexer, shell, direct GitHub/database/MCP-client, vision/voice, Wasm modules, and linux_compat from the v1 public runtime until their stated security contracts are met. The unwired planning and learning modules were removed (#338). Marketplace ratings/download counters are never consulted by the signed package registry. The Wasm module system sits behind the off-by-default kernel/wasm feature: it is absent from every default build and is compiled and exercised only by the all-features CI job, so no shipped binary links wasmtime or Cranelift.", "Voice (text to speech, transcription, chat voice mode, gateway voice messages) is served by the `sound` driver family (docs/VOICE.md); its cloud providers are covered by HTTP mocks and its local engines by stand-in programs, with no recorded live run."]
 
 [[capability]]
 id = "release-governance"
