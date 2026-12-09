@@ -141,11 +141,10 @@ UPDATE_TOOL_DOCS=1 cargo test -p starlings-kernel --lib tool_reference_doc
 | `memory_stat` | Access your agent-owned persistent data using stat | read | none | none | yes | no |
 | `memory_store` | Save an unverified note to memory | write | CAP_FILE_WRITE | none | no | yes |
 | `memory_update` | Correct an unverified memory entry's text or confidence | write | CAP_FILE_WRITE | none | no | no |
-| `process_input` | Type `input` into a background command started with pty (a prompt, a REPL); a newline is added unless newline is false | exec | CAP_EXEC | none | no | no |
+| `process_input` | Type `input` into a background command started with pty or stdin (a prompt, a REPL); a newline is added unless newline is false; close ends its input | exec | CAP_EXEC | none | no | no |
 | `process_kill` | Stop one of your background commands, with everything it started | exec | CAP_EXEC | none | no | no |
 | `process_list` | List your background commands (run_command with background): status, exit code and the end of their output; give process_id for more output | read | none | none | yes | no |
 | `process_wait` | Wait for one of your background commands to end (or, with until_output, to print something), up to timeout_secs; returns its status and the output since the last look | read | none | none | yes | no |
-| `process_write` | Write `data` to the standard input of one of your background commands started with stdin (newline adds a line end, close ends the input) | exec | CAP_EXEC | none | no | no |
 | `read_file` | Read a text file | read | none | none | yes | yes |
 | `read_file_bytes` | Read a bounded binary file chunk inside your workspace | read | none | none | yes | no |
 | `run_command` | Run `command` with `args` in the sandbox | exec | CAP_EXEC | user | no | yes |
