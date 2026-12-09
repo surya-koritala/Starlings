@@ -445,7 +445,8 @@ impl Chat {
                     Ok(items) => Outcome {
                         lines: Vec::new(),
                         effect: Effect::Client(crate::slash::ClientEffect::Choose {
-                            title: t!("Skills hub (Enter installs; ✓ installed, Enter audits)"),
+                            title: t!("Skills hub (Enter installs; ✓ installed, Enter audits)")
+                                .to_string(),
                             items,
                         }),
                     },
