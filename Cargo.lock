@@ -6660,6 +6660,7 @@ dependencies = [
  "starlings-harness",
  "starlings-harness-server",
  "starlings-kernel",
+ "starlings-plugins",
  "starlings-resources",
  "starlings-sdk",
  "starlings-tui",
@@ -6792,6 +6793,30 @@ dependencies = [
  "windows-sys 0.61.2",
  "wiremock",
  "zeroize",
+]
+
+[[package]]
+name = "starlings-plugins"
+version = "0.4.0-rc.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "dirs 6.0.0",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "starlings-gateway",
+ "starlings-kernel",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]
