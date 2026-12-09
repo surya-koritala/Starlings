@@ -10,6 +10,21 @@ moves it to a versioned, dated section. See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+- Web dashboard and desktop pages for sessions, analytics (with
+  achievements and a map of learned skills and memories), jobs (add, edit,
+  run now, last result), models, every configuration key, provider keys,
+  channels, plugins, skills, MCP, profiles, files, logs, a terminal and
+  preview pane, system checks and documentation, and preferences (themes,
+  fonts, text size, voice input and read-aloud, another server as backend).
+- Translations: the dashboard, the desktop app and the terminal clients in
+  17 languages (machine drafts other than English, awaiting native review);
+  top-level `language` key, `starlings --language CODE`, `STARLINGS_LANGUAGE`.
+- Security: the web dashboard trusts a reverse proxy only with a shared
+  secret (`X-Starlings-Proxy-Secret`), keeps the host allow-list for proxied
+  requests, and accepts a proxied user only for the `public_url` host.
+- Release archives carry the web dashboard in `starlings-server`; CI runs it
+  end to end in Chromium.
+
 - `starlings gateway`: talk to the agent from Telegram (long polling),
   Discord (bot gateway), Slack (Socket Mode) or email (IMAP and SMTP). Each
   chat is a thread on the conversation hub; `starlings gateway setup
