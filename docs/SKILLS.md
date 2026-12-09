@@ -461,6 +461,25 @@ commands accept `--data-dir DIR` and `--skill-tenant TENANT_ID`. `pack` always
 signs; there is no unsigned archive. A worked example is in
 `examples/skills/changelog-entry/`.
 
+## The skill index in the prompt
+
+Each request lists the enabled skills. With `[skills] index = "compact"`
+(the default) a skill is listed by name and the first seven words of its
+description; the `skill` tool returns the full description with the
+procedure. Measured with Anthropic's token counter on 2026-12-09 (Claude
+Haiku 5.5, default system prompt and core tools = 3,637 tokens):
+
+| Starter skills and listing | Index tokens | First request |
+|---|---:|---:|
+| 30, full descriptions | 1,218 | 4,855 |
+| 44, full descriptions | 1,757 | 5,394 |
+| 44, compact (default) | 1,088 | 4,725 |
+
+The index never changes between the turns of a conversation and sits before
+the conversation's last user turn, which carries a prompt-cache breakpoint:
+on providers with prompt caching it is written to the cache with the first
+request and read from it (at the cache price) on every later one.
+
 ## Configuration
 
 ```toml
@@ -469,6 +488,7 @@ enabled = true                # list skills and offer the skill tools
 # restrict_to_declared = true # unset: untrusted skills only
 prompt_token_budget = 2048
 prompt_max_skills = 64
+index = "compact"             # name + first seven words; "full": whole description
 offer_manage = true           # offer skill_manage
 template_vars = true          # {{date}}, {{os}}, {{workspace}}, ...
 inline_shell = true           # !`command` in trusted skills, through the gate

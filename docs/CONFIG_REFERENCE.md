@@ -913,6 +913,7 @@ choose and `[]` marks the entries of a list of tables (`[[table]]` in the file).
 | `skills.archive_after_days` | integer | `30` |
 | `skills.curator` | boolean | `true` |
 | `skills.enabled` | boolean | `true` |
+| `skills.index` | one of compact, full | `"compact"` |
 | `skills.inline_shell` | boolean | `true` |
 | `skills.offer_manage` | boolean | `true` |
 | `skills.offer_propose` | boolean | `false` |
