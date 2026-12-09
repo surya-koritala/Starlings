@@ -758,7 +758,13 @@ async fn import_sessions(options: &Options) -> Result<Vec<String>, String> {
         match &store {
             Some(store) => {
                 let thread = store
-                    .import(&title, label, directory.as_deref(), &messages)
+                    .import(
+                        &title,
+                        label,
+                        &options.project,
+                        directory.as_deref(),
+                        &messages,
+                    )
                     .await?;
                 lines.push(format!(
                     "    {}  {} messages  {title}",
