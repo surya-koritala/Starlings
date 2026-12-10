@@ -714,5 +714,6 @@
   "Stored the token of '{name}'.": "Stored the token of '{name}'.",
   "Renamed '{old}' to '{name}'.": "Renamed '{old}' to '{name}'.",
   "Disconnected '{name}'.": "Disconnected '{name}'.",
-  "back up, export or import the data directory and conversations": "back up, export or import the data directory and conversations"
+  "back up, export or import the data directory and conversations": "back up, export or import the data directory and conversations",
+  "sign in to a provider (browser or device code); alone: keys and sign-ins": "sign in to a provider (browser or device code); alone: keys and sign-ins"
 }
